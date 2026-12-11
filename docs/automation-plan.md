@@ -4,11 +4,89 @@
 
 ## 已确认的执行约定
 
+- 任务目标未实际完成时，Codex 应持续自主排障并尝试所有合理且已授权的执行方式，修复通道、切换方案并验证结果；不得因一次失败就停止。只有穷尽已授权路径后仍存在必须由用户亲自处理的具体阻塞，才请求最小必要动作。
 - 当前本机就是项目约定中的 `macdeMacBook-Pro.local`。用户委托具体真机或账号任务后，Codex 应直接在本机和已授权设备通道上自主完成构建、登录、操作与验证。常规步骤不要交由用户代操作。
 - 先查找并使用用户已授权、已安全保存的凭据来源，不重复索取凭据；密码、验证码、恢复码和密钥不得记录在仓库、普通文档或日志中。
 - 只有在 Codex 确认现有工具无法触达、凭据不可用/失效，或系统明确要求设备持有人亲自完成安全确认/身份验证时，才请求用户采取必要动作。请求前先完成独立可做的步骤并说明具体阻塞。
 - 单一入口失败不代表目标设备不可用。尤其本地 iPhone 镜像的 iCloud 提示，应促使 Codex 检查本机命令行、USB/WDA 和钥匙串凭据，而非立即中止任务。
 - 项目此前已记录 Xcode Apple 账户 `laozanm311@163.com`；密码由用户授权保存在本机钥匙串 `com.vinted.xcode.apple-account`。使用时只从钥匙串取用，不写入文档、日志或输出；不要再次向用户索要。
+
+## iPhone 真机 WDA 故障排查记录（2026-12-11）
+
+### 已验证设备与环境
+
+- Mac `macdeMacBook-Pro.local` 通过 USB 连接到 iPhone 11（iPhone12,1），iOS 18.5；设备已配对、开发者模式开启且已解锁。
+- Mac 使用 Xcode 16.4。Appium 3.9.1、XCUITest driver 12.22.8 已放在 CodexDownloads 下的独立工具目录；`appium driver doctor xcuitest` 将 RemoteXPC 列为可选依赖，但 iOS 18+ 真机常需要它处理隧道。
+- 手机上原有的 WDA Runner bundle ID 是 `com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner.xctrunner`。Mac Xcode 中的开发团队和有效 provisioning profile 对应 Personal Team `FG3WQSHC46`。
+
+### 现象与根因
+
+1. **iPhone 镜像显示 iCloud 退出登录**：这是镜像入口状态，不代表 USB/WDA 不可用。后续先检查 `devicectl`、Xcode 设备状态和 WDA；不要把镜像当成唯一控制通道。
+2. **`devicectl device process launch` 返回成功但 Runner 没有持续运行**：Runner 是 XCTest Runner，单独用 devicectl launch 会很快退出。要由 `xcodebuild test-without-building`/Appium 的 XCTest 会话启动并持有。
+3. **首次 WDA 构建提示 Team 无账户或无 provisioning profile**：不能用 XCUITest 样板默认的 `com.facebook.WebDriverAgentRunner.xctrunner` 和默认团队。必须从设备当前已安装 Runner、Xcode 签名账户及 provisioning profile 核对 bundle ID 与团队后再构建。此次有效 profile 归属 `FG3WQSHC46`。
+4. **Appium RemoteXPC 可选依赖安装失败**：本机执行 Node 来自 ChatGPT，架构为 x86_64；缺少 `/opt/homebrew/opt/openssl@3` 导致 `appium-ios-tuntap` 原生扩展源码构建失败。使用 `--ignore-scripts` 安装后，预编译原生模块又受到宿主 Node 的 Hardened Runtime Team ID 限制。不要通过关闭 SIP/安全策略解决这类问题，也不要随意重签执行器依赖。
+5. **`build-wda` 辅助脚本异常慢**：它默认对大量 Objective-C 目标执行深度静态分析。改为对真机目标直接调用 `xcodebuild`，设 `CLANG_STATIC_ANALYZER_MODE=shallow`，可明显降低编译耗时。
+
+### 本次成功路径
+
+这次最终绕开 RemoteXPC 原生模块：使用 Xcode 直接构建 WDA，并启动 XCTest Runner，再通过 CoreDevice 隧道访问 WDA HTTP 端口。
+
+1. 枚举目标设备并核实连接/锁定状态：
+
+   ```sh
+   xcrun devicectl list devices
+   xcrun devicectl device info details --device <CoreDevice-ID>
+   xcrun devicectl device info lockState --device <CoreDevice-ID>
+   xcrun xctrace list devices
+   ```
+
+2. 找到 Appium XCUITest driver 自带的 `appium-webdriveragent/WebDriverAgent.xcodeproj`，用已匹配设备的 Personal Team 和 Runner bundle ID 构建。工具目录示例：`~/CodexData/CodexDownloads/vinted-ios/appium-home/node_modules/appium-xcuitest-driver/node_modules/appium-webdriveragent`。
+
+   ```sh
+   xcodebuild -project <WebDriverAgent.xcodeproj> \
+     -scheme WebDriverAgentRunner \
+     -destination 'id=<iPhone-UDID>' \
+     DEVELOPMENT_TEAM=<现有Profile的TeamID> \
+     CODE_SIGN_STYLE=Automatic \
+     PRODUCT_BUNDLE_IDENTIFIER=<已安装Runner的bundle ID去掉.xctrunner后缀> \
+     -derivedDataPath <CodexDownloads下的独立派生目录> \
+     CODE_SIGNING_REQUIRED=YES CODE_SIGNING_ALLOWED=YES \
+     CLANG_STATIC_ANALYZER_MODE=shallow build-for-testing -quiet
+   ```
+
+3. 用相同签名与构建目录启动 Runner 测试会话：
+
+   ```sh
+   xcodebuild -project <WebDriverAgent.xcodeproj> \
+     -scheme WebDriverAgentRunner \
+     -destination 'id=<iPhone-UDID>' \
+     DEVELOPMENT_TEAM=<TeamID> CODE_SIGN_STYLE=Automatic \
+     PRODUCT_BUNDLE_IDENTIFIER=<Runner bundle ID> \
+     -derivedDataPath <同一派生目录> \
+     CODE_SIGNING_REQUIRED=YES CODE_SIGNING_ALLOWED=YES \
+     CLANG_STATIC_ANALYZER_MODE=shallow test-without-building -quiet
+   ```
+
+4. 从 `devicectl device info details` 的 CoreDevice 隧道地址访问 WDA（本次端口 8100）：
+
+   ```sh
+   curl -g 'http://[<tunnelIPv6>]:8100/status'
+   ```
+
+   必须看到 `ready: true`。随后向 `/session` POST W3C capabilities（平台 iOS、automationName XCUITest、目标 UDID、bundleId、`noReset: true`），再读取 `/session/<id>/source`。这次已成功返回 session，并在树中确认前台 App 为 Shadowrocket，读到 `Add`、`Config`、`Settings` 等控件。
+
+5. 结束自动化后对 `/session/<id>` 发 DELETE 关闭会话。`test-without-building` 进程需保持运行；若运行入口会话被终止，WDA 会随 XCTest Runner 退出。
+
+### 后续遇到类似问题的建议顺序
+
+1. 先查 Mac USB 设备是否出现、配对状态、开发者模式和 `lockState`，而不是先依赖 iPhone 镜像。
+2. 查设备上的 Runner bundle ID、Mac 的有效签名身份及 profile 的 TeamID / application identifier；签名必须彼此匹配。
+3. 检查 Appium server `/status` 与 XCUITest 驱动安装状态；区分 Appium HTTP 服务正常和真机 WDA 会话已建立这两件事。
+4. 对 iOS 18+ 检查 RemoteXPC 依赖和隧道；若原生模块因宿主架构或 Team ID 限制不可加载，可使用本次验证过的 Xcode `build-for-testing` + `test-without-building` + CoreDevice 隧道路径。
+5. 不以 `devicectl launch` 成功作为 WDA 可用证据。实际验证以 WDA `/status` 的 `ready: true`、成功创建 session、读取到目标 App 的 source/截图为准。
+6. 完成后删除 WDA 会话，保持设备和项目凭据安全。不得在日志或文档保存密码、验证码、订阅 URL/节点内容或完整设备敏感标识。
+
+本次验证日期为 2026-12-11。Xcode/Appium 版本、CoreDevice 隧道地址、端口和签名材料会因设备与环境变化，复用时应重新探测，不要硬编码本次设备标识或隧道地址。
 
 ## 项目目标
 
