@@ -10,6 +10,8 @@
 - 只有在 Codex 确认现有工具无法触达、凭据不可用/失效，或系统明确要求设备持有人亲自完成安全确认/身份验证时，才请求用户采取必要动作。请求前先完成独立可做的步骤并说明具体阻塞。
 - 单一入口失败不代表目标设备不可用。尤其本地 iPhone 镜像的 iCloud 提示，应促使 Codex 检查本机命令行、USB/WDA 和钥匙串凭据，而非立即中止任务。
 - 项目此前已记录 Xcode Apple 账户 `laozanm311@163.com`；密码由用户授权保存在本机钥匙串 `com.vinted.xcode.apple-account`。使用时只从钥匙串取用，不写入文档、日志或输出；不要再次向用户索要。
+- 用户已授权保存 `macdeMacBook-Pro.local` 本机 macOS 账户的登录凭据；保存在该 Mac 的“登录”钥匙串条目标签 `mac`。只用于这台 Mac 上确有需要的本机登录/解锁认证，不在项目文档中记录密码，也不用于其他服务。
+- **初步测试 Google 账号：**`ceshi9747@gmail.com`，仅供初步测试使用；后续流程测试的账号信息由用户进一步提供。密码存放在当前 Mac 的钥匙串，服务名称为 `初步测试Google账号`。不要将密码写入项目文档、源码或日志。
 
 ## iPhone 真机 WDA 故障排查记录（2026-12-11）
 
@@ -85,6 +87,14 @@
 4. 对 iOS 18+ 检查 RemoteXPC 依赖和隧道；若原生模块因宿主架构或 Team ID 限制不可加载，可使用本次验证过的 Xcode `build-for-testing` + `test-without-building` + CoreDevice 隧道路径。
 5. 不以 `devicectl launch` 成功作为 WDA 可用证据。实际验证以 WDA `/status` 的 `ready: true`、成功创建 session、读取到目标 App 的 source/截图为准。
 6. 完成后删除 WDA 会话，保持设备和项目凭据安全。不得在日志或文档保存密码、验证码、订阅 URL/节点内容或完整设备敏感标识。
+
+### WDA 真机签名过期时的处理约定
+
+- 后续真机任务若发现 WDA Runner 的签名或 provisioning profile 已过期、无法启动，Codex 应在已授权的 Mac 和已配对设备上自动重新签名并安装/启动 WDA，然后继续原任务，无需再次询问用户。
+- 重新签名前重新核对设备 UDID、已安装 Runner 的 bundle ID、Xcode 登录团队及当前有效 provisioning profile；使用匹配的 Personal Team、Runner bundle ID 和签名方式执行 `build-for-testing`，再以同一派生目录和签名参数执行 `test-without-building`。
+- 启动后通过 CoreDevice 隧道检查 WDA `/status` 的 `ready: true`，创建自动化会话并读取目标界面，确认控制能力恢复后再继续任务；完成后删除 WDA 会话。
+- 签名/安装或启动需要新的设备持有人确认、凭据不可用，或当前签名账户无法生成有效 profile 时，先完成可自主执行的诊断，再仅请求解除该具体阻塞所需的最小操作。
+- 不在仓库、普通文档或日志中保存密码、验证码、profile 私钥或敏感设备标识。Personal Team provisioning profile 通常有时效限制；以设备和 Xcode 当前状态为准，过期时按上述流程自动更新。
 
 本次验证日期为 2026-12-11。Xcode/Appium 版本、CoreDevice 隧道地址、端口和签名材料会因设备与环境变化，复用时应重新探测，不要硬编码本次设备标识或隧道地址。
 
