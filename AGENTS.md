@@ -4,6 +4,12 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 
 # Global local-storage policy
 
+## 已授权本机登录凭据的自动使用
+
+- 用户已明确授权保存的 `macdeMacBook-Pro.local` 本机 macOS 登录密码，仅在本机任务确实要求本机登录或管理员认证时，Codex 应从该 Mac 登录钥匙串标签 `mac` 自动取用并通过安全输入方式完成认证，不再要求用户重复执行认证或提供密码。
+- 密码不得显示、写入命令输出、日志、文件或发送至其他服务。若钥匙串拒绝访问、凭据失效，或系统要求设备持有人亲自完成额外安全确认，才请求最小必要动作。
+- 此授权仅适用于该 Mac 的本机登录/管理员认证，不适用于其他账号、设备或服务。
+
 - Default all agent-initiated downloads and installations to `D:\\CodexData\\CodexDownloads`, including tools, software, models, plugins, SDKs, package caches, and temporary installer artifacts.
 - Do not use the system drive for those artifacts unless Windows or the relevant tool cannot be configured to use another location. Before doing so, state the exception and why it is required.
 - Keep project source, user-selected workspace files, and operating-system-managed locations unchanged unless the task explicitly requires otherwise.
@@ -11,6 +17,14 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 # 本项目最高优先级默认操作语义
 
 - **iPhone 无线数据权限默认选项：**在本项目操作 iPhone 时，如果系统或 App 弹出“允许使用无线数据？”或同类网络权限提示，且用户没有针对本次提示给出额外指示，一律选择 **“WLAN & Mobile”（无线局域网与移动数据）**。仅当用户明确要求其他选项时才按其指示选择。此默认适用于后续所有真机任务。
+- **iPhone App 清单默认全量：**在检查本项目 iPhone 上已安装的 App、确认目标 App 是否存在或排查 App 清单时，必须查看包含系统 App、普通用户 App 和开发者 App 的全量清单；使用 `devicectl` 时添加 `--include-all-apps`（或等效全量选项），不得依据默认过滤后的开发者 App 清单判断目标 App 未安装。
+- **测试流程完整记录与自动落库（最高语义）：**本项目每次测试或能力验证开始前，必须使用 `db.client.Recorder` 创建运行记录；使用 `with Recorder(...) as run` 确保流程退出时自动记录最终状态，并用 `run.step(...)` 逐步记录所有对结果有影响的操作、决策和分支。记录必须足以还原实际走过的流程并回答“做了什么、选择了什么、结果是什么”；登录/注册类测试必须明确记录选择了注册还是登录、进入的认证方式、各验证页面及选项、提交结果和最终阻塞/成功状态，不能只记概括性摘要。步骤名、脱敏结果或结构化证据应清楚标明每个选择及其结果；不得记录密码、验证码、OTP 秘钥、Cookie、令牌、完整授权 URL或其他秘密。把设备、OS、应用、驱动版本等非敏感诊断信息写入记录。完成后核实数据库中的运行记录和步骤记录（`GET /runs/{id}` 与 `GET /steps?run_id=...`）。若数据库服务不可用，先自主恢复服务；确实无法恢复时，记录具体阻塞，不得把未执行当作已测试。
+- **登录密码输入与问题取证：**在本项目获授权的登录测试中，如登录页面提供“显示密码”复选框，应在输入密码后勾选以核验实际输入内容，再继续提交；仅在确认字符与已授权凭据一致后提交。正常流程不截图；仅在流程出现错误、异常停滞或需要诊断时，按排查需要保存截图。截图存放在项目外的本机 CodexData 测试证据目录，不得包含或暴露密码明文、验证码、恢复码、令牌或其他秘密；如果显示密码后的截图可能被留存或传播，应先隐藏密码或改用不含秘密的取证方式。不得将秘密写入日志、仓库或普通文档。
+- **Google 账号安全验证默认处理：**在本项目获授权的 Google 登录测试中，如密码提交后出现额外身份验证页面，优先选择页面提供的“Try another way”（或同义的“尝试其他方式”）并查看可用验证选项；使用已有授权且可访问的验证方式继续。不得猜测或填写未授权的电话号码、邮箱、验证码、恢复码，不得绕过安全验证。若所有可用选项都要求账号持有人提供信息或完成确认，则将流程保持到该验证页面并报告所需的最小持有人动作。
+- **Vinted 动作自优化闭环（最高语义）：**闭环名称固定为“Vinted 动作自优化闭环”；用户说“启动这个循环”或“启动 Vinted 动作自优化闭环”时，先用当前测试数据库分析 WLAN、Vinted 卸载/安装、Google 登录等动作的脱敏历史结果，再按成功率、失败原因、样本量、耗时及设备/系统/驱动兼容性选择最佳已验证路线，执行尚未成熟的动作并把结果写回数据库。执行路线必须由可审阅、可复现、带版本的脚本提供；闭环可自动调整策略注册表或脚本，但每次候选修改都先经过针对性验证，只有指标改善且安全不变量未退化才保留。默认至少要求同一环境下连续 5 次成功且无回退后才标记成熟并冻结；冻结动作在设备、iOS、App、驱动或策略版本变化、出现失败/回归时自动解冻复测。不得仅凭单次通过或平均耗时认定最优。
+- **闭环自主排障目标：**最终目标是尽可能无人值守。遇到 Google/Apple 登录、网络、设备连接或页面异常时，先主动检查现有授权凭据、已批准的恢复途径、设备和网络上下文、官方可用选项及成熟工具，尝试不绕过安全控制的恢复方法；只有这些合理且已授权的途径均实际尝试后，仍要求账号持有人提供信息或完成安全确认时，才暂停并报告具体阻塞。不得猜码、伪造身份、滥用恢复通道或绕过服务方安全验证。
+- **临时测试账号的本地明文例外：**用户明确授权的 24 小时临时 Google 测试账号目前可保存在 `docs/temporary-google-test-accounts.md` 明文文件，以满足本轮使用要求；文件必须保持 `0600`、加入 Git 忽略且永不提交/推送。到期后删除。数据库、其他项目文档、源码、测试报告、日志和截图仍不得保存账号密码；持久凭据使用本机钥匙串或其他授权密钥库，只记录安全引用。
+- **法律条款确认：**不得将“默认接受 Vinted 条款”编码为无人确认的自动步骤。若界面要求接受服务条款、合同或其他具法律约束力的内容，必须在该动作发生时取得用户确认；其余不涉及此类承诺的步骤可按授权自动执行。
 
 # Autonomous execution policy
 

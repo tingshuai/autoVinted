@@ -13,7 +13,15 @@
 ## 项目文档
 
 - [自动化范围与执行环境](docs/automation-plan.md)：已提到的候选操作、当前电脑检查结果、候选技术路线和待确认事项。
+- [本地测试数据库](docs/test-database.md)：本地 SQLite 测试记录结构、服务及数据约定。
+- [自优化闭环](docs/self-optimizing-loop.md)：从测试结果、路线选择、动作脚本到成熟冻结和回归解冻的闭环规则。
 
 ## 当前工作区状态
 
-截至 2026-12-10，工作区中尚未发现业务代码。后续如加入代码，应在这里补充运行方式、模块结构和实现状态。
+可复用动作脚本与首版优化闭环位于 `vinted_automation/`。完整业务流程等待用户给出具体步骤后再编排。
+
+```sh
+python3 -m vinted_automation --help
+python3 -m vinted_automation loop --once --wda-url "$VINTED_WDA_URL" \
+  --udid "$VINTED_XCODE_UDID" --device-id "$VINTED_COREDEVICE_ID"
+```

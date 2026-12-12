@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+docs/temporary-google-test-accounts.md
+reports/
+.vinted-automation-state.json
