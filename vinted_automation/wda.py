@@ -25,7 +25,7 @@ class WDAClient:
         try:
             with urlopen(req, timeout=self.timeout) as response:
                 result = json.loads(response.read())
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (HTTPError, URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
             raise WDAError(f"WDA {method} {path} failed: {type(exc).__name__}") from exc
         value = result.get("value") if isinstance(result, dict) else None
         if isinstance(value, dict) and value.get("error"):

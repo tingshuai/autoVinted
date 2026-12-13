@@ -20,8 +20,6 @@ def _parser():
     loop.add_argument("--wda-url", default=os.environ.get("VINTED_WDA_URL"))
     loop.add_argument("--udid", default=os.environ.get("VINTED_XCODE_UDID"))
     loop.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
-    loop.add_argument("--allow-uninstall", action="store_true",
-                      help="Authorize the Vinted uninstall/reinstall action for this invocation")
     loop.add_argument("--account-index", type=int, default=1)
 
     action = subparsers.add_parser("action", help="Run one independent action script")
@@ -29,7 +27,6 @@ def _parser():
     action.add_argument("--wda-url", default=os.environ.get("VINTED_WDA_URL"), required=False)
     action.add_argument("--udid", default=os.environ.get("VINTED_XCODE_UDID"))
     action.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
-    action.add_argument("--allow-uninstall", action="store_true")
     action.add_argument("--account-index", type=int, default=1)
     return parser
 
@@ -39,14 +36,14 @@ def main(argv=None):
     if args.command == "loop":
         cycle_id, summary, selected, report, action_result = run_cycle(
             action=args.action, wda_url=args.wda_url, udid=args.udid,
-            device_id=args.device_id, allow_destructive=args.allow_uninstall,
+            device_id=args.device_id,
         )
         print(json.dumps({"cycle_id": cycle_id, "selected_action": selected,
                           "action_result": action_result,
                           "report": str(report), "summary": summary}, ensure_ascii=False, indent=2))
-        return 0
+        return 3 if action_result and action_result.get('status') in {'failed', 'blocked'} else 0
     result = execute_action(args.action_id, wda_url=args.wda_url, udid=args.udid,
-                            device_id=args.device_id, allow_destructive=args.allow_uninstall,
+                            device_id=args.device_id,
                             account_index=args.account_index)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") == "passed" else 3

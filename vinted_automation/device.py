@@ -30,7 +30,13 @@ def app_is_installed(device_id: str, bundle_id: str) -> bool:
         "device", "info", "apps", "--device", device_id,
         "--include-all-apps", "--bundle-id", bundle_id,
     ])
-    return bundle_id in json.dumps(result)
+    # `matchingBundleIdentifier` in devicectl's response echoes the filter even
+    # when no app matched. Only the returned app objects prove installation.
+    apps = result.get("result", {}).get("apps", [])
+    if not isinstance(apps, list):
+        raise DeviceCommandError("devicectl returned an invalid app inventory")
+    return any(isinstance(app, dict) and app.get("bundleIdentifier") == bundle_id
+               for app in apps)
 
 
 def uninstall_app(device_id: str, bundle_id: str, *, timeout: int = 180):

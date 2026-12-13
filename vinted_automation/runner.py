@@ -3,33 +3,38 @@
 from __future__ import annotations
 
 from db.client import Recorder
+import re
 
 from .actions import google_signup, reinstall, wlan
 from .actions.google_signup import HumanRequired
-from .wda import WDAClient
+from .wda import WDAClient, WDAError
+from .versioning import action_version
 
 ACTION_CONFIG = {
     "wlan.toggle": ("WLAN off/on", wlan.SETTINGS_BUNDLE_ID, wlan.run,
                     "wda-settings-accessibility-v2", "wlan.toggle"),
     "vinted.reinstall": ("Vinted uninstall/reinstall", reinstall.APP_STORE_BUNDLE_ID, reinstall.run,
-                         "devicectl-appstore-v1", "vinted.reinstall"),
-    "vinted.google_signup": ("Vinted Google signup", google_signup.VINTED_BUNDLE_ID, google_signup.run,
-                              "vinted-google-oauth-v1", "vinted.google_signup"),
+                         "devicectl-appstore-v2", "vinted.reinstall"),
+    "vinted.google_signup": ("Vinted Google login", google_signup.VINTED_BUNDLE_ID, google_signup.run,
+                              "vinted-google-oauth-v2", "vinted.google_signup"),
 }
 
 
 def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | None = None,
                    device_id: str | None = None, cycle_id: str | None = None,
                    allow_destructive: bool = False, account_index: int = 1,
-                   strategy_id: str | None = None):
+                   strategy_id: str | None = None, account=None):
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     strategy_id = strategy_id or default_strategy
-    run = Recorder(title, device_id="iphone11", app_name=bundle_id,
+    script_hash = action_version(action_id)
+    run = Recorder(title, device_id="iphone11", app_name=bundle_id, flow_version=script_hash,
                    labels=[f"action:{label}", f"strategy:{strategy_id}",
                            "driver:wda-direct"] +
                           ([f"cycle:{cycle_id}"] if cycle_id else []))
     client = None
     lease = None
+    preserve = False
+    device_locale = 'unknown'
     with run as action_run:
         try:
             with action_run.step("Discover iPhone and ensure WDA is ready", target="connected iPhone 11",
@@ -49,22 +54,52 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                  metadata={"action_id": label, "strategy_id": strategy_id}):
                 client.status()
                 client.create_session(bundle_id=bundle_id, udid=lease.udid)
+            with action_run.step("Record device region locale for localization diagnostics",
+                                 target="WDA device info", metadata={"action_id": label}) as step_id:
+                try:
+                    info = client.request('GET', '/wda/device/info').get('value', {})
+                    candidate = info.get('currentLocale', '') if isinstance(info, dict) else ''
+                    if isinstance(candidate, str) and re.fullmatch(r'[A-Za-z0-9_-]{2,35}', candidate):
+                        device_locale = candidate
+                except WDAError:
+                    pass
+                client.device_locale = device_locale
+                action_run.record_evidence(step_id, {'device_region_locale': device_locale,
+                                                     'ui_language_inferred': False})
             if action_id == "wlan.toggle":
                 result = action_fn(action_run, client, strategy_id=strategy_id)
             elif action_id == "vinted.reinstall":
-                result = action_fn(action_run, client, device_id or lease.device_id,
-                                   allow_uninstall=allow_destructive)
+                result = action_fn(action_run, client, device_id or lease.device_id)
             else:
-                result = action_fn(action_run, client, account_index=account_index)
+                result = action_fn(action_run, client, account_index=account_index, account=account)
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}
         except HumanRequired as exc:
+            preserve = True
             action_run.finish("blocked", result_code="holder_action_required",
                               summary=f"{exc.page}; available action-holder categories: {', '.join(exc.options) or 'confirmation'}. No secret values recorded.")
             return {"status": "blocked", "page": exc.page, "options": exc.options}
+        except WDAError:
+            # Do not collect page source: authentication screens can contain secrets.
+            # An unknown UI failure can have causes other than an unsupported language.
+            with action_run.step("Record unrecognized or unavailable UI for localization review",
+                                 target=label, metadata={"action_id": label,
+                                 "category": "ui_unrecognized_or_unavailable",
+                                 "language": "unknown", "device_region_locale": device_locale,
+                                 "screen_content_recorded": False}) as step_id:
+                language = {'language': 'unknown'}
+                if client and client.session_id:
+                    try:
+                        from .localization import infer_ui_language
+                        language = infer_ui_language(client.source())
+                    except WDAError:
+                        pass
+                action_run.record_evidence(step_id, {'ui_language_guess': language,
+                                                    'screen_content_recorded': False})
+            raise
         finally:
-            if client:
+            if client and not preserve:
                 client.quit()
-            if lease:
+            if lease and not preserve:
                 lease.close()

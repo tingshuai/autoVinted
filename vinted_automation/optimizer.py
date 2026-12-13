@@ -8,8 +8,11 @@ import os
 from pathlib import Path
 import statistics
 from urllib.request import Request, urlopen
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 
 from db.client import Recorder
+from .versioning import action_version
 
 DB_URL = os.environ.get("VINTED_TEST_DB_URL", "http://127.0.0.1:8765").rstrip("/")
 STATE_PATH = Path.home() / "CodexData/vinted-automation/optimizer-state.json"
@@ -28,16 +31,16 @@ ACTION_REGISTRY = {
     "vinted.reinstall": {
         "name": "Vinted uninstall/reinstall",
         "risk_order": 2,
-        "routes": ["devicectl-appstore-v1"],
-        "default_route": "devicectl-appstore-v1",
+        "routes": ["devicectl-appstore-v2"],
+        "default_route": "devicectl-appstore-v2",
         "legacy_patterns": ("reinstall vinted",),
-        "manual_gate": True,
+        "manual_gate": False,
     },
     "vinted.google_signup": {
         "name": "Vinted Google signup",
         "risk_order": 3,
-        "routes": ["vinted-google-oauth-v1"],
-        "default_route": "vinted-google-oauth-v1",
+        "routes": ["vinted-google-oauth-v2"],
+        "default_route": "vinted-google-oauth-v2",
         "legacy_patterns": ("vinted google registration",),
         "manual_gate": True,
     },
@@ -62,6 +65,34 @@ def read_history():
     # Runs already contain start/end timestamps; this keeps the pass linear and avoids
     # one HTTP round trip per test step when the database grows.
     return runs, {}
+
+
+def localization_followups(runs: list[dict]) -> list[dict]:
+    """Aggregate redacted unknown-screen events; do not infer UI language from region."""
+    ids = [r['id'] for r in runs if any(x.startswith('action:') for x in _labels(r))]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        groups = list(pool.map(lambda run_id: _get(f'/steps?run_id={run_id}'), ids))
+    counts = Counter()
+    for steps in groups:
+        for step in steps:
+            try:
+                meta = json.loads(step.get('metadata_json') or '{}')
+            except (ValueError, TypeError):
+                continue
+            if meta.get('category') not in {'unrecognized_screen', 'ui_unrecognized_or_unavailable'}:
+                continue
+            try:
+                evidence = json.loads(step.get('evidence_json') or '{}')
+                guess = evidence.get('ui_language_guess', {})
+                language = guess.get('language', 'unknown') if isinstance(guess, dict) else 'unknown'
+                if not isinstance(language, str) or not language.isalpha() or len(language) not in (2, 3):
+                    language = 'unknown'
+            except (ValueError, TypeError):
+                language = 'unknown'
+            counts[(meta.get('action_id', 'unknown'), meta.get('device_region_locale', 'unknown'),
+                    meta.get('category', 'unknown'), language)] += 1
+    return [{'action_id': action, 'device_region_locale': locale, 'category': category, 'count': count,
+             'ui_language_guess': language} for (action, locale, category, language), count in counts.most_common()]
 
 
 def _labels(run: dict) -> list[str]:
@@ -110,9 +141,12 @@ def summarize(runs: list[dict], steps_by_run: dict[str, list[dict]], *,
             tagged_all = [r for r in matching if f"strategy:{strategy_id}" in _labels(r)]
             tagged = [r for r in tagged_all
                       if environment_fingerprint and
-                      _metadata(r).get("environment_fingerprint") == environment_fingerprint]
+                      _metadata(r).get("environment_fingerprint") == environment_fingerprint and
+                      r.get("flow_version") == action_version(action_id)]
             legacy = [r for r in matching if f"strategy:{strategy_id}" not in _labels(r)]
-            evidence_runs = tagged if tagged else (legacy if len(profile["routes"]) == 1 else [])
+            # Unversioned or older data is context only; it must not decide the
+            # success rate or maturity of this implementation.
+            evidence_runs = tagged
             ordered = sorted(tagged, key=lambda r: r.get("started_at", ""))
             tail = ordered[-FREEZE_SUCCESSES:]
             frozen = len(tail) == FREEZE_SUCCESSES and all(r.get("status") == "passed" for r in tail)
@@ -167,7 +201,7 @@ def choose_probe(summary: dict, *, allow_destructive: bool = False) -> tuple[str
             continue
         if action_id == "vinted.google_signup":
             # Do not retry a recent provider challenge without a changed authorized recovery context.
-            latest = route_status.get("vinted-google-oauth-v1", {})
+            latest = route_status.get("vinted-google-oauth-v2", {})
             if latest.get("blocked"):
                 continue
         probe_route = next((route for route in profile["routes"]
@@ -237,6 +271,24 @@ def run_cycle(*, action: str | None = None, wda_url: str | None = None,
                         metadata={"action_id": "loop.analyze"}):
             runs, steps = read_history()
             summary = summarize(runs, steps, environment_fingerprint=environment_fingerprint)
+        with cycle.step("Aggregate unknown localization and UI events", target="local test database",
+                        metadata={"action_id": "loop.localization", "ui_language_inferred": False}) as step_id:
+            followups = localization_followups(runs)
+            cycle.record_evidence(step_id, {'groups': followups})
+        if followups:
+            from .localization_optimizer import discover_store_resources, optimize_store_labels
+            for kind, eligible in [('store', ['get', 'install']),
+                                   ('media', ['always_require', 'apple_sign_in'])]:
+                with cycle.step("Validate candidate Apple labels from local iOS resources",
+                                target=kind, metadata={"action_id": "loop.localization",
+                                                       "eligible_categories": eligible}) as step_id:
+                    resource_root = discover_store_resources(os_version, kind=kind)
+                    result = (optimize_store_labels(resource_root, kind=kind) if resource_root else
+                              {'status': 'no_resources', 'source_entries': 0})
+                    cycle.record_evidence(step_id, result)
+                    if result.get('status') == 'updated':
+                        # Recalculate after the catalog changes, before probing.
+                        summary = summarize(runs, steps, environment_fingerprint=environment_fingerprint)
         selected_action, selected_strategy = choose_probe(summary, allow_destructive=allow_destructive)
         if action:
             selected_action = action

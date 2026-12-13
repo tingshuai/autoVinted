@@ -1,0 +1,134 @@
+"""Offline Tesseract fallback; screenshot bytes and recognized text remain in memory."""
+from __future__ import annotations
+
+import csv
+import io
+import os
+from pathlib import Path
+import subprocess
+import time
+import unicodedata
+from .localization import labels, normalize
+
+BINARY = Path(os.environ.get('VINTED_TESSERACT', str(Path.home() / 'CodexData/CodexDownloads/vinted-ocr/env/bin/tesseract')))
+# Each official EU language has an installed model. Explicit subsets bound the
+# time/memory of a single invocation; absence is an unknown result, never a tap.
+GROUPS = (
+    'eng+fra+deu+ita+spa+por+nld+dan+swe+fin',
+    'eng+pol+ces+slk+slv+hrv+hun+ron+est+lav+lit',
+    'eng+bul+ell+gle+mlt',
+)
+# Mixed-language inference can drop diacritics. These single-language models
+# recovered the affected synthetic fixtures and are tried only after the groups.
+FALLBACKS = ('hun', 'gle', 'lav', 'lit', 'ron', 'bul', 'hrv', 'ces', 'dan',
+             'nld', 'eng', 'est', 'fin', 'fra', 'deu', 'ell', 'ita', 'mlt',
+             'pol', 'por', 'slk', 'slv', 'spa', 'swe')
+APPLE_ACCOUNT = 'laozanm311@163.com'
+
+def _ocr_fold(text: str) -> str:
+    value = normalize(text).translate(str.maketrans({'ł': 'l', 'đ': 'd'}))
+    return ''.join(char for char in unicodedata.normalize('NFKD', value)
+                   if not unicodedata.combining(char))
+
+def _ocr_labels(key: str) -> set[str]:
+    values = {_ocr_fold(value) for value in labels(key)}
+    # One observed synthetic Bulgarian OCR substitution of the conjunction.
+    if key == 'wifi_mobile':
+        values.add(_ocr_fold('Wi-Fi wv мобилни данни'))
+    return values
+PASSWORD_WORDS = (
+    'password', '密码', 'mot de passe', 'passwort', 'contraseña', 'senha', 'hasło',
+    'heslo', 'parola', 'wachtwoord', 'salasana', 'lösenord', 'adgangskode',
+    'κωδικός', 'парола', 'jelszó', 'slaptažodis', 'parole', 'geslo', 'lozinka', 'focal faire',
+)
+
+def _classify_tsv(tsv: str, modes=('install',), *, account_verified_by_vision=False) -> dict:
+    rows = list(csv.DictReader(io.StringIO(tsv), delimiter='\t'))
+    if not rows:
+        return {'state': 'unknown'}
+    try:
+        width, height = int(rows[0]['width']), int(rows[0]['height'])
+        words = [r for r in rows if r.get('text', '').strip() and float(r.get('conf', '-1')) >= 25]
+        word_text = [normalize(r['text']) for r in words]
+        combined = ' '.join(word_text)
+        folded_combined = _ocr_fold(combined)
+        if width <= 0 or height <= 0:
+            return {'state': 'unknown'}
+        lines = {}
+        for row in words:
+            key = tuple(row.get(k, '') for k in ('page_num', 'block_num', 'par_num', 'line_num'))
+            lines.setdefault(key, []).append(row)
+
+        def find_line(key):
+            candidates = []
+            for line in lines.values():
+                scores = [float(word['conf']) for word in line]
+                if min(scores) < 45 or sum(scores) / len(scores) < 82:
+                    continue
+                if _ocr_fold(' '.join(word['text'] for word in line)) not in _ocr_labels(key):
+                    continue
+                x = min(int(word['left']) for word in line)
+                y = min(int(word['top']) for word in line)
+                right = max(int(word['left']) + int(word['width']) for word in line)
+                bottom = max(int(word['top']) + int(word['height']) for word in line)
+                candidates.append(((x + right) / 2 / width, (y + bottom) / 2 / height))
+            return candidates
+
+        if 'wireless_permission' in modes and 'vinted' in combined and any(
+                word in folded_combined for word in _ocr_labels('wireless_data')):
+            found = find_line('wifi_mobile')
+            if len(found) == 1:
+                return {'state': 'wireless_permission', 'x': found[0][0], 'y': found[0][1], 'engine': 'tesseract'}
+        is_store = 'app store' in combined or 'appstore' in combined
+        if 'authorized_password' in modes and is_store and (account_verified_by_vision or APPLE_ACCOUNT in combined) and any(
+                term in folded_combined for term in _ocr_labels('apple_sign_in')):
+            found = find_line('password')
+            if len(found) == 1:
+                return {'state': 'authorized_password', 'x': found[0][0], 'y': found[0][1], 'engine': 'tesseract'}
+        if 'install' not in modes or 'vinted' not in combined or not is_store:
+            return {'state': 'unknown'}
+        if any(_ocr_fold(term) in folded_combined for term in (*PASSWORD_WORDS, *labels('password'))):
+            return {'state': 'unknown'}
+        candidates = []
+        install = _ocr_labels('install')
+        for row in words:
+            if _ocr_fold(row['text']) not in install or float(row['conf']) < 85:
+                continue
+            x, y, w, h = (int(row[k]) for k in ('left', 'top', 'width', 'height'))
+            if (y + h / 2) / height >= .75:
+                candidates.append(((x + w / 2) / width, (y + h / 2) / height))
+        if len(candidates) != 1:
+            return {'state': 'unknown'}
+        x, y = candidates[0]
+        return {'state': 'install', 'x': x, 'y': y, 'engine': 'tesseract'}
+    except (KeyError, ValueError, TypeError, ZeroDivisionError):
+        return {'state': 'unknown'}
+
+def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_by_vision=False) -> dict:
+    if not BINARY.is_file():
+        return {'state': 'unknown', 'engine': 'unavailable'}
+    deadline = time.monotonic() + 60
+    candidates = [(group, '11') for group in GROUPS]
+    # Greek all-caps iOS labels require a single-block layout for reliable OCR.
+    candidates += [('eng+ell', '6'), ('pol', '11')]
+    candidates += [(f'eng+{model}' if model != 'eng' else 'eng', '11') for model in FALLBACKS]
+    for group, psm in candidates:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            p = subprocess.run([str(BINARY), 'stdin', 'stdout', '-l', group, '--psm', psm, 'tsv'],
+                               input=image_bytes, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=min(15, remaining))
+            if p.returncode:
+                continue
+            result = _classify_tsv(p.stdout.decode('utf-8', errors='replace'), modes=modes,
+                                   account_verified_by_vision=account_verified_by_vision)
+            if result['state'] != 'unknown':
+                return result
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return {'state': 'unknown', 'engine': 'tesseract'}
+
+def recognize_install(image_bytes: bytes) -> dict:
+    return recognize_sheet(image_bytes, modes=('install',))

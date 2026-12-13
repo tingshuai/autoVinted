@@ -1,0 +1,36 @@
+"""Identify action implementations and their shared UI dependencies."""
+from hashlib import sha256
+from pathlib import Path
+from functools import lru_cache
+
+ROOT = Path(__file__).resolve().parent
+ACTION_FILES = {
+    'wlan.toggle': ('actions/wlan.py', 'localization.py', 'locales/eu_candidates.json'),
+    'vinted.reinstall': ('actions/reinstall.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
+    'vinted.google_signup': ('actions/google_signup.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
+}
+
+@lru_cache(maxsize=1)
+def _ocr_dependency_digest():
+    from .offline_ocr import BINARY, FALLBACKS
+    digest = sha256()
+    tessdata = BINARY.parent.parent / 'share' / 'tessdata'
+    for path in (BINARY, *(tessdata / f'{name}.traineddata' for name in sorted(set(FALLBACKS)))):
+        digest.update(path.name.encode())
+        if path.is_file():
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+        else:
+            digest.update(b'missing')
+    return digest.digest()
+
+
+def action_version(action_id: str) -> str:
+    digest = sha256()
+    for name in ('wda.py', 'runner.py', 'native/detect_ui_language.swift', *ACTION_FILES[action_id]):
+        digest.update(name.encode())
+        digest.update((ROOT / name).read_bytes())
+    if action_id in {'vinted.reinstall', 'vinted.google_signup'}:
+        digest.update(_ocr_dependency_digest())
+    return digest.hexdigest()[:16]
