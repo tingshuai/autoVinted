@@ -30,9 +30,10 @@ def _ocr_dependency_digest():
 
 def action_version(action_id: str) -> str:
     digest = sha256()
-    for name in ('wda.py', 'runner.py', 'native/detect_ui_language.swift', *ACTION_FILES[action_id]):
+    for name in ('wda.py', 'runner.py', '../db/client.py',
+                 'native/detect_ui_language.swift', *ACTION_FILES[action_id]):
         digest.update(name.encode())
-        digest.update((ROOT / name).read_bytes())
+        digest.update((ROOT / name).resolve().read_bytes())
     if action_id in {'vinted.reinstall', 'vinted.google_signup', 'vinted.google_register'}:
         digest.update(_ocr_dependency_digest())
     return digest.hexdigest()[:16]

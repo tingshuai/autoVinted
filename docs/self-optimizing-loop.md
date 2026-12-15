@@ -45,7 +45,7 @@ Recorder 写回运行、步骤、耗时和脱敏结果
 | 动作 | 当前最佳已知路线 | 当前状态 | 成熟条件 |
 | --- | --- | --- | --- |
 | WLAN 关闭并重新开启 | `wda-settings-accessibility-v2`（优先）；`wda-settings-xpath-v1`（候选） | provisional；自优化闭环已实际执行 AX 路线 1 次通过，XPath 路线尚未实测 | 同一环境连续 5 次完整通过 |
-| 卸载并安装 Vinted | `devicectl-appstore-v9`：Wi-Fi 连接检查 → 关闭 Shadowrocket 代理 → 全量清单核对 → 卸载 → 官方 App Store 页面下载 → 全量清单核验 | provisional；2026-12-15 iPhone 11 / iOS 18.5 完整验收通过 1 次 | 同一环境连续 5 次完整通过 |
+| 卸载并安装 Vinted | `devicectl-appstore-v10`：Wi-Fi 连接检查 → 关闭 Shadowrocket 代理 → 全量清单核对 → 卸载 → 官方 App Store 页面下载 → 全量清单核验 → 关闭 Wi-Fi 并复核安装状态 | provisional；2026-12-15 iPhone 11 / iOS 18.5 完整验收通过 1 次 | 同一环境连续 5 次完整通过 |
 | Vinted Google 注册/登录 | Vinted 内 Google OAuth 官方流程，明确记录登录/注册选择及验证分支 | blocked/provisional；首次测试到 Google 账号所有权检查 | 只在授权验证方式可用后累计成功；不绕过验证 |
 
 当前测试数据库数据量不足以证明任何动作已成熟，也没有足够备选路线支持“最快”结论。第一轮优化应以记录基线、确认可复现脚本和找出阻塞为目标。
@@ -64,7 +64,7 @@ Recorder 写回运行、步骤、耗时和脱敏结果
 
 | 任务名 | 独立目标 |
 | --- | --- |
-| `vinted.reinstall` | 开启 Wi-Fi、关闭代理，并从官方商店重装 Vinted |
+| `vinted.reinstall` | 开启并连接 Wi-Fi、关闭代理，从官方商店重装 Vinted，完成后关闭 Wi-Fi |
 | `environment.refresh` | 开启代理、刷新 IP，并在 AMG 执行“一键新机” |
 | `vinted.google_register` | 按本次显式输入完成 Google/Vinted 注册 |
 | `vinted.password_number` | 对显式指定账号维护 Vinted 密码及 AD/手机号编号 |
@@ -105,7 +105,7 @@ WDA 会话由脚本创建并在结束时删除；WDA Runner 与 CoreDevice 隧�
 ## 2026-12-12 等待策略优化与独立测试
 
 - WLAN 切换改为轮询开关和连接状态，满足后置条件后立即继续；仍保留超时并断言连接状态。
-- Vinted 官方商店重装路线为 `devicectl-appstore-v9`：先确保 Wi-Fi 开启，并在未连接时只尝试重连设备已保存的网络；若没有保存网络可连，不再卸载 Vinted。随后关闭 Shadowrocket 代理、核对完整应用清单、使用固定官方产品链接打开 Vinted 页面，并等待唯一、可见的商店动作按钮加载后再继续。若系统在页面状态切换期间自行完成安装，以全量应用清单确认后置条件；Apple 账户验证后保留系统管理的下载并继续按全量清单等待。系统确认界面不在 WDA 的应用无障碍树中时，仅在页面停滞后使用本机视觉识别确认官方 Vinted 安装按钮或已授权 Apple 账号密码页；图像与识别出的文字不写入文件或日志。账号密码只在内存中取用，保留商店密码保护。历史运行 `8608cc2d-f44b-4caf-b76d-fe6dedaadd1d` 曾从已安装状态完成卸载与重装；本次修改须重新验收，样本不足时不标记成熟。
+- Vinted 官方商店重装路线为 `devicectl-appstore-v10`：先确保 Wi-Fi 开启，并在未连接时只尝试重连设备已保存的网络；若没有保存网络可连，不再卸载 Vinted。随后关闭 Shadowrocket 代理、核对完整应用清单、使用固定官方产品链接打开 Vinted 页面，并等待唯一、可见的商店动作按钮加载后再继续。若系统在页面状态切换期间自行完成安装，以全量应用清单确认后置条件；Apple 账户验证后保留系统管理的下载并继续按全量清单等待。系统确认界面不在 WDA 的应用无障碍树中时，仅在页面停滞后使用本机视觉识别确认官方 Vinted 安装按钮或已授权 Apple 账号密码页；图像与识别出的文字不写入文件或日志。账号密码只在内存中取用，保留商店密码保护。安装完成后通过 Settings 关闭 WLAN 并确认开关关闭，再用完整 App 清单核验 Vinted 仍已安装。历史 v9 运行 `8608cc2d-f44b-4caf-b76d-fe6dedaadd1d` 保留为旧路线记录；新 v10 的验收结果见下文。
 - Google 动作现选择已有账号登录，检查首次无线数据权限、校验账号字段和显示密码后的输入值，并识别认证结果；仅在可信后置状态才报告登录成功。自动化已进入 Google 所有权验证及恢复邮箱页面，但完整 Vinted 登录尚未证明成功。不得把错误或识别不到的页面当作登录成功。
 - 动作运行记录的 `flow_version` 包含动作脚本及共享驱动、视觉识别等依赖的摘要；路线成熟判断只计当前摘要与当前环境匹配的显式运行，旧版记录仅作历史参考。
 
@@ -113,6 +113,13 @@ WDA 会话由脚本创建并在结束时删除；WDA Runner 与 CoreDevice 隧�
 
 - `vinted_automation/actions/reinstall.py` 的 `devicectl-appstore-v9` 完成真机端到端验收，父级验收运行 `56f32396-6c22-4800-bd71-2c3980b32233`，动作运行 `c4f684f1-c86f-4975-ab53-6a90095da243`；数据库核对 26 个动作步骤全部通过。
 - 验收从 Vinted 已安装状态开始：Wi-Fi 连接已确认、Shadowrocket 代理关闭、全量清单确认原安装、卸载成功、通过固定官方产品链接确认 Vinted Limited 页面、按 App Store 系统流程完成安装并由全量清单确认 Vinted 26.49.0 已安装。全程没有进入 Vinted 登录或注册。
+
+## 2026-12-15 Task 1 v10 验收
+
+- `devicectl-appstore-v10` 已在 iPhone 11 / iOS 18.5 完成真机端到端验收。运行 ID：`c2e52dd1-e8c5-4a8c-b48a-9bf8553c6d95`；30 个步骤全部通过。
+- 验收覆盖 App Store 下载完成、切换到 iOS Settings、进入 WLAN 设置、关闭 Wi-Fi、确认开关关闭，以及在 Wi-Fi 关闭后用完整 App 清单核验 Vinted 仍已安装。最终 Recorder 证据确认 `wifi_disabled_verified=true`、`installed_in_full_inventory=true`。
+- v10 当前同环境完整通过样本为 1 次，仍为 provisional；达到连续 5 次完整通过前不标记成熟。
+- 失败步骤的 Recorder `error_message` 现在保存经秘密脱敏的异常详情，前端将详情紧跟在对应步骤后并以红色显示；终态到达时会重新读取步骤，避免最终失败仍显示为执行中。旧运行若只保存了通用脱敏占位内容，无法事后还原原始错误。
 - v9 在当前设备与系统组合下只有 1 次完整通过，仍为 provisional；候选路线未达到连续 5 次成熟门槛。
 
 ## 2026-12-13 多语言与离线 OCR

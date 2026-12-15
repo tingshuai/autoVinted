@@ -25,7 +25,7 @@
 - `GET /metrics`：汇总各流程通过/失败/阻塞次数、失败代码分布和步骤平均耗时，便于发现重复故障及耗时热点。
 - `PATCH /runs/{id}`、`PATCH /steps/{id}`：更新状态与结束时间、耗时、结果/错误摘要和结构化证据；不接受凭据类字段。
 
-`db/client.py` 提供 `Recorder`，可让后续 iOS/Android/Windows 自动化流程自动登记运行和步骤，并计算步骤耗时；以 context manager 包住每个可诊断动作，异常时记录异常类型并将步骤标失败，避免把异常正文直接写入数据库。
+`db/client.py` 提供 `Recorder`，可让后续 iOS/Android/Windows 自动化流程自动登记运行和步骤，并计算步骤耗时；以 context manager 包住每个可诊断动作，异常时记录异常类型和经过脱敏的详细原因并将步骤标失败。脱敏会剥离 URL query、常见密码/口令字段、Bearer/Basic 授权值等；页面原文、截图和凭据输入内容仍不得写入步骤记录。
 长周期优化流程应使用 `/runs` 分页读取历史，不要固定只看最新一页；用 `Recorder.record_evidence(step_id, evidence)` 保存脱敏的后置条件和路线选择证据。
 默认连接本机服务。线上服务打通后可通过参数或 `VINTED_TEST_DB_URL` 指定服务地址；客户端强制非本机服务使用 HTTPS。
 

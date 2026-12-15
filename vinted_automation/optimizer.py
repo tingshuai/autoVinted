@@ -39,8 +39,8 @@ ACTION_REGISTRY = {
     "vinted.reinstall": {
         "name": "Vinted uninstall/reinstall",
         "risk_order": 2,
-        "routes": ["devicectl-appstore-v9"],
-        "default_route": "devicectl-appstore-v9",
+        "routes": ["devicectl-appstore-v10"],
+        "default_route": "devicectl-appstore-v10",
         "legacy_patterns": ("reinstall vinted",),
         "manual_gate": False,
     },

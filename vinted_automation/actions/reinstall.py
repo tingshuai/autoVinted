@@ -262,7 +262,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
         run.record_evidence(step_id, {"installed": installed_before})
 
     with run.step("Uninstall Vinted with CoreDevice", target=VINTED_BUNDLE_ID,
-                  metadata={"action_id": "vinted.reinstall", "strategy_id": "devicectl-appstore-v9",
+                  metadata={"action_id": "vinted.reinstall", "strategy_id": "devicectl-appstore-v10",
                             "local_app_data_deletion_expected": True,
                             "cloud_account_data_deleted": False}):
         removed = uninstall_app(device_id, VINTED_BUNDLE_ID)
@@ -288,157 +288,185 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
             if get_button is not None or time.monotonic() >= action_deadline:
                 break
             time.sleep(1)
-        if app_is_installed(device_id, VINTED_BUNDLE_ID):
+        installed_during_store_navigation = app_is_installed(device_id, VINTED_BUNDLE_ID)
+        if installed_during_store_navigation:
             run.record_evidence(step_id, {"installed_in_full_inventory": True,
                                           "official_publisher_verified": True,
                                           "download_button_needed": False,
                                           "listing_state": listing_state})
-            return {"action_id": "vinted.reinstall", "installed_before": installed_before,
-                    "uninstalled": removed, "installed_after": True,
-                    "wifi_enabled": True, "shadowrocket_proxy_enabled": False,
-                    "strategy_id": "devicectl-appstore-v9"}
-        if get_button is None:
-            raise WDAError("Official Vinted App Store download action did not become available")
-        if get_button is None:
-            get_button = _store_action_button(client, 'get')
-        client.click(get_button)
-        deadline = time.monotonic() + app_wait
-        last_state = None
-        password_submitted = False
-        authentication_dismissed = False
-        get_retried_after_auth = False
-        install_clicked = False
-        session_recovered = False
-        stalled_since = time.monotonic()
-        next_sheet_check = stalled_since + 5
-        while True:
-            if app_is_installed(device_id, VINTED_BUNDLE_ID):
-                break
-            if time.monotonic() >= deadline:
-                raise WDAError("Vinted did not appear in the full app inventory before timeout")
-            try:
-                source = client.source()
-            except WDAError:
-                if session_recovered:
-                    raise
-                with run.step("Recover App Store automation session after system authentication",
-                              target=APP_STORE_BUNDLE_ID,
-                              metadata={"action_id": "vinted.reinstall", "retry_limit": 1}):
-                    client.session_id = None
-                    client.create_session(bundle_id=APP_STORE_BUNDLE_ID,
-                                          udid=getattr(client, "udid", None))
-                    source = client.source()
-                    session_recovered = True
-            lower = source.lower()
-            if any(s in lower for s in ("cannot connect to app store", "无法连接到 app store", "unable to download app", "无法下载 app")):
-                raise WDAError("App Store reported a connection or download error")
-            if "XCUIElementTypeSecureTextField" in source and not password_submitted:
-                with run.step("Submit authorized App Store password", target="App Store authentication",
-                              metadata={"action_id": "vinted.reinstall", "value_recorded": False}):
-                    _type_store_password(client)
-                password_submitted = True
-                state = "password_submitted"
-            elif not install_clicked and has_localized(source, 'install', ('XCUIElementTypeButton',)):
-                with run.step("Confirm App Store installation", target="App Store install button",
-                              metadata={"action_id": "vinted.reinstall"}):
-                    client.click(find_localized(client, 'install', timeout=3))
-                install_clicked = True
-                state = "install_confirmed"
-            elif has_localized(source, 'always_require', ('XCUIElementTypeButton',)):
+        else:
+            if get_button is None:
+                raise WDAError("Official Vinted App Store download action did not become available")
+            client.click(get_button)
+            deadline = time.monotonic() + app_wait
+            last_state = None
+            password_submitted = False
+            authentication_dismissed = False
+            get_retried_after_auth = False
+            install_clicked = False
+            session_recovered = False
+            stalled_since = time.monotonic()
+            next_sheet_check = stalled_since + 5
+            while True:
+                if app_is_installed(device_id, VINTED_BUNDLE_ID):
+                    break
+                if time.monotonic() >= deadline:
+                    raise WDAError("Vinted did not appear in the full app inventory before timeout")
                 try:
-                    button = find_localized(client, 'always_require', timeout=3)
+                    source = client.source()
                 except WDAError:
-                    with run.step("Identify App Store password preference", target="App Store",
-                                  metadata={"action_id": "vinted.reinstall",
-                                            "screen_content_recorded": False}) as diagnostic:
-                        sheet = _detect_install_sheet(client, allow_fallback=True)
-                        run.record_evidence(diagnostic, {
-                            "sheet_state": sheet.get("state", "unknown"),
-                            "engine": sheet.get("engine", "vision"),
-                        })
-                    if sheet.get("state") != "always_require":
-                        raise WDAError("App Store password preference could not be uniquely identified")
-                    with run.step("Preserve App Store password protection", target="Always Require",
-                                  metadata={"action_id": "vinted.reinstall",
-                                            "method": "recognized button position"}):
-                        client.tap_relative(float(sheet["x"]), float(sheet["y"]))
-                else:
-                    with run.step("Preserve App Store password protection", target="Always Require",
+                    if session_recovered:
+                        raise
+                    with run.step("Recover App Store automation session after system authentication",
+                                  target=APP_STORE_BUNDLE_ID,
+                                  metadata={"action_id": "vinted.reinstall", "retry_limit": 1}):
+                        client.session_id = None
+                        client.create_session(bundle_id=APP_STORE_BUNDLE_ID,
+                                              udid=getattr(client, "udid", None))
+                        source = client.source()
+                        session_recovered = True
+                lower = source.lower()
+                if any(s in lower for s in ("cannot connect to app store", "无法连接到 app store", "unable to download app", "无法下载 app")):
+                    raise WDAError("App Store reported a connection or download error")
+                if "XCUIElementTypeSecureTextField" in source and not password_submitted:
+                    with run.step("Submit authorized App Store password", target="App Store authentication",
+                                  metadata={"action_id": "vinted.reinstall", "value_recorded": False}):
+                        _type_store_password(client)
+                    password_submitted = True
+                    state = "password_submitted"
+                elif not install_clicked and has_localized(source, 'install', ('XCUIElementTypeButton',)):
+                    with run.step("Confirm App Store installation", target="App Store install button",
                                   metadata={"action_id": "vinted.reinstall"}):
-                        client.click(button)
-                authentication_dismissed = True
-                state = "password_protection_preserved"
-            elif password_submitted and not authentication_dismissed and "XCUIElementTypeSecureTextField" not in source:
-                authentication_dismissed = True
-                state = "app_store_authentication_dismissed"
-            elif authentication_dismissed and not get_retried_after_auth:
-                with run.step("Resume Vinted download after App Store authentication",
-                              target="Official Vinted App Store listing",
-                              metadata={"action_id": "vinted.reinstall", "retry_limit": 1}) as retry_step:
-                    download_reissued = False
-                    if not app_is_installed(device_id, VINTED_BUNDLE_ID):
-                        try:
-                            if "Vinted Limited" not in source:
-                                _, get_button = _open_official_vinted_listing(client, device_id)
-                            else:
-                                get_button = _store_action_button(client, 'get', source=source)
-                            if get_button is not None:
-                                client.click(get_button)
-                                download_reissued = True
-                        except WDAError:
-                            # Authentication can start a Store managed download
-                            # without leaving a reusable Get button in the AX tree.
-                            pass
-                    get_retried_after_auth = True
-                    run.record_evidence(retry_step, {"official_publisher_verified": True,
-                                                     "download_reissued_once": download_reissued,
-                                                     "waiting_for_store_managed_download": not download_reissued})
-                state = "download_reissued_after_auth" if download_reissued else "waiting_for_store_managed_download"
-            elif not password_submitted and 'label="loading"' in lower and time.monotonic() >= next_sheet_check:
-                with run.step("Diagnose stalled App Store confirmation sheet", target="App Store",
-                              metadata={"action_id": "vinted.reinstall", "screen_content_recorded": False}) as diagnostic:
-                    sheet = _detect_install_sheet(client, allow_fallback=True)
-                    run.record_evidence(diagnostic, {"sheet_state": sheet.get("state", "unknown"),
-                                                     "engine": sheet.get("engine", "vision")})
-                if sheet.get("state") == "unknown":
-                    with run.step("Record unrecognized App Store screen for localization review",
-                                  target="App Store", metadata={"action_id": "vinted.reinstall",
-                                  "category": "unrecognized_screen", "language": "unknown",
-                                  "device_region_locale": getattr(client, 'device_locale', 'unknown'),
-                                  "screen_content_recorded": False}):
-                        pass
-                next_sheet_check = time.monotonic() + 8
-                if sheet.get("state") == "install" and not install_clicked:
-                    with run.step("Confirm visually identified Vinted install sheet", target="App Store Install",
-                                  metadata={"action_id": "vinted.reinstall", "method": "recognized button position"}):
-                        client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                        client.click(find_localized(client, 'install', timeout=3))
                     install_clicked = True
                     state = "install_confirmed"
-                elif sheet.get("state") == "authorized_password":
-                    with run.step("Submit authorized Apple Account password on identified system sheet",
-                                  target="App Store authentication",
-                                  metadata={"action_id": "vinted.reinstall", "value_recorded": False}):
-                        client.tap_relative(float(sheet["x"]), float(sheet["y"]))
-                        password = _apple_password()
-                        client.request("POST", client._session_path("/wda/keys"), {"value": list(password)})
-                        del password
-                        client.request("POST", client._session_path("/wda/keys"), {"value": ["\n"]})
-                    password_submitted = True
+                elif has_localized(source, 'always_require', ('XCUIElementTypeButton',)):
+                    try:
+                        button = find_localized(client, 'always_require', timeout=3)
+                    except WDAError:
+                        with run.step("Identify App Store password preference", target="App Store",
+                                      metadata={"action_id": "vinted.reinstall",
+                                                "screen_content_recorded": False}) as diagnostic:
+                            sheet = _detect_install_sheet(client, allow_fallback=True)
+                            run.record_evidence(diagnostic, {
+                                "sheet_state": sheet.get("state", "unknown"),
+                                "engine": sheet.get("engine", "vision"),
+                            })
+                        if sheet.get("state") != "always_require":
+                            raise WDAError("App Store password preference could not be uniquely identified")
+                        with run.step("Preserve App Store password protection", target="Always Require",
+                                      metadata={"action_id": "vinted.reinstall",
+                                                "method": "recognized button position"}):
+                            client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                    else:
+                        with run.step("Preserve App Store password protection", target="Always Require",
+                                      metadata={"action_id": "vinted.reinstall"}):
+                            client.click(button)
                     authentication_dismissed = True
-                    state = "password_submitted"
+                    state = "password_protection_preserved"
+                elif password_submitted and not authentication_dismissed and "XCUIElementTypeSecureTextField" not in source:
+                    authentication_dismissed = True
+                    state = "app_store_authentication_dismissed"
+                elif authentication_dismissed and not get_retried_after_auth:
+                    with run.step("Resume Vinted download after App Store authentication",
+                                  target="Official Vinted App Store listing",
+                                  metadata={"action_id": "vinted.reinstall", "retry_limit": 1}) as retry_step:
+                        download_reissued = False
+                        if not app_is_installed(device_id, VINTED_BUNDLE_ID):
+                            try:
+                                if "Vinted Limited" not in source:
+                                    _, get_button = _open_official_vinted_listing(client, device_id)
+                                else:
+                                    get_button = _store_action_button(client, 'get', source=source)
+                                if get_button is not None:
+                                    client.click(get_button)
+                                    download_reissued = True
+                            except WDAError:
+                                # Authentication can start a Store managed download
+                                # without leaving a reusable Get button in the AX tree.
+                                pass
+                        get_retried_after_auth = True
+                        run.record_evidence(retry_step, {"official_publisher_verified": True,
+                                                         "download_reissued_once": download_reissued,
+                                                         "waiting_for_store_managed_download": not download_reissued})
+                    state = "download_reissued_after_auth" if download_reissued else "waiting_for_store_managed_download"
+                elif not password_submitted and 'label="loading"' in lower and time.monotonic() >= next_sheet_check:
+                    with run.step("Diagnose stalled App Store confirmation sheet", target="App Store",
+                                  metadata={"action_id": "vinted.reinstall", "screen_content_recorded": False}) as diagnostic:
+                        sheet = _detect_install_sheet(client, allow_fallback=True)
+                        run.record_evidence(diagnostic, {"sheet_state": sheet.get("state", "unknown"),
+                                                         "engine": sheet.get("engine", "vision")})
+                    if sheet.get("state") == "unknown":
+                        with run.step("Record unrecognized App Store screen for localization review",
+                                      target="App Store", metadata={"action_id": "vinted.reinstall",
+                                      "category": "unrecognized_screen", "language": "unknown",
+                                      "device_region_locale": getattr(client, 'device_locale', 'unknown'),
+                                      "screen_content_recorded": False}):
+                            pass
+                    next_sheet_check = time.monotonic() + 8
+                    if sheet.get("state") == "install" and not install_clicked:
+                        with run.step("Confirm visually identified Vinted install sheet", target="App Store Install",
+                                      metadata={"action_id": "vinted.reinstall", "method": "recognized button position"}):
+                            client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                        install_clicked = True
+                        state = "install_confirmed"
+                    elif sheet.get("state") == "authorized_password":
+                        with run.step("Submit authorized Apple Account password on identified system sheet",
+                                      target="App Store authentication",
+                                      metadata={"action_id": "vinted.reinstall", "value_recorded": False}):
+                            client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                            password = _apple_password()
+                            client.request("POST", client._session_path("/wda/keys"), {"value": list(password)})
+                            del password
+                            client.request("POST", client._session_path("/wda/keys"), {"value": ["\n"]})
+                        password_submitted = True
+                        authentication_dismissed = True
+                        state = "password_submitted"
+                    else:
+                        state = "waiting_for_installation"
                 else:
                     state = "waiting_for_installation"
-            else:
-                state = "waiting_for_installation"
-            if state != last_state:
-                with run.step("Observe App Store installation state", target="App Store",
-                              metadata={"action_id": "vinted.reinstall", "state": state}):
-                    pass
-                last_state = state
-            time.sleep(1.5)
+                if state != last_state:
+                    with run.step("Observe App Store installation state", target="App Store",
+                                  metadata={"action_id": "vinted.reinstall", "state": state}):
+                        pass
+                    last_state = state
+                time.sleep(1.5)
         run.record_evidence(step_id, {"installed_in_full_inventory": True})
+
+    _switch_session(run, client, wlan.SETTINGS_BUNDLE_ID,
+                    "iOS Settings after Vinted download")
+    with run.step("Open WLAN settings after Vinted download", target="iOS WLAN settings",
+                  metadata={"action_id": "vinted.reinstall", "phase": "post_install_wifi_off"}) as settings_step:
+        navigation = wlan._open_wlan(client)
+        state_before = wlan._switch(client)
+        run.record_evidence(settings_step, {"navigation": navigation,
+                                            "wifi_enabled_before_shutdown": state_before == "1"})
+
+    with run.step("Turn Wi-Fi off after Vinted download", target="iOS WLAN switch",
+                  metadata={"action_id": "vinted.reinstall", "state_change_only_if_needed": True,
+                            "phase": "post_install_wifi_off"}) as wifi_step:
+        state_before = wlan._switch(client)
+        if state_before != "0":
+            client.click(wlan._switch_element(client))
+            wlan._wait_switch(client, "0")
+        state_after = wlan._switch(client)
+        run.record_evidence(wifi_step, {"wifi_enabled_before": state_before == "1",
+                                        "wifi_enabled_after": state_after == "1",
+                                        "wifi_disabled_verified": state_after == "0"})
+        if state_after != "0":
+            raise WDAError("Wi-Fi switch did not remain off after Vinted download")
+
+    with run.step("Verify Vinted remains installed with Wi-Fi off", target=VINTED_BUNDLE_ID,
+                  metadata={"action_id": "vinted.reinstall", "inventory_scope": "include-all-apps",
+                            "wifi_expected_off": True}) as final_step:
+        installed_after_wifi_off = app_is_installed(device_id, VINTED_BUNDLE_ID)
+        run.record_evidence(final_step, {"installed_in_full_inventory": installed_after_wifi_off,
+                                         "wifi_disabled": True})
+        if not installed_after_wifi_off:
+            raise WDAError("Vinted was not present in the full app inventory after Wi-Fi shutdown")
 
     return {"action_id": "vinted.reinstall", "installed_before": installed_before,
             "uninstalled": removed, "installed_after": True,
-            "wifi_enabled": True, "shadowrocket_proxy_enabled": False,
-                    "strategy_id": "devicectl-appstore-v9"}
+            "wifi_enabled": False, "shadowrocket_proxy_enabled": False,
+            "strategy_id": "devicectl-appstore-v10"}

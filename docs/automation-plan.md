@@ -175,7 +175,7 @@
 
 各任务的名称、边界、腾讯文档字段映射和动作细节以根目录 `AGENTS.md` 为准。以下编号只用于识别任务，不表示执行顺序或依赖：
 
-1. `vinted.reinstall` — 开 Wi-Fi、关闭 Shadowrocket 代理，并从官方商店重装 Vinted。
+1. `vinted.reinstall` — 确认 Wi-Fi 已连接、关闭 Shadowrocket 代理，从官方商店重装 Vinted；安装完成后关闭 Wi-Fi，并核验 Vinted 仍已安装。
 2. `environment.refresh` — 开启 Shadowrocket 代理、刷新 IP，并在 AMG 执行“一键新机”。
 3. `vinted.google_register` — 按本次显式输入执行 Google/Vinted 注册及对应店铺字段维护。
 4. `vinted.password_number` — 对本次显式指定的账号维护 Vinted 密码和 AD/手机号编号。

@@ -9,13 +9,24 @@
     body { max-width: 900px; margin: 40px auto; padding: 0 20px; }
     h1 { margin-bottom: 8px; } .muted { color: #5b6770; }
     .card { background: white; border: 1px solid #dbe2e8; border-radius: 12px; padding: 20px; margin: 18px 0; box-shadow: 0 2px 8px #182b3b0a; }
-    .actions { display: flex; gap: 12px; flex-wrap: wrap; }
+    .actions { display: flex; gap: 18px; flex-wrap: wrap; }
+    .task-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
     button { border: 0; border-radius: 8px; background: #126b55; color: white; padding: 12px 18px; font-size: 15px; cursor: pointer; }
     button.secondary { background: #315a7d; } button:disabled { opacity: .45; cursor: wait; }
     #connection { font-weight: 600; } .ok { color: #13754e; } .bad { color: #b43636; }
     ol { list-style: none; margin: 12px 0 0; padding: 0 14px; max-height: 360px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid #e5eaee; border-radius: 8px; }
     li { padding: 9px 2px; border-bottom: 1px solid #edf0f2; }
     li:last-child { border-bottom: 0; }
+    li.failed, #summary.failure { color: #b42318; font-weight: 600; }
+    li.blocked { color: #9a6700; font-weight: 600; }
+    .step-error { display: block; margin: 4px 0 0 22px; font-size: .92em; overflow-wrap: anywhere; }
+    .details-button { background: transparent; color: #315a7d; padding: 5px 8px; font-size: 13px; }
+    .details-button:hover { text-decoration: underline; }
+    dialog { width: min(620px, calc(100vw - 44px)); max-height: 80vh; border: 1px solid #dbe2e8; border-radius: 12px; padding: 22px; color: #17212b; }
+    dialog::backdrop { background: #10182080; }
+    dialog ol { max-height: 52vh; overflow-y: auto; border: 0; padding-left: 22px; list-style: decimal; }
+    dialog li { padding: 7px 0; }
+    .dialog-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
     .pill { display: inline-block; border-radius: 20px; background: #edf2f5; padding: 3px 9px; margin-left: 8px; font-size: 12px; }
     code { overflow-wrap: anywhere; }
   </style>
@@ -26,8 +37,14 @@
   <section class="card">
     <p>服务状态：<span id="connection">正在连接…</span></p>
     <div class="actions">
-      <button data-action="vinted.reinstall">任务一：官方重装 Vinted</button>
-      <button class="secondary" data-action="environment.refresh">任务二：网络与设备环境更新</button>
+      <div class="task-entry">
+        <button data-action="vinted.reinstall">任务一：官方重装 Vinted</button>
+        <button class="details-button" data-details="vinted.reinstall" aria-label="查看任务一详情">ⓘ 查看步骤</button>
+      </div>
+      <div class="task-entry">
+        <button class="secondary" data-action="environment.refresh">任务二：网络与设备环境更新</button>
+        <button class="details-button" data-details="environment.refresh" aria-label="查看任务二详情">ⓘ 查看步骤</button>
+      </div>
     </div>
     <p class="muted">任务二会启用 Shadowrocket、刷新现有授权 IP 页面，并在 AMG 执行“一键新机”。</p>
   </section>
@@ -35,12 +52,46 @@
     <h2 id="run-title">运行状态</h2><p id="summary" class="muted">等待启动任务。</p>
     <ol id="steps" aria-live="polite" aria-label="任务步骤日志"></ol>
   </section>
+  <dialog id="details-dialog" aria-labelledby="details-title">
+    <h2 id="details-title"></h2>
+    <ol id="details-list"></ol>
+    <div class="dialog-actions"><button id="details-close" class="secondary">关闭</button></div>
+  </dialog>
   <script>
     const statusEl = document.querySelector('#connection');
     const summary = document.querySelector('#summary');
     const steps = document.querySelector('#steps');
     const title = document.querySelector('#run-title');
     const buttons = [...document.querySelectorAll('button[data-action]')];
+    const detailsDialog = document.querySelector('#details-dialog');
+    const detailsTitle = document.querySelector('#details-title');
+    const detailsList = document.querySelector('#details-list');
+    const taskDetails = {
+      'vinted.reinstall': {
+        title: '任务一：官方重装 Vinted',
+        steps: [
+          '确认 iPhone 已连接 Wi-Fi；如有需要，重新连接已保存的网络。',
+          '关闭 Shadowrocket 代理。',
+          '使用完整 App 清单确认 Vinted 当前安装状态。',
+          '从设备卸载 Vinted（清除本地 App 数据是预期行为）。',
+          '打开 Vinted 官方 App Store 页面并核对官方发布者。',
+          '从官方页面下载，并通过完整 App 清单确认安装完成。',
+          '安装完成后关闭 iPhone Wi-Fi，并核验开关确实关闭。',
+          '在 Wi-Fi 关闭状态下再次确认 Vinted 仍已安装。'
+        ]
+      },
+      'environment.refresh': {
+        title: '任务二：网络与设备环境更新',
+        steps: [
+          '检查并开启 Shadowrocket 代理。',
+          '复用 Chrome 中已打开且匹配的授权 IP 刷新页面并重载。',
+          '打开 AMG 并核验“一键新机”控件。',
+          '在 AMG 中触发一次“一键新机”。',
+          '确认 AMG 备份记录恰好增加一条。',
+          '复核 Shadowrocket 代理保持开启。'
+        ]
+      }
+    };
     const actionNames = {
       'vinted.reinstall': '任务一：官方重装 Vinted',
       'environment.refresh': '任务二：网络与设备环境更新'
@@ -48,6 +99,12 @@
     const statusNames = {
       starting: '准备启动', running: '执行中', passed: '成功',
       failed: '失败', blocked: '等待人工处理', cancelled: '已取消', unknown: '状态未知'
+    };
+    const errorNames = {
+      WDAError: '自动化控制异常', ChromeAutomationPermissionError: '浏览器自动化权限不足',
+      ChromeAutomationTimeout: '浏览器自动化超时', AuthorizedTabNotFound: '未找到已授权的刷新页面',
+      IPRefreshTimeout: 'IP 刷新页面未能完成加载',
+      HTTPError: '设备控制请求失败', URLError: '设备连接请求失败', TimeoutError: '操作超时'
     };
     const stepNames = {
       'Discover iPhone and ensure WDA is ready': '检查 iPhone 连接并确认 WDA 就绪',
@@ -74,6 +131,10 @@
       'Confirm visually identified Vinted install sheet': '核验 Vinted 安装窗口',
       'Submit authorized Apple Account password on identified system sheet': '按授权流程完成 Apple 账户验证',
       'Observe App Store installation state': '检查 App Store 安装状态',
+      'Open iOS Settings after Vinted download': '下载 Vinted 后打开 iOS 设置',
+      'Open WLAN settings after Vinted download': '打开 WLAN 设置以关闭 Wi-Fi',
+      'Turn Wi-Fi off after Vinted download': '下载完成后关闭 Wi-Fi',
+      'Verify Vinted remains installed with Wi-Fi off': 'Wi-Fi 关闭后核验 Vinted 仍已安装',
       'Open Shadowrocket and inspect proxy switch': '打开 Shadowrocket 并检查代理开关',
       'Enable Shadowrocket proxy and verify switch': '开启 Shadowrocket 代理并核验开关',
       'Reuse matching open IP refresh tab': '复用已打开的 IP 刷新页面',
@@ -101,24 +162,46 @@
           let item = document.querySelector(`[data-seq="${s.seq}"]`);
           if (!item) { item = document.createElement('li'); item.dataset.seq = s.seq; steps.append(item); }
           const action = stepNames[s.action] || `步骤 ${s.seq}`;
-          item.textContent = `${s.seq}. ${action} — ${localizedStatus(s.status)}` + (s.duration_ms ? `（${s.duration_ms} 毫秒）` : '');
+          item.classList.toggle('failed', s.status === 'failed');
+          item.classList.toggle('blocked', s.status === 'blocked');
+          const error = s.error_type ? `（${errorNames[s.error_type] || '错误类型：' + s.error_type}）` : '';
+          const line = document.createElement('span');
+          line.textContent = `${s.seq}. ${action} — ${localizedStatus(s.status)}${error}` + (s.duration_ms ? `（${s.duration_ms} 毫秒）` : '');
+          item.replaceChildren(line);
+          if (s.status === 'failed' && s.error_message) {
+            const detail = document.createElement('span');
+            detail.className = 'step-error';
+            detail.textContent = `失败原因：${s.error_message}`;
+            item.append(detail);
+          }
         } else if (data.type === 'complete') {
           title.textContent = `运行结束：${localizedStatus(data.status)}`;
           const result = data.status === 'passed' ? '任务完成，结果检查通过。' : data.status === 'blocked' ? '任务已暂停，需要完成页面提示的持有人操作。' : data.status === 'failed' ? '任务失败，请检查失败步骤和运行记录。' : '任务已结束。';
           summary.textContent = `${result}${data.run_id ? ` 运行记录 ID：${data.run_id}` : ''}`;
+          summary.classList.toggle('failure', data.status === 'failed');
           buttons.forEach(b => b.disabled = false);
         } else if (data.type === 'error') {
           summary.textContent = data.message === 'Another action is already running' ? '已有任务正在运行，请稍后再启动。' : data.message === 'Unknown action' ? '无法识别该任务。' : '任务启动失败，请检查本机服务日志。';
+          summary.classList.add('failure');
           buttons.forEach(b => b.disabled = false);
         }
       };
     }
     buttons.forEach(button => button.addEventListener('click', () => {
       if (!socket || socket.readyState !== WebSocket.OPEN) { summary.textContent = 'WebSocket 尚未连接'; return; }
-      buttons.forEach(b => b.disabled = true); steps.replaceChildren();
+      buttons.forEach(b => b.disabled = true); steps.replaceChildren(); summary.classList.remove('failure');
       title.textContent = `准备运行：${actionNames[button.dataset.action]}`;
       socket.send(JSON.stringify({type: 'start', action: button.dataset.action}));
     }));
+    document.querySelectorAll('button[data-details]').forEach(button => button.addEventListener('click', () => {
+      const detail = taskDetails[button.dataset.details];
+      detailsTitle.textContent = detail.title;
+      detailsList.replaceChildren(...detail.steps.map(text => {
+        const item = document.createElement('li'); item.textContent = text; return item;
+      }));
+      detailsDialog.showModal();
+    }));
+    document.querySelector('#details-close').addEventListener('click', () => detailsDialog.close());
     connect();
   </script>
 </body>

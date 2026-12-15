@@ -16,7 +16,7 @@ ACTION_CONFIG = {
     "environment.refresh": ("Environment refresh", "environment.refresh", environment_refresh.run,
                              "wda-chrome-amg-v1", "environment.refresh"),
     "vinted.reinstall": ("Vinted uninstall/reinstall", reinstall.APP_STORE_BUNDLE_ID, reinstall.run,
-                         "devicectl-appstore-v9", "vinted.reinstall"),
+                         "devicectl-appstore-v10", "vinted.reinstall"),
     "vinted.google_signup": ("Vinted Google login", google_signup.VINTED_BUNDLE_ID, google_signup.run,
                               "vinted-google-oauth-v2", "vinted.google_signup"),
     "vinted.google_register": ("Vinted Google registration", google_signup.VINTED_BUNDLE_ID,

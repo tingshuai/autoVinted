@@ -139,9 +139,17 @@ def _run_action(ws, action_id):
                         if seen_steps.get(key) != state:
                             seen_steps[key] = state
                             _event(ws, "step", step={k: step.get(k) for k in
-                                   ("seq", "action", "target", "status", "duration_ms", "error_type")})
+                                   ("seq", "action", "target", "status", "duration_ms",
+                                    "error_type", "error_message")})
                     run = _read_db("/runs/" + run_id)
                     if run.get("status") in {"passed", "failed", "blocked", "cancelled"}:
+                        # Re-read after observing the terminal run state so a final
+                        # step transition cannot be left looking "running" in the UI.
+                        final_steps = _read_db("/steps?" + urlencode({"run_id": run_id}))
+                        for step in final_steps:
+                            _event(ws, "step", step={k: step.get(k) for k in
+                                   ("seq", "action", "target", "status", "duration_ms",
+                                    "error_type", "error_message")})
                         if process.poll() is None:
                             process.wait(timeout=1)
                         _event(ws, "complete", run_id=run_id, status=run["status"],

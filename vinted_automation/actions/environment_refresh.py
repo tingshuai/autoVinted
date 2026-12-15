@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 from ..wda import WDAClient, WDAError
 from ..workflow_config import WorkflowResources
+from db.client import sanitize_diagnostic
 
 SHADOWROCKET = "com.liguangming.Shadowrocket"
 AMG = "com.superdev.AMG"
@@ -156,9 +157,41 @@ return "not_found"'''
         result = subprocess.run(["osascript", "-e", script], capture_output=True,
                                 text=True, timeout=75)
         if result.returncode:
-            # Do not include stdout/stderr: AppleScript errors can contain URL data.
-            raise WDAError("Could not refresh the authorized Chrome tab")
-        return result.stdout.strip() == "reloaded"
+            diagnostic = sanitize_diagnostic(result.stderr or result.stdout)
+            lower = diagnostic.casefold()
+            if "-1743" in lower or "not authorized" in lower or "not permitted" in lower:
+                raise ChromeAutomationPermissionError(
+                    f"macOS denied Chrome/System Events automation: {diagnostic or 'permission denied'}")
+            if "-1712" in lower or "timed out" in lower or "timeout" in lower:
+                raise ChromeAutomationTimeout(
+                    f"Chrome/System Events Apple Event timed out: {diagnostic or 'timeout'}")
+            raise WDAError(f"Chrome AppleScript failed: {diagnostic or 'no diagnostic text returned'}")
+        outcome = result.stdout.strip()
+        if outcome == "reloaded":
+            return True
+        if outcome == "not_found":
+            raise AuthorizedTabNotFound(
+                "No already-open tab matched the authorized IP refresh host and path")
+        if outcome == "timeout":
+            raise IPRefreshTimeout(
+                "The matching IP refresh tab did not finish loading within 60 seconds")
+        raise WDAError("Chrome refresh returned an unrecognized status token")
+
+
+class ChromeAutomationPermissionError(WDAError):
+    pass
+
+
+class ChromeAutomationTimeout(WDAError):
+    pass
+
+
+class AuthorizedTabNotFound(WDAError):
+    pass
+
+
+class IPRefreshTimeout(WDAError):
+    pass
 
 
 class CUARefreshAck:

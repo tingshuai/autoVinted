@@ -3,11 +3,29 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
+import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import uuid
+
+
+_URL_QUERY = re.compile(r"(?i)\b(https?://[^\s?#\"'<>]+)\?[^\s#\"'<>]*")
+_SECRET_PAIR = re.compile(
+    r"(?i)\b(password|passwd|passcode|secret|token|cookie|authorization|otp|recovery[_ -]?code)"
+    r"(\s*[:=]\s*)([^\s,;&\"']+)"
+)
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
+
+
+def sanitize_diagnostic(value, *, limit=600):
+    """Keep useful exception detail while removing common credential and URL secrets."""
+    text = str(value or "").replace("\r", " ").replace("\n", " ")
+    text = _URL_QUERY.sub(r"\1?[query redacted]", text)
+    text = _SECRET_PAIR.sub(r"\1\2[redacted]", text)
+    text = _BEARER.sub(lambda match: match.group(1) + " [redacted]", text)
+    return text[:limit]
 
 
 class Recorder:
@@ -72,11 +90,12 @@ class Recorder:
         try:
             yield step_id
         except Exception as exc:
+            detail = sanitize_diagnostic(exc)
             self._request("PATCH", f"/steps/{step_id}", {
                 "status": "failed", "ended_at": self._now(),
                 "duration_ms": round((time.monotonic() - started) * 1000),
                 "error_type": type(exc).__name__,
-                "error_message": "Automation step raised an exception; inspect the local runner log with secret redaction.",
+                "error_message": detail or "No additional safe diagnostic detail was available.",
             })
             raise
         else:
