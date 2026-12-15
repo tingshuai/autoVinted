@@ -13,7 +13,9 @@
     button { border: 0; border-radius: 8px; background: #126b55; color: white; padding: 12px 18px; font-size: 15px; cursor: pointer; }
     button.secondary { background: #315a7d; } button:disabled { opacity: .45; cursor: wait; }
     #connection { font-weight: 600; } .ok { color: #13754e; } .bad { color: #b43636; }
-    ol { padding-left: 24px; } li { padding: 7px 0; border-bottom: 1px solid #edf0f2; }
+    ol { list-style: none; margin: 12px 0 0; padding: 0 14px; max-height: 360px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid #e5eaee; border-radius: 8px; }
+    li { padding: 9px 2px; border-bottom: 1px solid #edf0f2; }
+    li:last-child { border-bottom: 0; }
     .pill { display: inline-block; border-radius: 20px; background: #edf2f5; padding: 3px 9px; margin-left: 8px; font-size: 12px; }
     code { overflow-wrap: anywhere; }
   </style>
@@ -31,7 +33,7 @@
   </section>
   <section class="card">
     <h2 id="run-title">运行状态</h2><p id="summary" class="muted">等待启动任务。</p>
-    <ol id="steps"></ol>
+    <ol id="steps" aria-live="polite" aria-label="任务步骤日志"></ol>
   </section>
   <script>
     const statusEl = document.querySelector('#connection');
@@ -39,6 +41,48 @@
     const steps = document.querySelector('#steps');
     const title = document.querySelector('#run-title');
     const buttons = [...document.querySelectorAll('button[data-action]')];
+    const actionNames = {
+      'vinted.reinstall': '任务一：官方重装 Vinted',
+      'environment.refresh': '任务二：网络与设备环境更新'
+    };
+    const statusNames = {
+      starting: '准备启动', running: '执行中', passed: '成功',
+      failed: '失败', blocked: '等待人工处理', cancelled: '已取消', unknown: '状态未知'
+    };
+    const stepNames = {
+      'Discover iPhone and ensure WDA is ready': '检查 iPhone 连接并确认 WDA 就绪',
+      'Create target iOS automation session': '创建目标 iOS 自动化会话',
+      'Record device region locale for localization diagnostics': '记录设备区域设置',
+      'Record unrecognized or unavailable UI for localization review': '记录无法识别的界面状态',
+      'Open iOS Settings': '打开 iOS 设置',
+      'Ensure Wi-Fi is enabled': '确认并开启 Wi-Fi',
+      'Open Shadowrocket': '打开 Shadowrocket',
+      'Open App Store': '打开 App Store',
+      'Ensure Shadowrocket proxy is disabled': '确认并关闭 Shadowrocket 代理',
+      'Check Vinted in the full app inventory': '在完整 App 清单中检查 Vinted',
+      'Uninstall Vinted with CoreDevice': '通过 CoreDevice 卸载 Vinted',
+      'Open the official Vinted App Store listing': '打开 Vinted 官方 App Store 页面',
+      'Download Vinted from its official listing': '从官方页面下载 Vinted',
+      'Recover App Store automation session after system authentication': '系统验证后恢复 App Store 自动化会话',
+      'Submit authorized App Store password': '完成 App Store 系统账户验证',
+      'Confirm App Store installation': '确认从 App Store 安装',
+      'Identify App Store password preference': '检查 App Store 密码选项',
+      'Preserve App Store password protection': '保持 App Store 密码保护设置',
+      'Resume Vinted download after App Store authentication': '验证后继续下载 Vinted',
+      'Diagnose stalled App Store confirmation sheet': '检查停滞的 App Store 确认窗口',
+      'Record unrecognized App Store screen for localization review': '记录无法识别的 App Store 页面',
+      'Confirm visually identified Vinted install sheet': '核验 Vinted 安装窗口',
+      'Submit authorized Apple Account password on identified system sheet': '按授权流程完成 Apple 账户验证',
+      'Observe App Store installation state': '检查 App Store 安装状态',
+      'Open Shadowrocket and inspect proxy switch': '打开 Shadowrocket 并检查代理开关',
+      'Enable Shadowrocket proxy and verify switch': '开启 Shadowrocket 代理并核验开关',
+      'Reuse matching open IP refresh tab': '复用已打开的 IP 刷新页面',
+      'Open AMG and inspect one-tap new-device control': '打开 AMG 并检查“一键新机”控件',
+      'Trigger AMG one-tap new device': '执行 AMG“一键新机”',
+      'Verify AMG created exactly one new backup record': '核验 AMG 仅新增一条备份记录',
+      'Verify Shadowrocket proxy after IP and AMG actions': '核验 IP 刷新和 AMG 操作后的代理状态'
+    };
+    const localizedStatus = status => statusNames[status] || '状态未知';
     let socket;
     function connect() {
       socket = new WebSocket(`ws://${location.host}/ws`);
@@ -48,27 +92,31 @@
       socket.onmessage = event => {
         const data = JSON.parse(event.data);
         if (data.type === 'status') {
-          title.textContent = `运行状态：${data.status}`; summary.textContent = data.message;
+          title.textContent = `运行状态：${localizedStatus(data.status)}`;
+          summary.textContent = `${actionNames[data.action] || '任务'}${data.status === 'running' ? '正在执行。步骤状态会实时更新。' : '即将启动。'}`;
         } else if (data.type === 'run') {
-          summary.textContent = `运行记录 ${data.run_id}（${data.flow_name}）`;
+          summary.textContent = `运行记录 ID：${data.run_id}`;
         } else if (data.type === 'step') {
           const s = data.step;
           let item = document.querySelector(`[data-seq="${s.seq}"]`);
           if (!item) { item = document.createElement('li'); item.dataset.seq = s.seq; steps.append(item); }
-          item.textContent = `${s.seq}. ${s.action} — ${s.status}` + (s.duration_ms ? `（${s.duration_ms} ms）` : '');
+          const action = stepNames[s.action] || `步骤 ${s.seq}`;
+          item.textContent = `${s.seq}. ${action} — ${localizedStatus(s.status)}` + (s.duration_ms ? `（${s.duration_ms} 毫秒）` : '');
         } else if (data.type === 'complete') {
-          title.textContent = `运行结束：${data.status}`;
-          summary.textContent = `${data.summary || ''}${data.run_id ? ` 运行记录：${data.run_id}` : ''}`;
+          title.textContent = `运行结束：${localizedStatus(data.status)}`;
+          const result = data.status === 'passed' ? '任务完成，结果检查通过。' : data.status === 'blocked' ? '任务已暂停，需要完成页面提示的持有人操作。' : data.status === 'failed' ? '任务失败，请检查失败步骤和运行记录。' : '任务已结束。';
+          summary.textContent = `${result}${data.run_id ? ` 运行记录 ID：${data.run_id}` : ''}`;
           buttons.forEach(b => b.disabled = false);
         } else if (data.type === 'error') {
-          summary.textContent = data.message; buttons.forEach(b => b.disabled = false);
+          summary.textContent = data.message === 'Another action is already running' ? '已有任务正在运行，请稍后再启动。' : data.message === 'Unknown action' ? '无法识别该任务。' : '任务启动失败，请检查本机服务日志。';
+          buttons.forEach(b => b.disabled = false);
         }
       };
     }
     buttons.forEach(button => button.addEventListener('click', () => {
       if (!socket || socket.readyState !== WebSocket.OPEN) { summary.textContent = 'WebSocket 尚未连接'; return; }
       buttons.forEach(b => b.disabled = true); steps.replaceChildren();
-      title.textContent = `准备运行：${button.dataset.action}`;
+      title.textContent = `准备运行：${actionNames[button.dataset.action]}`;
       socket.send(JSON.stringify({type: 'start', action: button.dataset.action}));
     }));
     connect();
