@@ -120,7 +120,14 @@ def _google_ocr_phrase_position(client: WDAClient, expected_phrase: str):
                                    delimiter="\t"))
         if not rows:
             return None
-        width, height = int(rows[0]["width"]), int(rows[0]["height"])
+        # Tesseract TSV width/height describe the first recognized word box,
+        # not the screenshot. Use the PNG header so taps map to screen ratios.
+        if image[:8] != b"\x89PNG\r\n\x1a\n" or len(image) < 24:
+            return None
+        width = int.from_bytes(image[16:20], "big")
+        height = int.from_bytes(image[20:24], "big")
+        if width <= 0 or height <= 0:
+            return None
         lines = {}
         for row in rows:
             value = row.get("text", "").strip()
@@ -636,7 +643,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v8",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v9",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
