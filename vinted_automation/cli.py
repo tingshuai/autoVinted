@@ -54,7 +54,7 @@ def main(argv=None):
     store_password = None
     if args.action_id == "vinted.google_register" and args.use_existing_google_account:
         _parser().error("--use-existing-google-account is a login-only option")
-    elif args.resume_registration:
+    if args.resume_registration and args.action_id != "vinted.google_register":
         _parser().error("--resume-registration is valid only for vinted.google_register")
     google_account_source = args.google_account_source or (
         "tencent-docs" if args.action_id == "vinted.google_register" else "temporary-file")
