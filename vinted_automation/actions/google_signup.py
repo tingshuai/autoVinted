@@ -50,6 +50,8 @@ def _classify_auth_page(source: str) -> dict:
                                        "验证您的身份", "验证是您本人", "证明您是本人")),
         "recovery_email_option_visible": has_localized(source, "recovery_email") or "recovery email" in lower,
         "recovery_phone_option_visible": any(term in lower for term in ("phone", "电话号码", "短信")),
+        "account_chooser_visible": any(term in lower for term in
+                                        ("choose an account", "select an account", "选择账号", "选择帐户")),
         "device_confirmation_option_visible": any(term in lower for term in ("qr", "二维码", "check your phone", "检查您的手机")),
         "terms_page_visible": "accounts.google.com" not in lower and (
             has_localized(source, "terms_of_service") or any(
@@ -101,8 +103,8 @@ def _wait_after_password(client: WDAClient, timeout: float = 30, previous: str |
     raise WDAError("Google sign-in did not reach a recognizable result before timeout")
 
 
-def _try_another_way_position(client: WDAClient):
-    """Find the exact Google recovery option via OCR if WebView AX omits it."""
+def _google_ocr_phrase_position(client: WDAClient, expected_phrase: str):
+    """Find one exact visible English Google control with offline OCR."""
     try:
         from ..offline_ocr import BINARY
         if not BINARY.is_file():
@@ -129,12 +131,13 @@ def _try_another_way_position(client: WDAClient):
             if value and confidence >= 55:
                 key = tuple(row.get(k, "") for k in ("page_num", "block_num", "par_num", "line_num"))
                 lines.setdefault(key, []).append(row)
+        expected = re.sub(r"[^a-z ]", "", expected_phrase.casefold()).strip()
         matches = []
         for line in lines.values():
             phrase = " ".join(word["text"].strip() for word in line).casefold()
             phrase = re.sub(r"[^a-z ]", "", phrase).strip()
             scores = [float(word["conf"]) for word in line]
-            if phrase != "try another way" or sum(scores) / len(scores) < 78:
+            if phrase != expected or sum(scores) / len(scores) < 78:
                 continue
             left = min(int(word["left"]) for word in line)
             top = min(int(word["top"]) for word in line)
@@ -144,6 +147,11 @@ def _try_another_way_position(client: WDAClient):
         return matches[0] if len(matches) == 1 else None
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, WDAError):
         return None
+
+
+def _try_another_way_position(client: WDAClient):
+    """Find the exact Google recovery option via OCR if WebView AX omits it."""
+    return _google_ocr_phrase_position(client, "Try another way")
 
 
 def _has_try_another_way(client: WDAClient, source: str) -> bool:
@@ -570,7 +578,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v6",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v7",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
@@ -1096,7 +1104,24 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         try:
             another = find_localized(client, 'another_account', timeout=6)
         except WDAError:
-            run.record_evidence(step_id, {'other_account_option_detected': False})
+            source = client.source()
+            flags = _classify_auth_page(source)
+            position = (_google_ocr_phrase_position(client, "Use another account")
+                        if flags["account_chooser_visible"] else None)
+            if position:
+                client.tap_relative(*position)
+                run.record_evidence(step_id, {'account_chooser_visible': True,
+                    'other_account_option_detected': True,
+                    'choice': 'use_another_account', 'locator': 'offline_ocr_exact_phrase',
+                    'unique_visible_match': True, 'screen_text_recorded': False})
+            elif flags["account_chooser_visible"]:
+                run.record_evidence(step_id, {'account_chooser_visible': True,
+                    'other_account_option_detected': False, 'screen_text_recorded': False})
+                raise HumanRequired("Google account chooser did not expose a uniquely readable alternate-account control",
+                    page="Google account chooser", options=["select_authorized_google_account"])
+            else:
+                run.record_evidence(step_id, {'account_chooser_visible': False,
+                    'other_account_option_detected': False, 'screen_text_recorded': False})
         else:
             client.click(another)
             run.record_evidence(step_id, {'other_account_option_detected': True,
