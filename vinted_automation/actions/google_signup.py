@@ -202,7 +202,8 @@ def _google_vision_page_flags(client: WDAClient) -> dict:
              "device_confirmation_option_visible": False, "authenticator_option_visible": False,
              "try_another_way_exact_count": 0, "try_another_way_position": None,
              "recovery_email_option_exact_count": 0, "recovery_email_option_position": None,
-             "try_again_exact_count": 0, "try_again_position": None}
+             "try_again_exact_count": 0, "try_again_position": None,
+             "authenticator_option_exact_count": 0, "authenticator_option_position": None}
     try:
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         image = base64.b64decode(encoded, validate=True)
@@ -262,17 +263,20 @@ def _google_option(client: WDAClient, source: str, cues: tuple[str, ...]):
     except ET.ParseError:
         return None
     candidates = []
+    text_candidates = []
     for node in root.iter():
-        if node.tag not in {"XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeOther"}:
+        if node.tag not in {"XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeOther",
+                            "XCUIElementTypeStaticText"}:
             continue
         if node.get("visible") in ("false", "0") or node.get("enabled") in ("false", "0"):
             continue
         label = node.get("label") or node.get("name") or ""
         if any(cue.casefold() in label.casefold() for cue in cues):
-            candidates.append((node.tag, label))
+            target = text_candidates if node.tag == "XCUIElementTypeStaticText" else candidates
+            target.append((node.tag, label))
     # Google often nests a button inside a cell. Deduplicate identical visible
     # labels while still refusing two distinct choices with the same wording.
-    candidates = list(dict.fromkeys(candidates))
+    candidates = list(dict.fromkeys(candidates)) or list(dict.fromkeys(text_candidates))
     if len(candidates) != 1:
         return None
     tag, label = candidates[0]
@@ -316,11 +320,27 @@ def _complete_recovery_email(run, client: WDAClient, account, *, action_id: str)
     source = client.source()
     with run.step("Enter the selected row's authorized recovery email",
                   target="Google recovery email verification",
-                  metadata={"action_id": action_id, "source": "selected_tencent_docs_row",
+                  metadata={"action_id": action_id, "source": "configured_local_workbook",
                             "email_value_recorded": False}) as step_id:
-        field = _unique_google_field(client, source,
-                                     ("recovery email", "email address", "auxiliary email", "辅助邮箱",
-                                      "辅助电子邮箱", "恢复邮箱"), allow_single_unlabelled=True)
+        # Google transitions from the method picker asynchronously. Poll for
+        # the post-selection input instead of inspecting the stale picker tree.
+        field = None
+        deadline = time.monotonic() + 15
+        last_source = source
+        while time.monotonic() < deadline:
+            last_source = client.source()
+            try:
+                field = _unique_google_field(client, last_source,
+                    ("recovery email", "email address", "auxiliary email", "辅助邮箱",
+                     "辅助电子邮箱", "恢复邮箱"), allow_single_unlabelled=True)
+                break
+            except HumanRequired:
+                time.sleep(0.5)
+        if field is None:
+            raise HumanRequired("Google recovery email input did not become uniquely available",
+                                page="Google recovery email verification",
+                                options=["review_google_verification_input"])
+        source = last_source
         current = client.attribute(field, "value").strip()
         if current and current.casefold() != account.recovery_email.casefold():
             raise HumanRequired("Google recovery email field contains an unexpected value",
@@ -345,7 +365,7 @@ def _complete_authenticator(run, client: WDAClient, account, *, action_id: str) 
                             options=["review_selected_account_row"])
     with run.step("Generate the Google authenticator code in the authorized Chrome tab",
                   target="BaseToolbox 2FA page",
-                  metadata={"action_id": action_id, "source": "selected_tencent_docs_row",
+                  metadata={"action_id": action_id, "source": "configured_local_workbook",
                             "secret_recorded": False, "code_recorded": False}) as step_id:
         from ..basetoolbox import generate_otp_in_open_chrome
         otp = generate_otp_in_open_chrome(account.totp_secret)
@@ -380,9 +400,12 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
     lower = source.casefold()
     google_context = _is_google_auth_surface(client, source)
     visual_text = _google_ocr_page_text(client) if google_context else ""
-    if vision_flags is None:
-        vision_flags = (_google_vision_page_flags(client) if google_context and not any(term in visual_text
-            for term in ("verify", "verification", "recovery", "try another way")) else {})
+    # Accessibility/OCR can recognize the challenge headline but miss its
+    # available methods. Always inspect the live screen for method choices.
+    if vision_flags is None and google_context:
+        vision_flags = _google_vision_page_flags(client)
+    elif vision_flags is None:
+        vision_flags = {}
     challenge = any(term in lower for term in (
         "verify it’s you", "verify it's you", "verify your identity", "recovery email",
         "confirm your recovery email", "authenticator", "2-step verification",
@@ -400,32 +423,6 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
     if vision_flags.get("captcha_visible"):
         raise HumanRequired("Google presented a CAPTCHA for account security",
                             page="Google CAPTCHA", options=["complete_current_google_captcha"])
-    if vision_flags.get("generic_google_error_visible"):
-        if vision_flags.get("google_browser_rejected"):
-            raise HumanRequired("Google rejected the embedded browser for sign-in",
-                page="Google secure-browser restriction", options=["review_google_sign_in_options"])
-        if vision_flags.get("google_signin_rejected"):
-            raise HumanRequired("Google rejected this sign-in attempt",
-                page="Google sign-in rejection", options=["review_available_verification_methods"])
-        retry_position = vision_flags.get("try_again_position")
-        if (vision_flags.get("google_something_went_wrong") and not retried_google_error
-                and vision_flags.get("try_again_exact_count") == 1
-                and isinstance(retry_position, dict)
-                and all(isinstance(retry_position.get(axis), (int, float))
-                        and 0 <= retry_position[axis] <= 1 for axis in ("x", "y"))):
-            with run.step("Retry the uniquely identified transient Google error",
-                          target="Google retry control",
-                          metadata={"action_id": action_id, "locator": "apple_vision_unique_phrase",
-                                    "retry_count": 1, "page_text_recorded": False}):
-                client.tap_relative(retry_position["x"], retry_position["y"])
-            time.sleep(3)
-            return _resolve_google_verification(run, client, client.source(), account,
-                action_id=action_id, tried_alternate=tried_alternate,
-                retried_google_error=True)
-        page = ("Google temporary error" if vision_flags.get("google_something_went_wrong")
-                or vision_flags.get("google_retry_later") else "Google authorization error")
-        raise HumanRequired("Google displayed an error that could not be safely retried",
-                            page=page, options=["review_current_google_error"])
     if google_context and not tried_alternate and (
             "try another way" in visual_text or vision_flags.get("try_another_way_visible")
             or _has_try_another_way(client, source)):
@@ -434,6 +431,12 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
         return _resolve_google_verification(run, client, client.source(), account,
                                             action_id=action_id, tried_alternate=True)
     if not challenge:
+        if google_context and vision_flags.get("oauth_consent_visible"):
+            with run.step("Continue through the verified Google OAuth consent screen",
+                          target="Google OAuth consent", metadata={"action_id": action_id,
+                          "page_category": "oauth_consent", "page_text_recorded": False}):
+                _click_next(client)
+            return _wait_for_existing_google_result(client)
         if google_context and not any(term in lower or term in visual_text for term in (
                 "continue to vinted", "继续前往", "oauth consent", "授权 Vinted")):
             raise HumanRequired("Google authorization page could not be classified as a completed sign-in",
@@ -457,6 +460,14 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                                           ("authenticator", "2-step verification", "verification code",
                                            "验证器", "两步验证", "验证码"))
                                       or vision_flags.get("authenticator_option_visible", False),
+                                      "recovery_phone_option_visible": vision_flags.get(
+                                          "recovery_phone_option_visible", False),
+                                      "device_confirmation_option_visible": vision_flags.get(
+                                          "device_confirmation_option_visible", False),
+                                      "try_another_way_visible": "try another way" in visual_text
+                                          or vision_flags.get("try_another_way_visible", False),
+                                      "google_signin_rejected": vision_flags.get(
+                                          "google_signin_rejected", False),
                                       "visual_identity_cue": vision_flags.get("identity_verification_cue", False),
                                       "visual_recovery_email_option": vision_flags.get(
                                           "recovery_email_option_visible", False),
@@ -524,7 +535,8 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                 visible_google_fields = []
             has_email_field = bool(visible_google_fields)
     if (google_context and recovery_option is None and not has_email_field
-            and any(term in visual_text for term in recovery_cues)):
+            and (any(term in visual_text for term in recovery_cues)
+                 or vision_flags.get("recovery_email_option_visible", False))):
         raise HumanRequired("Google recovery email option was visible but not uniquely actionable",
                             page="Google identity verification options",
                             options=["review_available_verification_methods"])
@@ -557,13 +569,59 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                       metadata={"action_id": action_id, "choice": "authenticator"}):
             client.click(auth_option)
         source = client.source()
+        return _complete_authenticator(run, client, account, action_id=action_id)
+    vision_auth_position = vision_flags.get("authenticator_option_position")
+    if (google_context and vision_flags.get("authenticator_option_exact_count") == 1
+            and isinstance(vision_auth_position, dict)
+            and all(isinstance(vision_auth_position.get(axis), (int, float))
+                    and 0 <= vision_auth_position[axis] <= 1 for axis in ("x", "y"))):
+        with run.step("Select the uniquely recognized Google authenticator method",
+                      target="Google identity verification options",
+                      metadata={"action_id": action_id, "choice": "authenticator",
+                                "locator": "apple_vision_unique_phrase",
+                                "page_text_recorded": False}):
+            client.tap_relative(vision_auth_position["x"], vision_auth_position["y"])
+        return _complete_authenticator(run, client, account, action_id=action_id)
     if any(term in source.casefold() for term in auth_cues):
         return _complete_authenticator(run, client, account, action_id=action_id)
+
+    if (google_context and vision_flags.get("authenticator_option_visible")
+            and vision_flags.get("authenticator_option_exact_count") != 1):
+        raise HumanRequired("Google showed an authenticator method that could not be uniquely selected",
+                            page="Google authenticator verification options",
+                            options=["review_available_verification_methods"])
 
     if not tried_alternate and _has_try_another_way(client, source):
         _click_google_try_another_way(run, client, action_id=action_id)
         source = _wait_after_password(client, timeout=30, previous=source)
         return _resolve_google_verification(run, client, source, account, action_id=action_id)
+
+    if vision_flags.get("generic_google_error_visible"):
+        if vision_flags.get("google_browser_rejected"):
+            raise HumanRequired("Google rejected the embedded browser for sign-in",
+                page="Google secure-browser restriction", options=["review_google_sign_in_options"])
+        if vision_flags.get("google_signin_rejected"):
+            raise HumanRequired("Google rejected sign-in and exposed no supported recovery choice",
+                page="Google sign-in rejection", options=["review_available_verification_methods"])
+        retry_position = vision_flags.get("try_again_position")
+        if (vision_flags.get("google_something_went_wrong") and not retried_google_error
+                and vision_flags.get("try_again_exact_count") == 1
+                and isinstance(retry_position, dict)
+                and all(isinstance(retry_position.get(axis), (int, float))
+                        and 0 <= retry_position[axis] <= 1 for axis in ("x", "y"))):
+            with run.step("Retry the uniquely identified transient Google error",
+                          target="Google retry control",
+                          metadata={"action_id": action_id, "locator": "apple_vision_unique_phrase",
+                                    "retry_count": 1, "page_text_recorded": False}):
+                client.tap_relative(retry_position["x"], retry_position["y"])
+            time.sleep(3)
+            return _resolve_google_verification(run, client, client.source(), account,
+                action_id=action_id, tried_alternate=tried_alternate,
+                retried_google_error=True)
+        page = ("Google temporary error" if vision_flags.get("google_something_went_wrong")
+                or vision_flags.get("google_retry_later") else "Google authorization error")
+        raise HumanRequired("Google displayed an error that could not be safely retried",
+                            page=page, options=["review_current_google_error"])
 
     raise HumanRequired("Google requested an unsupported or holder-only verification method",
                         page="Google identity verification",
@@ -780,7 +838,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v15",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v17",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
@@ -1133,6 +1191,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                 with run.step("Allow WLAN and Mobile for Vinted", target="iOS wireless data prompt",
                               metadata={"choice": "WLAN & Mobile"}):
                     client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+    resume_google_password = False
     if intent == "register":
         resume_google_signin = False
         if resume_registration:
@@ -1145,17 +1204,20 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                         "page_text_recorded": False}) as step_id:
                     flags = _classify_auth_page(checkpoint)
                     visual = ""
-                    vision_flags = {}
-                    if flags["page_category"] == "other_recognized_or_unknown":
-                        visual = _google_ocr_page_text(client)
+                    vision_flags = _google_vision_page_flags(client)
+                    visual = _google_ocr_page_text(client)
+                    if vision_flags.get("captcha_visible"):
+                        flags["page_category"] = "google_captcha"
+                    elif vision_flags.get("email_entry_visible"):
+                        flags["page_category"] = "google_email_entry"
+                    elif vision_flags.get("password_entry_visible"):
+                        flags["page_category"] = "google_password_entry"
+                    elif flags["page_category"] == "other_recognized_or_unknown":
                         if any(term in visual for term in ("verify", "verification", "recovery")):
                             flags["page_category"] = "google_identity_verification"
                             flags["identity_verification_visible"] = True
                         else:
-                            vision_flags = _google_vision_page_flags(client)
-                            if vision_flags.get("captcha_visible"):
-                                flags["page_category"] = "google_captcha"
-                            elif vision_flags.get("generic_google_error_visible"):
+                            if vision_flags.get("generic_google_error_visible"):
                                 flags["page_category"] = "google_signin_error"
                             elif any(vision_flags.get(key, False) for key in (
                                     "identity_verification_cue", "try_another_way_visible",
@@ -1192,34 +1254,47 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                             "recovery_email_option_visible", False),
                         "vision_unique_recovery_email_option_count": vision_flags.get(
                             "recovery_email_option_exact_count", 0),
+                        "vision_authenticator_option_visible": vision_flags.get(
+                            "authenticator_option_visible", False),
+                        "vision_unique_authenticator_option_count": vision_flags.get(
+                            "authenticator_option_exact_count", 0),
+                        "resume_at_credential_form": flags["page_category"] in {
+                            "google_email_entry", "google_password_entry"},
+                        "vision_device_confirmation_option_visible": vision_flags.get(
+                            "device_confirmation_option_visible", False),
                         "identity_verification_visible": flags["identity_verification_visible"],
                         "page_text_recorded": False})
-                checkpoint = _resolve_google_verification(run, client, checkpoint, account,
-                                                          action_id=action_id,
-                                                          vision_flags=vision_flags)
-                if "continue to vinted" in checkpoint.casefold() or "继续前往" in checkpoint:
-                    with run.step("Approve Google OAuth consent for Vinted",
-                                  target="Google OAuth consent",
-                                  metadata={"action_id": action_id, "choice": "continue_to_vinted"}):
-                        _click_next(client)
-                    checkpoint = _wait_for_existing_google_result(client)
-                if _is_google_auth_surface(client, checkpoint):
-                    raise HumanRequired("Google authorization remains on an unclassified authentication checkpoint",
-                        page="Unclassified Google authorization checkpoint",
-                        options=["review_current_google_authorization_page"])
-                terms_accepted = _accept_user_authorized_terms(run, client,
-                    action_id=action_id, authorized=accept_terms_authorized)
-                with run.step("Resume Vinted registration after Google verification",
-                              target=VINTED_BUNDLE_ID,
-                              metadata={"action_id": action_id,
-                                        "google_credentials_reentered": False,
-                                        "legal_terms_accepted": terms_accepted}):
-                    pass
-                return _complete_vinted_registration(run, client, store_password=store_password,
-                    account_index=target_account_index,
-                    account_row=account.sheet_row if account else None,
-                    action_id=action_id,
-                    accept_terms_authorized=accept_terms_authorized)
+                if flags["page_category"] in {"google_email_entry", "google_password_entry"}:
+                    resume_google_signin = True
+                    resume_google_password = flags["page_category"] == "google_password_entry"
+                else:
+                    checkpoint = _resolve_google_verification(run, client, checkpoint, account,
+                                                              action_id=action_id,
+                                                              vision_flags=vision_flags)
+                    if ("continue to vinted" in checkpoint.casefold() or "继续前往" in checkpoint
+                            or vision_flags.get("oauth_consent_visible")):
+                        with run.step("Approve Google OAuth consent for Vinted",
+                                      target="Google OAuth consent",
+                                      metadata={"action_id": action_id, "choice": "continue_to_vinted"}):
+                            _click_next(client)
+                        checkpoint = _wait_for_existing_google_result(client)
+                    if _is_google_auth_surface(client, checkpoint):
+                        raise HumanRequired("Google authorization remains on an unclassified authentication checkpoint",
+                            page="Unclassified Google authorization checkpoint",
+                            options=["review_current_google_authorization_page"])
+                    terms_accepted = _accept_user_authorized_terms(run, client,
+                        action_id=action_id, authorized=accept_terms_authorized)
+                    with run.step("Resume Vinted registration after Google verification",
+                                  target=VINTED_BUNDLE_ID,
+                                  metadata={"action_id": action_id,
+                                            "google_credentials_reentered": False,
+                                            "legal_terms_accepted": terms_accepted}):
+                        pass
+                    return _complete_vinted_registration(run, client, store_password=store_password,
+                        account_index=target_account_index,
+                        account_row=account.sheet_row if account else None,
+                        action_id=action_id,
+                        accept_terms_authorized=accept_terms_authorized)
             with run.step("Inspect the current Vinted registration checkpoint",
                           target=VINTED_BUNDLE_ID,
                           metadata={"action_id": action_id,
@@ -1387,9 +1462,10 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
     with run.step("Enter the authorized Google account identifier", target="Google email field",
                   metadata={"action_id": action_id, "account_index": account_index,
                             "credential_source": credential_source_label,
-                            "value_recorded": False}):
+                            "value_recorded": False,
+                            "resume_at_password_form": resume_google_password}) as email_step:
         try:
-            email_field = client.find_any([
+            email_field = None if resume_google_password else client.find_any([
                 ("xpath", "//XCUIElementTypeWebView//XCUIElementTypeTextField"),
                 ("xpath", "//XCUIElementTypeOther[@name='Email or phone']"),
                 ("xpath", "//XCUIElementTypeTextField[contains(@label, 'mail') or contains(@label, '邮箱') or contains(@label, '电子邮件')]")
@@ -1437,25 +1513,30 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                     options=["review_available_verification_methods"]) from exc
             raise HumanRequired("Google sign-in did not expose a readable account identifier field",
                 page="Google account sign-in", options=["review_current_google_sign_in_page"]) from exc
-        raw_current_email = client.attribute(email_field, "value")
-        if raw_current_email.strip().casefold() == "none":
-            raw_current_email = ""
-        current_email = "".join(char for char in raw_current_email
-                                 if not unicodedata.category(char).startswith("C")).strip()
-        normalized_current = re.sub(r"[^a-z]", "", current_email.casefold())
-        known_placeholder = normalized_current in {"emailorphone", "emailaddress"}
-        if current_email and not known_placeholder and current_email.lower() != account.email.strip().lower():
-            raise HumanRequired("Google sign-in contains an unexpected account identifier",
-                                page="Google account sign-in",
-                                options=["review_google_account_identifier"])
-        if known_placeholder or not current_email:
-            client.click(email_field)
-            client.send_keys(email_field, account.email)
-        if client.attribute(email_field, "value").strip().lower() != account.email.strip().lower():
-            raise WDAError("Google account identifier was not entered in the expected field")
-    with run.step("Submit the Google account identifier", target="Google sign-in next button",
-                  metadata={"action_id": action_id, "value_recorded": False}):
-        _click_next(client)
+        if resume_google_password:
+            run.record_evidence(email_step, {"account_identifier_reentered": False,
+                                             "resume_at_password_form": True,
+                                             "credential_values_recorded": False})
+        else:
+            raw_current_email = client.attribute(email_field, "value")
+            if raw_current_email.strip().casefold() == "none":
+                raw_current_email = ""
+            current_email = "".join(char for char in raw_current_email
+                                     if not unicodedata.category(char).startswith("C")).strip()
+            normalized_current = re.sub(r"[^a-z]", "", current_email.casefold())
+            known_placeholder = normalized_current in {"emailorphone", "emailaddress"}
+            if current_email and not known_placeholder and current_email.lower() != account.email.strip().lower():
+                raise HumanRequired("Google sign-in contains an unexpected account identifier",
+                                    page="Google account sign-in",
+                                    options=["review_google_account_identifier"])
+            if known_placeholder or not current_email:
+                client.click(email_field)
+                client.send_keys(email_field, account.email)
+            if client.attribute(email_field, "value").strip().lower() != account.email.strip().lower():
+                raise WDAError("Google account identifier was not entered in the expected field")
+            with run.step("Submit the authorized Google account identifier", target="Google sign-in next button",
+                          metadata={"action_id": action_id, "value_recorded": False}):
+                _click_next(client)
 
     with run.step("Enter the authorized Google password", target="Google password field",
                   metadata={"action_id": action_id, "account_index": account_index,
@@ -1559,7 +1640,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                               accept_terms_authorized=accept_terms_authorized)
     if not any(term in lower for term in ("home_tab", "profile_tab")):
         raise WDAError("Google authentication did not establish a verified Vinted login")
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v1"
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v17"
             if intent == "register" else "vinted-google-oauth-v2",
             "result": "vinted_registration_verified" if intent == "register"
             else "vinted_login_verified", "legal_terms_accepted": False}

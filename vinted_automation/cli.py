@@ -32,7 +32,7 @@ def _parser():
                         default=None,
                         help="Defaults to the configured local XLSX for registration, or the 24-hour test file for login")
     action.add_argument("--resume-registration", action="store_true",
-                        help="Resume a blocked registration at its current Vinted checkpoint without re-entering Google credentials")
+                        help="Resume registration at the current Google/Vinted checkpoint; re-enter the selected workbook account only if Google returned to its credential form")
     action.add_argument("--use-existing-google-account", action="store_true",
                         help="Use a uniquely available signed-in Google account without entering credentials")
     action.add_argument("--browser-mode", choices=("apple-script", "cua"), default="apple-script",

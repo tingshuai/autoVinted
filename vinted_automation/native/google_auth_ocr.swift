@@ -49,6 +49,22 @@ let tryAgainMatches = observations.compactMap { observation -> [String: Double]?
     let box = observation.boundingBox
     return ["x": Double(box.midX), "y": Double(1 - box.midY)]
 }
+let authenticatorMethodMatches = observations.compactMap { observation -> [String: Double]? in
+    guard let candidate = observation.topCandidates(1).first,
+          candidate.confidence >= 0.65 else { return nil }
+    let normalized = candidate.string.lowercased()
+        .replacingOccurrences(of: "[^a-z ]", with: "", options: .regularExpression)
+        .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    let isMethod = ["authenticator", "authenticator app", "google authenticator",
+                    "authentication app"].contains(normalized)
+        || normalized.hasPrefix("use your authenticator app")
+        || normalized.hasPrefix("use google authenticator")
+        || normalized.hasPrefix("get a verification code from the google authenticator app")
+        || normalized.hasPrefix("enter a code from your authenticator app")
+    guard isMethod else { return nil }
+    let box = observation.boundingBox
+    return ["x": Double(box.midX), "y": Double(1 - box.midY)]
+}
 
 var result: [String: Any] = [
     "recognized_line_count": lines.count,
@@ -77,6 +93,7 @@ var result: [String: Any] = [
     "recovery_phone_option_visible": containsAny(["recovery phone", "phone number", "text message"]),
     "device_confirmation_option_visible": containsAny(["check your phone", "google prompt", "use your device"]),
     "authenticator_option_visible": containsAny(["authenticator", "authentication app"]),
+    "authenticator_option_exact_count": authenticatorMethodMatches.count,
     "try_another_way_exact_count": exactTryMatches.count,
     "recovery_email_option_exact_count": recoveryEmailMatches.count,
     "try_again_exact_count": tryAgainMatches.count
@@ -89,5 +106,8 @@ if recoveryEmailMatches.count == 1 {
 }
 if tryAgainMatches.count == 1 {
     result["try_again_position"] = tryAgainMatches[0]
+}
+if authenticatorMethodMatches.count == 1 {
+    result["authenticator_option_position"] = authenticatorMethodMatches[0]
 }
 FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: result))
