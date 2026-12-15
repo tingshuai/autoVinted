@@ -576,7 +576,7 @@ def update_store_record(*, document_name: str, account_index: int,
         raise TencentDocsReviewRequired("Task 3 requires its configured local workbook; cloud UI fallback is disabled")
     row = account_row if account_row is not None else resources.tencent_first_data_row + account_index - 1
     if row < resources.tencent_first_data_row or row > 30:
-        raise ValueError("Tencent Docs selected account row is outside the verified range")
+        raise ValueError("Local workbook selected account row is outside the verified range")
     path = Path(resources.tencent_local_workbook_path).expanduser()
     if account_row is None:
         row = _read_registration_account_from_xlsx(path, account_index, resources)["row"]

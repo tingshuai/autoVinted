@@ -10,10 +10,11 @@ import unicodedata
 import base64
 import csv
 import io
+from pathlib import Path
 import subprocess
 import xml.etree.ElementTree as ET
 
-from ..credentials import (load_preliminary_google_account, load_registration_account_from_tencent_docs,
+from ..credentials import (load_preliminary_google_account, load_registration_account_from_local_workbook,
                            load_temporary_account)
 from ..wda import WDAClient, WDAError
 from ..localization import _xpath_literal, find_localized, has_localized
@@ -358,7 +359,8 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
         if google_context and not any(term in lower or term in visual_text for term in (
                 "continue to vinted", "继续前往", "oauth consent", "授权 Vinted")):
             raise HumanRequired("Google authorization page could not be classified as a completed sign-in",
-                page="Google identity verification", options=["review_available_verification_methods"])
+                page="Unclassified Google authorization checkpoint",
+                options=["review_current_google_authorization_page"])
         with run.step("Classify Google authentication as requiring no extra verification",
                       target="Google authentication result",
                       metadata={"action_id": action_id, "branch": "no_additional_verification"}) as step_id:
@@ -658,7 +660,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
                                       "visible_error_detected": False})
 
     with run.step("Write the set password to the matching local workbook row",
-                  target=resources.tencent_doc_name,
+                  target=Path(resources.tencent_local_workbook_path).expanduser().name,
                   metadata={"action_id": action_id, "sheet": resources.tencent_sheet_name,
                             "store_password_field": resources.tencent_store_password_field,
                             "password_value_recorded": False}) as step_id:
@@ -670,7 +672,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v11",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v12",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
@@ -759,7 +761,7 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                                     options=["review_tencent_docs_row_mapping"])
             resources = WorkflowResources()
             with run.step("Write the suggested username to the mapped local workbook row",
-                          target=resources.tencent_doc_name,
+                          target=Path(resources.tencent_local_workbook_path).expanduser().name,
                           metadata={"action_id": action_id,
                                     "sheet": resources.tencent_sheet_name,
                                     "account_index": account_index,
@@ -985,21 +987,27 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         raise ValueError("Registration requires the explicitly selected Google account flow")
     if resume_registration and intent != "register":
         raise ValueError("Registration resume is valid only for vinted.google_register")
-    if google_account_source not in {"temporary-file", "preliminary-keychain", "tencent-docs"}:
+    if google_account_source not in {"temporary-file", "preliminary-keychain", "local-workbook", "tencent-docs"}:
         raise ValueError("Unsupported Google credential source")
     action_id = "vinted.google_register" if intent == "register" else "vinted.google_signup"
     target_account_index = account_index
+    credential_source_label = ("configured_local_workbook"
+        if google_account_source in {"local-workbook", "tencent-docs"} else google_account_source)
+    resources = WorkflowResources()
     # A caller may supply a short-lived credential object from an approved live
     # source. It stays in process memory and is never serialized by this action.
     if account is None and not use_existing_google_account:
-        with run.step("Load the authorized Google test account", target=google_account_source,
+        with run.step("Load the authorized Google test account",
+                      target=(Path(resources.tencent_local_workbook_path).expanduser().name
+                              if credential_source_label == "configured_local_workbook"
+                              else credential_source_label),
                       metadata={"action_id": action_id, "account_index": account_index,
-                                "credential_source": google_account_source,
+                                "credential_source": credential_source_label,
                                 "credential_values_recorded": False}):
             if google_account_source == "preliminary-keychain":
                 account = load_preliminary_google_account()
-            elif google_account_source == "tencent-docs":
-                account = load_registration_account_from_tencent_docs(account_index)
+            elif google_account_source in {"local-workbook", "tencent-docs"}:
+                account = load_registration_account_from_local_workbook(account_index)
                 target_account_index = (account.sheet_row - WorkflowResources().tencent_first_data_row + 1
                                         if account.sheet_row is not None else account_index)
             else:
@@ -1022,18 +1030,23 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         if resume_registration:
             checkpoint = client.source()
             if _is_google_auth_surface(client, checkpoint):
-                with run.step("Inspect the active Google account verification checkpoint",
-                              target="Google identity verification",
+                with run.step("Inspect the active Google authorization checkpoint",
+                              target="Google authorization checkpoint",
                               metadata={"action_id": action_id,
-                                        "authorized_google_account_source": google_account_source,
+                                        "authorized_google_account_source": credential_source_label,
                                         "page_text_recorded": False}) as step_id:
                     flags = _classify_auth_page(checkpoint)
+                    visual = ""
                     if flags["page_category"] == "other_recognized_or_unknown":
                         visual = _google_ocr_page_text(client)
                         if any(term in visual for term in ("verify", "verification", "recovery")):
                             flags["page_category"] = "google_identity_verification"
                             flags["identity_verification_visible"] = True
+                    visual_cue = any(term in visual.casefold()
+                        for term in ("verify", "verification", "recovery", "security check"))
                     run.record_evidence(step_id, {"page_category": flags["page_category"],
+                        "google_auth_surface": True,
+                        "visual_verification_cue_detected": visual_cue,
                         "identity_verification_visible": flags["identity_verification_visible"],
                         "page_text_recorded": False})
                 checkpoint = _resolve_google_verification(run, client, checkpoint, account,
@@ -1045,9 +1058,9 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                         _click_next(client)
                     checkpoint = _wait_for_existing_google_result(client)
                 if _is_google_auth_surface(client, checkpoint):
-                    raise HumanRequired("Google authorization remains on a holder verification page",
-                        page="Google identity verification",
-                        options=["complete_authorized_google_verification"])
+                    raise HumanRequired("Google authorization remains on an unclassified authentication checkpoint",
+                        page="Unclassified Google authorization checkpoint",
+                        options=["review_current_google_authorization_page"])
                 terms_accepted = _accept_user_authorized_terms(run, client,
                     action_id=action_id, authorized=accept_terms_authorized)
                 with run.step("Resume Vinted registration after Google verification",
@@ -1227,7 +1240,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
 
     with run.step("Enter the authorized Google account identifier", target="Google email field",
                   metadata={"action_id": action_id, "account_index": account_index,
-                            "credential_source": google_account_source,
+                            "credential_source": credential_source_label,
                             "value_recorded": False}):
         try:
             email_field = client.find_any([
@@ -1300,7 +1313,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
 
     with run.step("Enter the authorized Google password", target="Google password field",
                   metadata={"action_id": action_id, "account_index": account_index,
-                            "credential_source": google_account_source,
+                            "credential_source": credential_source_label,
                             "value_recorded": False}):
         try:
             _verified_password_entry(run, client, account.password, action_id=action_id)

@@ -28,9 +28,9 @@ def _parser():
     action.add_argument("--udid", default=os.environ.get("VINTED_XCODE_UDID"))
     action.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
     action.add_argument("--account-index", type=int, default=1)
-    action.add_argument("--google-account-source", choices=("temporary-file", "preliminary-keychain", "tencent-docs"),
+    action.add_argument("--google-account-source", choices=("temporary-file", "preliminary-keychain", "local-workbook"),
                         default=None,
-                        help="Defaults to the next unused Tencent Docs mailbox for registration, or the 24-hour test file for login")
+                        help="Defaults to the configured local XLSX for registration, or the 24-hour test file for login")
     action.add_argument("--resume-registration", action="store_true",
                         help="Resume a blocked registration at its current Vinted checkpoint without re-entering Google credentials")
     action.add_argument("--use-existing-google-account", action="store_true",
@@ -57,7 +57,7 @@ def main(argv=None):
     if args.resume_registration and args.action_id != "vinted.google_register":
         _parser().error("--resume-registration is valid only for vinted.google_register")
     google_account_source = args.google_account_source or (
-        "tencent-docs" if args.action_id == "vinted.google_register" else "temporary-file")
+        "local-workbook" if args.action_id == "vinted.google_register" else "temporary-file")
     result = execute_action(args.action_id, wda_url=args.wda_url, udid=args.udid,
                             device_id=args.device_id,
                             account_index=args.account_index,

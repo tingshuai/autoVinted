@@ -86,13 +86,18 @@ def load_preliminary_google_account() -> TestAccount:
                        expires_at=datetime.max.replace(tzinfo=timezone.utc))
 
 
-def load_registration_account_from_tencent_docs(index: int = 1) -> TestAccount:
+def load_registration_account_from_local_workbook(index: int = 1) -> TestAccount:
     """Read the nth eligible mailbox row (blank shop name and password) in memory."""
     from .actions.tencent_docs import read_registration_account
 
     record = read_registration_account(index)
     return TestAccount(email=record["email"], password=record["password"],
-                       display_name="Tencent Docs registration row",
+                       display_name="Local workbook registration row",
                        expires_at=datetime.max.replace(tzinfo=timezone.utc),
                        recovery_email=record["recovery_email"],
                        totp_secret=record["totp_secret"], sheet_row=record["row"])
+
+
+def load_registration_account_from_tencent_docs(index: int = 1) -> TestAccount:
+    """Backward-compatible alias; Task 3 reads only its configured local workbook."""
+    return load_registration_account_from_local_workbook(index)
