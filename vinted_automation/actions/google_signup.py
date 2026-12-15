@@ -375,7 +375,15 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
 
     recovery_cues = ("confirm your recovery email", "recovery email", "辅助邮箱", "辅助电子邮箱", "恢复邮箱")
     recovery_option = _google_option(client, source, recovery_cues)
-    has_email_field = any(tag in source for tag in ("XCUIElementTypeTextField", "XCUIElementTypeSecureTextField"))
+    try:
+        root = ET.fromstring(source)
+        visible_google_fields = [node for node in root.iter()
+            if node.tag in ("XCUIElementTypeTextField", "XCUIElementTypeSecureTextField")
+            and node.get("visible") not in ("false", "0")
+            and node.get("enabled") not in ("false", "0")]
+    except ET.ParseError:
+        visible_google_fields = []
+    has_email_field = bool(visible_google_fields)
     if google_context and not recovery_option and not has_email_field and any(
             phrase in visual_text for phrase in ("confirm your recovery email", "recovery email")):
         position = _google_ocr_phrase_position(client, "Confirm your recovery email")
@@ -391,6 +399,20 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
             lower = source.casefold()
             visual_text = _google_ocr_page_text(client)
             recovery_option = "selected_recovery_email_method"
+            try:
+                root = ET.fromstring(source)
+                visible_google_fields = [node for node in root.iter()
+                    if node.tag in ("XCUIElementTypeTextField", "XCUIElementTypeSecureTextField")
+                    and node.get("visible") not in ("false", "0")
+                    and node.get("enabled") not in ("false", "0")]
+            except ET.ParseError:
+                visible_google_fields = []
+            has_email_field = bool(visible_google_fields)
+    if (google_context and recovery_option is None and not has_email_field
+            and any(term in visual_text for term in recovery_cues)):
+        raise HumanRequired("Google recovery email option was visible but not uniquely actionable",
+                            page="Google identity verification options",
+                            options=["review_available_verification_methods"])
     if recovery_option and recovery_option != "selected_recovery_email_method" and not has_email_field:
         with run.step("Choose Google recovery email verification",
                       target="Google identity verification options",
@@ -643,7 +665,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v9",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v10",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
