@@ -25,6 +25,9 @@ class WorkflowResources:
     tencent_google_account_order_source: str = "腾讯文档账号行顺序"
     tencent_store_name_field: str = "店铺名"
     tencent_store_password_field: str = "店铺密码"
+    tencent_store_name_column: str = "E"
+    tencent_store_password_column: str = "G"
+    tencent_first_data_row: int = 3
     # User confirmed the correct header at C2 is AD/手机号; the screenshot's
     # apparent AP/手机号 was a typo. This value is also used to rename AMG's
     # selected current backup after incrementing its trailing number.

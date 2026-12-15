@@ -194,6 +194,15 @@
 - 用户确认 Chrome 当前打开的 `rotate.changeip.cloud` 标签、路径 `/backend/api_v1/proxy/change-ip` 就是 IP 刷新入口。query 参数是授权秘密，脚本不得硬编码/记录/输出完整 URL；运行时匹配并复用已打开标签，在流程明确到达 IP 刷新步骤时再触发。
 - 默认值和可覆盖的文档名、应用 bundle ID、控制语义与安全规则集中于 `vinted_automation/workflow_config.py`，避免后续执行时重新猜测入口。编号字段定位为“工作表1”C2，表头“AD/手机号”，末尾数字递增后的完整值用于 AMG 当前备份重命名。
 
+## 2026-12-15 Task 3 registration route v2 implementation
+
+- `vinted_automation/actions/google_signup.py` now has a distinct register intent. It records registration selection, Google OAuth method, authentication result category, and alternate verification options without storing page text or Google credentials. Google security challenges use only the already authorized recovery paths; unknown or holder-only challenges block.
+- When Vinted presents a suggested username, the script preserves that value and continues through the recognized registration control. It accepts the 8-character alphanumeric Vinted shop password through hidden terminal input; password content is kept in process memory and is not emitted to Recorder or CLI output.
+- Optional notification permission is declined, recognized non-legal onboarding continues, and legal terms stop for action-time confirmation. The task must not automatically accept terms.
+- `vinted_automation/actions/tencent_docs.py` targets the configured existing Tencent Docs workbook and `工作表1`. Before editing it checks the title, the two expected headers, the configured account-order row, and that the target cells are blank or already contain the intended values. It writes only the mapped `店铺名` and `店铺密码` cells, reads both values back in memory, restores the prior clipboard, and records only cell references and verification status. A mismatch, changed layout, or conflicting value blocks without overwriting.
+- The Tencent Docs route uses the existing native app's accessibility-driven name box with a geometry check; E/G are the observed `店铺名`/`店铺密码` columns. Account index maps to the corresponding data row beginning at row 3. AppleScript source compilation passed in Recorder run `170645b1-8d03-4e72-a1dc-2d8df941f830` (one successful step; the UI was not executed). The adapter has not yet been exercised end to end on a registration run; it remains provisional until Recorder-backed device validation confirms the complete route and final database run/step records.
+- Invocation: `python3 -m vinted_automation action vinted.google_register --account-index 1 --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`. The Vinted shop password is requested with terminal echo disabled. Override the workbook with `VINTED_TENCENT_DOC_NAME`.
+
 ## 技术参考
 
 - [Playwright 定位器](https://playwright.dev/docs/api/class-locator)

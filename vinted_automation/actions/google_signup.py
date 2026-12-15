@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import time
 import re
+import string
 import xml.etree.ElementTree as ET
 
 from ..credentials import load_temporary_account
 from ..wda import WDAClient, WDAError
-from ..localization import find_localized, has_localized
+from ..localization import _xpath_literal, find_localized, has_localized
+from ..workflow_config import WorkflowResources
 from .reinstall import _detect_install_sheet
+from .tencent_docs import TencentDocsReviewRequired, update_store_record
 
 VINTED_BUNDLE_ID = "lt.manodrabuziai.fr"
 TRY_ANOTHER_WAY = [
@@ -30,6 +33,39 @@ def _click_next(client: WDAClient):
     client.click(find_localized(client, 'next', timeout=8))
 
 
+def _classify_auth_page(source: str) -> dict:
+    """Return safe page/option flags without persisting screen text or field values."""
+    lower = source.casefold()
+    flags = {
+        "try_another_way_visible": has_localized(source, "try_another_way"),
+        "identity_verification_visible": has_localized(source, "verify_identity") or any(
+            term in lower for term in ("verify your identity", "verify it's you", "verify it’s you",
+                                       "验证您的身份", "验证是您本人", "证明您是本人")),
+        "recovery_email_option_visible": has_localized(source, "recovery_email") or "recovery email" in lower,
+        "recovery_phone_option_visible": any(term in lower for term in ("phone", "电话号码", "短信")),
+        "device_confirmation_option_visible": any(term in lower for term in ("qr", "二维码", "check your phone", "检查您的手机")),
+        "terms_page_visible": has_localized(source, "terms_of_service") or any(
+            term in lower for term in ("terms of service", "terms and conditions", "服务条款")),
+        "vinted_registration_form_visible": any(term in lower for term in ("username", "用户名", "昵称")),
+        "vinted_home_visible": any(term in lower for term in ("home_tab", "profile_tab")),
+        "wrong_password_visible": has_localized(source, "wrong_password") or "wrong password" in lower,
+        "screen_content_recorded": False,
+    }
+    if flags["identity_verification_visible"]:
+        flags["page_category"] = "google_identity_verification"
+    elif flags["terms_page_visible"]:
+        flags["page_category"] = "legal_terms"
+    elif flags["wrong_password_visible"]:
+        flags["page_category"] = "credential_rejected"
+    elif flags["vinted_registration_form_visible"]:
+        flags["page_category"] = "vinted_registration_form"
+    elif flags["vinted_home_visible"]:
+        flags["page_category"] = "vinted_home"
+    else:
+        flags["page_category"] = "other_recognized_or_unknown"
+    return flags
+
+
 def _wait_after_password(client: WDAClient, timeout: float = 30, previous: str | None = None) -> str:
     """Wait for a recognizable result; never treat a loading page as success."""
     deadline = time.monotonic() + timeout
@@ -45,7 +81,8 @@ def _wait_after_password(client: WDAClient, timeout: float = 30, previous: str |
             "wrong password", "密码错误", "recovery email", "辅助邮箱",
             "check your phone", "检查您的手机", "verification code", "验证码",
             "验证是您本人", "证明您是本人", "选择验证方式", "无法登录", "无法验证", "密码有误",
-            "continue to vinted", "继续前往", "home_tab", "profile_tab"
+            "continue to vinted", "继续前往", "home_tab", "profile_tab",
+            "username", "用户名", "昵称", "get started", "welcome_view"
         ))):
             return source
         time.sleep(0.5)
@@ -106,6 +143,159 @@ def _wait_for_existing_google_result(client: WDAClient, timeout: float = 45) -> 
             return source
         time.sleep(0.5)
     raise WDAError("Google sign-in did not reach a recognizable result before timeout")
+
+
+def _complete_vinted_registration(run, client: WDAClient, *, store_password: str,
+                                  account_index: int, action_id: str) -> dict:
+    """Finish only recognizable Vinted registration pages; unknown screens stop safely."""
+    if len(store_password) != 8 or any(c not in string.ascii_letters + string.digits
+                                       for c in store_password):
+        raise ValueError("Vinted store password must be exactly 8 alphanumeric characters")
+    suggested_username = None
+
+    # Vinted suggests a username on the registration form. Preserve it verbatim;
+    # never invent a replacement or record the suggested value.
+    with run.step("Use Vinted's suggested username", target="Vinted username registration form",
+                  metadata={"action_id": action_id, "suggested_value_recorded": False}) as step_id:
+        source = client.source()
+        if any(term in source.lower() for term in ("terms of service", "terms and conditions",
+                                                    "服务条款", "同意服务条款")):
+            raise HumanRequired("Vinted legal terms require action-time review",
+                                page="Vinted legal terms")
+        try:
+            root = ET.fromstring(source)
+            username_nodes = [node for node in root.iter("XCUIElementTypeTextField")
+                              if node.get("visible") not in ("false", "0")
+                              and any(token in (node.get(key, "") or "").casefold()
+                                      for key in ("label", "name")
+                                      for token in ("username", "用户名", "昵称"))]
+            if len(username_nodes) > 1:
+                raise HumanRequired("Vinted exposed ambiguous username fields",
+                                    page="Vinted username registration")
+            if not username_nodes:
+                raise WDAError("No uniquely identified username field")
+            node = username_nodes[0]
+            label = node.get("label") or node.get("name")
+            username = client.find("xpath", f"//XCUIElementTypeTextField[@label={_xpath_literal(label)} or @name={_xpath_literal(label)}]", timeout=2)
+        except HumanRequired:
+            raise
+        except WDAError:
+            run.record_evidence(step_id, {"username_form_present": False,
+                                          "page_category": "not_username_form"})
+        else:
+            suggested = client.attribute(username, "value").strip()
+            if not suggested:
+                raise HumanRequired("Vinted did not provide a suggested username",
+                                    page="Vinted username registration")
+            run.record_evidence(step_id, {"username_form_present": True,
+                                          "suggestion_preserved": True,
+                                          "suggested_value_recorded": False})
+            suggested_username = suggested
+            try:
+                submit = find_localized(client, "continue", timeout=2)
+            except WDAError:
+                try:
+                    submit = find_localized(client, "next", timeout=2)
+                except WDAError as exc:
+                    raise HumanRequired("Vinted username suggestion needs a recognizable Continue action",
+                                        page="Vinted username registration") from exc
+            client.click(submit)
+
+    # If Vinted requires a store password, enter the explicitly supplied value.
+    # This project authorizes recording this specific password in Recorder; the
+    # action deliberately keeps it out of evidence, errors, stdout and screenshots.
+    with run.step("Set the Vinted store password when requested", target="Vinted registration password",
+                  metadata={"action_id": action_id, "credential": "authorized_store_password",
+                            "value_recorded": False}) as step_id:
+        source = client.source()
+        if any(term in source.lower() for term in ("terms of service", "terms and conditions",
+                                                    "服务条款", "同意服务条款")):
+            raise HumanRequired("Vinted legal terms require action-time review",
+                                page="Vinted legal terms")
+        try:
+            password_field = client.find("xpath", "//XCUIElementTypeSecureTextField", timeout=2)
+        except WDAError:
+            run.record_evidence(step_id, {"password_field_present": False})
+        else:
+            client.click(password_field)
+            client.send_keys(password_field, store_password)
+            run.record_evidence(step_id, {"password_field_present": True,
+                                          "password_value_entered": True,
+                                          "password_value_recorded": False})
+            try:
+                submit = find_localized(client, "continue", timeout=3)
+            except WDAError:
+                submit = find_localized(client, "next", timeout=3)
+            client.click(submit)
+
+    # Handle only non-committal welcome steps and notification permission.
+    # Legal agreement checkboxes are intentionally never auto-selected.
+    for _ in range(6):
+        source = client.source()
+        lower = source.lower()
+        if any(term in lower for term in ("terms of service", "terms and conditions",
+                                          "agree to the terms", "服务条款", "同意服务条款")):
+            raise HumanRequired("Vinted legal terms require action-time review",
+                                page="Vinted legal terms")
+        if any(term in lower for term in ("home_tab", "profile_tab")):
+            if not suggested_username:
+                raise HumanRequired("Vinted account home appeared without a verified suggested username",
+                                    page="Vinted registration identity",
+                                    options=["review_tencent_docs_row_mapping"])
+            resources = WorkflowResources()
+            with run.step("Update the mapped Tencent Docs store fields",
+                          target=resources.tencent_doc_name,
+                          metadata={"action_id": action_id,
+                                    "sheet": resources.tencent_sheet_name,
+                                    "account_index": account_index,
+                                    "store_name_field": resources.tencent_store_name_field,
+                                    "store_password_field": resources.tencent_store_password_field,
+                                    "secret_values_recorded": False}) as step_id:
+                try:
+                    sheet_result = update_store_record(
+                        document_name=resources.tencent_doc_name,
+                        account_index=account_index,
+                        store_name=suggested_username,
+                        store_password=store_password,
+                    )
+                except TencentDocsReviewRequired as exc:
+                    raise HumanRequired(str(exc), page="Tencent Docs store row update",
+                                        options=["review_target_workbook_or_cells"]) from exc
+                run.record_evidence(step_id, sheet_result)
+            return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v2",
+                    "result": "vinted_registration_verified_and_document_updated",
+                    "legal_terms_accepted": False,
+                    "username_source": "vinted_page_suggestion",
+                    "document_row_updated": True}
+        try:
+            deny = client.find_any([
+                ("accessibility id", "Don't Allow"), ("accessibility id", "不允许"),
+                ("xpath", "//XCUIElementTypeButton[@label=\"Don't Allow\" or @label='不允许']"),
+            ], timeout=1)
+        except WDAError:
+            deny = None
+        if deny:
+            with run.step("Dismiss optional notification permission", target="iOS notification permission",
+                          metadata={"action_id": action_id, "choice": "deny_optional_notifications"}):
+                client.click(deny)
+            continue
+        try:
+            next_step = find_localized(client, "continue", timeout=1)
+        except WDAError:
+            try:
+                next_step = find_localized(client, "next", timeout=1)
+            except WDAError:
+                next_step = None
+        if next_step and any(term in lower for term in ("welcome", "onboarding", "get started",
+                                                         "personalize", "welcome_view", "新手", "欢迎")):
+            with run.step("Advance the non-legal Vinted onboarding step", target="Vinted onboarding",
+                          metadata={"action_id": action_id, "choice": "continue_onboarding"}):
+                client.click(next_step)
+            continue
+        break
+    raise HumanRequired("Vinted registration did not reach a verified account home",
+                        page="Vinted registration result",
+                        options=["review_current_registration_page"])
 
 
 def _run_existing_google_session(run, client: WDAClient, action_id: str) -> dict:
@@ -209,9 +399,17 @@ def _run_existing_google_session(run, client: WDAClient, action_id: str) -> dict
 
 
 def run(run, client: WDAClient, *, account_index: int = 1, account=None,
-        use_existing_google_account: bool = False, intent: str = "login") -> dict:
+        use_existing_google_account: bool = False, intent: str = "login",
+        store_password: str | None = None) -> dict:
     if intent not in {"login", "register"}:
         raise ValueError("intent must be login or register")
+    if intent == "register" and use_existing_google_account:
+        raise ValueError("Registration requires the explicitly selected Google account flow")
+    if intent == "register" and (not isinstance(store_password, str)
+                                  or len(store_password) != 8
+                                  or any(c not in string.ascii_letters + string.digits
+                                         for c in store_password)):
+        raise ValueError("Vinted store password must be exactly 8 alphanumeric characters")
     action_id = "vinted.google_register" if intent == "register" else "vinted.google_signup"
     # A caller may supply a short-lived credential object from an approved live
     # source. It stays in process memory and is never serialized by this action.
@@ -350,8 +548,9 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                   metadata={"action_id": action_id, "value_recorded": False}):
         _click_next(client)
     with run.step("Wait for a recognizable Google authentication result", target="Google authentication",
-                  metadata={"action_id": action_id}):
+                  metadata={"action_id": action_id}) as step_id:
         source = _wait_after_password(client)
+        run.record_evidence(step_id, _classify_auth_page(source))
     if has_localized(source, 'try_another_way'):
         password_recovery_attempted = False
         for attempt in range(1, 4):
@@ -360,9 +559,10 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
             with run.step("Select Google Try another way and inspect recovery option",
                           target="Google identity verification options",
                           metadata={"action_id": action_id, "choice": "Try another way",
-                                    "attempt": attempt}):
+                                    "attempt": attempt}) as step_id:
                 client.click(find_localized(client, 'try_another_way', timeout=5))
             source = _wait_after_password(client, previous=source)
+            run.record_evidence(step_id, _classify_auth_page(source))
             try:
                 client.find("xpath", "//XCUIElementTypeSecureTextField", timeout=1)
                 visible_secure = True
@@ -409,6 +609,10 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         raise HumanRequired("Google requires account-holder verification", page="Google identity verification")
     if any(term in lower for term in ("continue to vinted", "继续前往")):
         raise HumanRequired("Google authorization needs review", page="Google authorization")
+    if intent == "register":
+        return _complete_vinted_registration(run, client, store_password=store_password,
+                                              account_index=account_index,
+                                              action_id=action_id)
     if not any(term in lower for term in ("home_tab", "profile_tab")):
         raise WDAError("Google authentication did not establish a verified Vinted login")
     return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v1"

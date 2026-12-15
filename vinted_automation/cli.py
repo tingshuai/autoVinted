@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -46,11 +47,19 @@ def main(argv=None):
                           "action_result": action_result,
                           "report": str(report), "summary": summary}, ensure_ascii=False, indent=2))
         return 3 if action_result and action_result.get('status') in {'failed', 'blocked'} else 0
+    store_password = None
+    if args.action_id == "vinted.google_register":
+        if args.use_existing_google_account:
+            _parser().error("--use-existing-google-account is a login-only option")
+        store_password = getpass.getpass("Vinted store password (8 ASCII letters/digits): ")
+        if len(store_password) != 8 or not store_password.isascii() or not store_password.isalnum():
+            _parser().error("Vinted store password must be exactly 8 ASCII letters/digits")
     result = execute_action(args.action_id, wda_url=args.wda_url, udid=args.udid,
                             device_id=args.device_id,
                             account_index=args.account_index,
                             use_existing_google_account=args.use_existing_google_account,
-                            browser_mode=args.browser_mode)
+                            browser_mode=args.browser_mode,
+                            store_password=store_password)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") == "passed" else 3
 
