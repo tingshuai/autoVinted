@@ -9,7 +9,7 @@ ACTION_FILES = {
     'environment.refresh': ('actions/environment_refresh.py', 'workflow_config.py'),
     'vinted.reinstall': ('actions/reinstall.py', 'actions/wlan.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
     'vinted.google_signup': ('actions/google_signup.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
-    'vinted.google_register': ('actions/google_signup.py', 'actions/tencent_docs.py', 'workflow_config.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
+    'vinted.google_register': ('actions/google_signup.py', 'actions/tencent_docs.py', 'workflow_config.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'native/google_auth_ocr.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
 }
 
 @lru_cache(maxsize=1)
