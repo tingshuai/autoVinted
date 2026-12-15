@@ -55,8 +55,8 @@ ACTION_REGISTRY = {
     "vinted.google_register": {
         "name": "Vinted Google registration",
         "risk_order": 3,
-        "routes": ["vinted-google-oauth-register-v2"],
-        "default_route": "vinted-google-oauth-register-v2",
+        "routes": ["vinted-google-oauth-register-v6"],
+        "default_route": "vinted-google-oauth-register-v6",
         "legacy_patterns": (),
         "manual_gate": True,
     },

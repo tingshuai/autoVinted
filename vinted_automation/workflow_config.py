@@ -1,8 +1,8 @@
-"""Confirmed, non-secret resource locators for independent Vinted tasks.
+"""Non-secret resource locators and configurable local document path.
 
 Secrets such as the IP refresh license query and all account credentials are
-intentionally excluded. Runtime automation should attach to the existing
-authorized browser tab and use the Tencent Docs title override when needed.
+intentionally excluded. Task 3 targets the configured local workbook; the
+Tencent Docs title override remains for legacy UI actions in other flows.
 """
 
 from __future__ import annotations
@@ -19,15 +19,29 @@ class WorkflowResources:
             "VINTED_TENCENT_DOC_NAME", "YT-UK-隐身器"
         )
     )
+    tencent_local_workbook_path: str = field(
+        default_factory=lambda: os.environ.get("VINTED_TENCENT_XLSX_PATH") or os.path.join(
+            os.path.expanduser("~"), "CodexData", "CodexDownloads",
+            "YT-UK-隐身器-task3-local.xlsx",
+        )
+    )
     tencent_sheet_name: str = "工作表1"
 
     tencent_docs_bundle_id: str = "com.tencent.mac.tdappdesktop"
     tencent_google_account_order_source: str = "腾讯文档账号行顺序"
     tencent_store_name_field: str = "店铺名"
     tencent_store_password_field: str = "店铺密码"
+    tencent_google_email_field: str = "店铺邮箱"
+    tencent_google_password_field: str = "店铺邮箱密码"
+    tencent_recovery_email_field: str = "辅助邮箱"
+    tencent_totp_field: str = "2FA"
     tencent_store_name_column: str = "E"
     tencent_store_password_column: str = "G"
     tencent_first_data_row: int = 3
+    tencent_google_email_column: str = "I"
+    tencent_google_password_column: str = "J"
+    tencent_recovery_email_column: str = "K"
+    tencent_totp_column: str = "L"
     # User confirmed the correct header at C2 is AD/手机号; the screenshot's
     # apparent AP/手机号 was a typo. This value is also used to rename AMG's
     # selected current backup after incrementing its trailing number.

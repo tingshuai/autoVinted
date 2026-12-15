@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import subprocess
 
 
 class CredentialError(RuntimeError):
@@ -18,6 +19,9 @@ class TestAccount:
     password: str
     display_name: str
     expires_at: datetime
+    recovery_email: str = ""
+    totp_secret: str = ""
+    sheet_row: int | None = None
 
 
 def _cells(line: str) -> list[str]:
@@ -61,3 +65,34 @@ def load_temporary_account(index: int = 1, path: Path | None = None) -> TestAcco
     if any(not value for value in values):
         raise CredentialError("Temporary account row contains an empty field")
     return TestAccount(*values, expires_at=expires_at)
+
+
+def load_preliminary_google_account() -> TestAccount:
+    """Load the documented preliminary-test credential without exposing it."""
+    email = "ceshi9747@gmail.com"
+    service = "初步测试Google账号"
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-w"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CredentialError("Preliminary Google credential could not be read from Keychain") from exc
+    if result.returncode != 0 or not result.stdout.strip():
+        raise CredentialError("Preliminary Google credential is unavailable in Keychain")
+    password = result.stdout.rstrip("\r\n")
+    return TestAccount(email=email, password=password,
+                       display_name="Preliminary test account",
+                       expires_at=datetime.max.replace(tzinfo=timezone.utc))
+
+
+def load_registration_account_from_tencent_docs(index: int = 1) -> TestAccount:
+    """Read the nth eligible mailbox row (blank shop name and password) in memory."""
+    from .actions.tencent_docs import read_registration_account
+
+    record = read_registration_account(index)
+    return TestAccount(email=record["email"], password=record["password"],
+                       display_name="Tencent Docs registration row",
+                       expires_at=datetime.max.replace(tzinfo=timezone.utc),
+                       recovery_email=record["recovery_email"],
+                       totp_secret=record["totp_secret"], sheet_row=record["row"])

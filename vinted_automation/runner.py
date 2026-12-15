@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from db.client import Recorder
 import re
-import string
 
 from .actions import environment_refresh, google_signup, reinstall, wlan
 from .actions.google_signup import HumanRequired
@@ -21,7 +20,7 @@ ACTION_CONFIG = {
     "vinted.google_signup": ("Vinted Google login", google_signup.VINTED_BUNDLE_ID, google_signup.run,
                               "vinted-google-oauth-v2", "vinted.google_signup"),
     "vinted.google_register": ("Vinted Google registration", google_signup.VINTED_BUNDLE_ID,
-                                google_signup.run, "vinted-google-oauth-register-v2",
+                                google_signup.run, "vinted-google-oauth-register-v6",
                                 "vinted.google_register"),
 }
 
@@ -31,13 +30,14 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    allow_destructive: bool = False, account_index: int = 1,
                    strategy_id: str | None = None, account=None,
                    use_existing_google_account: bool = False, browser_mode: str = "apple-script",
-                   store_password: str | None = None):
-    if action_id == "vinted.google_register":
-        if use_existing_google_account:
-            raise ValueError("Registration cannot use the login-only existing-account shortcut")
-        if (not isinstance(store_password, str) or len(store_password) != 8
-                or any(char not in string.ascii_letters + string.digits for char in store_password)):
-            raise ValueError("Vinted store password must be exactly 8 alphanumeric characters")
+                   store_password: str | None = None,
+                   google_account_source: str = "temporary-file",
+                   resume_registration: bool = False,
+                   accept_terms_authorized: bool = False):
+    if resume_registration and action_id != "vinted.google_register":
+        raise ValueError("Registration resume is valid only for vinted.google_register")
+    if action_id == "vinted.google_register" and use_existing_google_account:
+        raise ValueError("Registration cannot use the login-only existing-account shortcut")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     strategy_id = strategy_id or default_strategy
     script_hash = action_version(action_id)
@@ -77,7 +77,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             with action_run.step("Create target iOS automation session", target=bundle_id,
                                  metadata={"action_id": label, "strategy_id": strategy_id}):
                 client.status()
-                client.create_session(bundle_id=bundle_id, udid=lease.udid)
+                client.create_session(bundle_id=bundle_id, udid=lease.udid,
+                                      preserve_app=bool(resume_registration))
             with action_run.step("Record device region locale for localization diagnostics",
                                  target="WDA device info", metadata={"action_id": label}) as step_id:
                 try:
@@ -98,7 +99,11 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = action_fn(action_run, client, account_index=account_index, account=account,
                                    use_existing_google_account=use_existing_google_account,
                                    intent="register" if action_id == "vinted.google_register" else "login",
-                                   store_password=store_password)
+                                   store_password=store_password,
+                                   google_account_source=google_account_source,
+                                   resume_registration=resume_registration,
+                                   accept_terms_authorized=(accept_terms_authorized or
+                                       action_id == "vinted.google_register"))
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}

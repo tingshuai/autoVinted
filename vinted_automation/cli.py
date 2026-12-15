@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import sys
@@ -29,6 +28,11 @@ def _parser():
     action.add_argument("--udid", default=os.environ.get("VINTED_XCODE_UDID"))
     action.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
     action.add_argument("--account-index", type=int, default=1)
+    action.add_argument("--google-account-source", choices=("temporary-file", "preliminary-keychain", "tencent-docs"),
+                        default=None,
+                        help="Defaults to the next unused Tencent Docs mailbox for registration, or the 24-hour test file for login")
+    action.add_argument("--resume-registration", action="store_true",
+                        help="Resume a blocked registration at its current Vinted checkpoint without re-entering Google credentials")
     action.add_argument("--use-existing-google-account", action="store_true",
                         help="Use a uniquely available signed-in Google account without entering credentials")
     action.add_argument("--browser-mode", choices=("apple-script", "cua"), default="apple-script",
@@ -48,18 +52,20 @@ def main(argv=None):
                           "report": str(report), "summary": summary}, ensure_ascii=False, indent=2))
         return 3 if action_result and action_result.get('status') in {'failed', 'blocked'} else 0
     store_password = None
-    if args.action_id == "vinted.google_register":
-        if args.use_existing_google_account:
-            _parser().error("--use-existing-google-account is a login-only option")
-        store_password = getpass.getpass("Vinted store password (8 ASCII letters/digits): ")
-        if len(store_password) != 8 or not store_password.isascii() or not store_password.isalnum():
-            _parser().error("Vinted store password must be exactly 8 ASCII letters/digits")
+    if args.action_id == "vinted.google_register" and args.use_existing_google_account:
+        _parser().error("--use-existing-google-account is a login-only option")
+    elif args.resume_registration:
+        _parser().error("--resume-registration is valid only for vinted.google_register")
+    google_account_source = args.google_account_source or (
+        "tencent-docs" if args.action_id == "vinted.google_register" else "temporary-file")
     result = execute_action(args.action_id, wda_url=args.wda_url, udid=args.udid,
                             device_id=args.device_id,
                             account_index=args.account_index,
                             use_existing_google_account=args.use_existing_google_account,
                             browser_mode=args.browser_mode,
-                            store_password=store_password)
+                            store_password=store_password,
+                            google_account_source=google_account_source,
+                            resume_registration=args.resume_registration)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") == "passed" else 3
 
