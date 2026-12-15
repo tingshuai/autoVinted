@@ -115,7 +115,8 @@ def _run_action(ws, action_id):
         run_id = None
         seen_steps = {}
         last_runs_error = None
-        while process.poll() is None or run_id is None:
+        process_exit_deadline = None
+        while True:
             if run_id is None:
                 try:
                     query = urlencode({"flow_name": ACTIONS[action_id], "limit": 20})
@@ -148,13 +149,35 @@ def _run_action(ws, action_id):
                         return
                 except Exception:
                     pass
-            if process.poll() is not None and run_id is None:
-                break
+            # Recorder writes its terminal run update immediately before the
+            # action process exits. Keep polling briefly after exit so a
+            # transient DB read failure cannot turn a recorded success into
+            # an "unknown" console result (or miss the initial run insert).
+            if process.poll() is not None:
+                if process_exit_deadline is None:
+                    process_exit_deadline = time.monotonic() + 10
+                if time.monotonic() >= process_exit_deadline:
+                    break
             time.sleep(0.5)
         # Recorder may fail before creating a row (for example, if its local DB is down).
-        _event(ws, "complete", run_id=run_id, status="failed" if process.returncode else "unknown",
+        # Make one final reconciliation attempt before falling back to unknown.
+        final_status = None
+        if run_id:
+            try:
+                run = _read_db("/runs/" + run_id)
+                if run.get("status") in {"passed", "failed", "blocked", "cancelled"}:
+                    for step in _read_db("/steps?" + urlencode({"run_id": run_id})):
+                        _event(ws, "step", step={k: step.get(k) for k in
+                               ("seq", "action", "target", "status", "duration_ms",
+                                "error_type", "error_message")})
+                    final_status = run["status"]
+            except Exception:
+                pass
+        _event(ws, "complete", run_id=run_id,
+               status=final_status or ("failed" if process.returncode else "unknown"),
                exit_code=process.returncode,
-               summary="Action process ended; inspect the local database service if no run was recorded.",
+               summary=("Action process ended; final status was recovered from Recorder."
+                        if final_status else "Action process ended; inspect the local database service if no run was recorded."),
                recorder_error=last_runs_error)
     except Exception as exc:
         _event(ws, "error", message=f"Action could not start ({type(exc).__name__})")
