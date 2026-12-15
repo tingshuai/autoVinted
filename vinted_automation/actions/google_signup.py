@@ -336,8 +336,8 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                                  action_id: str, tried_alternate: bool = False) -> str:
     """Handle no challenge, authorized recovery email, or authenticator branches."""
     lower = source.casefold()
-    visual_text = _google_ocr_page_text(client) if "terms of service" in lower or "accounts.google.com" in lower else ""
-    google_context = "accounts.google.com" in lower or "accounts.google.com" in visual_text
+    google_context = _is_google_auth_surface(client, source)
+    visual_text = _google_ocr_page_text(client) if google_context else ""
     challenge = any(term in lower for term in (
         "verify it’s you", "verify it's you", "verify your identity", "recovery email",
         "confirm your recovery email", "authenticator", "2-step verification",
@@ -346,7 +346,8 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
     )) or any(term in visual_text for term in (
         "verify it’s you", "verify it's you", "verify your identity", "confirm your recovery email",
         "recovery email", "try another way", "verification code", "choose how you want to sign in",
-    ))
+    )) or (google_context and any(term in visual_text for term in
+                                  ("verification", "verify", "recovery", "security check")))
     if google_context and not tried_alternate and (
             "try another way" in visual_text or _has_try_another_way(client, source)):
         _click_google_try_another_way(run, client, action_id=action_id)
@@ -354,6 +355,10 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
         return _resolve_google_verification(run, client, client.source(), account,
                                             action_id=action_id, tried_alternate=True)
     if not challenge:
+        if google_context and not any(term in lower or term in visual_text for term in (
+                "continue to vinted", "继续前往", "oauth consent", "授权 Vinted")):
+            raise HumanRequired("Google authorization page could not be classified as a completed sign-in",
+                page="Google identity verification", options=["review_available_verification_methods"])
         with run.step("Classify Google authentication as requiring no extra verification",
                       target="Google authentication result",
                       metadata={"action_id": action_id, "branch": "no_additional_verification"}) as step_id:
@@ -665,7 +670,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v10",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v11",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
@@ -1023,6 +1028,11 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                         "authorized_google_account_source": google_account_source,
                                         "page_text_recorded": False}) as step_id:
                     flags = _classify_auth_page(checkpoint)
+                    if flags["page_category"] == "other_recognized_or_unknown":
+                        visual = _google_ocr_page_text(client)
+                        if any(term in visual for term in ("verify", "verification", "recovery")):
+                            flags["page_category"] = "google_identity_verification"
+                            flags["identity_verification_visible"] = True
                     run.record_evidence(step_id, {"page_category": flags["page_category"],
                         "identity_verification_visible": flags["identity_verification_visible"],
                         "page_text_recorded": False})
