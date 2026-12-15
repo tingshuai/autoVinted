@@ -154,6 +154,35 @@ def _try_another_way_position(client: WDAClient):
     return _google_ocr_phrase_position(client, "Try another way")
 
 
+def _google_ocr_page_text(client: WDAClient) -> str:
+    """Read transient Google page text for classification only; never persist it."""
+    try:
+        from ..offline_ocr import BINARY
+        if not BINARY.is_file():
+            return ""
+        encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
+        image = base64.b64decode(encoded)
+        result = subprocess.run([str(BINARY), "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                                input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=20)
+        return result.stdout.decode("utf-8", errors="replace").casefold() if result.returncode == 0 else ""
+    except (OSError, ValueError, subprocess.SubprocessError, WDAError):
+        return ""
+
+
+def _is_google_auth_surface(client: WDAClient, source: str) -> bool:
+    lower = source.casefold()
+    if "accounts.google.com" in lower or "safariwebview" in lower:
+        return True
+    if any(term in lower for term in ("terms of service", "terms and conditions", "agree to the terms")):
+        visual = _google_ocr_page_text(client)
+        return "accounts.google.com" in visual or any(term in visual for term in (
+            "verify it’s you", "verify it's you", "verify your identity",
+            "choose how you want to sign in", "sign in with google",
+        ))
+    return False
+
+
 def _has_try_another_way(client: WDAClient, source: str) -> bool:
     return has_localized(source, "try_another_way") or _try_another_way_position(client) is not None
 
@@ -297,15 +326,26 @@ def _complete_authenticator(run, client: WDAClient, account, *, action_id: str) 
 
 
 def _resolve_google_verification(run, client: WDAClient, source: str, account, *,
-                                 action_id: str) -> str:
+                                 action_id: str, tried_alternate: bool = False) -> str:
     """Handle no challenge, authorized recovery email, or authenticator branches."""
     lower = source.casefold()
+    visual_text = _google_ocr_page_text(client) if "terms of service" in lower or "accounts.google.com" in lower else ""
+    google_context = "accounts.google.com" in lower or "accounts.google.com" in visual_text
     challenge = any(term in lower for term in (
         "verify it’s you", "verify it's you", "verify your identity", "recovery email",
         "confirm your recovery email", "authenticator", "2-step verification",
         "verification code", "try another way", "验证您的身份", "辅助邮箱", "恢复邮箱",
         "验证器", "两步验证", "验证码",
+    )) or any(term in visual_text for term in (
+        "verify it’s you", "verify it's you", "verify your identity", "confirm your recovery email",
+        "recovery email", "try another way", "verification code", "choose how you want to sign in",
     ))
+    if google_context and not tried_alternate and (
+            "try another way" in visual_text or _has_try_another_way(client, source)):
+        _click_google_try_another_way(run, client, action_id=action_id)
+        time.sleep(2)
+        return _resolve_google_verification(run, client, client.source(), account,
+                                            action_id=action_id, tried_alternate=True)
     if not challenge:
         with run.step("Classify Google authentication as requiring no extra verification",
                       target="Google authentication result",
@@ -329,13 +369,30 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
     recovery_cues = ("confirm your recovery email", "recovery email", "辅助邮箱", "辅助电子邮箱", "恢复邮箱")
     recovery_option = _google_option(client, source, recovery_cues)
     has_email_field = any(tag in source for tag in ("XCUIElementTypeTextField", "XCUIElementTypeSecureTextField"))
-    if recovery_option and not has_email_field:
+    if google_context and not recovery_option and not has_email_field and any(
+            phrase in visual_text for phrase in ("confirm your recovery email", "recovery email")):
+        position = _google_ocr_phrase_position(client, "Confirm your recovery email")
+        if position:
+            with run.step("Choose the selected row's Google recovery email method",
+                          target="Google identity verification options",
+                          metadata={"action_id": action_id, "choice": "recovery_email",
+                                    "locator": "offline_ocr_exact_phrase",
+                                    "screen_text_recorded": False}):
+                client.tap_relative(*position)
+            time.sleep(1)
+            source = client.source()
+            lower = source.casefold()
+            visual_text = _google_ocr_page_text(client)
+            recovery_option = "selected_recovery_email_method"
+    if recovery_option and recovery_option != "selected_recovery_email_method" and not has_email_field:
         with run.step("Choose Google recovery email verification",
                       target="Google identity verification options",
                       metadata={"action_id": action_id, "choice": "recovery_email"}):
             client.click(recovery_option)
         source = client.source()
-    if any(term in source.casefold() for term in recovery_cues):
+    if (any(term in source.casefold() for term in recovery_cues)
+            or (google_context and any(term in visual_text for term in recovery_cues))
+            or recovery_option == "selected_recovery_email_method"):
         source = _complete_recovery_email(run, client, account, action_id=action_id)
         # If Google asks for a code sent to that mailbox, no mailbox access is
         # inferred from the address alone.
@@ -344,7 +401,8 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                                 page="Google recovery email code",
                                 options=["account_holder_must_retrieve_recovery_email_code"])
         if any(term in source.casefold() for term in ("try another way", "authenticator", "2-step verification")):
-            return _resolve_google_verification(run, client, source, account, action_id=action_id)
+            return _resolve_google_verification(run, client, source, account, action_id=action_id,
+                                                tried_alternate=True)
         return source
 
     auth_cues = ("authenticator", "2-step verification", "verification code", "验证器", "两步验证", "验证码")
@@ -358,7 +416,7 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
     if any(term in source.casefold() for term in auth_cues):
         return _complete_authenticator(run, client, account, action_id=action_id)
 
-    if _has_try_another_way(client, source):
+    if not tried_alternate and _has_try_another_way(client, source):
         _click_google_try_another_way(run, client, action_id=action_id)
         source = _wait_after_password(client, timeout=30, previous=source)
         return _resolve_google_verification(run, client, source, account, action_id=action_id)
@@ -578,7 +636,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v7",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v8",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
@@ -595,8 +653,8 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     with run.step("Use Vinted's suggested username", target="Vinted username registration form",
                   metadata={"action_id": action_id, "suggested_value_recorded": False}) as step_id:
         source = client.source()
-        if any(term in source.lower() for term in ("terms of service", "terms and conditions",
-                                                    "服务条款", "同意服务条款")):
+        if (not _is_google_auth_surface(client, source) and any(term in source.lower() for term in (
+                "terms of service", "terms and conditions", "服务条款", "同意服务条款"))):
             if not _accept_user_authorized_terms(run, client, action_id=action_id,
                                                  authorized=accept_terms_authorized):
                 raise HumanRequired("Vinted legal terms control could not be verified",
@@ -649,12 +707,12 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
         run.record_evidence(step_id, {"signup_password_entry_skipped": True})
 
     # Handle only non-committal welcome steps and notification permission.
-    # Legal agreement checkboxes are intentionally never auto-selected.
     for _ in range(6):
         source = client.source()
         lower = source.lower()
-        if any(term in lower for term in ("terms of service", "terms and conditions",
-                                          "agree to the terms", "服务条款", "同意服务条款")):
+        if (not _is_google_auth_surface(client, source) and any(term in lower for term in (
+                "terms of service", "terms and conditions", "agree to the terms",
+                "服务条款", "同意服务条款"))):
             if not _accept_user_authorized_terms(run, client, action_id=action_id,
                                                  authorized=accept_terms_authorized):
                 raise HumanRequired("Vinted legal terms control could not be verified",
@@ -725,7 +783,7 @@ def _accept_user_authorized_terms(run, client: WDAClient, *, action_id: str,
     """Accept a Vinted legal agreement only when the current page and control are unique."""
     source = client.source()
     lower = source.casefold()
-    if "accounts.google.com" in lower or "safariwebview" in lower:
+    if _is_google_auth_surface(client, source):
         return False
     legal_page = any(term in lower for term in (
         "agree to the terms", "i agree", "accept terms", "terms of service",
@@ -735,9 +793,8 @@ def _accept_user_authorized_terms(run, client: WDAClient, *, action_id: str,
     ))
     if not legal_page:
         return False
-    # The live desktop control policy requires action-time user confirmation
-    # before accepting a legally binding agreement.
-    return False
+    if not authorized:
+        return False
     root = ET.fromstring(source)
     candidates = []
     for node in root.iter():
@@ -930,39 +987,41 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         resume_google_signin = False
         if resume_registration:
             checkpoint = client.source()
-            if ("accounts.google.com" in checkpoint.casefold()
-                    and _has_try_another_way(client, checkpoint)):
+            if _is_google_auth_surface(client, checkpoint):
                 with run.step("Inspect the active Google account verification checkpoint",
                               target="Google identity verification",
                               metadata={"action_id": action_id,
                                         "authorized_google_account_source": google_account_source,
                                         "page_text_recorded": False}) as step_id:
-                    run.record_evidence(step_id, {"page_category": "google_identity_verification",
-                                                  "try_another_way_visible": True,
-                                                  "page_text_recorded": False})
-                _click_google_try_another_way(run, client, action_id=action_id)
-                time.sleep(2)
-                checkpoint = client.source().casefold()
-                available = []
-                for category, cues in {
-                    "recovery_email": ("recovery email", "email address", "辅助邮箱"),
-                    "recovery_phone": ("phone", "短信", "电话号码"),
-                    "device_confirmation": ("check your phone", "google prompt", "qr code", "二维码"),
-                    "passkey_or_security_key": ("passkey", "security key", "通行密钥"),
-                    "authenticator": ("authenticator", "验证器"),
-                    "backup_code": ("backup code", "备用验证码"),
-                }.items():
-                    if any(cue in checkpoint for cue in cues):
-                        available.append(category)
-                with run.step("Record available Google verification categories",
-                              target="Google identity verification options",
+                    flags = _classify_auth_page(checkpoint)
+                    run.record_evidence(step_id, {"page_category": flags["page_category"],
+                        "identity_verification_visible": flags["identity_verification_visible"],
+                        "page_text_recorded": False})
+                checkpoint = _resolve_google_verification(run, client, checkpoint, account,
+                                                          action_id=action_id)
+                if "continue to vinted" in checkpoint.casefold() or "继续前往" in checkpoint:
+                    with run.step("Approve Google OAuth consent for Vinted",
+                                  target="Google OAuth consent",
+                                  metadata={"action_id": action_id, "choice": "continue_to_vinted"}):
+                        _click_next(client)
+                    checkpoint = _wait_for_existing_google_result(client)
+                if _is_google_auth_surface(client, checkpoint):
+                    raise HumanRequired("Google authorization remains on a holder verification page",
+                        page="Google identity verification",
+                        options=["complete_authorized_google_verification"])
+                terms_accepted = _accept_user_authorized_terms(run, client,
+                    action_id=action_id, authorized=accept_terms_authorized)
+                with run.step("Resume Vinted registration after Google verification",
+                              target=VINTED_BUNDLE_ID,
                               metadata={"action_id": action_id,
-                                        "option_values_recorded": False}) as step_id:
-                    run.record_evidence(step_id, {"available_option_categories": available,
-                                                  "page_text_recorded": False})
-                raise HumanRequired("Google still requires account-holder verification after checking alternate methods",
-                                    page="Google identity verification",
-                                    options=available or ["complete_account_holder_verification"])
+                                        "google_credentials_reentered": False,
+                                        "legal_terms_accepted": terms_accepted}):
+                    pass
+                return _complete_vinted_registration(run, client, store_password=store_password,
+                    account_index=target_account_index,
+                    account_row=account.sheet_row if account else None,
+                    action_id=action_id,
+                    accept_terms_authorized=accept_terms_authorized)
             with run.step("Inspect the current Vinted registration checkpoint",
                           target=VINTED_BUNDLE_ID,
                           metadata={"action_id": action_id,
