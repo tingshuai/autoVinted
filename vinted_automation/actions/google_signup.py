@@ -1106,11 +1106,55 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                   metadata={"action_id": action_id, "account_index": account_index,
                             "credential_source": google_account_source,
                             "value_recorded": False}):
-        email_field = client.find_any([
-            ("xpath", "//XCUIElementTypeWebView//XCUIElementTypeTextField"),
-            ("xpath", "//XCUIElementTypeOther[@name='Email or phone']"),
-            ("xpath", "//XCUIElementTypeTextField[contains(@label, 'mail') or contains(@label, '邮箱') or contains(@label, '电子邮件')]")
-        ], timeout=10)
+        try:
+            email_field = client.find_any([
+                ("xpath", "//XCUIElementTypeWebView//XCUIElementTypeTextField"),
+                ("xpath", "//XCUIElementTypeOther[@name='Email or phone']"),
+                ("xpath", "//XCUIElementTypeTextField[contains(@label, 'mail') or contains(@label, '邮箱') or contains(@label, '电子邮件')]")
+            ], timeout=10)
+        except WDAError as exc:
+            # Keep the live OAuth handoff available for diagnosis. A generic
+            # WDA lookup failure used to unwind the session and relaunch Vinted,
+            # erasing the only useful view of the Google page.
+            source = client.source()
+            flags = _classify_auth_page(source)
+            try_another_visible = _has_try_another_way(client, source)
+            with run.step("Classify Google account-entry page when no email field is exposed",
+                          target="Google account sign-in", metadata={"action_id": action_id,
+                          "screen_text_recorded": False, "screenshot_saved": False}) as step_id:
+                try:
+                    root = ET.fromstring(source)
+                    visible_fields = [node for node in root.iter()
+                        if node.tag in ("XCUIElementTypeTextField", "XCUIElementTypeSecureTextField")
+                        and node.get("visible") not in ("false", "0")]
+                    field_count = len(visible_fields)
+                except ET.ParseError:
+                    field_count = None
+                run.record_evidence(step_id, {"page_category": flags["page_category"],
+                    "identity_verification_visible": flags["identity_verification_visible"],
+                    "try_another_way_visible": try_another_visible,
+                    "visible_input_count": field_count, "screen_text_recorded": False})
+            if try_another_visible:
+                _click_google_try_another_way(run, client, action_id=action_id)
+                time.sleep(2)
+                checkpoint = client.source().casefold()
+                available = [category for category, cues in {
+                    "recovery_email": ("recovery email", "email address", "辅助邮箱"),
+                    "recovery_phone": ("phone", "短信", "电话号码"),
+                    "device_confirmation": ("check your phone", "google prompt", "qr code", "二维码"),
+                    "passkey_or_security_key": ("passkey", "security key", "通行密钥"),
+                    "authenticator": ("authenticator", "验证器"),
+                    "backup_code": ("backup code", "备用验证码"),
+                }.items() if any(cue in checkpoint for cue in cues)]
+                raise HumanRequired("Google alternate methods were shown; account-holder verification is required",
+                    page="Google identity verification",
+                    options=available or ["review_available_verification_methods"]) from exc
+            if flags["identity_verification_visible"]:
+                raise HumanRequired("Google requires account-holder verification",
+                    page="Google identity verification",
+                    options=["review_available_verification_methods"]) from exc
+            raise HumanRequired("Google sign-in did not expose a readable account identifier field",
+                page="Google account sign-in", options=["review_current_google_sign_in_page"]) from exc
         raw_current_email = client.attribute(email_field, "value")
         if raw_current_email.strip().casefold() == "none":
             raw_current_email = ""
