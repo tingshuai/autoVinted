@@ -38,6 +38,20 @@ if strings.contains(where: { text in wirelessTerms.contains(where: { text.contai
 }
 let isStore = strings.contains(where: { $0.contains("app store") })
 let isAccount = strings.contains(where: { $0.contains("laozanm311@163.com") })
+let alwaysRequireLabels = candidates("always_require").union(["always require"])
+if isStore && isAccount {
+    let choices = observations.filter {
+        guard let text = $0.topCandidates(1).first?.string.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return alwaysRequireLabels.contains(text)
+    }
+    if choices.count == 1, let choice = choices.first {
+        let box = choice.boundingBox
+        let result: [String: Any] = ["state": "always_require", "x": box.midX, "y": 1 - box.midY]
+        FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: result))
+        exit(0)
+    }
+}
 // EU official-language candidates are deliberately restricted to exact button
 // labels; actual App Store wording and Vision support still require validation.
 let installLabels: Set<String> = candidates("install").union([

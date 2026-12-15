@@ -6,8 +6,10 @@ from functools import lru_cache
 ROOT = Path(__file__).resolve().parent
 ACTION_FILES = {
     'wlan.toggle': ('actions/wlan.py', 'localization.py', 'locales/eu_candidates.json'),
-    'vinted.reinstall': ('actions/reinstall.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
+    'environment.refresh': ('actions/environment_refresh.py', 'workflow_config.py'),
+    'vinted.reinstall': ('actions/reinstall.py', 'actions/wlan.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
     'vinted.google_signup': ('actions/google_signup.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
+    'vinted.google_register': ('actions/google_signup.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
 }
 
 @lru_cache(maxsize=1)
@@ -31,6 +33,6 @@ def action_version(action_id: str) -> str:
     for name in ('wda.py', 'runner.py', 'native/detect_ui_language.swift', *ACTION_FILES[action_id]):
         digest.update(name.encode())
         digest.update((ROOT / name).read_bytes())
-    if action_id in {'vinted.reinstall', 'vinted.google_signup'}:
+    if action_id in {'vinted.reinstall', 'vinted.google_signup', 'vinted.google_register'}:
         digest.update(_ocr_dependency_digest())
     return digest.hexdigest()[:16]

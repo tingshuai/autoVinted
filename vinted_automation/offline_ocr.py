@@ -80,6 +80,12 @@ def _classify_tsv(tsv: str, modes=('install',), *, account_verified_by_vision=Fa
             if len(found) == 1:
                 return {'state': 'wireless_permission', 'x': found[0][0], 'y': found[0][1], 'engine': 'tesseract'}
         is_store = 'app store' in combined or 'appstore' in combined
+        if ('always_require' in modes and is_store and
+                (account_verified_by_vision or APPLE_ACCOUNT in combined)):
+            found = find_line('always_require')
+            if len(found) == 1:
+                return {'state': 'always_require', 'x': found[0][0], 'y': found[0][1],
+                        'engine': 'tesseract'}
         if 'authorized_password' in modes and is_store and (account_verified_by_vision or APPLE_ACCOUNT in combined) and any(
                 term in folded_combined for term in _ocr_labels('apple_sign_in')):
             found = find_line('password')

@@ -15,6 +15,7 @@ LANGUAGE_DETECTOR = Path(__file__).parent / 'native/detect_ui_language.swift'
 EXTRAS = {
     'search': ['搜索', '搜尋'], 'get': ['获取', '取得'], 'install': ['安装', '安裝'],
     'sign_in': ['登录', '登入', 'Log in', 'I already have an account'],
+    'sign_up': ['注册', '立即加入', 'Sign up', 'Create account', 'Join now'],
     'next': ['下一步'], 'continue': ['继续', '繼續'],
     'show_password': ['显示密码', '顯示密碼'],
     'try_another_way': ['试试其他方式', '尝试其他方式', '試試其他方式'],
@@ -46,9 +47,14 @@ def catalog():
 
 def labels(key: str) -> set[str]:
     data = catalog()
-    position = data['keys'].index(key)
-    result = {normalize(row[position]) for row in data['locales'].values()} | {
-        normalize(x) for x in EXTRAS.get(key, [])}
+    if key in data['keys']:
+        position = data['keys'].index(key)
+        result = {normalize(row[position]) for row in data['locales'].values()}
+    elif key in EXTRAS:
+        result = set()
+    else:
+        raise KeyError(f'Unknown localization key: {key}')
+    result.update(normalize(x) for x in EXTRAS.get(key, []))
     for extra in data.get('variants', {}).values():
         result.update(normalize(value) for value in extra.get(key, []))
     if key == 'sign_in':

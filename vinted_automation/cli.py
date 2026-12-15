@@ -28,6 +28,10 @@ def _parser():
     action.add_argument("--udid", default=os.environ.get("VINTED_XCODE_UDID"))
     action.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
     action.add_argument("--account-index", type=int, default=1)
+    action.add_argument("--use-existing-google-account", action="store_true",
+                        help="Use a uniquely available signed-in Google account without entering credentials")
+    action.add_argument("--browser-mode", choices=("apple-script", "cua"), default="apple-script",
+                        help="Use local Chrome Apple Events or wait for a verified Computer Use refresh")
     return parser
 
 
@@ -44,7 +48,9 @@ def main(argv=None):
         return 3 if action_result and action_result.get('status') in {'failed', 'blocked'} else 0
     result = execute_action(args.action_id, wda_url=args.wda_url, udid=args.udid,
                             device_id=args.device_id,
-                            account_index=args.account_index)
+                            account_index=args.account_index,
+                            use_existing_google_account=args.use_existing_google_account,
+                            browser_mode=args.browser_mode)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") == "passed" else 3
 

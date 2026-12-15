@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vinted 任务控制台</title>
+  <style>
+    :root { color-scheme: light; font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #17212b; background: #f3f6f8; }
+    body { max-width: 900px; margin: 40px auto; padding: 0 20px; }
+    h1 { margin-bottom: 8px; } .muted { color: #5b6770; }
+    .card { background: white; border: 1px solid #dbe2e8; border-radius: 12px; padding: 20px; margin: 18px 0; box-shadow: 0 2px 8px #182b3b0a; }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; }
+    button { border: 0; border-radius: 8px; background: #126b55; color: white; padding: 12px 18px; font-size: 15px; cursor: pointer; }
+    button.secondary { background: #315a7d; } button:disabled { opacity: .45; cursor: wait; }
+    #connection { font-weight: 600; } .ok { color: #13754e; } .bad { color: #b43636; }
+    ol { padding-left: 24px; } li { padding: 7px 0; border-bottom: 1px solid #edf0f2; }
+    .pill { display: inline-block; border-radius: 20px; background: #edf2f5; padding: 3px 9px; margin-left: 8px; font-size: 12px; }
+    code { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>Vinted 任务控制台</h1>
+  <p class="muted">两个任务彼此独立。点击后会在本机 Mac 执行，并通过 WebSocket 实时接收 Recorder 步骤状态。</p>
+  <section class="card">
+    <p>服务状态：<span id="connection">正在连接…</span></p>
+    <div class="actions">
+      <button data-action="vinted.reinstall">任务一：官方重装 Vinted</button>
+      <button class="secondary" data-action="environment.refresh">任务二：网络与设备环境更新</button>
+    </div>
+    <p class="muted">任务二会启用 Shadowrocket、刷新现有授权 IP 页面，并在 AMG 执行“一键新机”。</p>
+  </section>
+  <section class="card">
+    <h2 id="run-title">运行状态</h2><p id="summary" class="muted">等待启动任务。</p>
+    <ol id="steps"></ol>
+  </section>
+  <script>
+    const statusEl = document.querySelector('#connection');
+    const summary = document.querySelector('#summary');
+    const steps = document.querySelector('#steps');
+    const title = document.querySelector('#run-title');
+    const buttons = [...document.querySelectorAll('button[data-action]')];
+    let socket;
+    function connect() {
+      socket = new WebSocket(`ws://${location.host}/ws`);
+      socket.onopen = () => { statusEl.textContent = '已连接'; statusEl.className = 'ok'; };
+      socket.onclose = () => { statusEl.textContent = '连接中断，正在重连'; statusEl.className = 'bad'; setTimeout(connect, 1500); };
+      socket.onerror = () => { statusEl.textContent = '连接异常'; statusEl.className = 'bad'; };
+      socket.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'status') {
+          title.textContent = `运行状态：${data.status}`; summary.textContent = data.message;
+        } else if (data.type === 'run') {
+          summary.textContent = `运行记录 ${data.run_id}（${data.flow_name}）`;
+        } else if (data.type === 'step') {
+          const s = data.step;
+          let item = document.querySelector(`[data-seq="${s.seq}"]`);
+          if (!item) { item = document.createElement('li'); item.dataset.seq = s.seq; steps.append(item); }
+          item.textContent = `${s.seq}. ${s.action} — ${s.status}` + (s.duration_ms ? `（${s.duration_ms} ms）` : '');
+        } else if (data.type === 'complete') {
+          title.textContent = `运行结束：${data.status}`;
+          summary.textContent = `${data.summary || ''}${data.run_id ? ` 运行记录：${data.run_id}` : ''}`;
+          buttons.forEach(b => b.disabled = false);
+        } else if (data.type === 'error') {
+          summary.textContent = data.message; buttons.forEach(b => b.disabled = false);
+        }
+      };
+    }
+    buttons.forEach(button => button.addEventListener('click', () => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) { summary.textContent = 'WebSocket 尚未连接'; return; }
+      buttons.forEach(b => b.disabled = true); steps.replaceChildren();
+      title.textContent = `准备运行：${button.dataset.action}`;
+      socket.send(JSON.stringify({type: 'start', action: button.dataset.action}));
+    }));
+    connect();
+  </script>
+</body>
+</html>

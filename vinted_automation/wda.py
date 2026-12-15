@@ -39,13 +39,18 @@ class WDAClient:
             raise WDAError("WebDriverAgent is not ready")
         return value
 
-    def create_session(self, *, bundle_id: str, device_name: str = "iPhone 11", udid: str | None = None):
+    def create_session(self, *, bundle_id: str, device_name: str = "iPhone 11",
+                       udid: str | None = None, preserve_app: bool = False):
         caps = {
             "platformName": "iOS",
             "automationName": "XCUITest",
             "deviceName": device_name,
             "bundleId": bundle_id,
             "noReset": True,
+            # WDA otherwise terminates the AUT when its session is deleted.
+            # Some apps own persistent services (for example, a VPN extension).
+            "shouldTerminateApp": not preserve_app,
+            "forceAppLaunch": not preserve_app,
         }
         if udid:
             caps["udid"] = udid

@@ -5,7 +5,7 @@ from __future__ import annotations
 from db.client import Recorder
 import re
 
-from .actions import google_signup, reinstall, wlan
+from .actions import environment_refresh, google_signup, reinstall, wlan
 from .actions.google_signup import HumanRequired
 from .wda import WDAClient, WDAError
 from .versioning import action_version
@@ -13,17 +13,23 @@ from .versioning import action_version
 ACTION_CONFIG = {
     "wlan.toggle": ("WLAN off/on", wlan.SETTINGS_BUNDLE_ID, wlan.run,
                     "wda-settings-accessibility-v2", "wlan.toggle"),
+    "environment.refresh": ("Environment refresh", "environment.refresh", environment_refresh.run,
+                             "wda-chrome-amg-v1", "environment.refresh"),
     "vinted.reinstall": ("Vinted uninstall/reinstall", reinstall.APP_STORE_BUNDLE_ID, reinstall.run,
-                         "devicectl-appstore-v2", "vinted.reinstall"),
+                         "devicectl-appstore-v9", "vinted.reinstall"),
     "vinted.google_signup": ("Vinted Google login", google_signup.VINTED_BUNDLE_ID, google_signup.run,
                               "vinted-google-oauth-v2", "vinted.google_signup"),
+    "vinted.google_register": ("Vinted Google registration", google_signup.VINTED_BUNDLE_ID,
+                                google_signup.run, "vinted-google-oauth-register-v1",
+                                "vinted.google_register"),
 }
 
 
 def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | None = None,
                    device_id: str | None = None, cycle_id: str | None = None,
                    allow_destructive: bool = False, account_index: int = 1,
-                   strategy_id: str | None = None, account=None):
+                   strategy_id: str | None = None, account=None,
+                   use_existing_google_account: bool = False, browser_mode: str = "apple-script"):
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     strategy_id = strategy_id or default_strategy
     script_hash = action_version(action_id)
@@ -49,6 +55,16 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                               "driver": "WDA direct"},
                 )
                 client = WDAClient(lease.url)
+                client.udid = lease.udid
+
+            if action_id == "environment.refresh":
+                browser = (environment_refresh.CUARefreshAck() if browser_mode == "cua"
+                           else None)
+                result = action_fn(action_run, wda_url=lease.url, udid=lease.udid,
+                                   device_id=lease.device_id, browser=browser)
+                action_run.finish("passed", result_code="action_passed",
+                                  summary="Proxy enabled, authorized IP tab refreshed, and AMG one-tap action checked.")
+                return {"status": "passed", **result}
 
             with action_run.step("Create target iOS automation session", target=bundle_id,
                                  metadata={"action_id": label, "strategy_id": strategy_id}):
@@ -71,7 +87,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             elif action_id == "vinted.reinstall":
                 result = action_fn(action_run, client, device_id or lease.device_id)
             else:
-                result = action_fn(action_run, client, account_index=account_index, account=account)
+                result = action_fn(action_run, client, account_index=account_index, account=account,
+                                   use_existing_google_account=use_existing_google_account,
+                                   intent="register" if action_id == "vinted.google_register" else "login")
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}
@@ -100,6 +118,11 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             raise
         finally:
             if client and not preserve:
-                client.quit()
+                try:
+                    client.quit()
+                except WDAError:
+                    # App Store can replace its accessibility session during
+                    # an OS-managed authentication/download transition.
+                    pass
             if lease and not preserve:
                 lease.close()
