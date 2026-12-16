@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from db.client import Recorder
+import base64
 import re
+from pathlib import Path
+import xml.etree.ElementTree as ET
 
 from .actions import environment_refresh, google_signup, reinstall, wlan
 from .actions.google_signup import HumanRequired
@@ -23,6 +26,49 @@ ACTION_CONFIG = {
                                 google_signup.run, "vinted-google-oauth-register-v18",
                                 "vinted.google_register"),
 }
+
+
+def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str) -> str | None:
+    """Save an unredacted diagnostic image outside the repo, unless a secret may be visible."""
+    if client is None or not client.session_id:
+        return None
+    with run.step("Capture an unredacted safe screenshot of the blocked page",
+                  target="iPhone diagnostic screenshot",
+                  metadata={"page_text_recorded": False, "screenshot_added_to_database": False,
+                            "screenshot_redacted": False}) as step_id:
+        source = client.source()
+        try:
+            root = ET.fromstring(source)
+        except ET.ParseError:
+            run.record_evidence(step_id, {"screenshot_saved": False,
+                                          "reason": "accessibility_tree_unreadable"})
+            return None
+        sensitive_prompt = False
+        for node in root.iter():
+            if node.get("visible") in ("false", "0"):
+                continue
+            label = " ".join((node.get("label") or "", node.get("name") or "")).casefold()
+            if node.tag == "XCUIElementTypeSecureTextField" or any(term in label for term in (
+                    "password", "passcode", "verification code", "one-time code", "otp",
+                    "recovery code", "验证码", "密码")):
+                sensitive_prompt = True
+                break
+        if sensitive_prompt:
+            run.record_evidence(step_id, {"screenshot_saved": False,
+                                          "reason": "possible_secret_on_page"})
+            return None
+        encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
+        image = base64.b64decode(encoded, validate=True)
+        evidence_dir = Path.home() / "CodexData" / "vinted-automation" / "evidence"
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        destination = evidence_dir / f"blocked-{run_id}.png"
+        destination.write_bytes(image)
+        destination.chmod(0o600)
+        run.record_evidence(step_id, {"screenshot_saved": True,
+                                      "screenshot_saved_outside_project": True,
+                                      "screenshot_redacted": False,
+                                      "secret_fields_detected": False})
+        return str(destination)
 
 
 def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | None = None,
@@ -109,10 +155,18 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             return {"status": "passed", **result}
         except HumanRequired as exc:
             preserve = True
+            screenshot_path = None
+            try:
+                screenshot_path = _capture_safe_blocked_screenshot(client, action_run,
+                                                                   action_run.run_id)
+            except Exception:
+                # Keep the safe stop outcome even if evidence capture itself is unavailable.
+                screenshot_path = None
             action_run.finish("blocked", result_code="holder_action_required",
                               summary=f"{exc.page}; available action-holder categories: {', '.join(exc.options) or 'confirmation'}. No secret values recorded.")
             return {"status": "blocked", "run_id": action_run.run_id,
-                    "page": exc.page, "options": exc.options}
+                    "page": exc.page, "options": exc.options,
+                    "screenshot_path": screenshot_path}
         except WDAError:
             # Do not collect page source: authentication screens can contain secrets.
             # An unknown UI failure can have causes other than an unsupported language.

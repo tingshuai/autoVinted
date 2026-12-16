@@ -211,7 +211,7 @@ def _google_ocr_page_text(client: WDAClient) -> str:
 
 
 def _google_vision_page_flags(client: WDAClient) -> dict:
-    """Classify Google screen cues with Apple Vision without returning page text."""
+    """Classify authentication and CAPTCHA screen cues with Apple Vision, without returning page text."""
     empty = {"engine": "vision", "recognized_line_count": 0,
              "identity_verification_cue": False, "try_another_way_visible": False,
              "captcha_visible": False, "account_chooser_visible": False,
@@ -237,6 +237,30 @@ def _google_vision_page_flags(client: WDAClient) -> dict:
         return {key: parsed.get(key, default) for key, default in empty.items()}
     except (OSError, ValueError, subprocess.SubprocessError, WDAError, json.JSONDecodeError):
         return {**empty, "engine": "vision_unavailable"}
+
+
+def _human_verification_visible(client: WDAClient, source: str) -> bool:
+    """Detect a visible human-verification checkpoint without inspecting its answer."""
+    visible = _visible_accessibility_text(source)
+    cues = ("verify you're human", "verify you are human", "captcha", "i'm not a robot",
+            "i am not a robot", "please type the numbers you hear")
+    if any(cue in visible for cue in cues):
+        return True
+    return bool(_google_vision_page_flags(client).get("captcha_visible"))
+
+
+def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_id: str) -> None:
+    """Record a CAPTCHA checkpoint and stop for the user; never attempt to solve it here."""
+    if not _human_verification_visible(client, source):
+        return
+    with run.step("Detect Vinted human-verification checkpoint", target="Vinted CAPTCHA",
+                  metadata={"action_id": action_id, "page_text_recorded": False,
+                            "challenge_answer_recorded": False}) as step_id:
+        run.record_evidence(step_id, {"page_category": "vinted_captcha",
+                                      "human_verification_visible": True,
+                                      "challenge_answer_recorded": False})
+    raise HumanRequired("Vinted presented a human-verification challenge",
+                        page="Vinted CAPTCHA", options=["complete_current_vinted_captcha"])
 
 
 def _is_google_auth_surface(client: WDAClient, source: str) -> bool:
@@ -880,6 +904,7 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     with run.step("Use Vinted's suggested username", target="Vinted username registration form",
                   metadata={"action_id": action_id, "suggested_value_recorded": False}) as step_id:
         source = client.source()
+        _stop_at_human_verification(run, client, source, action_id=action_id)
         if (not _is_google_auth_surface(client, source) and any(term in source.lower() for term in (
                 "terms of service", "terms and conditions", "服务条款", "同意服务条款"))):
             if not _accept_user_authorized_terms(run, client, action_id=action_id,
@@ -936,6 +961,7 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     # Handle only non-committal welcome steps and notification permission.
     for _ in range(6):
         source = client.source()
+        _stop_at_human_verification(run, client, source, action_id=action_id)
         lower = source.lower()
         if (not _is_google_auth_surface(client, source) and any(term in lower for term in (
                 "terms of service", "terms and conditions", "agree to the terms",
@@ -1326,6 +1352,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                     "resume_from_previous_blocked_run": True,
                                     "google_credentials_values_recorded": False}) as step_id:
                 source = client.source()
+                _stop_at_human_verification(run, client, source, action_id=action_id)
                 flags = _classify_auth_page(source)
                 run.record_evidence(step_id, flags)
                 if flags["terms_page_visible"]:
