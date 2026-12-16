@@ -21,6 +21,8 @@ def _parser():
     loop.add_argument("--udid", default=os.environ.get("VINTED_XCODE_UDID"))
     loop.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
     loop.add_argument("--account-index", type=int, default=1)
+    loop.add_argument("--account-row", type=int,
+                      help="Explicit local workbook row required when probing Task 4")
 
     action = subparsers.add_parser("action", help="Run one independent action script")
     action.add_argument("action_id", choices=sorted(ACTION_REGISTRY))
@@ -28,6 +30,8 @@ def _parser():
     action.add_argument("--udid", default=os.environ.get("VINTED_XCODE_UDID"))
     action.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
     action.add_argument("--account-index", type=int, default=1)
+    action.add_argument("--account-row", type=int,
+                        help="Explicit local workbook row for Task 4 password and number maintenance")
     action.add_argument("--google-account-source", choices=("temporary-file", "preliminary-keychain", "local-workbook"),
                         default=None,
                         help="Defaults to the configured local XLSX for registration, or the 24-hour test file for login")
@@ -43,9 +47,12 @@ def _parser():
 def main(argv=None):
     args = _parser().parse_args(argv)
     if args.command == "loop":
+        if args.action == "vinted.password_number" and args.account_row is None:
+            _parser().error("looping vinted.password_number requires --account-row")
         cycle_id, summary, selected, report, action_result = run_cycle(
             action=args.action, wda_url=args.wda_url, udid=args.udid,
-            device_id=args.device_id,
+            device_id=args.device_id, account_row=args.account_row,
+            account_index=args.account_index,
         )
         print(json.dumps({"cycle_id": cycle_id, "selected_action": selected,
                           "action_result": action_result,
@@ -56,6 +63,8 @@ def main(argv=None):
         _parser().error("--use-existing-google-account is a login-only option")
     if args.resume_registration and args.action_id != "vinted.google_register":
         _parser().error("--resume-registration is valid only for vinted.google_register")
+    if args.action_id == "vinted.password_number" and args.account_row is None:
+        _parser().error("vinted.password_number requires --account-row")
     google_account_source = args.google_account_source or (
         "local-workbook" if args.action_id == "vinted.google_register" else "temporary-file")
     result = execute_action(args.action_id, wda_url=args.wda_url, udid=args.udid,
@@ -65,7 +74,8 @@ def main(argv=None):
                             browser_mode=args.browser_mode,
                             store_password=store_password,
                             google_account_source=google_account_source,
-                            resume_registration=args.resume_registration)
+                            resume_registration=args.resume_registration,
+                            account_row=args.account_row)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") == "passed" else 3
 

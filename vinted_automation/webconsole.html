@@ -11,6 +11,7 @@
     .card { background: white; border: 1px solid #dbe2e8; border-radius: 12px; padding: 20px; margin: 18px 0; box-shadow: 0 2px 8px #182b3b0a; }
     .actions { display: flex; gap: 18px; flex-wrap: wrap; }
     .task-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
+    input[type="number"] { width: 150px; border: 1px solid #c9d3dc; border-radius: 6px; padding: 7px 9px; font: inherit; }
     button { border: 0; border-radius: 8px; background: #126b55; color: white; padding: 12px 18px; font-size: 15px; cursor: pointer; }
     button.secondary { background: #315a7d; } button:disabled { opacity: .45; cursor: wait; }
     #connection { font-weight: 600; } .ok { color: #13754e; } .bad { color: #b43636; }
@@ -33,7 +34,7 @@
 </head>
 <body>
   <h1>Vinted 任务控制台</h1>
-  <p class="muted">两个任务彼此独立。点击后会在本机 Mac 执行，并通过 WebSocket 实时接收 Recorder 步骤状态。</p>
+  <p class="muted">各任务彼此独立。点击后会在本机 Mac 执行，并通过 WebSocket 实时接收 Recorder 步骤状态。</p>
   <section class="card">
     <p>服务状态：<span id="connection">正在连接…</span></p>
     <div class="actions">
@@ -44,6 +45,18 @@
       <div class="task-entry">
         <button class="secondary" data-action="environment.refresh">任务二：网络与设备环境更新</button>
         <button class="details-button" data-details="environment.refresh" aria-label="查看任务二详情">ⓘ 查看步骤</button>
+      </div>
+      <div class="task-entry">
+        <label for="task3-account-index">任务三账号序号</label>
+        <input id="task3-account-index" type="number" min="1" max="28" value="1">
+        <button data-action="vinted.google_register">任务三：Google/Vinted 注册</button>
+        <button class="details-button" data-details="vinted.google_register" aria-label="查看任务三详情">ⓘ 查看步骤</button>
+      </div>
+      <div class="task-entry">
+        <label for="task4-account-row">任务四工作表行号</label>
+        <input id="task4-account-row" type="number" min="3" max="30" placeholder="先选择账号所在行">
+        <button class="secondary" data-action="vinted.password_number">任务四：修改密码并自增编号</button>
+        <button class="details-button" data-details="vinted.password_number" aria-label="查看任务四详情">ⓘ 查看步骤</button>
       </div>
     </div>
     <p class="muted">任务二会启用 Shadowrocket、刷新现有授权 IP 页面，并在 AMG 执行“一键新机”。</p>
@@ -90,11 +103,33 @@
           '确认 AMG 备份记录恰好增加一条。',
           '复核 Shadowrocket 代理保持开启。'
         ]
+      },
+      'vinted.google_register': {
+        title: '任务三：Google/Vinted 注册',
+        steps: [
+          '读取所选本地工作簿账号并通过 WDA 打开 Vinted。',
+          '按 Google 页面提供的可用验证方式完成认证；遇到持有人验证时暂停。',
+          '接受 Vinted 建议用户名并完成注册。',
+          '将用户名写回所选账号行“店铺名”并读取核验。',
+          '任务三结束，不在本任务设置店铺密码。'
+        ]
+      },
+      'vinted.password_number': {
+        title: '任务四：密码与编号维护',
+        steps: [
+          '核验显式选择的工作表账号行和上一行编号。',
+          '在 Vinted 进入 Profile > Settings > Security > Password。',
+          '生成并复制 8 位、包含字母、数字和特殊字符的密码，提交修改。',
+          '确认返回 Security 页面后，将密码写回同一账号行“店铺密码”。',
+          '密码回填后，将上一条有效 AD/手机编号末尾自增 1 并写入该行。'
+        ]
       }
     };
     const actionNames = {
       'vinted.reinstall': '任务一：官方重装 Vinted',
-      'environment.refresh': '任务二：网络与设备环境更新'
+      'environment.refresh': '任务二：网络与设备环境更新',
+      'vinted.google_register': '任务三：Google/Vinted 注册',
+      'vinted.password_number': '任务四：密码与编号维护'
     };
     const statusNames = {
       starting: '准备启动', running: '执行中', passed: '成功',
@@ -141,6 +176,12 @@
       'Open AMG and inspect one-tap new-device control': '打开 AMG 并检查“一键新机”控件',
       'Trigger AMG one-tap new device': '执行 AMG“一键新机”',
       'Verify AMG created exactly one new backup record': '核验 AMG 仅新增一条备份记录',
+      'Verify selected Task 4 account and increment source': '核验任务四账号行及编号来源',
+      'Open Vinted Profile settings': '打开 Vinted Profile 设置',
+      'Generate and copy the Task 4 shop password': '生成并复制任务四店铺密码',
+      'Enter and submit new Vinted shop password': '填写并提交新店铺密码',
+      'Write the changed password to the selected workbook row': '将新密码写回所选账号行',
+      'Increment AD/phone number after password writeback': '密码回填后自增 AD/手机编号',
       'Verify Shadowrocket proxy after IP and AMG actions': '核验 IP 刷新和 AMG 操作后的代理状态'
     };
     const localizedStatus = status => statusNames[status] || '状态未知';
@@ -191,7 +232,20 @@
       if (!socket || socket.readyState !== WebSocket.OPEN) { summary.textContent = 'WebSocket 尚未连接'; return; }
       buttons.forEach(b => b.disabled = true); steps.replaceChildren(); summary.classList.remove('failure');
       title.textContent = `准备运行：${actionNames[button.dataset.action]}`;
-      socket.send(JSON.stringify({type: 'start', action: button.dataset.action}));
+      const request = {type: 'start', action: button.dataset.action};
+      if (button.dataset.action === 'vinted.google_register') {
+        request.account_index = Number(document.querySelector('#task3-account-index').value);
+      }
+      if (button.dataset.action === 'vinted.password_number') {
+        const value = document.querySelector('#task4-account-row').value;
+        if (!value) {
+          summary.textContent = '请先填写任务四账号所在的工作表行号。';
+          buttons.forEach(b => b.disabled = false);
+          return;
+        }
+        request.account_row = Number(value);
+      }
+      socket.send(JSON.stringify(request));
     }));
     document.querySelectorAll('button[data-details]').forEach(button => button.addEventListener('click', () => {
       const detail = taskDetails[button.dataset.details];

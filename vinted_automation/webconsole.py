@@ -1,4 +1,4 @@
-"""Loopback WebSocket console for the two independent Vinted device actions."""
+"""Loopback WebSocket console for independent Vinted device actions."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ PAGE = ROOT / "vinted_automation" / "webconsole.html"
 ACTIONS = {
     "vinted.reinstall": "Vinted uninstall/reinstall",
     "environment.refresh": "Environment refresh",
+    "vinted.google_register": "Vinted Google registration",
+    "vinted.password_number": "Vinted password and AD/phone number maintenance",
 }
 ACTIVE = threading.Lock()
 
@@ -89,7 +91,7 @@ def _event(ws, kind, **data):
         return False
 
 
-def _run_action(ws, action_id):
+def _run_action(ws, action_id, account_index=1, account_row=None):
     if action_id not in ACTIONS:
         _event(ws, "error", message="Unknown action")
         return
@@ -101,6 +103,13 @@ def _run_action(ws, action_id):
                message="Starting the independent action")
         started = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         command = [sys.executable, "-m", "vinted_automation", "action", action_id]
+        if action_id == "vinted.google_register":
+            command.extend(["--account-index", str(account_index)])
+        if action_id == "vinted.password_number":
+            if not isinstance(account_row, int) or not 3 <= account_row <= 30:
+                _event(ws, "error", message="Task 4 requires a valid workbook row")
+                return
+            command.extend(["--account-row", str(account_row)])
         for flag, env_name in (("--wda-url", "VINTED_WDA_URL"),
                                ("--udid", "VINTED_XCODE_UDID"),
                                ("--device-id", "VINTED_COREDEVICE_ID")):
@@ -246,7 +255,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = _receive(ws)
             if isinstance(request, dict) and request.get("type") == "start":
-                _run_action(ws, request.get("action"))
+                account_index = request.get("account_index", 1)
+                account_row = request.get("account_row")
+                if not isinstance(account_index, int) or not 1 <= account_index <= 28:
+                    _event(ws, "error", message="Invalid Task 3 account index")
+                    return
+                if account_row is not None and not isinstance(account_row, int):
+                    _event(ws, "error", message="Invalid workbook row")
+                    return
+                _run_action(ws, request.get("action"), account_index, account_row)
             else:
                 _event(ws, "error", message="Expected a start command")
         except (OSError, ConnectionError, ValueError, json.JSONDecodeError):

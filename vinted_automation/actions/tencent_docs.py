@@ -154,6 +154,7 @@ def _read_registration_account_from_xlsx(path: Path, account_index: int,
 
 def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | None = None,
                                      store_password: str | None = None,
+                                     expected_store_password: str | None = None,
                                      device_number: str | None = None,
                                      expected_device_number: str | None = None,
                                      resources: WorkflowResources) -> dict:
@@ -200,8 +201,12 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
     current_device_number = values.get(number_column, "").strip()
     if store_name is not None and current_name not in {"", store_name}:
         raise TencentDocsReviewRequired("Local workbook target cells contain conflicting values")
-    if store_password is not None and current_password not in {"", store_password}:
-        raise TencentDocsReviewRequired("Local workbook target cells contain conflicting values")
+    if store_password is not None:
+        allowed_passwords = {"", store_password}
+        if expected_store_password is not None:
+            allowed_passwords.add(expected_store_password)
+        if current_password not in allowed_passwords:
+            raise TencentDocsReviewRequired("Local workbook target password changed during Task 4")
     if device_number is not None:
         if expected_device_number is None:
             raise TencentDocsReviewRequired("Task 4 number update requires the verified previous value")
@@ -585,6 +590,7 @@ def _as_string(value: str) -> str:
 
 def update_store_record(*, document_name: str, account_index: int,
                         store_name: str | None = None, store_password: str | None = None,
+                        expected_store_password: str | None = None,
                         device_number: str | None = None,
                         expected_device_number: str | None = None,
                         account_row: int | None = None) -> dict:
@@ -617,7 +623,8 @@ def update_store_record(*, document_name: str, account_index: int,
         row = _read_registration_account_from_xlsx(path, account_index, resources)["row"]
     return _update_registration_record_xlsx(
         path, row, store_name=store_name, store_password=store_password,
-        device_number=device_number, expected_device_number=expected_device_number,
+        expected_store_password=expected_store_password, device_number=device_number,
+        expected_device_number=expected_device_number,
         resources=resources,
     )
     name_cell = f"{resources.tencent_store_name_column}{row}"

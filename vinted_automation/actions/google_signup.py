@@ -769,152 +769,190 @@ def _wait_for_existing_google_result(client: WDAClient, timeout: float = 45) -> 
 
 
 def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
-                                  account_row: int | None, action_id: str,
+                                  account_row: int, action_id: str,
                                   resources: WorkflowResources) -> dict:
-    """Generate and set the Vinted password only when the independent Task 4 calls it."""
-    store_password = None
+    """Run the measured Task 4 Settings > Security > Password sequence."""
+    if account_row < resources.tencent_first_data_row or account_row > 30:
+        raise HumanRequired("Task 4 requires an explicitly selected workbook row",
+                            page="Task 4 account selection", options=["select_account_row"])
+    workbook_path = Path(resources.tencent_local_workbook_path).expanduser()
+    password_column = resources.tencent_store_password_column
+    number_column = resources.tencent_device_number_column
 
-    def unique_button(labels, target):
-        source = client.source()
-        root = ET.fromstring(source)
-        found = []
-        for node in root.iter("XCUIElementTypeButton"):
-            label = (node.get("label") or node.get("name") or "").strip()
-            if node.get("visible") in ("false", "0") and node.get("visible") is not None:
-                continue
-            if any(text.casefold() in label.casefold() for text in labels):
-                found.append(label)
-        found = list(dict.fromkeys(found))
-        if len(found) != 1:
-            raise HumanRequired(f"{target} was not uniquely identifiable",
-                                page=target, options=["review_current_vinted_account_page"])
-        return client.find("xpath", "//XCUIElementTypeButton[@label=" +
-                           _xpath_literal(found[0]) + " or @name=" +
-                           _xpath_literal(found[0]) + "]", timeout=3)
+    def swipe_up():
+        rect = client.request("GET", client._session_path("/window/rect")).get("value", {})
+        width, height = rect.get("width"), rect.get("height")
+        if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+            raise WDAError("WDA did not return screen dimensions for Settings scroll")
+        client.request("POST", client._session_path("/actions"), {"actions": [{
+            "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
+            "actions": [{"type": "pointerMove", "duration": 0,
+                         "x": round(width * 0.5), "y": round(height * 0.78)},
+                        {"type": "pointerDown", "button": 0},
+                        {"type": "pause", "duration": 150},
+                        {"type": "pointerMove", "duration": 650,
+                         "x": round(width * 0.5), "y": round(height * 0.30)},
+                        {"type": "pointerUp", "button": 0}],
+        }]})
 
-    def wait_for_account_control(labels, target, timeout=12):
+    def visible_button(labels, target, timeout=12, scroll=False):
         deadline = time.monotonic() + timeout
-        last_error = None
+        scrolls = 0
         while time.monotonic() < deadline:
-            try:
-                return unique_button(labels, target)
-            except (HumanRequired, WDAError) as exc:
-                last_error = exc
-                time.sleep(0.4)
-        raise HumanRequired(f"{target} did not become uniquely available",
-                            page=target, options=["review_current_vinted_account_page"]) from last_error
+            root = ET.fromstring(client.source())
+            found = []
+            for node in root.iter():
+                if node.tag not in ("XCUIElementTypeButton", "XCUIElementTypeCell"):
+                    continue
+                if node.get("visible") in ("false", "0"):
+                    continue
+                label = (node.get("label") or node.get("name") or "").strip()
+                if any(label.casefold() == value.casefold() for value in labels):
+                    found.append((node.tag, label))
+            found = list(dict.fromkeys(found))
+            if len(found) == 1:
+                tag, label = found[0]
+                locator = f"//{tag}[@label={_xpath_literal(label)} or @name={_xpath_literal(label)}]"
+                return client.find("xpath", locator, timeout=2)
+            if len(found) > 1:
+                raise HumanRequired(f"{target} was ambiguous", page=target,
+                                    options=["review_current_vinted_page"])
+            if scroll and scrolls < 4:
+                swipe_up()
+                scrolls += 1
+            time.sleep(0.4)
+        raise HumanRequired(f"{target} was not visible", page=target,
+                            options=["review_current_vinted_page"])
 
-    with run.step("Open Vinted My account information", target="Vinted account navigation",
-                  metadata={"action_id": action_id, "password_generated": True,
-                            "password_value_recorded": False}):
-        profile = unique_button(("profile", "account", "个人资料", "账户"),
-                                "Vinted account navigation")
-        client.click(profile)
-        info = wait_for_account_control(("my account information", "account information", "我的账户信息",
-                                         "账户信息"), "Vinted My account information")
-        client.click(info)
+    def click_named(labels, target, scroll=False):
+        control = visible_button(labels, target, timeout=8 if scroll else 3, scroll=scroll)
+        client.click(control)
 
-    with run.step("Open Vinted password settings", target="Vinted account information",
-                  metadata={"action_id": action_id, "credential": "generated_store_password",
-                            "value_recorded": False}):
-        change = wait_for_account_control(("change password", "password", "修改密码", "密码"),
-                                          "Vinted password settings")
-        client.click(change)
-        alphabet = string.ascii_letters + string.digits
-        store_password = ''.join(secrets.choice(alphabet) for _ in range(8))
+    with run.step("Verify selected Task 4 account and increment source",
+                  target=f"local workbook row {account_row}",
+                  metadata={"action_id": action_id, "password_value_recorded": False,
+                            "number_value_recorded": False}):
+        rows = _read_xlsx_sheet(workbook_path, resources.tencent_sheet_name)
+        row_values = rows.get(account_row, {})
+        store_name = row_values.get(resources.tencent_store_name_column, "").strip()
+        old_store_password = row_values.get(password_column, "").strip()
+        if not store_name or not old_store_password:
+            raise HumanRequired("Task 4 row must already contain the registered shop name and password",
+                                page="Task 4 workbook precondition", options=["review_selected_row"])
+        number_header_row = resources.tencent_first_data_row - 1
+        if rows.get(number_header_row, {}).get(number_column, "").strip() != resources.tencent_device_number_field:
+            raise HumanRequired("Task 4 AD/phone-number header differs from the configured mapping",
+                                page="Task 4 workbook precondition", options=["review_number_header"])
+        current_number = row_values.get(number_column, "").strip()
+        previous_row = None
+        for candidate_row in range(account_row - 1, resources.tencent_first_data_row - 1, -1):
+            previous_number = rows.get(candidate_row, {}).get(number_column, "").strip()
+            if previous_number:
+                previous_row = candidate_row
+                try:
+                    next_number = increment_trailing_number(previous_number)
+                except ValueError as exc:
+                    raise HumanRequired(str(exc), page="Task 4 number precondition",
+                                        options=["review_previous_number"]) from exc
+                break
+        if previous_row is None:
+            raise HumanRequired("No earlier AD/phone number is available for increment",
+                                page="Task 4 number precondition", options=["review_previous_number"])
+        if current_number not in {"", next_number}:
+            raise HumanRequired("Task 4 number target contains a conflicting value",
+                                page="Task 4 number precondition", options=["review_selected_row"])
 
-    with run.step("Set the generated Vinted password", target="Vinted password form",
-                  metadata={"action_id": action_id, "credential": "authorized_store_password",
-                            "value_recorded": False}) as step_id:
-        source = client.source()
-        root = ET.fromstring(source)
-        all_fields = [node for node in root.iter()
-                  if node.tag in ("XCUIElementTypeSecureTextField", "XCUIElementTypeTextField")
-                  and node.get("visible") not in ("false", "0")]
-        fields = [node for node in all_fields if node.tag == "XCUIElementTypeSecureTextField"
-                  or any(term in (node.get("label", "") + " " + node.get("name", "")).casefold()
-                         for term in ("password", "密码"))]
-        if len(fields) not in (1, 2):
-            raise HumanRequired("Vinted password form fields could not be identified safely",
-                                page="Vinted password form", options=["review_password_form"])
-        for index, field_node in enumerate(fields, 1):
-            label = field_node.get("label") or field_node.get("name")
-            locator = ("xpath", f"//{field_node.tag}[@label={_xpath_literal(label)} or "
+    with run.step("Open Vinted Profile settings", target="Vinted Profile tab",
+                  metadata={"action_id": action_id}):
+        click_named(("Profile", "个人主页", "个人资料"), "Vinted Profile tab")
+        click_named(("Settings", "设置"), "Vinted Settings", scroll=True)
+        click_named(("Security", "安全"), "Vinted Security settings")
+        click_named(("Password", "密码"), "Vinted Password settings")
+
+    alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
+    chars = [secrets.choice(string.ascii_letters), secrets.choice(string.digits),
+             secrets.choice("!@#$%^&*")]
+    chars.extend(secrets.choice(alphabet) for _ in range(5))
+    secrets.SystemRandom().shuffle(chars)
+    store_password = "".join(chars)
+
+    with run.step("Generate and copy the Task 4 shop password",
+                  target="local clipboard", metadata={"length": 8,
+                  "contains_letters_digits_special": True, "password_value_recorded": False}):
+        subprocess.run(["pbcopy"], input=store_password.encode(), check=True)
+
+    with run.step("Enter and submit new Vinted shop password",
+                  target="Vinted Password form", metadata={"field_count": 2,
+                  "password_value_recorded": False}) as step_id:
+        root = ET.fromstring(client.source())
+        fields = [node for node in root.iter("XCUIElementTypeSecureTextField")
+                  if node.get("visible") not in ("false", "0")]
+        if len(fields) != 2:
+            raise HumanRequired("Vinted Password form did not expose exactly two secure fields",
+                                page="Vinted Password form", options=["review_password_form"])
+        for index, node in enumerate(fields, 1):
+            label = node.get("label") or node.get("name")
+            locator = (f"//XCUIElementTypeSecureTextField[@label={_xpath_literal(label)} or "
                        f"@name={_xpath_literal(label)}]") if label else (
-                           "xpath", f"(//{field_node.tag})[{index}]")
-            field = client.find(*locator, timeout=3)
+                           f"(//XCUIElementTypeSecureTextField)[{index}]")
+            field = client.find("xpath", locator, timeout=3)
             client.click(field)
             client.send_keys(field, store_password)
-        submit = unique_button(("save", "update", "change password", "保存", "更新", "确认"),
-                               "Vinted password confirmation")
-        client.click(submit)
-        deadline = time.monotonic() + 15
+        click_named(("Change password", "修改密码", "更改密码"), "Change password")
+        deadline = time.monotonic() + 18
         confirmed = False
-        rejected = False
         while time.monotonic() < deadline:
-            result = client.source().casefold()
-            if any(term in result for term in ("wrong password", "invalid password", "passwords do not match",
-                                                "密码错误", "密码不一致", "设置失败")):
-                rejected = True
-                break
-            if any(term in result for term in ("password updated", "password changed", "密码已更新",
-                                                "密码修改成功", "密码已修改")):
+            source = client.source().casefold()
+            has_password_form = "xcuielementtypesecuretextfield" in source
+            on_security = "security" in source or "安全" in source
+            success_message = any(value in source for value in (
+                "password changed", "password updated", "密码修改成功", "密码已更新"))
+            if success_message or (not has_password_form and on_security):
                 confirmed = True
                 break
-            if ("xcuielementtypesecuretextfield" not in result
-                    and any(term in result for term in ("my account information", "account information",
-                                                         "我的账户信息", "账户信息"))):
-                confirmed = True
+            if any(value in source for value in ("passwords do not match", "密码不一致", "设置失败")):
                 break
             time.sleep(0.5)
-        if rejected or not confirmed:
-            raise HumanRequired("Vinted did not expose a verifiable password-change success state",
-                                page="Vinted password update result",
-                                options=["review_password_update_status"])
-        run.record_evidence(step_id, {"password_update_submitted": True,
-                                      "password_value_recorded": False,
-                                      "visible_error_detected": False})
+        if not confirmed:
+            raise HumanRequired("Vinted did not return to verified Security state after password submit",
+                                page="Vinted Password result", options=["review_password_update_status"])
+        run.record_evidence(step_id, {"password_change_verified": True,
+                                      "password_value_recorded": False})
 
-    with run.step("Write the set password to the matching local workbook row",
-                  target=Path(resources.tencent_local_workbook_path).expanduser().name,
-                  metadata={"action_id": action_id, "sheet": resources.tencent_sheet_name,
-                            "store_password_field": resources.tencent_store_password_field,
-                            "password_value_recorded": False}) as step_id:
+    with run.step("Write the changed password to the selected workbook row",
+                  target=f"{resources.tencent_store_password_column}{account_row}",
+                  metadata={"action_id": action_id, "password_value_recorded": False}) as step_id:
         try:
-            sheet_result = update_store_record(document_name=resources.tencent_doc_name,
-                account_index=account_index, store_password=store_password,
-                account_row=account_row)
+            result = update_store_record(
+                document_name=resources.tencent_doc_name, account_index=account_index,
+                account_row=account_row, store_password=store_password,
+                expected_store_password=old_store_password)
         except TencentDocsReviewRequired as exc:
-            raise HumanRequired(str(exc), page="Local workbook password writeback",
+            raise HumanRequired(str(exc), page="Task 4 password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
-        run.record_evidence(step_id, sheet_result)
-    if account_row is None:
-        raise TencentDocsReviewRequired("Task 4 number increment requires an explicitly verified account row")
-    workbook_path = Path(resources.tencent_local_workbook_path).expanduser()
-    rows = _read_xlsx_sheet(workbook_path, resources.tencent_sheet_name)
-    previous_number = rows.get(account_row - 1, {}).get(resources.tencent_device_number_column, "").strip()
-    current_number = rows.get(account_row, {}).get(resources.tencent_device_number_column, "").strip()
-    try:
-        next_number = increment_trailing_number(previous_number)
-    except ValueError as exc:
-        raise TencentDocsReviewRequired(str(exc)) from exc
+        run.record_evidence(step_id, {"password_cell": result["password_cell"],
+                                      "writeback_verified": result["verified"],
+                                      "password_value_recorded": False})
+
     with run.step("Increment AD/phone number after password writeback",
-                  target=f"{resources.tencent_device_number_column}{account_row}",
+                  target=f"{number_column}{account_row}",
                   metadata={"action_id": action_id, "increment": 1,
+                            "source_row": previous_row,
                             "number_value_recorded": False}) as step_id:
-        if current_number not in {"", next_number}:
-            raise TencentDocsReviewRequired("Task 4 number target contains a conflicting value")
-        number_result = update_store_record(
-            document_name=resources.tencent_doc_name, account_index=account_index,
-            account_row=account_row, device_number=next_number,
-            expected_device_number=current_number)
+        try:
+            number_result = update_store_record(
+                document_name=resources.tencent_doc_name, account_index=account_index,
+                account_row=account_row, device_number=next_number,
+                expected_device_number=current_number)
+        except TencentDocsReviewRequired as exc:
+            raise HumanRequired(str(exc), page="Task 4 number writeback",
+                                options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, {"cell": number_result["device_number_cell"],
                                       "writeback_verified": number_result["verified"],
                                       "number_value_recorded": False})
-    return {"action_id": action_id, "strategy_id": "vinted-password-number-v1",
-            "result": "vinted_password_change_verified",
-            "username_source": "vinted_page_suggestion", "document_row_updated": True,
-            "device_number_incremented": True}
+    return {"action_id": action_id, "strategy_id": "vinted-password-number-v2",
+            "result": "vinted_password_and_number_verified",
+            "document_row_updated": True, "device_number_incremented": True}
 
 
 def _complete_vinted_registration(run, client: WDAClient, *, store_password: str | None,

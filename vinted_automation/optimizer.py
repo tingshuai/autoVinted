@@ -60,6 +60,14 @@ ACTION_REGISTRY = {
         "legacy_patterns": (),
         "manual_gate": True,
     },
+    "vinted.password_number": {
+        "name": "Vinted password and AD/phone number maintenance",
+        "risk_order": 3,
+        "routes": ["vinted-password-number-v2"],
+        "default_route": "vinted-password-number-v2",
+        "legacy_patterns": (),
+        "manual_gate": True,
+    },
 }
 
 
@@ -267,7 +275,8 @@ def render_report(cycle_id: str, summary: dict, probe: str | None, result: dict 
 
 def run_cycle(*, action: str | None = None, wda_url: str | None = None,
               udid: str | None = None, device_id: str | None = None,
-              allow_destructive: bool = False):
+              allow_destructive: bool = False, account_row: int | None = None,
+              account_index: int = 1):
     labels = ["optimization-loop", "loop-name:vinted-action-self-optimization"]
     with Recorder("Vinted 动作自优化闭环", device_id="iphone11-ios18.5",
                   app_name="Vinted automation", labels=labels) as cycle:
@@ -331,7 +340,8 @@ def run_cycle(*, action: str | None = None, wda_url: str | None = None,
                     action_result = execute_action(
                         selected_action, wda_url=wda_url, udid=udid, device_id=device_id,
                         cycle_id=cycle.run_id, allow_destructive=allow_destructive,
-                        strategy_id=selected_strategy,
+                        strategy_id=selected_strategy, account_row=account_row,
+                        account_index=account_index,
                     )
             except Exception as exc:
                 action_result = {"status": "failed", "error_type": type(exc).__name__}

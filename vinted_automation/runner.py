@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from .actions import environment_refresh, google_signup, reinstall, wlan
 from .actions.google_signup import HumanRequired
 from .wda import WDAClient, WDAError
+from .workflow_config import WorkflowResources
 from .versioning import action_version
 
 ACTION_CONFIG = {
@@ -25,14 +26,17 @@ ACTION_CONFIG = {
     "vinted.google_register": ("Vinted Google registration", google_signup.VINTED_BUNDLE_ID,
                                 google_signup.run, "vinted-google-oauth-register-v19",
                                 "vinted.google_register"),
+    "vinted.password_number": ("Vinted password and AD/phone number maintenance",
+                               google_signup.VINTED_BUNDLE_ID, google_signup.run,
+                               "vinted-password-number-v2", "vinted.password_number"),
 }
 
 
 def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str) -> str | None:
-    """Save an unredacted diagnostic image outside the repo, unless a secret may be visible."""
+    """Save the original diagnostic image outside the repository."""
     if client is None or not client.session_id:
         return None
-    with run.step("Capture an unredacted safe screenshot of the blocked page",
+    with run.step("Capture an original screenshot of the blocked page",
                   target="iPhone diagnostic screenshot",
                   metadata={"page_text_recorded": False, "screenshot_added_to_database": False,
                             "screenshot_redacted": False}) as step_id:
@@ -43,20 +47,6 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str)
             run.record_evidence(step_id, {"screenshot_saved": False,
                                           "reason": "accessibility_tree_unreadable"})
             return None
-        sensitive_prompt = False
-        for node in root.iter():
-            if node.get("visible") in ("false", "0"):
-                continue
-            label = " ".join((node.get("label") or "", node.get("name") or "")).casefold()
-            if node.tag == "XCUIElementTypeSecureTextField" or any(term in label for term in (
-                    "password", "passcode", "verification code", "one-time code", "otp",
-                    "recovery code", "验证码", "密码")):
-                sensitive_prompt = True
-                break
-        if sensitive_prompt:
-            run.record_evidence(step_id, {"screenshot_saved": False,
-                                          "reason": "possible_secret_on_page"})
-            return None
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         image = base64.b64decode(encoded, validate=True)
         evidence_dir = Path.home() / "CodexData" / "vinted-automation" / "evidence"
@@ -66,8 +56,7 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str)
         destination.chmod(0o600)
         run.record_evidence(step_id, {"screenshot_saved": True,
                                       "screenshot_saved_outside_project": True,
-                                      "screenshot_redacted": False,
-                                      "secret_fields_detected": False})
+                                      "screenshot_redacted": False})
         return str(destination)
 
 
@@ -79,11 +68,15 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    store_password: str | None = None,
                    google_account_source: str = "temporary-file",
                    resume_registration: bool = False,
-                   accept_terms_authorized: bool = False):
+                   accept_terms_authorized: bool = False,
+                   account_row: int | None = None):
     if resume_registration and action_id != "vinted.google_register":
         raise ValueError("Registration resume is valid only for vinted.google_register")
     if action_id == "vinted.google_register" and use_existing_google_account:
         raise ValueError("Registration cannot use the login-only existing-account shortcut")
+    if action_id == "vinted.password_number" and (
+            account_row is None or not 3 <= account_row <= 30):
+        raise ValueError("vinted.password_number requires a valid explicit --account-row")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     strategy_id = strategy_id or default_strategy
     script_hash = action_version(action_id)
@@ -141,6 +134,10 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = action_fn(action_run, client, strategy_id=strategy_id)
             elif action_id == "vinted.reinstall":
                 result = action_fn(action_run, client, device_id or lease.device_id)
+            elif action_id == "vinted.password_number":
+                result = google_signup.set_vinted_password_for_task4(
+                    action_run, client, account_index=account_index, account_row=account_row,
+                    action_id=label, resources=WorkflowResources())
             else:
                 result = action_fn(action_run, client, account_index=account_index, account=account,
                                    use_existing_google_account=use_existing_google_account,
@@ -168,6 +165,10 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     "page": exc.page, "options": exc.options,
                     "screenshot_path": screenshot_path}
         except WDAError:
+            try:
+                _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
+            except Exception:
+                pass
             # Do not collect page source: authentication screens can contain secrets.
             # An unknown UI failure can have causes other than an unsupported language.
             with action_run.step("Record unrecognized or unavailable UI for localization review",
@@ -184,6 +185,12 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                         pass
                 action_run.record_evidence(step_id, {'ui_language_guess': language,
                                                     'screen_content_recorded': False})
+            raise
+        except Exception:
+            try:
+                _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
+            except Exception:
+                pass
             raise
         finally:
             if client and not preserve:
