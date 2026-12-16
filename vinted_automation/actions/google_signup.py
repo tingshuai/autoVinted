@@ -546,9 +546,9 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                       metadata={"action_id": action_id, "choice": "recovery_email"}):
             client.click(recovery_option)
         source = client.source()
-    if (any(term in source.casefold() for term in recovery_cues)
-            or (google_context and any(term in visual_text for term in recovery_cues))
-            or recovery_option == "selected_recovery_email_method"):
+    recovery_input_context = (has_email_field and any(
+        term in source.casefold() or term in visual_text for term in recovery_cues))
+    if recovery_option == "selected_recovery_email_method" or recovery_option is not None or recovery_input_context:
         source = _complete_recovery_email(run, client, account, action_id=action_id)
         # If Google asks for a code sent to that mailbox, no mailbox access is
         # inferred from the address alone.
