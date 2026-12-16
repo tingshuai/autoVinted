@@ -43,19 +43,41 @@ def _click_next(client: WDAClient):
     client.click(find_localized(client, 'next', timeout=8))
 
 
+def _visible_accessibility_text(source: str) -> str:
+    """Return visible element labels only, excluding input values and hidden stale nodes."""
+    try:
+        root = ET.fromstring(source)
+    except ET.ParseError:
+        return ""
+    labels = []
+    for node in root.iter():
+        if node.get("visible") in ("false", "0"):
+            continue
+        if node.tag in {"XCUIElementTypeTextField", "XCUIElementTypeSecureTextField"}:
+            continue
+        label = node.get("label") or node.get("name") or ""
+        if label:
+            labels.append(label)
+    return " ".join(labels).casefold()
+
+
 def _classify_auth_page(source: str) -> dict:
     """Return safe page/option flags without persisting screen text or field values."""
     lower = source.casefold()
+    visible = _visible_accessibility_text(source)
     flags = {
-        "try_another_way_visible": has_localized(source, "try_another_way"),
-        "identity_verification_visible": has_localized(source, "verify_identity") or any(
-            term in lower for term in ("verify your identity", "verify it's you", "verify it’s you",
+        "try_another_way_visible": any(term in visible for term in
+                                       ("try another way", "试试其他方式", "尝试其他方式")),
+        "identity_verification_visible": any(
+            term in visible for term in ("verify your identity", "verify it's you", "verify it’s you",
                                        "验证您的身份", "验证是您本人", "证明您是本人")),
-        "recovery_email_option_visible": has_localized(source, "recovery_email") or "recovery email" in lower,
-        "recovery_phone_option_visible": any(term in lower for term in ("phone", "电话号码", "短信")),
-        "account_chooser_visible": any(term in lower for term in
+        "recovery_email_option_visible": any(term in visible for term in
+                                              ("recovery email", "辅助邮箱", "恢复邮箱")),
+        "recovery_phone_option_visible": any(term in visible for term in ("phone", "电话号码", "短信")),
+        "account_chooser_visible": any(term in visible for term in
                                         ("choose an account", "select an account", "选择账号", "选择帐户")),
-        "device_confirmation_option_visible": any(term in lower for term in ("qr", "二维码", "check your phone", "检查您的手机")),
+        "device_confirmation_option_visible": any(term in visible for term in
+                                                   ("qr", "二维码", "check your phone", "检查您的手机")),
         "terms_page_visible": "accounts.google.com" not in lower and (
             has_localized(source, "terms_of_service") or any(
                 term in lower for term in ("agree to the terms", "同意服务条款"))),
@@ -85,11 +107,10 @@ def _wait_after_password(client: WDAClient, timeout: float = 30, previous: str |
     while time.monotonic() < deadline:
         source = client.source()
         lower = source.lower()
+        visible = _visible_accessibility_text(source)
         is_google_page = "accounts.google.com" in lower
         terms_result = not is_google_page and has_localized(source, 'terms_of_service')
-        if source != previous and (any(has_localized(source, key) for key in
-                                      ('try_another_way', 'verify_identity', 'wrong_password',
-                                       'recovery_email')) or terms_result or any(term in lower for term in (
+        if source != previous and (any(term in visible for term in (
             "try another way", "试试其他方式", "verify it’s you", "verify it's you",
             "verify your identity", "验证您的身份", "couldn’t sign you in", "couldn't sign you in",
             "sign up form", "agree to the terms", "同意服务条款",
@@ -98,7 +119,7 @@ def _wait_after_password(client: WDAClient, timeout: float = 30, previous: str |
             "验证是您本人", "证明您是本人", "选择验证方式", "无法登录", "无法验证", "密码有误",
             "continue to vinted", "继续前往", "home_tab", "profile_tab",
             "username", "用户名", "昵称", "get started", "welcome_view"
-        )) or (is_google_page and any(term in lower for term in (
+        )) or terms_result or (is_google_page and any(term in visible for term in (
             "phone number", "verification code", "try another way", "verify it’s you",
             "verify it's you", "verify your identity", "check your phone")))):
             return source
@@ -232,7 +253,9 @@ def _is_google_auth_surface(client: WDAClient, source: str) -> bool:
 
 
 def _has_try_another_way(client: WDAClient, source: str) -> bool:
-    return has_localized(source, "try_another_way") or _try_another_way_position(client) is not None
+    visible = _visible_accessibility_text(source)
+    return (any(term in visible for term in ("try another way", "试试其他方式", "尝试其他方式"))
+            or _try_another_way_position(client) is not None)
 
 
 def _click_google_try_another_way(run, client: WDAClient, *, action_id: str) -> None:
@@ -398,6 +421,7 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                                  retried_google_error: bool = False) -> str:
     """Handle no challenge, authorized recovery email, or authenticator branches."""
     lower = source.casefold()
+    visible_lower = _visible_accessibility_text(source)
     google_context = _is_google_auth_surface(client, source)
     visual_text = _google_ocr_page_text(client) if google_context else ""
     # Accessibility/OCR can recognize the challenge headline but miss its
@@ -406,7 +430,7 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
         vision_flags = _google_vision_page_flags(client)
     elif vision_flags is None:
         vision_flags = {}
-    challenge = any(term in lower for term in (
+    challenge = any(term in visible_lower for term in (
         "verify it’s you", "verify it's you", "verify your identity", "recovery email",
         "confirm your recovery email", "authenticator", "2-step verification",
         "verification code", "try another way", "验证您的身份", "辅助邮箱", "恢复邮箱",
@@ -437,7 +461,7 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                           "page_category": "oauth_consent", "page_text_recorded": False}):
                 _click_next(client)
             return _wait_for_existing_google_result(client)
-        if google_context and not any(term in lower or term in visual_text for term in (
+        if google_context and not any(term in visible_lower or term in visual_text for term in (
                 "continue to vinted", "继续前往", "oauth consent", "授权 Vinted")):
             raise HumanRequired("Google authorization page could not be classified as a completed sign-in",
                 page="Unclassified Google authorization checkpoint",
@@ -456,7 +480,7 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
         flags = _classify_auth_page(source)
         run.record_evidence(step_id, {"branch": "additional_verification",
                                       "recovery_email_option_visible": flags["recovery_email_option_visible"],
-                                      "authenticator_option_visible": any(term in lower for term in
+                                      "authenticator_option_visible": any(term in visible_lower for term in
                                           ("authenticator", "2-step verification", "verification code",
                                            "验证器", "两步验证", "验证码"))
                                       or vision_flags.get("authenticator_option_visible", False),
@@ -547,16 +571,17 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
             client.click(recovery_option)
         source = client.source()
     recovery_input_context = (has_email_field and any(
-        term in source.casefold() or term in visual_text for term in recovery_cues))
+        term in _visible_accessibility_text(source) or term in visual_text for term in recovery_cues))
     if recovery_option == "selected_recovery_email_method" or recovery_option is not None or recovery_input_context:
         source = _complete_recovery_email(run, client, account, action_id=action_id)
         # If Google asks for a code sent to that mailbox, no mailbox access is
         # inferred from the address alone.
-        if any(term in source.casefold() for term in ("verification code", "enter the code", "验证码")):
+        recovered_visible = _visible_accessibility_text(source)
+        if any(term in recovered_visible for term in ("verification code", "enter the code", "验证码")):
             raise HumanRequired("Google sent a code to the selected recovery mailbox",
                                 page="Google recovery email code",
                                 options=["account_holder_must_retrieve_recovery_email_code"])
-        if any(term in source.casefold() for term in ("try another way", "authenticator", "2-step verification")):
+        if any(term in recovered_visible for term in ("try another way", "authenticator", "2-step verification")):
             return _resolve_google_verification(run, client, source, account, action_id=action_id,
                                                 tried_alternate=True)
         return source
@@ -582,7 +607,7 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                                 "page_text_recorded": False}):
             client.tap_relative(vision_auth_position["x"], vision_auth_position["y"])
         return _complete_authenticator(run, client, account, action_id=action_id)
-    if any(term in source.casefold() for term in auth_cues):
+    if any(term in visible_lower for term in auth_cues):
         return _complete_authenticator(run, client, account, action_id=action_id)
 
     if (google_context and vision_flags.get("authenticator_option_visible")
@@ -838,7 +863,7 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v17",
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v18",
             "result": "vinted_registration_and_password_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
@@ -1640,7 +1665,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                               accept_terms_authorized=accept_terms_authorized)
     if not any(term in lower for term in ("home_tab", "profile_tab")):
         raise WDAError("Google authentication did not establish a verified Vinted login")
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v17"
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v18"
             if intent == "register" else "vinted-google-oauth-v2",
             "result": "vinted_registration_verified" if intent == "register"
             else "vinted_login_verified", "legal_terms_accepted": False}
