@@ -767,10 +767,10 @@ def _wait_for_existing_google_result(client: WDAClient, timeout: float = 45) -> 
     raise WDAError("Google sign-in did not reach a recognizable result before timeout")
 
 
-def _set_post_registration_password(run, client: WDAClient, *, account_index: int,
-                                   account_row: int | None, action_id: str,
-                                   resources: WorkflowResources) -> dict:
-    """Generate and set a Vinted password from account information after signup."""
+def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
+                                  account_row: int | None, action_id: str,
+                                  resources: WorkflowResources) -> dict:
+    """Generate and set the Vinted password only when the independent Task 4 calls it."""
     store_password = None
 
     def unique_button(labels, target):
@@ -887,8 +887,8 @@ def _set_post_registration_password(run, client: WDAClient, *, account_index: in
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v18",
-            "result": "vinted_registration_and_password_verified",
+    return {"action_id": action_id, "strategy_id": "vinted-password-number-v1",
+            "result": "vinted_password_change_verified",
             "username_source": "vinted_page_suggestion", "document_row_updated": True}
 
 
@@ -953,10 +953,12 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
 
     # Password is deliberately absent from the signup form; set it only after
     # registration is complete, from the account information screen.
-    with run.step("Confirm no password is requested during registration",
+    with run.step("Defer Vinted password maintenance to independent Task 4",
                   target="Vinted registration flow",
-                  metadata={"action_id": action_id, "password_set_after_registration": True}) as step_id:
-        run.record_evidence(step_id, {"signup_password_entry_skipped": True})
+                  metadata={"action_id": action_id, "password_changed_in_task3": False,
+                            "password_change_task": "vinted.password_number"}) as step_id:
+        run.record_evidence(step_id, {"signup_password_entry_skipped": True,
+                                      "password_maintenance_deferred": True})
 
     # Handle only non-committal welcome steps and notification permission.
     for _ in range(6):
@@ -995,9 +997,12 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                     raise HumanRequired(str(exc), page="Tencent Docs store row update",
                                         options=["review_target_workbook_or_cells"]) from exc
                 run.record_evidence(step_id, sheet_result)
-            return _set_post_registration_password(
-                run, client, account_index=account_index, account_row=account_row,
-                action_id=action_id, resources=resources)
+            return {"action_id": action_id,
+                    "strategy_id": "vinted-google-oauth-register-v19",
+                    "result": "vinted_registration_and_username_verified",
+                    "username_source": "vinted_page_suggestion",
+                    "document_row_updated": True,
+                    "password_maintenance": "vinted.password_number"}
 
 
         try:
@@ -1692,7 +1697,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                               accept_terms_authorized=accept_terms_authorized)
     if not any(term in lower for term in ("home_tab", "profile_tab")):
         raise WDAError("Google authentication did not establish a verified Vinted login")
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v18"
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v19"
             if intent == "register" else "vinted-google-oauth-v2",
             "result": "vinted_registration_verified" if intent == "register"
             else "vinted_login_verified", "legal_terms_accepted": False}

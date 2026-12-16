@@ -146,8 +146,10 @@ def _read_registration_account_from_xlsx(path: Path, account_index: int,
 
 def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | None = None,
                                      store_password: str | None = None,
+                                     device_number: str | None = None,
+                                     expected_device_number: str | None = None,
                                      resources: WorkflowResources) -> dict:
-    """Write only the selected row's shop-name and shop-password cells locally."""
+    """Write only explicitly selected Task 3/4 fields in the local workbook."""
     rows = _read_xlsx_sheet(path, resources.tencent_sheet_name)
     columns = {
         "store_name": resources.tencent_store_name_column,
@@ -156,6 +158,7 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
         "password": resources.tencent_google_password_column,
         "recovery_email": resources.tencent_recovery_email_column,
         "totp_secret": resources.tencent_totp_column,
+        "device_number": resources.tencent_device_number_column,
     }
     headers = {
         "store_name": resources.tencent_store_name_field,
@@ -164,10 +167,15 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
         "password": resources.tencent_google_password_field,
         "recovery_email": resources.tencent_recovery_email_field,
         "totp_secret": resources.tencent_totp_field,
+        "device_number": resources.tencent_device_number_field,
     }
     header_row = resources.tencent_first_data_row - 1
-    if any(rows.get(header_row, {}).get(columns[key], "").strip() != expected
-           for key, expected in headers.items()):
+    required_headers = ("store_name", "store_password", "email", "password",
+                        "recovery_email", "totp_secret")
+    if device_number is not None:
+        required_headers += ("device_number",)
+    if any(rows.get(header_row, {}).get(columns[key], "").strip() != headers[key]
+           for key in required_headers):
         raise TencentDocsReviewRequired("Configured local workbook headers differ from the expected mapping")
     if row < resources.tencent_first_data_row or row > 30:
         raise TencentDocsReviewRequired("Selected local workbook row is outside the verified range")
@@ -180,15 +188,24 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
     password_column = columns["store_password"]
     current_name = values.get(name_column, "").strip()
     current_password = values.get(password_column, "").strip()
+    number_column = columns["device_number"]
+    current_device_number = values.get(number_column, "").strip()
     if store_name is not None and current_name not in {"", store_name}:
         raise TencentDocsReviewRequired("Local workbook target cells contain conflicting values")
     if store_password is not None and current_password not in {"", store_password}:
         raise TencentDocsReviewRequired("Local workbook target cells contain conflicting values")
+    if device_number is not None:
+        if expected_device_number is None:
+            raise TencentDocsReviewRequired("Task 4 number update requires the verified previous value")
+        if current_device_number not in {expected_device_number, device_number}:
+            raise TencentDocsReviewRequired("Local workbook device-number cell changed during Task 4")
     if ((store_name is None or current_name == store_name)
-            and (store_password is None or current_password == store_password)):
+            and (store_password is None or current_password == store_password)
+            and (device_number is None or current_device_number == device_number)):
         os.chmod(path, 0o600)
         return {"row": row, "name_cell": f"{name_column}{row}",
-                "password_cell": f"{password_column}{row}", "verified": True,
+                "password_cell": f"{password_column}{row}",
+                "device_number_cell": f"{number_column}{row}", "verified": True,
                 "already_applied": True}
 
     ns = {
@@ -259,6 +276,8 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
                 put_inline_text(name_column, store_name)
             if store_password is not None:
                 put_inline_text(password_column, store_password)
+            if device_number is not None:
+                put_inline_text(number_column, device_number)
             replacement = ElementTree.tostring(worksheet, encoding="utf-8", xml_declaration=True)
 
             directory = path.parent
@@ -288,10 +307,13 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
     verified = _read_xlsx_sheet(path, resources.tencent_sheet_name)
     if ((store_name is not None and verified.get(row, {}).get(name_column, "") != store_name)
             or (store_password is not None
-                and verified.get(row, {}).get(password_column, "") != store_password)):
+                and verified.get(row, {}).get(password_column, "") != store_password)
+            or (device_number is not None
+                and verified.get(row, {}).get(number_column, "") != device_number)):
         raise TencentDocsReviewRequired("Local workbook writeback could not be verified")
     return {"row": row, "name_cell": f"{name_column}{row}",
-            "password_cell": f"{password_column}{row}", "verified": True,
+            "password_cell": f"{password_column}{row}",
+            "device_number_cell": f"{number_column}{row}", "verified": True,
             "already_applied": False}
 
 
@@ -555,8 +577,10 @@ def _as_string(value: str) -> str:
 
 def update_store_record(*, document_name: str, account_index: int,
                         store_name: str | None = None, store_password: str | None = None,
+                        device_number: str | None = None,
+                        expected_device_number: str | None = None,
                         account_row: int | None = None) -> dict:
-    """Update only the selected local-workbook E/G cells after checking the row.
+    """Update only selected local-workbook fields after checking the row.
 
     The configured XLSX file is the Task 3 target. The legacy native UI route
     remains only for callers that explicitly construct resources without a local
@@ -566,9 +590,12 @@ def update_store_record(*, document_name: str, account_index: int,
         raise ValueError("account_index must be positive")
     if store_name is not None and (not store_name.strip() or len(store_name) > 100):
         raise ValueError("Vinted suggested username is empty or unexpectedly long")
-    if store_password is not None and not re.fullmatch(r"[A-Za-z0-9]{8}", store_password):
-        raise ValueError("Vinted store password must be exactly 8 alphanumeric characters")
-    if store_name is None and store_password is None:
+    if store_password is not None and not re.fullmatch(
+            r"(?=.*[A-Za-z])(?=.*[0-9])(?=.*[^A-Za-z0-9\s])[^\s]{8,64}", store_password):
+        raise ValueError("Vinted store password must be 8-64 characters with letters, numbers, and a special character")
+    if device_number is not None and not device_number.strip():
+        raise ValueError("Vinted device-number field cannot be empty")
+    if store_name is None and store_password is None and device_number is None:
         raise ValueError("At least one Vinted store field must be supplied")
 
     resources = WorkflowResources()
@@ -582,6 +609,7 @@ def update_store_record(*, document_name: str, account_index: int,
         row = _read_registration_account_from_xlsx(path, account_index, resources)["row"]
     return _update_registration_record_xlsx(
         path, row, store_name=store_name, store_password=store_password,
+        device_number=device_number, expected_device_number=expected_device_number,
         resources=resources,
     )
     name_cell = f"{resources.tencent_store_name_column}{row}"

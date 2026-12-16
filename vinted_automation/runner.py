@@ -23,7 +23,7 @@ ACTION_CONFIG = {
     "vinted.google_signup": ("Vinted Google login", google_signup.VINTED_BUNDLE_ID, google_signup.run,
                               "vinted-google-oauth-v2", "vinted.google_signup"),
     "vinted.google_register": ("Vinted Google registration", google_signup.VINTED_BUNDLE_ID,
-                                google_signup.run, "vinted-google-oauth-register-v18",
+                                google_signup.run, "vinted-google-oauth-register-v19",
                                 "vinted.google_register"),
 }
 

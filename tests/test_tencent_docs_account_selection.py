@@ -132,13 +132,13 @@ class LocalXlsxAccountSelectionTests(unittest.TestCase):
         with patch.dict(os.environ, {"VINTED_TENCENT_XLSX_PATH": str(self.path)}):
             result = update_store_record(
                 document_name="local copy", account_index=1,
-                store_name="new-shop", store_password="NewPass8",
+                store_name="new-shop", store_password="NewPass!8",
             )
         cells = _read_xlsx_sheet(self.path, "工作表1")
         self.assertEqual(result["row"], 4)
         self.assertTrue(result["verified"])
         self.assertEqual(cells[4]["E"], "new-shop")
-        self.assertEqual(cells[4]["G"], "NewPass8")
+        self.assertEqual(cells[4]["G"], "NewPass!8")
         self.assertEqual(cells[3]["E"], "old-shop")
         self.assertEqual(cells[3]["G"], "old-password")
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
@@ -162,7 +162,7 @@ class LocalXlsxAccountSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "conflicting values"):
                 update_store_record(
                     document_name="local copy", account_index=1,
-                    store_name="new-shop", store_password="NewPass8", account_row=4,
+                    store_name="new-shop", store_password="NewPass!8", account_row=4,
                 )
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).digest(), before)
 
