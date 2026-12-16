@@ -1,7 +1,7 @@
 import unittest
 
 from vinted_automation.actions.environment_refresh import (
-    BACKUPS_XPATH, BACK_XPATH, NEW_DEVICE_XPATH, run,
+    NEW_DEVICE_XPATH, run,
 )
 
 
@@ -28,7 +28,6 @@ class FakeWDA:
         self.taps = 0
         self.relative_taps = 0
         self.in_backups = False
-        self.backup_count = 9
         self.session_id = None
         self.preserve_app = False
         self.hide_new_device_control = False
@@ -42,9 +41,7 @@ class FakeWDA:
         if self.app == "com.liguangming.Shadowrocket":
             return f'<App><XCUIElementTypeSwitch label="Proxy" name="Proxy" visible="true" value="{self.proxy}" /></App>'
         if self.in_backups:
-            cells = ''.join('<XCUIElementTypeCell visible="true" />' for _ in range(self.backup_count))
-            return ('<App><XCUIElementTypeNavigationBar><XCUIElementTypeButton label="Back" '
-                    'visible="true" /></XCUIElementTypeNavigationBar>' + cells + '</App>')
+            return '<App><XCUIElementTypeNavigationBar><XCUIElementTypeButton label="Back" visible="true" /></XCUIElementTypeNavigationBar></App>'
         new_device = ('' if self.hide_new_device_control else
                       '<XCUIElementTypeStaticText label="一键新机" name="一键新机" visible="true" />')
         return ('<App><XCUIElementTypeStaticText label="备份记录" name="备份记录" visible="true" />'
@@ -60,11 +57,8 @@ class FakeWDA:
         return {"value": {"width": 414, "height": 896}}
     def click(self, _element):
         if self.app == "com.liguangming.Shadowrocket": self.proxy = "1"
-        elif _element == BACKUPS_XPATH: self.in_backups = True
-        elif _element == BACK_XPATH: self.in_backups = False
         elif _element == NEW_DEVICE_XPATH:
             self.taps += 1
-            self.backup_count += 1
             self.hide_new_device_control = True
     def quit(self): self.session_id = None
 
@@ -82,9 +76,12 @@ class EnvironmentRefreshTests(unittest.TestCase):
             client = FakeWDA(url)
             clients.append(client)
             return client
+        def current_record(_url):
+            return "new" if len(clients) > 1 and clients[1].taps else "old"
         result = run(runlog, wda_url="http://wda.invalid", udid="test-udid",
                      device_id="test-device", browser=browser,
-                     client_factory=factory, sleep=lambda _: None)
+                     client_factory=factory, sleep=lambda _: None,
+                     amg_current_record_reader=current_record)
         self.assertEqual(result["action_id"], "environment.refresh")
         self.assertTrue(result["proxy_enabled"])
         self.assertEqual(browser.calls, 1)
@@ -153,11 +150,31 @@ class EnvironmentRefreshTests(unittest.TestCase):
                 return original()
             c.source=source
             return c
+        def current_record(_url):
+            return "new" if len(clients) > 1 and clients[1].taps else "old"
         result=run(runlog,wda_url="http://wda.invalid",udid="test-udid",
-                   device_id="test-device",browser=browser,client_factory=factory,sleep=lambda _:None)
+                   device_id="test-device",browser=browser,client_factory=factory,sleep=lambda _:None,
+                   amg_current_record_reader=current_record)
         self.assertTrue(result["proxy_enabled"])
         self.assertEqual(clients[0].relative_taps,1)
         self.assertEqual(clients[0].taps,0)
+
+    def test_postcondition_uses_current_record_identity_not_visible_cell_count(self):
+        runlog, browser = FakeRun(), FakeBrowser()
+        clients = []
+        def factory(url):
+            client = FakeWDA(url); clients.append(client); return client
+        def current_record(_url):
+            # Simulate a list that only exposes a subset of backups while AMG's
+            # current-record API reports the actual selected backup identity.
+            return "record-after-action" if clients[1].taps else "record-before-action"
+        result = run(runlog, wda_url="http://wda.invalid", udid="test-udid",
+                     device_id="test-device", browser=browser, client_factory=factory,
+                     sleep=lambda _: None, amg_current_record_reader=current_record)
+        evidence = next(value for _, value in runlog.evidence if "current_record_changed" in value)
+        self.assertTrue(evidence["current_record_changed"])
+        self.assertEqual(clients[1].taps, 1)
+        self.assertEqual(result["action_id"], "environment.refresh")
 
 
 if __name__ == "__main__": unittest.main()

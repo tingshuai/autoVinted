@@ -65,6 +65,16 @@ let authenticatorMethodMatches = observations.compactMap { observation -> [Strin
     let box = observation.boundingBox
     return ["x": Double(box.midX), "y": Double(1 - box.midY)]
 }
+let notificationAllowMatches = observations.compactMap { observation -> [String: Double]? in
+    guard let candidate = observation.topCandidates(1).first,
+          candidate.confidence >= 0.65 else { return nil }
+    let normalized = candidate.string.lowercased()
+        .replacingOccurrences(of: "[^a-z ]", with: "", options: .regularExpression)
+        .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    guard normalized == "allow" else { return nil }
+    let box = observation.boundingBox
+    return ["x": Double(box.midX), "y": Double(1 - box.midY)]
+}
 
 var result: [String: Any] = [
     "recognized_line_count": lines.count,
@@ -74,13 +84,19 @@ var result: [String: Any] = [
     ]),
     "captcha_visible": containsAny([
         "recaptcha", "i'm not a robot", "i am not a robot", "verify you're human",
-        "verify you are human", "confirm you're not a robot"
+        "verify you are human", "verify a human", "confirm you're not a robot",
+        "slide right to secure your access", "slide right", "secure your access"
     ]),
     "try_another_way_visible": containsAny(["try another way"]),
     "account_chooser_visible": containsAny(["choose an account", "select an account", "use another account"]),
     "email_entry_visible": containsAny(["email or phone", "enter your email", "email address"]),
     "password_entry_visible": containsAny(["enter your password", "welcome back"]),
     "oauth_consent_visible": containsAny(["continue to vinted", "google will share", "allow vinted"]),
+    "notification_permission_visible": containsAny([
+        "would like to send you notifications", "send you notifications",
+        "notifications may include alerts"
+    ]),
+    "notification_allow_exact_count": notificationAllowMatches.count,
     "generic_google_error_visible": containsAny([
         "something went wrong", "couldn't sign you in", "couldn’t sign you in",
         "this browser or app may not be secure", "try again later"
@@ -109,5 +125,8 @@ if tryAgainMatches.count == 1 {
 }
 if authenticatorMethodMatches.count == 1 {
     result["authenticator_option_position"] = authenticatorMethodMatches[0]
+}
+if notificationAllowMatches.count == 1 {
+    result["notification_allow_position"] = notificationAllowMatches[0]
 }
 FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: result))

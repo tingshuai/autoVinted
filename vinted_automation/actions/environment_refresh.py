@@ -8,6 +8,10 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+import json
+import re
+from urllib.parse import urlencode
+from urllib.request import urlopen
 import xml.etree.ElementTree as ET
 
 from ..wda import WDAClient, WDAError
@@ -20,10 +24,6 @@ SWITCH_XPATH = "//XCUIElementTypeSwitch"
 NEW_DEVICE_XPATH = ("//XCUIElementTypeButton[@label='一键新机' or @name='一键新机'] | "
                     "//XCUIElementTypeStaticText[@label='一键新机' or @name='一键新机'] | "
                     "//XCUIElementTypeOther[@label='一键新机' or @name='一键新机']")
-BACKUPS_XPATH = ("//XCUIElementTypeButton[@label='备份记录' or @name='备份记录'] | "
-                 "//XCUIElementTypeStaticText[@label='备份记录' or @name='备份记录'] | "
-                 "//XCUIElementTypeOther[@label='备份记录' or @name='备份记录']")
-BACK_XPATH = "//XCUIElementTypeNavigationBar/XCUIElementTypeButton[1]"
 
 
 def _unique_visible(client: WDAClient, xpath: str,
@@ -70,8 +70,6 @@ def _matches_xpath_node(node: ET.Element, xpath: str) -> bool:
         return node.tag == "XCUIElementTypeSwitch"
     if xpath == NEW_DEVICE_XPATH:
         return node.tag in {"XCUIElementTypeButton", "XCUIElementTypeOther", "XCUIElementTypeStaticText"} and (node.get("label") == "一键新机" or node.get("name") == "一键新机")
-    if xpath == BACKUPS_XPATH:
-        return node.tag in {"XCUIElementTypeButton", "XCUIElementTypeOther", "XCUIElementTypeStaticText"} and (node.get("label") == "备份记录" or node.get("name") == "备份记录")
     return False
 
 
@@ -89,39 +87,36 @@ def _switch_state(client: WDAClient) -> str:
     return value
 
 
-def _backup_count(client: WDAClient) -> int:
+def _current_amg_record_name(wda_url: str) -> str:
+    """Read the selected backup identity from AMG's local API, not visible row counts."""
+    api_base = re.sub(r":8100(?=/|$)", ":8080", wda_url.rstrip("/")) + "/cmd"
+    query = urlencode({"fun": "getCurrentRecordName"})
+    with urlopen(api_base + "?" + query, timeout=10) as response:
+        body = response.read().decode("utf-8", "replace")
+        if response.status != 200:
+            raise WDAError(f"AMG current-record API returned HTTP {response.status}")
     try:
-        root = ET.fromstring(client.source())
-    except ET.ParseError as exc:
-        raise WDAError("Invalid AMG backup-list source") from exc
-    return sum(node.tag == "XCUIElementTypeCell" and
-               node.get("visible", "true").lower() == "true" for node in root.iter())
-
-
-def _read_backup_count(client: WDAClient, resources: WorkflowResources) -> int:
-    try:
-        root = ET.fromstring(client.source())
-    except ET.ParseError as exc:
-        raise WDAError("Invalid AMG accessibility source") from exc
-    in_backup_list = any(
-        node.tag == "XCUIElementTypeNavigationBar" and any(
-            child.tag == "XCUIElementTypeButton" for child in node
-        ) for node in root.iter()
-    )
-    if not in_backup_list:
-        button, _ = _unique_visible(client, BACKUPS_XPATH, resources)
-        client.click(button)
-    deadline = time.monotonic() + 5
-    count = 0
-    while time.monotonic() < deadline:
-        count = _backup_count(client)
-        if count > 0:
-            break
-        time.sleep(.25)
-    if count < 1:
-        raise WDAError("AMG backup list did not expose any visible record cells")
-    client.click(client.find("xpath", BACK_XPATH, timeout=4))
-    return count
+        data = json.loads(body)
+        candidates = [data]
+        while candidates:
+            item = candidates.pop()
+            if isinstance(item, dict):
+                for key in ("data", "name", "recordName", "currentRecordName", "result"):
+                    value = item.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+                    if isinstance(value, (dict, list)):
+                        candidates.append(value)
+            elif isinstance(item, list):
+                candidates.extend(item)
+        if isinstance(data, str) and data.strip():
+            return data.strip()
+    except (TypeError, ValueError):
+        pass
+    value = body.strip().strip('"')
+    if not value or value.casefold() in {"ok", "success", "true", "1"}:
+        raise WDAError("AMG current-record API did not return a record identity")
+    return value
 
 
 class ChromeRefresh:
@@ -210,12 +205,13 @@ class CUARefreshAck:
 def run(run, *, wda_url: str, udid: str, device_id: str,
         browser: ChromeRefresh | None = None,
         client_factory=WDAClient, sleep=time.sleep,
-        switch_timeout: float = 12) -> dict:
+        switch_timeout: float = 12,
+        amg_current_record_reader=_current_amg_record_name) -> dict:
     """Run only environment.refresh; no backup rename or other Vinted actions."""
     resources = WorkflowResources()
     browser = browser or ChromeRefresh(resources)
     client = None
-    amg_backup_count_before = None
+    current_record_before = None
     try:
         with run.step("Open Shadowrocket and inspect proxy switch", target=SHADOWROCKET,
                       metadata={"action_id": "environment.refresh", "phase": "proxy"}) as sid:
@@ -269,40 +265,40 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
             client = client_factory(wda_url)
             client.create_session(bundle_id=resources.amg_bundle_id, udid=udid)
             button, button_diagnostic = _unique_visible(client, NEW_DEVICE_XPATH, resources)
-            amg_backup_count_before = _read_backup_count(client, resources)
+            current_record_before = amg_current_record_reader(wda_url)
             # Confirmation dialogs are not guessed or accepted: only the known unique control is tapped.
             run.record_evidence(sid, {"one_tap_control_unique_visible": True,
                                       **button_diagnostic,
-                                      "backup_count_before": amg_backup_count_before,
-                                      "backup_names_recorded": False,
+                                      "current_record_identity_available": bool(current_record_before),
+                                      "record_name_recorded": False,
                                       "pre_action_confirmation_present": False})
         with run.step("Trigger AMG one-tap new device", target="AMG 一键新机",
                       metadata={"action_id": "environment.refresh", "phase": "amg_execute"}) as sid:
             client.click(button)
             run.record_evidence(sid, {"tap_command_sent": True, "triggered_once": True})
-        with run.step("Verify AMG created exactly one new backup record", target="AMG backup records",
+        with run.step("Verify AMG selected a newly created backup", target="AMG current-record API",
                       metadata={"action_id": "environment.refresh", "phase": "amg_postcondition",
-                                "backup_names_recorded": False}) as sid:
-            deadline = time.monotonic() + 30
-            final_count = amg_backup_count_before
+                                "record_name_recorded": False}) as sid:
+            deadline = time.monotonic() + 60
+            current_record_after = current_record_before
             last_read_error = None
             while time.monotonic() < deadline:
                 try:
-                    final_count = _read_backup_count(client, resources)
+                    current_record_after = amg_current_record_reader(wda_url)
                     last_read_error = None
-                    if final_count >= amg_backup_count_before + 1:
+                    if current_record_after != current_record_before:
                         break
-                except WDAError as exc:
+                except Exception as exc:
                     # Retry only the read; never repeat the one-tap action.
                     last_read_error = type(exc).__name__
-                sleep(.5)
-            run.record_evidence(sid, {"backup_count_before": amg_backup_count_before,
-                                      "backup_count_after": final_count,
-                                      "new_record_count": final_count - amg_backup_count_before,
+                sleep(1)
+            record_changed = bool(current_record_after and current_record_after != current_record_before)
+            run.record_evidence(sid, {"current_record_changed": record_changed,
+                                      "record_name_recorded": False,
                                       "last_read_error_type": last_read_error,
-                                      "backup_names_recorded": False})
-            if final_count != amg_backup_count_before + 1:
-                raise WDAError("AMG backup list did not increase by exactly one record")
+                                      "verification_source": "AMG official current-record API"})
+            if not record_changed:
+                raise WDAError("AMG current backup did not change after the one-tap action")
 
         try:
             client.quit()

@@ -178,12 +178,11 @@
 1. `vinted.reinstall` — 确认 Wi-Fi 已连接、关闭 Shadowrocket 代理，从官方商店重装 Vinted；安装完成后关闭 Wi-Fi，并核验 Vinted 仍已安装。
 2. `environment.refresh` — 开启 Shadowrocket 代理、刷新 IP，并在 AMG 执行“一键新机”。
 3. `vinted.google_register` — 按本次显式输入执行 Google/Vinted 注册，并将建议用户名写回该行“店铺名”；不设置或修改店铺密码。
-4. `vinted.password_number` — 对本次显式指定账号设置 Vinted 店铺密码并写回同一行“店铺密码”，随后按 C 列上一条有效编号的末尾数字自增 1 写入“AD/手机编号”；无法可靠解析时停止编号更新，不猜测。
-5. `amg.backup.rename` — 对本次显式指定的 AMG 备份设置本次显式提供的名称。
+4. `vinted.password_number` — 对本次显式指定账号设置 Vinted 店铺密码并写回同一行“店铺密码”，随后按 C 列上一条有效编号的末尾数字自增 1 写入“AD/手机编号”，复制此编号并将 AMG 当前唯一核验的选中备份重命名为此编号；任一前置条件或后置核验失败时停止。
 
 每项任务独立定义结果检查、失败/阻塞状态和恢复点；执行或重试某项不会自动执行其他项。共享外部状态须在每次调用时重新核验。根据 2026-12-15 用户授权，注册任务可直接勾选承诺性条款；Vinted 店铺密码只由 Task 4 设置、写回并按授权记录，范围以根目录 `AGENTS.md` 为准。
 
-`environment.refresh` 的独立入口为 `python3 -m vinted_automation action environment.refresh --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`。它逐项开启并核验 Shadowrocket 唯一代理开关，在 Chrome 已打开标签中按精确 host/path 匹配授权 IP 刷新页并重载，最后在 AMG 唯一可见的“一键新机”控件上触发一次。脚本不会创建或输出带授权 query 的 URL；页面未匹配、控件不唯一/不可见、或无障碍状态异常时失败停止。此动作会改变网络出口并触发 AMG 新机状态，调用前需确保是预期的独立任务。脚本验收可用 `python3 -m unittest discover -s tests -p test_environment_refresh.py -v`；mock 验收不触发真机或浏览器操作。
+`environment.refresh` 的独立入口为 `python3 -m vinted_automation action environment.refresh --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`。它逐项开启并核验 Shadowrocket 唯一代理开关，在 Chrome 已打开标签中按精确 host/path 匹配授权 IP 刷新页并重载，最后在 AMG 唯一可见的“一键新机”控件上触发一次。备份后置条件通过 AMG 本地官方 API 读取当前备份身份，并等待它从操作前身份发生变化；不再根据无障碍树当前暴露的可见单元格数量推断总记录数。脚本不会创建或输出带授权 query 的 URL；页面未匹配、控件不唯一/不可见、或当前备份身份无法读取/变化时失败停止。此动作会改变网络出口并触发 AMG 新机状态，调用前需确保是预期的独立任务。脚本验收可用 `python3 -m unittest discover -s tests -p test_environment_refresh.py -v`；mock 验收不触发真机或浏览器操作。
 
 ## 已确认执行物料与界面定位（2026-12-14）
 
@@ -236,3 +235,21 @@
 - [Apple 快捷指令自动化](https://support.apple.com/guide/shortcuts/add-automations-apdfbdbd7123/ios)
 - [scrcpy 官方项目](https://github.com/Genymobile/scrcpy)
 - [Microsoft Power Automate 桌面自动化](https://learn.microsoft.com/en-us/power-automate/desktop-flows/desktop-automation)
+
+## 2026-12-16 Task 3 live registration and resumable username writeback v31
+
+- WDA 真机直连实测完成 Google 辅助邮箱验证、授权页继续、Vinted 建议用户名选择、两个表单选项、用户明确指示的通知允许、隐私弹窗“接受所有”及新手页关闭；随后在 Vinted 已登录主页确认注册状态。选中的账号是本地工作簿第 5 行。用户复制的建议用户名已写入 E5“店铺名”并读回核验；独立 Recorder 回填运行 `4ce95ca6-e3b8-4c37-a5c1-89fbf72d4708` 通过。工作簿权限修正为 `0600`。
+- v31 在选择建议用户名后将其原样保存到本机 `~/CodexData/vinted-automation/task3-checkpoints/`，文件权限 `0600`、目录权限 `0700`；只保存工作表行号、用户名、账号邮箱的 SHA-256 绑定值和时间戳。恢复时必须显式提供同一 `--account-row`，检查账号绑定、权限与 24 小时有效期；写回并读回成功后删除检查点。该机制允许从注册已完成、Vinted 已在主页的状态继续回填，不再要求从用户名表单重新开始。由于对应行已填写店铺名，恢复命令需包含 `--resume-registration --account-row 5`。
+- 目标验证 Recorder `95c0eb25-dc3c-4e6e-9246-9c9619cdf09e` 通过，4 个步骤均通过：显式加载已完成的第 5 行、检查点写入/恢复、错误账号绑定与过期检查点拒绝、`0600` 权限、缺少 `--account-row` 时 CLI 安全拒绝以及清理。随后 WDA 真机运行 `92e15aba-e1c2-483d-8945-aeda86d3872f` 以 `--resume-registration --account-row 5` 从 Vinted 主页恢复检查点、幂等回写并清除检查点，11 个步骤全部通过；验证 E5 保持一致、店铺密码仍空白、检查点已删除。该实测验证了已完成主页的恢复路径，没有重复注册或提交账号。Python 编译和 `git diff --check` 通过。
+
+## 2026-12-16 Task 4 live password and number maintenance v5
+
+- 用户显式指定工作表第 5 行后，预检确认该行已有店铺名、店铺密码为空，C2 表头映射正确，上一条有效编号可安全自增。WDA 直连在 Profile 页面确认显示的账号名称与第 5 行匹配。
+- 实测发现旧脚本把“店铺密码”非空当作 Task 4 前置条件，无法处理 Task 3 刚注册、尚未设置店铺密码的正常账号。现允许该字段为空或已有值，仍由本次新密码写入并读回确认；未修改独立 Task 3 行选择规则。
+- Vinted 无障碍树没有暴露 Profile 头像区域中的用户名。v5 现对 Profile 当前截图使用本机离线 Tesseract，要求恰好一行与所选行“店铺名”一致后才进入 Security；正常识别过程只在内存处理 OCR 正文和截图，不写入 Recorder 或文件。若发生失败，仍按项目规则保存并提供未经遮蔽的诊断截图。实测还发现 Settings 控件标签带有 `Action needed` 后缀，定位器现在仅在单个可见 Button 的标签以唯一目标名开头时允许匹配。Task 4 创建 WDA 会话时保留当前 Vinted 会话，并等待 Profile 控件最多 60 秒，覆盖启动/渲染延迟。
+- `vinted.password_number-v5` 真机运行 `05657c3e-fbd7-41ca-92e0-355fe18c547a` 通过，10 个步骤全部通过：账号身份核验、密码生成并复制、Vinted 页面确认密码修改成功、密码写回第 5 行以及编号写回。独立读回确认密码符合 8 位字母/数字/特殊字符规则且剪贴板与单元格相同（未输出密码）、C5 等于上一条有效编号自增结果、XLSX 权限为 `0600`。失败诊断截图保存在 CodexData 证据目录，原图已随测试结果提供给用户。
+
+## 2026-12-16 Task 4 AMG rename integration v6
+
+- 用户决定取消独立任务五：Task 4 在编号写回核验后，将同一编号复制到剪贴板，打开 AMG，并把唯一核验的当前选中备份重命名为该编号。流程先核对 WDA 选中记录与 AMG 官方本地 API 返回的名称，再检查重名；改名后重新载入列表并核验当前记录名称及记录数量。
+- AMG 子步骤现处于 Task 4 同一个 Recorder run；独立 `amg.backup.rename` 调用入口和优化注册项已移除。控制台显示四个任务，Task 4 明确包含 AMG 重命名。该集成版本做了编译、CLI 注册表和部署核验；没有为测试集成而再次修改已设置的店铺密码，也没有据此声称本次 Task 4+AMG 真机端到端已通过。

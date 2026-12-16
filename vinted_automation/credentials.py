@@ -98,6 +98,41 @@ def load_registration_account_from_local_workbook(index: int = 1) -> TestAccount
                        totp_secret=record["totp_secret"], sheet_row=record["row"])
 
 
+def load_registration_account_from_local_workbook_row(row: int) -> TestAccount:
+    """Load one explicit Task 3 row for resuming after its shop name was written."""
+    from .actions.tencent_docs import _read_xlsx_sheet
+    from .workflow_config import WorkflowResources
+
+    resources = WorkflowResources()
+    if row < resources.tencent_first_data_row:
+        raise CredentialError("Explicit Task 3 workbook row is above the first data row")
+    rows = _read_xlsx_sheet(Path(resources.tencent_local_workbook_path).expanduser(),
+                            resources.tencent_sheet_name)
+    columns = {
+        "店铺名": resources.tencent_store_name_column,
+        "店铺密码": resources.tencent_store_password_column,
+        "店铺邮箱": resources.tencent_google_email_column,
+        "店铺邮箱密码": resources.tencent_google_password_column,
+        "辅助邮箱": resources.tencent_recovery_email_column,
+        "2FA": resources.tencent_totp_column,
+    }
+    header_row = resources.tencent_first_data_row - 1
+    if any(rows.get(header_row, {}).get(column, "").strip() != label
+           for label, column in columns.items()):
+        raise CredentialError("Configured local workbook headers differ from the expected mapping")
+    values = rows.get(row, {})
+    email = values.get(resources.tencent_google_email_column, "").strip()
+    password = values.get(resources.tencent_google_password_column, "").strip()
+    if not email or not password or "@" not in email:
+        raise CredentialError("Explicit Task 3 workbook row has no usable Google account")
+    if any(any(ord(char) < 32 for char in value) for value in (email, password)):
+        raise CredentialError("Explicit Task 3 workbook row contains unsupported controls")
+    return TestAccount(email=email, password=password, display_name="Local workbook registration row",
+                       expires_at=datetime.max.replace(tzinfo=timezone.utc),
+                       recovery_email=values.get(resources.tencent_recovery_email_column, "").strip(),
+                       totp_secret=values.get(resources.tencent_totp_column, "").strip(), sheet_row=row)
+
+
 def load_registration_account_from_tencent_docs(index: int = 1) -> TestAccount:
     """Backward-compatible alias; Task 3 reads only its configured local workbook."""
     return load_registration_account_from_local_workbook(index)

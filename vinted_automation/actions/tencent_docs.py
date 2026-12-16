@@ -186,8 +186,8 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
     if any(rows.get(header_row, {}).get(columns[key], "").strip() != headers[key]
            for key in required_headers):
         raise TencentDocsReviewRequired("Configured local workbook headers differ from the expected mapping")
-    if row < resources.tencent_first_data_row or row > 30:
-        raise TencentDocsReviewRequired("Selected local workbook row is outside the verified range")
+    if row < resources.tencent_first_data_row:
+        raise TencentDocsReviewRequired("Selected local workbook row is above the first data row")
     values = rows.get(row, {})
     email = values.get(columns["email"], "").strip()
     mailbox_password = values.get(columns["password"], "").strip()
@@ -616,8 +616,8 @@ def update_store_record(*, document_name: str, account_index: int,
     if not resources.tencent_local_workbook_path:
         raise TencentDocsReviewRequired("Task 3 requires its configured local workbook; cloud UI fallback is disabled")
     row = account_row if account_row is not None else resources.tencent_first_data_row + account_index - 1
-    if row < resources.tencent_first_data_row or row > 30:
-        raise ValueError("Local workbook selected account row is outside the verified range")
+    if row < resources.tencent_first_data_row:
+        raise ValueError("Local workbook selected account row is above the first data row")
     path = Path(resources.tencent_local_workbook_path).expanduser()
     if account_row is None:
         row = _read_registration_account_from_xlsx(path, account_index, resources)["row"]

@@ -29,7 +29,6 @@ ACTIONS = {
     "environment.refresh": "Environment refresh",
     "vinted.google_register": "Vinted Google registration",
     "vinted.password_number": "Vinted password and AD/phone number maintenance",
-    "amg.backup.rename": "AMG backup rename (uses latest verified Task 4 number)",
 }
 ACTIVE = threading.Lock()
 
@@ -107,7 +106,7 @@ def _run_action(ws, action_id, account_index=1, account_row=None):
         if action_id == "vinted.google_register":
             command.extend(["--account-index", str(account_index)])
         if action_id == "vinted.password_number":
-            if not isinstance(account_row, int) or not 3 <= account_row <= 30:
+            if not isinstance(account_row, int) or account_row < 3:
                 _event(ws, "error", message="Task 4 requires a valid workbook row")
                 return
             command.extend(["--account-row", str(account_row)])

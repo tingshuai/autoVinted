@@ -31,7 +31,7 @@ def _parser():
     action.add_argument("--device-id", default=os.environ.get("VINTED_COREDEVICE_ID"))
     action.add_argument("--account-index", type=int, default=1)
     action.add_argument("--account-row", type=int,
-                        help="Explicit local workbook row for Task 4 password and number maintenance")
+                        help="Explicit local workbook row for Task 4, or Task 3 resume")
     action.add_argument("--google-account-source", choices=("temporary-file", "preliminary-keychain", "local-workbook"),
                         default=None,
                         help="Defaults to the configured local XLSX for registration, or the 24-hour test file for login")
@@ -63,6 +63,8 @@ def main(argv=None):
         _parser().error("--use-existing-google-account is a login-only option")
     if args.resume_registration and args.action_id != "vinted.google_register":
         _parser().error("--resume-registration is valid only for vinted.google_register")
+    if args.resume_registration and args.account_row is None:
+        _parser().error("resuming Task 3 requires --account-row so the saved username is matched to the same account")
     if args.action_id == "vinted.password_number" and args.account_row is None:
         _parser().error("vinted.password_number requires --account-row")
     google_account_source = args.google_account_source or (

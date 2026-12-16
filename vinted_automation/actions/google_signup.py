@@ -11,11 +11,16 @@ import base64
 import csv
 import io
 import json
+import hashlib
+import os
+import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import xml.etree.ElementTree as ET
 
 from ..credentials import (load_preliminary_google_account, load_registration_account_from_local_workbook,
+                           load_registration_account_from_local_workbook_row,
                            load_temporary_account)
 from ..wda import WDAClient, WDAError
 from ..localization import _xpath_literal, find_localized, has_localized
@@ -33,6 +38,84 @@ TRY_ANOTHER_WAY = [
 ]
 
 
+def _task3_checkpoint_path(account_row: int) -> Path:
+    root = Path(os.environ.get(
+        "VINTED_TASK3_CHECKPOINT_DIR",
+        str(Path.home() / "CodexData" / "vinted-automation" / "task3-checkpoints"),
+    )).expanduser()
+    return root / f"suggested-username-row-{account_row}.json"
+
+
+def _save_task3_username_checkpoint(*, account_row: int | None, account_email: str | None,
+                                    username: str) -> None:
+    """Persist only the copied suggestion and its row/account binding for safe resume."""
+    if account_row is None or account_row < 3 or not account_email:
+        raise WDAError("Task 3 cannot bind the suggested username to a verified workbook row")
+    username = username.strip()
+    if not username or len(username) > 100 or any(ord(char) < 32 for char in username):
+        raise WDAError("Task 3 copied username is not valid for a local checkpoint")
+    path = _task3_checkpoint_path(account_row)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    payload = {
+        "version": 1,
+        "row": account_row,
+        "account_sha256": hashlib.sha256(account_email.strip().casefold().encode()).hexdigest(),
+        "username": username,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    fd, temporary = tempfile.mkstemp(prefix=".task3-username-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _load_task3_username_checkpoint(*, account_row: int | None,
+                                    account_email: str | None) -> str | None:
+    if account_row is None or not account_email:
+        return None
+    path = _task3_checkpoint_path(account_row)
+    try:
+        if path.stat().st_mode & 0o777 != 0o600:
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        created = datetime.fromisoformat(payload["created_at"])
+        if created.tzinfo is None:
+            return None
+        age = datetime.now(timezone.utc) - created
+        if age < timedelta(minutes=-2) or age > timedelta(hours=24):
+            return None
+        expected = hashlib.sha256(account_email.strip().casefold().encode()).hexdigest()
+        username = payload.get("username")
+        if (payload.get("version") != 1 or payload.get("row") != account_row
+                or payload.get("account_sha256") != expected
+                or not isinstance(username, str) or not username.strip()
+                or len(username) > 100 or any(ord(char) < 32 for char in username)):
+            return None
+        return username.strip()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _delete_task3_username_checkpoint(account_row: int | None) -> None:
+    if account_row is None:
+        return
+    try:
+        _task3_checkpoint_path(account_row).unlink()
+    except FileNotFoundError:
+        pass
+
+
 class HumanRequired(WDAError):
     def __init__(self, message: str, *, page: str, options: list[str] | None = None):
         super().__init__(message)
@@ -42,6 +125,254 @@ class HumanRequired(WDAError):
 
 def _click_next(client: WDAClient):
     client.click(find_localized(client, 'next', timeout=8))
+
+
+def _continue_google_oauth_consent(run, client: WDAClient, *, action_id: str) -> str:
+    """Verify the Google OAuth consent page, reveal its CTA, and continue once."""
+    source = client.source()
+    flags = _google_vision_page_flags(client)
+    if not flags.get("oauth_consent_visible"):
+        raise HumanRequired("Google OAuth consent page could not be verified",
+                            page="Google authorization",
+                            options=["review_google_consent"])
+
+    def continue_control():
+        try:
+            return find_localized(client, "continue", timeout=2), "accessibility"
+        except WDAError:
+            position = _google_ocr_phrase_position(client, "Continue")
+            if position:
+                return position, "offline_ocr_exact_phrase"
+            return None, None
+
+    control, locator = continue_control()
+    if control is None:
+        with run.step("Scroll the verified Google consent page to reveal Continue",
+                      target="Google OAuth consent page",
+                      metadata={"action_id": action_id, "page_category": "oauth_consent",
+                                "scroll_count": 1, "authorization_submitted": False}):
+            rect = client.request("GET", client._session_path("/window/rect")).get("value", {})
+            width, height = rect.get("width"), rect.get("height")
+            if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+                raise WDAError("WDA did not return screen dimensions for Google consent scroll")
+            client.request("POST", client._session_path("/actions"), {"actions": [{
+                "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
+                "actions": [{"type": "pointerMove", "duration": 0,
+                             "x": round(width * 0.5), "y": round(height * 0.78)},
+                            {"type": "pointerDown", "button": 0},
+                            {"type": "pause", "duration": 150},
+                            {"type": "pointerMove", "duration": 650,
+                             "x": round(width * 0.5), "y": round(height * 0.30)},
+                            {"type": "pointerUp", "button": 0}]}]})
+        control, locator = continue_control()
+
+    with run.step("Continue through the verified Google OAuth consent",
+                  target="Google OAuth consent Continue control",
+                  metadata={"action_id": action_id, "page_category": "oauth_consent",
+                            "locator": locator, "unique_control": True}) as step_id:
+        if locator == "accessibility":
+            client.click(control)
+        elif locator == "offline_ocr_exact_phrase":
+            client.tap_relative(*control)
+        else:
+            raise HumanRequired("Google OAuth consent did not expose one unique Continue control",
+                                page="Google authorization", options=["review_google_consent"])
+        run.record_evidence(step_id, {"consent_page_verified": True,
+                                      "continue_control_unique": True,
+                                      "locator": locator,
+                                      "page_text_recorded": False})
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        result = client.source()
+        try:
+            root = ET.fromstring(result)
+        except ET.ParseError:
+            time.sleep(0.5)
+            continue
+        username_fields = [node for node in root.iter("XCUIElementTypeTextField")
+                           if node.get("visible") not in ("false", "0")
+                           and any(term in " ".join((node.get("label", ""), node.get("name", ""))).casefold()
+                                   for term in ("username", "用户名", "昵称"))]
+        if username_fields:
+            run.record_evidence(step_id, {"consent_page_verified": True,
+                                          "continue_control_unique": True,
+                                          "locator": locator,
+                                          "vinted_registration_form_visible": True,
+                                          "page_text_recorded": False})
+            return result
+        time.sleep(0.5)
+    raise WDAError("Google OAuth consent did not reach the Vinted registration form")
+
+
+def _is_vinted_username_form(source: str) -> bool:
+    try:
+        root = ET.fromstring(source)
+    except ET.ParseError:
+        return False
+    return any(node.get("visible") not in ("false", "0")
+               and node.get("enabled") not in ("false", "0")
+               and any(term in " ".join((node.get("label", ""), node.get("name", ""))).casefold()
+                       for term in ("username", "用户名", "昵称"))
+               for node in root.iter("XCUIElementTypeTextField"))
+
+
+def _finish_vinted_username_form(run, client: WDAClient, source: str, *, action_id: str) -> str:
+    """Select Vinted's suggested username, accept both visible options, and continue."""
+    try:
+        root = ET.fromstring(source)
+    except ET.ParseError as exc:
+        raise WDAError("Vinted username form was not readable") from exc
+    parents = {child: parent for parent in root.iter() for child in parent}
+    fields = [node for node in root.iter("XCUIElementTypeTextField")
+              if node.get("visible") not in ("false", "0")
+              and node.get("enabled") not in ("false", "0")
+              and any(term in " ".join((node.get("label", ""), node.get("name", ""))).casefold()
+                      for term in ("username", "用户名", "昵称"))]
+    if len(fields) != 1:
+        raise HumanRequired("Vinted username form did not expose one unique username field",
+                            page="Vinted username registration")
+    field_node = fields[0]
+    field_label = field_node.get("label") or field_node.get("name")
+    if not field_label:
+        raise HumanRequired("Vinted username field had no semantic label",
+                            page="Vinted username registration")
+    field = client.find("xpath", f"//XCUIElementTypeTextField[@label={_xpath_literal(field_label)} or @name={_xpath_literal(field_label)}]", timeout=3)
+
+    suggestion_headers = [node for node in root.iter()
+        if node.get("visible") not in ("false", "0")
+        and "suggested for you" in " ".join((node.get("label", ""), node.get("name", ""))).casefold()]
+    suggestion_buttons = []
+    for header in suggestion_headers:
+        ancestor = parents.get(header)
+        while ancestor is not None and ancestor.tag != "XCUIElementTypeCell":
+            ancestor = parents.get(ancestor)
+        if ancestor is None:
+            continue
+        suggestion_buttons.extend(node for node in ancestor.iter("XCUIElementTypeButton")
+            if node.get("visible") not in ("false", "0")
+            and node.get("enabled") not in ("false", "0"))
+    unique_buttons = list(dict.fromkeys(suggestion_buttons))
+    if len(unique_buttons) != 1:
+        raise HumanRequired("Vinted did not expose one unique suggested-username control",
+                            page="Vinted username registration",
+                            options=["review_suggested_username_control"])
+    suggestion_node = unique_buttons[0]
+    suggestion_label = suggestion_node.get("label") or suggestion_node.get("name")
+    if not suggestion_label:
+        raise HumanRequired("Vinted suggested-username control had no semantic label",
+                            page="Vinted username registration")
+    with run.step("Select Vinted's suggested username and copy it from the populated field",
+                  target="Vinted suggested-username control",
+                  metadata={"action_id": action_id, "suggestion_value_recorded": False,
+                            "unique_suggestion_control_count": 1}) as step_id:
+        suggestion = client.find("xpath", f"//XCUIElementTypeButton[@label={_xpath_literal(suggestion_label)} or @name={_xpath_literal(suggestion_label)}]", timeout=3)
+        client.click(suggestion)
+        suggested_username = client.attribute(field, "value").strip()
+        if not suggested_username or suggested_username.casefold() in {"username", "用户名", "昵称"}:
+            raise HumanRequired("Selecting Vinted's suggested name did not populate the username field",
+                                page="Vinted username registration")
+        run.record_evidence(step_id, {"suggestion_selected": True,
+                                      "suggestion_copied_from_field": True,
+                                      "suggestion_value_recorded": False})
+
+    # The live page exposes the two checkbox rows as uniquely labeled Other
+    # nodes, while XCUITest omits checkbox controls from its element types.
+    # Their fresh accessibility frames identify the checkbox at the leading
+    # edge of each row; tapping these points toggles the two visible options.
+    root = ET.fromstring(client.source())
+    row_specs = (
+        ("marketing_opt_in", lambda text: "personalised offers" in text and "latest updates" in text),
+        ("legal_terms", lambda text: "registering" in text and
+         ("terms & conditions" in text or "terms and conditions" in text)),
+    )
+    rect = client.request("GET", client._session_path("/window/rect")).get("value", {})
+    screen_width, screen_height = rect.get("width"), rect.get("height")
+    if not isinstance(screen_width, (int, float)) or not isinstance(screen_height, (int, float)):
+        raise WDAError("WDA did not return screen dimensions for Vinted signup options")
+    for option_name, matches in row_specs:
+        candidates = [node for node in root.iter("XCUIElementTypeOther")
+            if node.get("visible") not in ("false", "0")
+            and node.get("enabled") not in ("false", "0")
+            and matches(" ".join((node.get("label", ""), node.get("name", ""))).casefold())]
+        if len(candidates) != 1:
+            raise HumanRequired(f"Vinted {option_name} checkbox row was not unique",
+                                page="Vinted signup options",
+                                options=["review_signup_checkbox_controls"])
+        node = candidates[0]
+        option_value = (node.get("value") or "").casefold()
+        if any(token in option_value for token in ("not selected", "unchecked", "false", "off")):
+            option_selected = False
+        elif any(token in option_value for token in ("selected", "checked", "true", "on")):
+            option_selected = True
+        else:
+            raise HumanRequired(f"Vinted {option_name} checkbox state was not exposed",
+                                page="Vinted signup options",
+                                options=["review_signup_checkbox_state"])
+        try:
+            x, y, width, height = [float(node.get(key, "0"))
+                                   for key in ("x", "y", "width", "height")]
+        except ValueError as exc:
+            raise WDAError("Vinted signup option did not expose usable screen bounds") from exc
+        if x < 0 or y < 0 or width < 200 or height < 50 or x + width > screen_width + 2 or y + height > screen_height + 2:
+            raise HumanRequired(f"Vinted {option_name} checkbox row geometry was not verified",
+                                page="Vinted signup options",
+                                options=["review_signup_checkbox_controls"])
+        label = node.get("label") or node.get("name")
+        with run.step("Ensure the visible Vinted signup option is selected",
+                      target=f"Vinted {option_name} checkbox",
+                      metadata={"action_id": action_id, "option": option_name,
+                                "unique_row_count": 1, "bounds_from_accessibility": True,
+                                "already_selected": option_selected}) as step_id:
+            if not option_selected:
+                client.tap_relative((x + 12) / screen_width,
+                                    (y + height / 2) / screen_height)
+            refreshed = ET.fromstring(client.source())
+            refreshed_rows = [candidate for candidate in refreshed.iter("XCUIElementTypeOther")
+                if candidate.get("visible") not in ("false", "0")
+                and matches(" ".join((candidate.get("label", ""), candidate.get("name", "")).casefold()))]
+            if len(refreshed_rows) != 1:
+                raise HumanRequired(f"Vinted {option_name} checkbox row disappeared after selection",
+                                    page="Vinted signup options")
+            refreshed_value = (refreshed_rows[0].get("value") or "").casefold()
+            now_selected = (not any(token in refreshed_value for token in (
+                "not selected", "unchecked", "false", "off"))
+                and any(token in refreshed_value for token in ("selected", "checked", "true", "on")))
+            if not now_selected:
+                raise HumanRequired(f"Vinted {option_name} checkbox did not remain selected",
+                                    page="Vinted signup options")
+            run.record_evidence(step_id, {"option_selected": True,
+                                          "option_name_recorded": False,
+                                          "row_bounds_verified": bool(label),
+                                          "already_selected": option_selected})
+        root = refreshed
+
+    with run.step("Continue Vinted signup after selecting the suggested name and both options",
+                  target="Vinted signup form Continue",
+                  metadata={"action_id": action_id, "suggestion_value_recorded": False,
+                            "all_visible_options_selected": True}) as step_id:
+        try:
+            continue_button = find_localized(client, "continue", timeout=3,
+                                             element_types=("XCUIElementTypeButton",))
+            client.click(continue_button)
+            locator = "accessibility"
+        except WDAError:
+            position = _google_ocr_phrase_position(client, "Continue")
+            if not position:
+                raise HumanRequired("Vinted signup did not expose a unique Continue control",
+                                    page="Vinted username registration")
+            client.tap_relative(*position)
+            locator = "offline_ocr_exact_phrase"
+        run.record_evidence(step_id, {"continue_clicked": True, "locator": locator,
+                                      "suggestion_value_recorded": False})
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        result = client.source()
+        if not _is_vinted_username_form(result):
+            return suggested_username
+        time.sleep(0.5)
+    raise HumanRequired("Vinted did not advance after Continue on the signup form",
+                        page="Vinted username registration",
+                        options=["review_signup_form_result"])
 
 
 def _visible_accessibility_text(source: str) -> str:
@@ -123,6 +454,21 @@ def _wait_after_password(client: WDAClient, timeout: float = 30, previous: str |
         )) or terms_result or (is_google_page and any(term in visible for term in (
             "phone number", "verification code", "try another way", "verify it’s you",
             "verify it's you", "verify your identity", "check your phone")))):
+            if is_google_page:
+                # Google sometimes leaves the previous accessibility tree in
+                # place while its WebView is navigating. Require OCR to see a
+                # live page before acting on those cues; blank/loading frames
+                # must not be parsed as a new verification choice.
+                live_text = _google_ocr_page_text(client)
+                live_cues = (
+                    "try another way", "verify it’s you", "verify it's you",
+                    "verify your identity", "recovery email", "verification code",
+                    "check your phone", "couldn't sign you in", "couldn’t sign you in",
+                    "sign in with google", "continue to vinted",
+                )
+                if not live_text or not any(cue in live_text for cue in live_cues):
+                    time.sleep(0.75)
+                    continue
             return source
         time.sleep(0.5)
     raise WDAError("Google sign-in did not reach a recognizable result before timeout")
@@ -224,6 +570,8 @@ def _google_vision_page_flags(client: WDAClient) -> dict:
              "device_confirmation_option_visible": False, "authenticator_option_visible": False,
              "try_another_way_exact_count": 0, "try_another_way_position": None,
              "recovery_email_option_exact_count": 0, "recovery_email_option_position": None,
+             "notification_permission_visible": False,
+             "notification_allow_exact_count": 0, "notification_allow_position": None,
              "try_again_exact_count": 0, "try_again_position": None,
              "authenticator_option_exact_count": 0, "authenticator_option_position": None}
     try:
@@ -244,7 +592,8 @@ def _human_verification_visible(client: WDAClient, source: str) -> bool:
     """Detect a visible human-verification checkpoint without inspecting its answer."""
     visible = _visible_accessibility_text(source)
     cues = ("verify you're human", "verify you are human", "captcha", "i'm not a robot",
-            "i am not a robot", "please type the numbers you hear")
+            "i am not a robot", "please type the numbers you hear",
+            "slide right", "secure your access")
     if any(cue in visible for cue in cues):
         return True
     return bool(_google_vision_page_flags(client).get("captcha_visible"))
@@ -329,7 +678,13 @@ def _google_option(client: WDAClient, source: str, cues: tuple[str, ...]):
         return None
     tag, label = candidates[0]
     literal = _xpath_literal(label)
-    return client.find("xpath", f"//{tag}[@label={literal} or @name={literal}]", timeout=2)
+    try:
+        return client.find("xpath", f"//{tag}[@label={literal} or @name={literal}]", timeout=2)
+    except WDAError:
+        # Google can replace the WebView between source() and element lookup.
+        # Treat that stale node as a transient miss; callers will classify the
+        # fresh page or stop without clicking an unverified coordinate.
+        return None
 
 
 def _unique_google_field(client: WDAClient, source: str, cues: tuple[str, ...], *,
@@ -390,15 +745,23 @@ def _complete_recovery_email(run, client: WDAClient, account, *, action_id: str)
                                 options=["review_google_verification_input"])
         source = last_source
         current = client.attribute(field, "value").strip()
-        if current and current.casefold() != account.recovery_email.casefold():
-            raise HumanRequired("Google recovery email field contains an unexpected value",
-                                page="Google recovery email verification")
-        if not current:
+        expected = account.recovery_email.casefold().strip()
+        field_value_matches = current.casefold() == expected
+        field_value_state = "empty" if not current else "matches_selected_row" if field_value_matches else "nonmatching_accessibility_value"
+        # On the verified recovery-email form, iOS WebView exposes the prompt
+        # text as the field's accessibility value. Replace that value in the
+        # uniquely identified recovery field with the selected row's address.
+        # A matching value is left in place; any other value is cleared before
+        # entry so stale or placeholder text cannot block the authorized route.
+        if not field_value_matches:
+            if current:
+                client.request("POST", client._session_path(f"/element/{field}/clear"), {})
             client.click(field)
             client.send_keys(field, account.recovery_email)
         if client.attribute(field, "value").strip().casefold() != account.recovery_email.casefold():
             raise WDAError("Google recovery email was not entered in the expected field")
         run.record_evidence(step_id, {"selected_row_value_used": True,
+                                      "field_value_state_before_entry": field_value_state,
                                       "email_value_recorded": False})
     with run.step("Submit the selected recovery email", target="Google verification Continue",
                   metadata={"action_id": action_id, "verification_value_recorded": False}):
@@ -472,7 +835,18 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
     if vision_flags.get("captcha_visible"):
         raise HumanRequired("Google presented a CAPTCHA for account security",
                             page="Google CAPTCHA", options=["complete_current_google_captcha"])
-    if google_context and not tried_alternate and (
+    # The recovery-email choice is the preferred first route when Google shows
+    # it alongside other methods. In particular, do not choose a generic
+    # "verification code" row: that may send a code to an inaccessible mailbox.
+    recovery_email_choice_visible = (
+        vision_flags.get("recovery_email_option_exact_count") == 1
+        or "confirm your recovery email" in visual_text
+        or "confirm your recovery email" in visible_lower
+        or "确认辅助邮箱" in visible_lower
+        or (vision_flags.get("email_entry_visible")
+            and vision_flags.get("recovery_email_option_visible"))
+    )
+    if google_context and not tried_alternate and not recovery_email_choice_visible and (
             "try another way" in visual_text or vision_flags.get("try_another_way_visible")
             or _has_try_another_way(client, source)):
         _click_google_try_another_way(run, client, action_id=action_id)
@@ -481,11 +855,7 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                                             action_id=action_id, tried_alternate=True)
     if not challenge:
         if google_context and vision_flags.get("oauth_consent_visible"):
-            with run.step("Continue through the verified Google OAuth consent screen",
-                          target="Google OAuth consent", metadata={"action_id": action_id,
-                          "page_category": "oauth_consent", "page_text_recorded": False}):
-                _click_next(client)
-            return _wait_for_existing_google_result(client)
+            return _continue_google_oauth_consent(run, client, action_id=action_id)
         if google_context and not any(term in visible_lower or term in visual_text for term in (
                 "continue to vinted", "继续前往", "oauth consent", "授权 Vinted")):
             raise HumanRequired("Google authorization page could not be classified as a completed sign-in",
@@ -611,7 +981,10 @@ def _resolve_google_verification(run, client: WDAClient, source: str, account, *
                                                 tried_alternate=True)
         return source
 
-    auth_cues = ("authenticator", "2-step verification", "verification code", "验证器", "两步验证", "验证码")
+    # Match the authenticator/2FA method itself. A generic "verification code"
+    # label can refer to Google's email-code route and must not be selected as 2FA.
+    auth_cues = ("authenticator", "2-step verification", "two-step verification",
+                 "2fa", "验证器", "两步验证", "双重验证")
     auth_option = _google_option(client, source, auth_cues)
     if auth_option:
         with run.step("Choose Google authenticator verification",
@@ -772,7 +1145,7 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
                                   account_row: int, action_id: str,
                                   resources: WorkflowResources) -> dict:
     """Run the measured Task 4 Settings > Security > Password sequence."""
-    if account_row < resources.tencent_first_data_row or account_row > 30:
+    if account_row < resources.tencent_first_data_row:
         raise HumanRequired("Task 4 requires an explicitly selected workbook row",
                             page="Task 4 account selection", options=["select_account_row"])
     workbook_path = Path(resources.tencent_local_workbook_path).expanduser()
@@ -806,9 +1179,14 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
                     continue
                 if node.get("visible") in ("false", "0"):
                     continue
-                label = (node.get("label") or node.get("name") or "").strip()
-                if any(label.casefold() == value.casefold() for value in labels):
-                    found.append((node.tag, label))
+                label = (node.get("label") or "").strip()
+                name = (node.get("name") or "").strip()
+                if (any(label.casefold() == value.casefold()
+                        or name.casefold() == value.casefold() for value in labels)
+                        or (node.tag == "XCUIElementTypeButton" and any(
+                            label.casefold().startswith(value.casefold() + ",")
+                            for value in labels))):
+                    found.append((node.tag, label or name))
             found = list(dict.fromkeys(found))
             if len(found) == 1:
                 tag, label = found[0]
@@ -824,8 +1202,9 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
         raise HumanRequired(f"{target} was not visible", page=target,
                             options=["review_current_vinted_page"])
 
-    def click_named(labels, target, scroll=False):
-        control = visible_button(labels, target, timeout=8 if scroll else 3, scroll=scroll)
+    def click_named(labels, target, scroll=False, timeout=None):
+        wait_seconds = timeout if timeout is not None else (8 if scroll else 3)
+        control = visible_button(labels, target, timeout=wait_seconds, scroll=scroll)
         client.click(control)
 
     with run.step("Verify selected Task 4 account and increment source",
@@ -836,8 +1215,8 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
         row_values = rows.get(account_row, {})
         store_name = row_values.get(resources.tencent_store_name_column, "").strip()
         old_store_password = row_values.get(password_column, "").strip()
-        if not store_name or not old_store_password:
-            raise HumanRequired("Task 4 row must already contain the registered shop name and password",
+        if not store_name:
+            raise HumanRequired("Task 4 row must already contain the registered shop name",
                                 page="Task 4 workbook precondition", options=["review_selected_row"])
         number_header_row = resources.tencent_first_data_row - 1
         if rows.get(number_header_row, {}).get(number_column, "").strip() != resources.tencent_device_number_field:
@@ -862,9 +1241,46 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
             raise HumanRequired("Task 4 number target contains a conflicting value",
                                 page="Task 4 number precondition", options=["review_selected_row"])
 
-    with run.step("Open Vinted Profile settings", target="Vinted Profile tab",
-                  metadata={"action_id": action_id}):
-        click_named(("Profile", "个人主页", "个人资料"), "Vinted Profile tab")
+    with run.step("Open Vinted Profile and verify the selected account", target="Vinted Profile tab",
+                  metadata={"action_id": action_id, "account_identifier_recorded": False}) as step_id:
+        click_named(("Profile", "个人主页", "个人资料"), "Vinted Profile tab", timeout=60)
+        from ..offline_ocr import BINARY
+        if not BINARY.is_file():
+            raise HumanRequired("Local OCR is unavailable to verify the selected Vinted profile",
+                                page="Task 4 account identity", options=["restore_offline_ocr"])
+        def folded_identity(value):
+            return "".join(char for char in unicodedata.normalize("NFKC", value).casefold()
+                           if char.isalnum())
+        expected_identity = folded_identity(store_name)
+        matched = False
+        for _ in range(12):
+            screenshot = base64.b64decode(
+                client.request("GET", client._session_path("/screenshot")).get("value", ""))
+            try:
+                recognized = subprocess.run(
+                    [str(BINARY), "stdin", "stdout", "-l", "eng", "--psm", "6"],
+                    input=screenshot, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=30, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise HumanRequired("Local OCR could not verify the selected Vinted profile",
+                                    page="Task 4 account identity",
+                                    options=["review_profile_screen"]) from exc
+            ocr_text = recognized.stdout.decode("utf-8", errors="replace") if recognized.returncode == 0 else ""
+            matched_lines = [line for line in ocr_text.splitlines()
+                             if folded_identity(line) == expected_identity]
+            matched = bool(expected_identity and len(matched_lines) == 1)
+            if matched:
+                break
+            time.sleep(0.5)
+        if not matched:
+            raise HumanRequired("The active Vinted profile did not uniquely match the selected workbook row",
+                                page="Task 4 account identity", options=["review_selected_account"])
+        run.record_evidence(step_id, {"profile_username_matches_selected_row": True,
+                                      "ocr_engine": "offline_tesseract",
+                                      "recognized_text_recorded": False,
+                                      "screenshot_saved": False})
+    with run.step("Open Vinted Security password settings", target="Vinted Settings > Security > Password",
+                  metadata={"action_id": action_id, "profile_identity_verified": True}):
         click_named(("Settings", "设置"), "Vinted Settings", scroll=True)
         click_named(("Security", "安全"), "Vinted Security settings")
         click_named(("Password", "密码"), "Vinted Password settings")
@@ -950,14 +1366,38 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
         run.record_evidence(step_id, {"cell": number_result["device_number_cell"],
                                       "writeback_verified": number_result["verified"],
                                       "number_value_recorded": False})
-    return {"action_id": action_id, "strategy_id": "vinted-password-number-v2",
+    with run.step("Copy verified AD number for AMG backup name", target="local clipboard",
+                  metadata={"action_id": action_id, "number_value_recorded": False}) as step_id:
+        subprocess.run(["pbcopy"], input=next_number.encode(), check=True)
+        clipboard = subprocess.run(["pbpaste"], capture_output=True, check=True).stdout.decode()
+        if clipboard != next_number:
+            raise HumanRequired("Copied AD number did not match the verified workbook value",
+                                page="Task 4 number copy", options=["review_clipboard_copy"])
+        run.record_evidence(step_id, {"clipboard_matches_workbook": True,
+                                      "number_value_recorded": False})
+
+    with run.step("Open AMG and rename the selected backup to the verified AD number",
+                  target="AMG currently selected backup",
+                  metadata={"action_id": action_id, "target_name_recorded": False,
+                            "source_row": account_row}) as step_id:
+        from . import amg_backup_rename
+        client.launch(resources.amg_bundle_id)
+        rename_result = amg_backup_rename.rename_current_backup(
+            run, client, client.base_url, resources, row=account_row,
+            target_name=next_number, task4_run_id=run.run_id)
+        run.record_evidence(step_id, {"backup_renamed": True,
+                                      "target_name_matches_incremented_number": True,
+                                      "target_name_recorded": False})
+    return {"action_id": action_id, "strategy_id": "vinted-password-number-v6",
             "result": "vinted_password_and_number_verified",
-            "document_row_updated": True, "device_number_incremented": True}
+            "document_row_updated": True, "device_number_incremented": True,
+            "backup_renamed": True}
 
 
 def _complete_vinted_registration(run, client: WDAClient, *, store_password: str | None,
                                   account_index: int, action_id: str,
                                   account_row: int | None = None,
+                                  account_email: str | None = None,
                                   accept_terms_authorized: bool = False) -> dict:
     """Finish only recognizable Vinted registration pages; unknown screens stop safely."""
     suggested_username = None
@@ -968,51 +1408,28 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                   metadata={"action_id": action_id, "suggested_value_recorded": False}) as step_id:
         source = client.source()
         _stop_at_human_verification(run, client, source, action_id=action_id)
-        if (not _is_google_auth_surface(client, source) and any(term in source.lower() for term in (
+        integrated_signup = _is_vinted_username_form(source)
+        if (not integrated_signup and not _is_google_auth_surface(client, source)
+                and any(term in source.lower() for term in (
                 "terms of service", "terms and conditions", "服务条款", "同意服务条款"))):
             if not _accept_user_authorized_terms(run, client, action_id=action_id,
                                                  authorized=accept_terms_authorized):
                 raise HumanRequired("Vinted legal terms control could not be verified",
                                     page="Vinted legal terms")
             source = client.source()
-        try:
-            root = ET.fromstring(source)
-            username_nodes = [node for node in root.iter("XCUIElementTypeTextField")
-                              if node.get("visible") not in ("false", "0")
-                              and any(token in (node.get(key, "") or "").casefold()
-                                      for key in ("label", "name")
-                                      for token in ("username", "用户名", "昵称"))]
-            if len(username_nodes) > 1:
-                raise HumanRequired("Vinted exposed ambiguous username fields",
-                                    page="Vinted username registration")
-            if not username_nodes:
-                raise WDAError("No uniquely identified username field")
-            node = username_nodes[0]
-            label = node.get("label") or node.get("name")
-            username = client.find("xpath", f"//XCUIElementTypeTextField[@label={_xpath_literal(label)} or @name={_xpath_literal(label)}]", timeout=2)
-        except HumanRequired:
-            raise
-        except WDAError:
-            run.record_evidence(step_id, {"username_form_present": False,
-                                          "page_category": "not_username_form"})
-        else:
-            suggested = client.attribute(username, "value").strip()
-            if not suggested:
-                raise HumanRequired("Vinted did not provide a suggested username",
-                                    page="Vinted username registration")
+        if _is_vinted_username_form(source):
+            suggested_username = _finish_vinted_username_form(run, client, source,
+                                                               action_id=action_id)
+            _save_task3_username_checkpoint(account_row=account_row,
+                                            account_email=account_email,
+                                            username=suggested_username)
             run.record_evidence(step_id, {"username_form_present": True,
                                           "suggestion_preserved": True,
-                                          "suggested_value_recorded": False})
-            suggested_username = suggested
-            try:
-                submit = find_localized(client, "continue", timeout=2)
-            except WDAError:
-                try:
-                    submit = find_localized(client, "next", timeout=2)
-                except WDAError as exc:
-                    raise HumanRequired("Vinted username suggestion needs a recognizable Continue action",
-                                        page="Vinted username registration") from exc
-            client.click(submit)
+                                          "resume_checkpoint_saved": True,
+                                          "suggestion_value_recorded": False})
+        else:
+            run.record_evidence(step_id, {"username_form_present": False,
+                                          "page_category": "not_username_form"})
 
     # Password is deliberately absent from the signup form; set it only after
     # registration is complete, from the account information screen.
@@ -1038,9 +1455,19 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
             continue
         if any(term in lower for term in ("home_tab", "profile_tab")):
             if not suggested_username:
-                raise HumanRequired("Vinted account home appeared without a verified suggested username",
-                                    page="Vinted registration identity",
-                                    options=["review_tencent_docs_row_mapping"])
+                with run.step("Restore the copied username for a resumed Vinted home",
+                              target="local Task 3 checkpoint",
+                              metadata={"action_id": action_id, "username_value_recorded": False,
+                                        "account_row": account_row}) as step_id:
+                    suggested_username = _load_task3_username_checkpoint(
+                        account_row=account_row, account_email=account_email)
+                    run.record_evidence(step_id, {"checkpoint_matched_account_and_row":
+                                                  bool(suggested_username),
+                                                  "username_value_recorded": False})
+                if not suggested_username:
+                    raise HumanRequired("Vinted account home appeared without a matching saved suggested username",
+                                        page="Vinted registration identity",
+                                        options=["review_tencent_docs_row_mapping"])
             resources = WorkflowResources()
             with run.step("Write the suggested username to the mapped local workbook row",
                           target=Path(resources.tencent_local_workbook_path).expanduser().name,
@@ -1060,8 +1487,12 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                     raise HumanRequired(str(exc), page="Tencent Docs store row update",
                                         options=["review_target_workbook_or_cells"]) from exc
                 run.record_evidence(step_id, sheet_result)
+            with run.step("Remove the completed Task 3 username checkpoint",
+                          target="local Task 3 checkpoint",
+                          metadata={"action_id": action_id, "account_row": account_row}):
+                _delete_task3_username_checkpoint(account_row)
             return {"action_id": action_id,
-                    "strategy_id": "vinted-google-oauth-register-v19",
+                    "strategy_id": "vinted-google-oauth-register-v31",
                     "result": "vinted_registration_and_username_verified",
                     "username_source": "vinted_page_suggestion",
                     "document_row_updated": True,
@@ -1265,6 +1696,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         store_password: str | None = None,
         google_account_source: str = "temporary-file",
         resume_registration: bool = False,
+        account_row: int | None = None,
         accept_terms_authorized: bool = False) -> dict:
     if intent not in {"login", "register"}:
         raise ValueError("intent must be login or register")
@@ -1272,6 +1704,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         raise ValueError("Registration requires the explicitly selected Google account flow")
     if resume_registration and intent != "register":
         raise ValueError("Registration resume is valid only for vinted.google_register")
+    if resume_registration and google_account_source in {"local-workbook", "tencent-docs"} and account_row is None:
+        raise ValueError("Resuming Task 3 from the local workbook requires explicit --account-row")
     if google_account_source not in {"temporary-file", "preliminary-keychain", "local-workbook", "tencent-docs"}:
         raise ValueError("Unsupported Google credential source")
     action_id = "vinted.google_register" if intent == "register" else "vinted.google_signup"
@@ -1292,9 +1726,13 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
             if google_account_source == "preliminary-keychain":
                 account = load_preliminary_google_account()
             elif google_account_source in {"local-workbook", "tencent-docs"}:
-                account = load_registration_account_from_local_workbook(account_index)
-                target_account_index = (account.sheet_row - WorkflowResources().tencent_first_data_row + 1
-                                        if account.sheet_row is not None else account_index)
+                if resume_registration and account_row is not None:
+                    account = load_registration_account_from_local_workbook_row(account_row)
+                    target_account_index = account_index
+                else:
+                    account = load_registration_account_from_local_workbook(account_index)
+                    target_account_index = (account.sheet_row - WorkflowResources().tencent_first_data_row + 1
+                                            if account.sheet_row is not None else account_index)
             else:
                 account = load_temporary_account(account_index)
     with run.step("Check for first-launch wireless data permission", target="Vinted startup",
@@ -1325,8 +1763,24 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                     visual = ""
                     vision_flags = _google_vision_page_flags(client)
                     visual = _google_ocr_page_text(client)
+                    recovery_email_form = bool(
+                        vision_flags.get("email_entry_visible")
+                        and vision_flags.get("recovery_email_option_visible")
+                    )
                     if vision_flags.get("captcha_visible"):
                         flags["page_category"] = "google_captcha"
+                    elif vision_flags.get("oauth_consent_visible"):
+                        flags["page_category"] = "google_oauth_consent"
+                        flags["identity_verification_visible"] = False
+                    elif recovery_email_form:
+                        # Google's recovery-address form is an email field too.
+                        # Give its explicit recovery cue precedence over the
+                        # generic email-entry classification so resume uses
+                        # the selected workbook row's authorized auxiliary
+                        # address instead of treating it as account sign-in.
+                        flags["page_category"] = "google_recovery_email"
+                        flags["recovery_email_option_visible"] = True
+                        flags["identity_verification_visible"] = True
                     elif vision_flags.get("email_entry_visible"):
                         flags["page_category"] = "google_email_entry"
                     elif vision_flags.get("password_entry_visible"):
@@ -1379,6 +1833,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                             "authenticator_option_exact_count", 0),
                         "resume_at_credential_form": flags["page_category"] in {
                             "google_email_entry", "google_password_entry"},
+                        "recovery_email_form_visible": recovery_email_form,
                         "vision_device_confirmation_option_visible": vision_flags.get(
                             "device_confirmation_option_visible", False),
                         "identity_verification_visible": flags["identity_verification_visible"],
@@ -1392,17 +1847,15 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                                               vision_flags=vision_flags)
                     if ("continue to vinted" in checkpoint.casefold() or "继续前往" in checkpoint
                             or vision_flags.get("oauth_consent_visible")):
-                        with run.step("Approve Google OAuth consent for Vinted",
-                                      target="Google OAuth consent",
-                                      metadata={"action_id": action_id, "choice": "continue_to_vinted"}):
-                            _click_next(client)
-                        checkpoint = _wait_for_existing_google_result(client)
+                        checkpoint = _continue_google_oauth_consent(run, client,
+                                                                    action_id=action_id)
                     if _is_google_auth_surface(client, checkpoint):
                         raise HumanRequired("Google authorization remains on an unclassified authentication checkpoint",
                             page="Unclassified Google authorization checkpoint",
                             options=["review_current_google_authorization_page"])
-                    terms_accepted = _accept_user_authorized_terms(run, client,
-                        action_id=action_id, authorized=accept_terms_authorized)
+                    terms_accepted = (False if _is_vinted_username_form(checkpoint) else
+                        _accept_user_authorized_terms(run, client, action_id=action_id,
+                                                      authorized=accept_terms_authorized))
                     with run.step("Resume Vinted registration after Google verification",
                                   target=VINTED_BUNDLE_ID,
                                   metadata={"action_id": action_id,
@@ -1412,6 +1865,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                     return _complete_vinted_registration(run, client, store_password=store_password,
                         account_index=target_account_index,
                         account_row=account.sheet_row if account else None,
+                        account_email=account.email if account else None,
                         action_id=action_id,
                         accept_terms_authorized=accept_terms_authorized)
             with run.step("Inspect the current Vinted registration checkpoint",
@@ -1423,7 +1877,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                 _stop_at_human_verification(run, client, source, action_id=action_id)
                 flags = _classify_auth_page(source)
                 run.record_evidence(step_id, flags)
-                if flags["terms_page_visible"]:
+                signup_form_visible = _is_vinted_username_form(source)
+                if flags["terms_page_visible"] and not signup_form_visible:
                     raise HumanRequired("Vinted legal terms still require action-time confirmation",
                                         page="Vinted legal terms")
                 if flags["identity_verification_visible"] or flags["try_another_way_visible"]:
@@ -1435,7 +1890,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                     resume_google_signin = "accounts.google.com" in source.casefold()
                 except WDAError:
                     pass
-                if not (resume_google_signin or flags["vinted_registration_form_visible"] or
+                if not (resume_google_signin or signup_form_visible or
+                        flags["vinted_registration_form_visible"] or
                         flags["vinted_home_visible"] or
                         any(term in source.casefold() for term in
                             ("onboarding", "get started", "welcome", "新手", "欢迎"))):
@@ -1446,6 +1902,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                 return _complete_vinted_registration(run, client, store_password=store_password,
                                                       account_index=target_account_index,
                                                       account_row=account.sheet_row if account else None,
+                                                      account_email=account.email if account else None,
                                                       action_id=action_id,
                                                       accept_terms_authorized=accept_terms_authorized)
         if not resume_google_signin:
@@ -1756,11 +2213,12 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         return _complete_vinted_registration(run, client, store_password=store_password,
                                               account_index=target_account_index,
                                               account_row=account.sheet_row if account else None,
+                                              account_email=account.email if account else None,
                                               action_id=action_id,
                                               accept_terms_authorized=accept_terms_authorized)
     if not any(term in lower for term in ("home_tab", "profile_tab")):
         raise WDAError("Google authentication did not establish a verified Vinted login")
-    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v19"
+    return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v31"
             if intent == "register" else "vinted-google-oauth-v2",
             "result": "vinted_registration_verified" if intent == "register"
             else "vinted_login_verified", "legal_terms_accepted": False}

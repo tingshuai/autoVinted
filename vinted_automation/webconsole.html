@@ -82,10 +82,7 @@
         <span class="task-number" aria-hidden="true">3</span><div class="task-main"><span class="task-title">Google/Vinted 注册</span><div class="task-controls"><label for="task3-account-index">账号序号</label><input id="task3-account-index" type="number" min="1" max="28" value="1"><button data-action="vinted.google_register">运行任务三</button><button class="details-button" data-details="vinted.google_register" aria-label="查看任务三详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
       <div class="task-entry" data-task="vinted.password_number" data-status="pending" aria-label="任务四，未执行">
-        <span class="task-number" aria-hidden="true">4</span><div class="task-main"><span class="task-title">修改密码并自增编号</span><div class="task-controls"><label for="task4-account-row">工作表行号</label><input id="task4-account-row" type="number" min="3" max="30" placeholder="选择账号行"><button class="secondary" data-action="vinted.password_number">运行任务四</button><button class="details-button" data-details="vinted.password_number" aria-label="查看任务四详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
-      </div>
-      <div class="task-entry" data-task="amg.backup.rename" data-status="pending" aria-label="任务五，未执行">
-        <span class="task-number" aria-hidden="true">5</span><div class="task-main"><span class="task-title">AMG 备份重命名</span><div class="task-controls"><button data-action="amg.backup.rename">运行任务五</button><button class="details-button" data-details="amg.backup.rename" aria-label="查看任务五详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
+        <span class="task-number" aria-hidden="true">4</span><div class="task-main"><span class="task-title">修改密码、自增编号并重命名 AMG 备份</span><div class="task-controls"><label for="task4-account-row">工作表行号</label><input id="task4-account-row" type="number" min="3" placeholder="选择账号行"><button class="secondary" data-action="vinted.password_number">运行任务四</button><button class="details-button" data-details="vinted.password_number" aria-label="查看任务四详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
     </div>
     <p class="muted">任务二会启用 Shadowrocket、刷新现有授权 IP 页面，并在 AMG 执行“一键新机”。</p>
@@ -143,7 +140,7 @@
           '复用 Chrome 中已打开且匹配的授权 IP 刷新页面并重载。',
           '打开 AMG 并核验“一键新机”控件。',
           '在 AMG 中触发一次“一键新机”。',
-          '确认 AMG 备份记录恰好增加一条。',
+          '通过 AMG 当前备份身份核验“一键新机”已切换到新备份。',
           '复核 Shadowrocket 代理保持开启。'
         ]
       },
@@ -158,22 +155,14 @@
         ]
       },
       'vinted.password_number': {
-        title: '任务四：密码与编号维护',
+        title: '任务四：密码、编号与 AMG 备份重命名',
         steps: [
           '核验显式选择的工作表账号行和上一行编号。',
           '在 Vinted 进入 Profile > Settings > Security > Password。',
           '生成并复制 8 位、包含字母、数字和特殊字符的密码，提交修改。',
           '确认返回 Security 页面后，将密码写回同一账号行“店铺密码”。',
-          '密码回填后，将上一条有效 AD/手机编号末尾自增 1 并写入该行。'
-        ]
-      },
-      'amg.backup.rename': {
-        title: '任务五：AMG 备份重命名',
-        steps: [
-          '自动读取最近一次成功的任务四运行记录，并核验对应工作表 C 列编号。',
-          '通过 WDA 检查 AMG 当前使用的唯一备份，并用 AMG 本地接口交叉核验。',
-          '将当前备份重命名为任务四 AD/手机编号字段的值。',
-          '刷新备份列表，核验当前标记、名称和记录数量。'
+          '密码回填后，将上一条有效 AD/手机编号末尾自增 1 并写入该行。',
+          '复制该编号，并将 AMG 当前选中的备份重命名为该编号；核验 API 和刷新后的列表。'
         ]
       }
     };
@@ -181,8 +170,7 @@
       'vinted.reinstall': '任务一：官方重装 Vinted',
       'environment.refresh': '任务二：网络与设备环境更新',
       'vinted.google_register': '任务三：Google/Vinted 注册',
-      'vinted.password_number': '任务四：密码与编号维护',
-      'amg.backup.rename': '任务五：AMG 备份重命名'
+      'vinted.password_number': '任务四：密码、编号与 AMG 备份重命名'
     };
     const statusNames = {
       starting: '准备启动', running: '执行中', passed: '成功',

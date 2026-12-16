@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from .actions import amg_backup_rename, environment_refresh, google_signup, reinstall, wlan
+from .actions import environment_refresh, google_signup, reinstall, wlan
 from .actions.google_signup import HumanRequired
 from .wda import WDAClient, WDAError
 from .workflow_config import WorkflowResources
@@ -24,14 +24,11 @@ ACTION_CONFIG = {
     "vinted.google_signup": ("Vinted Google login", google_signup.VINTED_BUNDLE_ID, google_signup.run,
                               "vinted-google-oauth-v2", "vinted.google_signup"),
     "vinted.google_register": ("Vinted Google registration", google_signup.VINTED_BUNDLE_ID,
-                                google_signup.run, "vinted-google-oauth-register-v19",
+                                google_signup.run, "vinted-google-oauth-register-v31",
                                 "vinted.google_register"),
     "vinted.password_number": ("Vinted password and AD/phone number maintenance",
                                google_signup.VINTED_BUNDLE_ID, google_signup.run,
-                               "vinted-password-number-v2", "vinted.password_number"),
-    "amg.backup.rename": ("AMG backup rename", amg_backup_rename.AMG_BUNDLE_ID,
-                          amg_backup_rename.run_action,
-                          amg_backup_rename.STRATEGY_ID, "amg.backup.rename"),
+                               "vinted-password-number-v6", "vinted.password_number"),
 }
 
 
@@ -78,7 +75,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     if action_id == "vinted.google_register" and use_existing_google_account:
         raise ValueError("Registration cannot use the login-only existing-account shortcut")
     if action_id == "vinted.password_number" and (
-            account_row is None or not 3 <= account_row <= 30):
+            account_row is None or account_row < WorkflowResources().tencent_first_data_row):
         raise ValueError("vinted.password_number requires a valid explicit --account-row")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     strategy_id = strategy_id or default_strategy
@@ -120,7 +117,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                  metadata={"action_id": label, "strategy_id": strategy_id}):
                 client.status()
                 client.create_session(bundle_id=bundle_id, udid=lease.udid,
-                                      preserve_app=bool(resume_registration))
+                                      preserve_app=bool(resume_registration or
+                                                        action_id == "vinted.password_number"))
             with action_run.step("Record device region locale for localization diagnostics",
                                  target="WDA device info", metadata={"action_id": label}) as step_id:
                 try:
@@ -141,15 +139,16 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = google_signup.set_vinted_password_for_task4(
                     action_run, client, account_index=account_index, account_row=account_row,
                     action_id=label, resources=WorkflowResources())
-            elif action_id == "amg.backup.rename":
-                result = action_fn(action_run, client, lease.url, WorkflowResources())
             else:
+                if action_id == "vinted.google_register" and resume_registration and account_row is None:
+                    raise ValueError("Resuming Task 3 requires the explicit --account-row")
                 result = action_fn(action_run, client, account_index=account_index, account=account,
                                    use_existing_google_account=use_existing_google_account,
                                    intent="register" if action_id == "vinted.google_register" else "login",
                                    store_password=store_password,
                                    google_account_source=google_account_source,
                                    resume_registration=resume_registration,
+                                   account_row=account_row,
                                    accept_terms_authorized=(accept_terms_authorized or
                                        action_id == "vinted.google_register"))
             action_run.finish("passed", result_code="action_passed",
