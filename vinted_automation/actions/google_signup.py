@@ -21,7 +21,8 @@ from ..wda import WDAClient, WDAError
 from ..localization import _xpath_literal, find_localized, has_localized
 from ..workflow_config import WorkflowResources
 from .reinstall import _detect_install_sheet
-from .tencent_docs import TencentDocsReviewRequired, update_store_record
+from .tencent_docs import (TencentDocsReviewRequired, increment_trailing_number,
+                           update_store_record, _read_xlsx_sheet)
 
 VINTED_BUNDLE_ID = "lt.manodrabuziai.fr"
 GOOGLE_AUTH_OCR = Path(__file__).resolve().parents[1] / "native" / "google_auth_ocr.swift"
@@ -887,9 +888,33 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
             raise HumanRequired(str(exc), page="Local workbook password writeback",
                                 options=["review_target_workbook_or_cells"]) from exc
         run.record_evidence(step_id, sheet_result)
+    if account_row is None:
+        raise TencentDocsReviewRequired("Task 4 number increment requires an explicitly verified account row")
+    workbook_path = Path(resources.tencent_local_workbook_path).expanduser()
+    rows = _read_xlsx_sheet(workbook_path, resources.tencent_sheet_name)
+    previous_number = rows.get(account_row - 1, {}).get(resources.tencent_device_number_column, "").strip()
+    current_number = rows.get(account_row, {}).get(resources.tencent_device_number_column, "").strip()
+    try:
+        next_number = increment_trailing_number(previous_number)
+    except ValueError as exc:
+        raise TencentDocsReviewRequired(str(exc)) from exc
+    with run.step("Increment AD/phone number after password writeback",
+                  target=f"{resources.tencent_device_number_column}{account_row}",
+                  metadata={"action_id": action_id, "increment": 1,
+                            "number_value_recorded": False}) as step_id:
+        if current_number not in {"", next_number}:
+            raise TencentDocsReviewRequired("Task 4 number target contains a conflicting value")
+        number_result = update_store_record(
+            document_name=resources.tencent_doc_name, account_index=account_index,
+            account_row=account_row, device_number=next_number,
+            expected_device_number=current_number)
+        run.record_evidence(step_id, {"cell": number_result["device_number_cell"],
+                                      "writeback_verified": number_result["verified"],
+                                      "number_value_recorded": False})
     return {"action_id": action_id, "strategy_id": "vinted-password-number-v1",
             "result": "vinted_password_change_verified",
-            "username_source": "vinted_page_suggestion", "document_row_updated": True}
+            "username_source": "vinted_page_suggestion", "document_row_updated": True,
+            "device_number_incremented": True}
 
 
 def _complete_vinted_registration(run, client: WDAClient, *, store_password: str | None,

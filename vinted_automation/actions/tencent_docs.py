@@ -18,6 +18,14 @@ class TencentDocsReviewRequired(RuntimeError):
     """The target workbook/cells could not be proven safe to update."""
 
 
+def increment_trailing_number(value: str) -> str:
+    """Increment the final digit run while preserving its width and prefix."""
+    match = re.fullmatch(r"(.*?)(\d+)", (value or "").strip())
+    if not match:
+        raise ValueError("AD/手机编号 must end in digits before it can be incremented")
+    return f"{match.group(1)}{int(match.group(2)) + 1:0{len(match.group(2))}d}"
+
+
 def _is_eligible_registration_row(*, store_name: str, store_password: str,
                                   email: str, password: str) -> bool:
     """Apply the registration-row rule shared with the sheet reader."""

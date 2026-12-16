@@ -42,10 +42,9 @@ class WorkflowResources:
     tencent_google_password_column: str = "J"
     tencent_recovery_email_column: str = "K"
     tencent_totp_column: str = "L"
-    # User confirmed the correct header at C2 is AD/手机号; the screenshot's
-    # apparent AP/手机号 was a typo. This value is also used to rename AMG's
+    # Current local workbook header at C2 is AD/手机编号. This value is also used to rename AMG's
     # selected current backup after incrementing its trailing number.
-    tencent_device_number_field: str = "AD/手机号"
+    tencent_device_number_field: str = "AD/手机编号"
     tencent_device_number_header_cell: str = "C2"
     tencent_device_number_column: str = "C"
     shadowrocket_bundle_id: str = "com.liguangming.Shadowrocket"

@@ -11,6 +11,7 @@ from vinted_automation.actions.tencent_docs import (
     _is_eligible_registration_row,
     _read_xlsx_sheet,
     _read_registration_account_from_xlsx,
+    increment_trailing_number,
     update_store_record,
 )
 from vinted_automation.workflow_config import WorkflowResources
@@ -27,6 +28,7 @@ def _write_xlsx_fixture(path: Path, *, wrong_headers=False):
         "old-shop", "old-password", "used@example.test", "used-mail-password",
         "free@example.test", "free-mail-password", "recovery@example.test",
         "otpauth://totp/fixture?secret=TESTONLY", "second@example.test", "second-password",
+        "AD/手机编号", "unit-009",
     ]
     shared = ElementTree.Element(f"{{{main}}}sst", count=str(len(values)), uniqueCount=str(len(values)))
     for value in values:
@@ -48,8 +50,9 @@ def _write_xlsx_fixture(path: Path, *, wrong_headers=False):
             cell = ElementTree.SubElement(row, f"{{{main}}}c", r=f"{column}{row_number}", t="s")
             ElementTree.SubElement(cell, f"{{{main}}}v").text = str(index)
 
-    add_row(2, {"E": 0, "G": 1, "I": 2 if not wrong_headers else 0, "J": 3, "K": 4, "L": 5})
-    add_row(3, {"E": 6, "G": 7, "I": 8, "J": 9})
+    add_row(2, {"C": 16, "E": 0, "G": 1, "I": 2 if not wrong_headers else 0,
+                "J": 3, "K": 4, "L": 5})
+    add_row(3, {"C": 17, "E": 6, "G": 7, "I": 8, "J": 9})
     add_row(4, {"I": 10, "J": 11, "K": 12, "L": 13})
     add_row(5, {"I": 14, "J": 15})
     with ZipFile(path, "w") as archive:
@@ -93,6 +96,12 @@ class RegistrationAccountEligibilityTests(unittest.TestCase):
             store_name="  ", store_password="\t", email="mailbox@example.test",
             password="mailbox-password",
         ))
+
+    def test_increments_trailing_number_and_preserves_width(self):
+        self.assertEqual(increment_trailing_number("yf-82-146"), "yf-82-147")
+        self.assertEqual(increment_trailing_number("unit-009"), "unit-010")
+        with self.assertRaises(ValueError):
+            increment_trailing_number("no-number")
 
 
 class LocalXlsxAccountSelectionTests(unittest.TestCase):
@@ -142,6 +151,17 @@ class LocalXlsxAccountSelectionTests(unittest.TestCase):
         self.assertEqual(cells[3]["E"], "old-shop")
         self.assertEqual(cells[3]["G"], "old-password")
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_task4_number_write_checks_header_and_previous_value(self):
+        with patch.dict(os.environ, {"VINTED_TENCENT_XLSX_PATH": str(self.path)}):
+            result = update_store_record(
+                document_name="local copy", account_index=1, account_row=4,
+                device_number="unit-010", expected_device_number="",
+            )
+        cells = _read_xlsx_sheet(self.path, "工作表1")
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["device_number_cell"], "C4")
+        self.assertEqual(cells[4]["C"], "unit-010")
 
     def test_conflict_refuses_local_write_without_changing_file(self):
         with ZipFile(self.path, "r") as source:

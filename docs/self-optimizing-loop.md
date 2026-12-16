@@ -67,10 +67,10 @@ Recorder 写回运行、步骤、耗时和脱敏结果
 | `vinted.reinstall` | 开启并连接 Wi-Fi、关闭代理，从官方商店重装 Vinted，完成后关闭 Wi-Fi |
 | `environment.refresh` | 开启代理、刷新 IP，并在 AMG 执行“一键新机” |
 | `vinted.google_register` | 按本次显式输入完成 Google/Vinted 注册 |
-| `vinted.password_number` | 对显式指定账号维护 Vinted 密码；仅在明确提供编号时更新 AD/手机号 |
+| `vinted.password_number` | 对显式指定账号维护 Vinted 密码，密码写回后将上一条有效 AD/手机编号末尾自增 1 写入本行 |
 | `amg.backup.rename` | 将显式指定备份重命名为显式提供的名称 |
 
-已确认的设备与界面资源由 `vinted_automation/workflow_config.py` 集中提供。Task 3 默认以本地副本 `~/CodexData/CodexDownloads/YT-UK-隐身器-task3-local.xlsx` 的“工作表1”为目标；路径可用 `VINTED_TENCENT_XLSX_PATH` 覆盖。Task 3 不应自动读写当前打开的腾讯文档云端副本。`VINTED_TENCENT_DOC_NAME` 只用于其他仍需腾讯文档 UI 的任务。IP 刷新入口按浏览器标签 host/path 匹配并复用，不存储带授权 query 的 URL。所有定位都优先无障碍语义，WDA 点位只用于已核验的同屏布局参考。AMG 当前备份按用户确认以“一键新机后处于选中态的新记录”识别；当前 UI 无障碍树未暴露选中态，程序未能核实时必须暂停改名。腾讯文档 C2=`AD/手机号`，用户已确认这是需要递增末尾数字并用于重命名 AMG 当前备份的字段；截图中读成“AP”是笔误。
+已确认的设备与界面资源由 `vinted_automation/workflow_config.py` 集中提供。Task 3 默认以本地副本 `~/CodexData/CodexDownloads/YT-UK-隐身器-task3-local.xlsx` 的“工作表1”为目标；路径可用 `VINTED_TENCENT_XLSX_PATH` 覆盖。Task 3 不应自动读写当前打开的腾讯文档云端副本。`VINTED_TENCENT_DOC_NAME` 只用于其他仍需腾讯文档 UI 的任务。IP 刷新入口按浏览器标签 host/path 匹配并复用，不存储带授权 query 的 URL。所有定位都优先无障碍语义，WDA 点位只用于已核验的同屏布局参考。AMG 当前备份按用户确认以“一键新机后处于选中态的新记录”识别；当前 UI 无障碍树未暴露选中态，程序未能核实时必须暂停改名。腾讯文档 C2=`AD/手机编号`，用于 Task 4 自增及后续 AMG 备份改名；截图中“AP”是笔误。
 
 动作实现位于 `vinted_automation/actions/`，通过共享的 WDA 客户端操作 iPhone；路线选择与报告位于 `vinted_automation/optimizer.py`。每个动作自建独立 Recorder 运行记录，优化轮次另建父级记录并通过 `cycle:<run-id>` 关联单个所选动作运行；不得在一轮中串行启动多个任务。
 
