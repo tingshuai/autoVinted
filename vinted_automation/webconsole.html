@@ -6,16 +6,34 @@
   <title>Vinted 任务控制台</title>
   <style>
     :root { color-scheme: light; font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #17212b; background: #f3f6f8; }
-    body { max-width: 900px; margin: 40px auto; padding: 0 20px; }
+    body { max-width: 1320px; margin: 40px auto; padding: 0 24px; }
     h1 { margin-bottom: 8px; } .muted { color: #5b6770; }
     .card { background: white; border: 1px solid #dbe2e8; border-radius: 12px; padding: 20px; margin: 18px 0; box-shadow: 0 2px 8px #182b3b0a; }
-    .actions { display: flex; gap: 18px; flex-wrap: wrap; }
-    .task-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
-    input[type="number"] { width: 150px; border: 1px solid #c9d3dc; border-radius: 6px; padding: 7px 9px; font: inherit; }
-    button { border: 0; border-radius: 8px; background: #126b55; color: white; padding: 12px 18px; font-size: 15px; cursor: pointer; }
+    .console-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr); gap: 20px; align-items: start; }
+    .task-list { display: grid; gap: 12px; }
+    .task-entry { position: relative; display: grid; grid-template-columns: 38px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 14px; border: 1px solid #dbe2e8; border-radius: 10px; background: #fff; transition: border-color .18s, background .18s, box-shadow .18s; }
+    .task-entry[data-status="running"] { border-color: #4c85bd; background: #f0f7ff; box-shadow: 0 0 0 2px #4c85bd20; }
+    .task-entry[data-status="passed"] { border-color: #47a27a; background: #f0faf5; }
+    .task-entry[data-status="failed"] { border-color: #d66b66; background: #fff5f4; }
+    .task-entry[data-status="blocked"] { border-color: #d3a23c; background: #fff9e9; }
+    .task-number { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: #edf1f4; color: #56636d; font-weight: 700; }
+    .task-entry[data-status="running"] .task-number { background: #d8eaff; color: #155da0; }
+    .task-entry[data-status="passed"] .task-number { background: #d9f2e5; color: #13754e; }
+    .task-entry[data-status="failed"] .task-number { background: #fde1df; color: #b42318; }
+    .task-entry[data-status="blocked"] .task-number { background: #ffedbd; color: #8a5b00; }
+    .task-main { min-width: 0; }
+    .task-title { display: block; font-weight: 650; margin-bottom: 8px; }
+    .task-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .task-status { justify-self: end; white-space: nowrap; border-radius: 20px; padding: 4px 9px; background: #edf1f4; color: #56636d; font-size: 12px; font-weight: 650; }
+    .task-entry[data-status="running"] .task-status { background: #d8eaff; color: #155da0; }
+    .task-entry[data-status="passed"] .task-status { background: #d9f2e5; color: #13754e; }
+    .task-entry[data-status="failed"] .task-status { background: #fde1df; color: #b42318; }
+    .task-entry[data-status="blocked"] .task-status { background: #ffedbd; color: #8a5b00; }
+    input[type="number"] { width: 130px; border: 1px solid #c9d3dc; border-radius: 6px; padding: 7px 9px; font: inherit; }
+    button { border: 0; border-radius: 7px; background: #315a7d; color: white; padding: 9px 12px; font-size: 14px; cursor: pointer; }
     button.secondary { background: #315a7d; } button:disabled { opacity: .45; cursor: wait; }
     #connection { font-weight: 600; } .ok { color: #13754e; } .bad { color: #b43636; }
-    ol { list-style: none; margin: 12px 0 0; padding: 0 14px; max-height: 360px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid #e5eaee; border-radius: 8px; }
+    #steps { list-style: none; margin: 12px 0 0; padding: 0 12px; max-height: min(68vh, 720px); overflow-y: auto; overscroll-behavior: contain; border: 1px solid #e5eaee; border-radius: 8px; }
     li { padding: 9px 2px; border-bottom: 1px solid #edf0f2; }
     li:last-child { border-bottom: 0; }
     li.failed, #summary.failure { color: #b42318; font-weight: 600; }
@@ -29,46 +47,57 @@
     dialog li { padding: 7px 0; }
     .dialog-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
     .pill { display: inline-block; border-radius: 20px; background: #edf2f5; padding: 3px 9px; margin-left: 8px; font-size: 12px; }
+    .run-card { position: sticky; top: 16px; min-height: 280px; }
+    .state-legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; color: #5b6770; font-size: 12px; }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-dot { width: 9px; height: 9px; border-radius: 50%; background: #aab4bc; }
+    .legend-dot.running { background: #3478b9; } .legend-dot.passed { background: #23865b; }
+    .legend-dot.failed { background: #c3423f; } .legend-dot.blocked { background: #bd850d; }
+    @media (max-width: 760px) {
+      body { margin: 24px auto; padding: 0 14px; }
+      .console-layout { grid-template-columns: 1fr; }
+      .run-card { position: static; min-height: 0; }
+      #steps { max-height: 45vh; }
+      .task-entry { grid-template-columns: 34px minmax(0, 1fr); }
+      .task-status { grid-column: 2; grid-row: 1; justify-self: end; }
+      .task-main { grid-column: 1 / -1; }
+    }
     code { overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
   <h1>Vinted 任务控制台</h1>
   <p class="muted">各任务彼此独立。点击后会在本机 Mac 执行，并通过 WebSocket 实时接收 Recorder 步骤状态。</p>
+  <div class="console-layout">
   <section class="card">
     <p>服务状态：<span id="connection">正在连接…</span></p>
-    <div class="actions">
-      <div class="task-entry">
-        <button data-action="vinted.reinstall">任务一：官方重装 Vinted</button>
-        <button class="details-button" data-details="vinted.reinstall" aria-label="查看任务一详情">ⓘ 查看步骤</button>
+    <div class="task-list" aria-label="独立任务列表">
+      <div class="task-entry" data-task="vinted.reinstall" data-status="pending" aria-label="任务一，未执行">
+        <span class="task-number" aria-hidden="true">1</span><div class="task-main"><span class="task-title">官方重装 Vinted</span><div class="task-controls"><button data-action="vinted.reinstall">运行任务一</button><button class="details-button" data-details="vinted.reinstall" aria-label="查看任务一详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
-      <div class="task-entry">
-        <button class="secondary" data-action="environment.refresh">任务二：网络与设备环境更新</button>
-        <button class="details-button" data-details="environment.refresh" aria-label="查看任务二详情">ⓘ 查看步骤</button>
+      <div class="task-entry" data-task="environment.refresh" data-status="pending" aria-label="任务二，未执行">
+        <span class="task-number" aria-hidden="true">2</span><div class="task-main"><span class="task-title">网络与设备环境更新</span><div class="task-controls"><button class="secondary" data-action="environment.refresh">运行任务二</button><button class="details-button" data-details="environment.refresh" aria-label="查看任务二详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
-      <div class="task-entry">
-        <label for="task3-account-index">任务三账号序号</label>
-        <input id="task3-account-index" type="number" min="1" max="28" value="1">
-        <button data-action="vinted.google_register">任务三：Google/Vinted 注册</button>
-        <button class="details-button" data-details="vinted.google_register" aria-label="查看任务三详情">ⓘ 查看步骤</button>
+      <div class="task-entry" data-task="vinted.google_register" data-status="pending" aria-label="任务三，未执行">
+        <span class="task-number" aria-hidden="true">3</span><div class="task-main"><span class="task-title">Google/Vinted 注册</span><div class="task-controls"><label for="task3-account-index">账号序号</label><input id="task3-account-index" type="number" min="1" max="28" value="1"><button data-action="vinted.google_register">运行任务三</button><button class="details-button" data-details="vinted.google_register" aria-label="查看任务三详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
-      <div class="task-entry">
-        <label for="task4-account-row">任务四工作表行号</label>
-        <input id="task4-account-row" type="number" min="3" max="30" placeholder="先选择账号所在行">
-        <button class="secondary" data-action="vinted.password_number">任务四：修改密码并自增编号</button>
-        <button class="details-button" data-details="vinted.password_number" aria-label="查看任务四详情">ⓘ 查看步骤</button>
+      <div class="task-entry" data-task="vinted.password_number" data-status="pending" aria-label="任务四，未执行">
+        <span class="task-number" aria-hidden="true">4</span><div class="task-main"><span class="task-title">修改密码并自增编号</span><div class="task-controls"><label for="task4-account-row">工作表行号</label><input id="task4-account-row" type="number" min="3" max="30" placeholder="选择账号行"><button class="secondary" data-action="vinted.password_number">运行任务四</button><button class="details-button" data-details="vinted.password_number" aria-label="查看任务四详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
-      <div class="task-entry">
-        <button data-action="amg.backup.rename">任务五：AMG 备份重命名</button>
-        <button class="details-button" data-details="amg.backup.rename" aria-label="查看任务五详情">ⓘ 查看步骤</button>
+      <div class="task-entry" data-task="amg.backup.rename" data-status="pending" aria-label="任务五，未执行">
+        <span class="task-number" aria-hidden="true">5</span><div class="task-main"><span class="task-title">AMG 备份重命名</span><div class="task-controls"><button data-action="amg.backup.rename">运行任务五</button><button class="details-button" data-details="amg.backup.rename" aria-label="查看任务五详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
     </div>
     <p class="muted">任务二会启用 Shadowrocket、刷新现有授权 IP 页面，并在 AMG 执行“一键新机”。</p>
   </section>
-  <section class="card">
+  <section class="card run-card">
     <h2 id="run-title">运行状态</h2><p id="summary" class="muted">等待启动任务。</p>
     <ol id="steps" aria-live="polite" aria-label="任务步骤日志"></ol>
+    <div class="state-legend" aria-label="任务颜色状态说明">
+      <span class="legend-item"><i class="legend-dot"></i>未执行</span><span class="legend-item"><i class="legend-dot running"></i>执行中</span><span class="legend-item"><i class="legend-dot passed"></i>已完成</span><span class="legend-item"><i class="legend-dot failed"></i>失败</span><span class="legend-item"><i class="legend-dot blocked"></i>需处理</span>
+    </div>
   </section>
+  </div>
   <dialog id="details-dialog" aria-labelledby="details-title">
     <h2 id="details-title"></h2>
     <ol id="details-list"></ol>
@@ -80,6 +109,16 @@
     const steps = document.querySelector('#steps');
     const title = document.querySelector('#run-title');
     const buttons = [...document.querySelectorAll('button[data-action]')];
+    const taskEntries = [...document.querySelectorAll('.task-entry[data-task]')];
+    const taskStatusLabels = {pending: '未执行', running: '执行中', passed: '已完成', failed: '失败', blocked: '需处理', cancelled: '已取消'};
+    let activeAction = null;
+    function setTaskStatus(action, state) {
+      const entry = taskEntries.find(item => item.dataset.task === action);
+      if (!entry) return;
+      entry.dataset.status = state;
+      entry.querySelector('.task-status').textContent = taskStatusLabels[state] || '状态未知';
+      entry.setAttribute('aria-label', `${actionNames[action]}，${taskStatusLabels[state] || '状态未知'}`);
+    }
     const detailsDialog = document.querySelector('#details-dialog');
     const detailsTitle = document.querySelector('#details-title');
     const detailsList = document.querySelector('#details-list');
@@ -212,6 +251,8 @@
       socket.onmessage = event => {
         const data = JSON.parse(event.data);
         if (data.type === 'status') {
+          activeAction = data.action;
+          setTaskStatus(data.action, data.status === 'starting' ? 'running' : data.status);
           title.textContent = `运行状态：${localizedStatus(data.status)}`;
           summary.textContent = `${actionNames[data.action] || '任务'}${data.status === 'running' ? '正在执行。步骤状态会实时更新。' : '即将启动。'}`;
         } else if (data.type === 'run') {
@@ -234,6 +275,7 @@
             item.append(detail);
           }
         } else if (data.type === 'complete') {
+          setTaskStatus(activeAction, data.status);
           title.textContent = `运行结束：${localizedStatus(data.status)}`;
           const result = data.status === 'passed' ? '任务完成，结果检查通过。' : data.status === 'blocked' ? '任务已暂停，需要完成页面提示的持有人操作。' : data.status === 'failed' ? '任务失败，请检查失败步骤和运行记录。' : '任务已结束。';
           summary.textContent = `${result}${data.run_id ? ` 运行记录 ID：${data.run_id}` : ''}`;
@@ -249,6 +291,8 @@
     buttons.forEach(button => button.addEventListener('click', () => {
       if (!socket || socket.readyState !== WebSocket.OPEN) { summary.textContent = 'WebSocket 尚未连接'; return; }
       buttons.forEach(b => b.disabled = true); steps.replaceChildren(); summary.classList.remove('failure');
+      activeAction = button.dataset.action;
+      setTaskStatus(activeAction, 'running');
       title.textContent = `准备运行：${actionNames[button.dataset.action]}`;
       const request = {type: 'start', action: button.dataset.action};
       if (button.dataset.action === 'vinted.google_register') {
@@ -259,6 +303,7 @@
         if (!value) {
           summary.textContent = '请先填写任务四账号所在的工作表行号。';
           buttons.forEach(b => b.disabled = false);
+          setTaskStatus(activeAction, 'pending');
           return;
         }
         request.account_row = Number(value);
