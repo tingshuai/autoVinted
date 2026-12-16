@@ -58,6 +58,10 @@
         <button class="secondary" data-action="vinted.password_number">任务四：修改密码并自增编号</button>
         <button class="details-button" data-details="vinted.password_number" aria-label="查看任务四详情">ⓘ 查看步骤</button>
       </div>
+      <div class="task-entry">
+        <button data-action="amg.backup.rename">任务五：AMG 备份重命名</button>
+        <button class="details-button" data-details="amg.backup.rename" aria-label="查看任务五详情">ⓘ 查看步骤</button>
+      </div>
     </div>
     <p class="muted">任务二会启用 Shadowrocket、刷新现有授权 IP 页面，并在 AMG 执行“一键新机”。</p>
   </section>
@@ -123,13 +127,23 @@
           '确认返回 Security 页面后，将密码写回同一账号行“店铺密码”。',
           '密码回填后，将上一条有效 AD/手机编号末尾自增 1 并写入该行。'
         ]
+      },
+      'amg.backup.rename': {
+        title: '任务五：AMG 备份重命名',
+        steps: [
+          '自动读取最近一次成功的任务四运行记录，并核验对应工作表 C 列编号。',
+          '通过 WDA 检查 AMG 当前使用的唯一备份，并用 AMG 本地接口交叉核验。',
+          '将当前备份重命名为任务四 AD/手机编号字段的值。',
+          '刷新备份列表，核验当前标记、名称和记录数量。'
+        ]
       }
     };
     const actionNames = {
       'vinted.reinstall': '任务一：官方重装 Vinted',
       'environment.refresh': '任务二：网络与设备环境更新',
       'vinted.google_register': '任务三：Google/Vinted 注册',
-      'vinted.password_number': '任务四：密码与编号维护'
+      'vinted.password_number': '任务四：密码与编号维护',
+      'amg.backup.rename': '任务五：AMG 备份重命名'
     };
     const statusNames = {
       starting: '准备启动', running: '执行中', passed: '成功',
@@ -182,6 +196,10 @@
       'Enter and submit new Vinted shop password': '填写并提交新店铺密码',
       'Write the changed password to the selected workbook row': '将新密码写回所选账号行',
       'Increment AD/phone number after password writeback': '密码回填后自增 AD/手机编号',
+      'Resolve the latest verified Task 4 AD number': '读取最近一次任务四已核验编号',
+      'Open AMG backup records and uniquely identify current backup': '核验 AMG 当前使用的唯一备份',
+      'Rename current AMG backup through official local API': '通过 AMG 本地接口重命名当前备份',
+      'Refresh AMG backup list and verify selected record name': '刷新列表并核验备份名称',
       'Verify Shadowrocket proxy after IP and AMG actions': '核验 IP 刷新和 AMG 操作后的代理状态'
     };
     const localizedStatus = status => statusNames[status] || '状态未知';

@@ -68,6 +68,14 @@ ACTION_REGISTRY = {
         "legacy_patterns": (),
         "manual_gate": True,
     },
+    "amg.backup.rename": {
+        "name": "AMG backup rename",
+        "risk_order": 3,
+        "routes": ["amg-selected-record-official-api-v1"],
+        "default_route": "amg-selected-record-official-api-v1",
+        "legacy_patterns": (),
+        "manual_gate": True,
+    },
 }
 
 

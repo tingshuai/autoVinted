@@ -29,6 +29,7 @@ ACTIONS = {
     "environment.refresh": "Environment refresh",
     "vinted.google_register": "Vinted Google registration",
     "vinted.password_number": "Vinted password and AD/phone number maintenance",
+    "amg.backup.rename": "AMG backup rename (uses latest verified Task 4 number)",
 }
 ACTIVE = threading.Lock()
 

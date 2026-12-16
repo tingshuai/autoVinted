@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from .actions import environment_refresh, google_signup, reinstall, wlan
+from .actions import amg_backup_rename, environment_refresh, google_signup, reinstall, wlan
 from .actions.google_signup import HumanRequired
 from .wda import WDAClient, WDAError
 from .workflow_config import WorkflowResources
@@ -29,6 +29,9 @@ ACTION_CONFIG = {
     "vinted.password_number": ("Vinted password and AD/phone number maintenance",
                                google_signup.VINTED_BUNDLE_ID, google_signup.run,
                                "vinted-password-number-v2", "vinted.password_number"),
+    "amg.backup.rename": ("AMG backup rename", amg_backup_rename.AMG_BUNDLE_ID,
+                          amg_backup_rename.run_action,
+                          amg_backup_rename.STRATEGY_ID, "amg.backup.rename"),
 }
 
 
@@ -138,6 +141,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = google_signup.set_vinted_password_for_task4(
                     action_run, client, account_index=account_index, account_row=account_row,
                     action_id=label, resources=WorkflowResources())
+            elif action_id == "amg.backup.rename":
+                result = action_fn(action_run, client, lease.url, WorkflowResources())
             else:
                 result = action_fn(action_run, client, account_index=account_index, account=account,
                                    use_existing_google_account=use_existing_google_account,
