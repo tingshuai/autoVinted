@@ -77,8 +77,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
--- Secrets are represented by external vault references only. Raw credentials,
--- cookies, tokens, OTP seeds, and full authorization URLs never belong in SQLite.
+-- The local project recorder may store explicitly authorized test account
+-- passwords and verification codes. Other secrets use external vault references.
 CREATE TABLE IF NOT EXISTS secret_refs (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,

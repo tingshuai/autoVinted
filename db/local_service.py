@@ -28,7 +28,7 @@ class Handler(BaseHTTPRequestHandler):
         "artifacts": {"id", "run_id", "step_id", "kind", "local_path", "content_hash", "redacted", "metadata_json"},
         "secret_refs": {"id", "provider", "vault_name", "vault_item_ref", "purpose"},
     }
-    FORBIDDEN = {"password", "cookie", "cookies", "token", "otp_seed", "recovery_code", "authorization_url", "authorizationurl", "secret_value", "secret"}
+    FORBIDDEN = {"cookie", "cookies", "token", "otp_seed", "recovery_code", "authorization_url", "authorizationurl", "secret_value", "secret"}
 
     @classmethod
     def contains_forbidden(cls, value):

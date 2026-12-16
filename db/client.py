@@ -13,17 +13,21 @@ import uuid
 
 _URL_QUERY = re.compile(r"(?i)\b(https?://[^\s?#\"'<>]+)\?[^\s#\"'<>]*")
 _SECRET_PAIR = re.compile(
-    r"(?i)\b(password|passwd|passcode|secret|token|cookie|authorization|otp|recovery[_ -]?code)"
+    r"(?i)\b(secret|token|cookie|authorization|recovery[_ -]?code)"
     r"(\s*[:=]\s*)([^\s,;&\"']+)"
+)
+_VERIFICATION_CODE_PAIR = re.compile(
+    r"(?i)\b(verification[_ -]?code)(\s*[:=]\s*)([^\s,;&\"']+)"
 )
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
 
 
 def sanitize_diagnostic(value, *, limit=600):
-    """Keep useful exception detail while removing common credential and URL secrets."""
+    """Keep local test diagnostics, including authorized passwords and verification codes."""
     text = str(value or "").replace("\r", " ").replace("\n", " ")
     text = _URL_QUERY.sub(r"\1?[query redacted]", text)
     text = _SECRET_PAIR.sub(r"\1\2[redacted]", text)
+    text = _VERIFICATION_CODE_PAIR.sub(r"\1\2\3", text)
     text = _BEARER.sub(lambda match: match.group(1) + " [redacted]", text)
     return text[:limit]
 
@@ -58,7 +62,7 @@ class Recorder:
             self.finish(
                 "failed" if failed else "passed",
                 result_code="unhandled_exception" if failed else "completed",
-                summary="Run ended with an exception; see redacted step records." if failed else "Run completed.",
+                summary="Run ended with an exception; see the recorded step details." if failed else "Run completed.",
             )
         return False
 

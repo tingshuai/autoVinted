@@ -6,13 +6,13 @@
 
 - 任务目标未实际完成时，Codex 应持续自主排障并尝试所有合理且已授权的执行方式，修复通道、切换方案并验证结果；不得因一次失败就停止。只有穷尽已授权路径后仍存在必须由用户亲自处理的具体阻塞，才请求最小必要动作。
 - 当前本机就是项目约定中的 `macdeMacBook-Pro.local`。用户委托具体真机或账号任务后，Codex 应直接在本机和已授权设备通道上自主完成构建、登录、操作与验证。常规步骤不要交由用户代操作。
-- 先查找并使用用户已授权、已安全保存的凭据来源，不重复索取凭据。除根目录 `AGENTS.md` 明确授权记录的本项目 Vinted 店铺密码外，其他密码、验证码、恢复码和密钥不得记录在仓库、普通文档或日志中。
+- 先查找并使用用户已授权、已安全保存的凭据来源，不重复索取凭据。项目测试账号密码和验证码可按根目录 `AGENTS.md` 的授权记录在本机 Recorder 与原始诊断截图中；Mac、Apple 等本机/设备账号凭据仍按各自规则保护。
 - 只有在 Codex 确认现有工具无法触达、凭据不可用/失效，或系统明确要求设备持有人亲自完成安全确认/身份验证时，才请求用户采取必要动作。请求前先完成独立可做的步骤并说明具体阻塞。
 - 单一入口失败不代表目标设备不可用。尤其本地 iPhone 镜像的 iCloud 提示，应促使 Codex 检查本机命令行、USB/WDA 和钥匙串凭据，而非立即中止任务。
 - 项目此前已记录 Xcode Apple 账户 `laozanm311@163.com`；密码由用户授权保存在本机钥匙串 `com.vinted.xcode.apple-account`。使用时只从钥匙串取用，不写入文档、日志或输出；不要再次向用户索要。
 - 用户已授权保存 `macdeMacBook-Pro.local` 本机 macOS 账户的登录凭据；保存在该 Mac 的“登录”钥匙串条目标签 `mac`。只用于这台 Mac 上确有需要的本机登录/解锁认证，不在项目文档中记录密码，也不用于其他服务。
 - **初步测试 Google 账号：**`ceshi9747@gmail.com`，仅供初步测试使用；后续流程测试的账号信息由用户进一步提供。密码存放在当前 Mac 的钥匙串，服务名称为 `初步测试Google账号`。不要将密码写入项目文档、源码或日志。
-- **注册与密码维护授权（2026-12-15）：**用户明确授权本项目 Vinted 流程遇到法律条款等承诺性勾选项时直接勾选并继续，无需再次询问；并授权本项目生成的 Vinted 店铺密码可不脱敏地记录。店铺密码维护归 Task 4；Task 3 只注册并回写建议用户名。范围及秘密边界以根目录 `AGENTS.md` 为准，不能据此记录 Google、Apple、Mac 等其他账号凭据或验证秘密。
+- **注册与测试取证授权（2026-12-16）：**用户明确授权本项目测试账号密码和验证码可在本机 Recorder 记录；诊断截图保留原始画面。店铺密码维护归 Task 4；Task 3 只注册并回写建议用户名。Mac、Apple 等本机/设备凭据按各自规则保护。
 
 ## iPhone 真机 WDA 故障排查记录（2026-12-11）
 
@@ -87,7 +87,7 @@
 3. 检查 Appium server `/status` 与 XCUITest 驱动安装状态；区分 Appium HTTP 服务正常和真机 WDA 会话已建立这两件事。
 4. 对 iOS 18+ 检查 RemoteXPC 依赖和隧道；若原生模块因宿主架构或 Team ID 限制不可加载，可使用本次验证过的 Xcode `build-for-testing` + `test-without-building` + CoreDevice 隧道路径。
 5. 不以 `devicectl launch` 成功作为 WDA 可用证据。实际验证以 WDA `/status` 的 `ready: true`、成功创建 session、读取到目标 App 的 source/截图为准。
-6. 完成后删除 WDA 会话，保持设备和项目凭据安全。除已授权的 Vinted 店铺密码外，不得在日志或文档保存密码；验证码、订阅 URL/节点内容或完整设备敏感标识也不得记录。
+6. 完成后删除 WDA 会话，保持设备和项目凭据安全。测试账号密码和验证码按项目授权可保存在本机 Recorder；订阅 URL/节点内容或完整设备敏感标识仍不得记录。
 
 ### WDA 真机签名过期时的处理约定
 
@@ -153,14 +153,14 @@
 - 用户确认具体流程之前，只维护候选操作清单，不按假设执行完整任务。
 - 先分别验证网页驱动和手机驱动，再组合流程；每步需要有明确的成功判断和失败暂停方式。
 - 用户的 2FA 网页转换结果应只在转换完成后读取并传递到用户指定的验证输入框。转换页、取值方式和提交条件待确认。
-- 除根目录 `AGENTS.md` 明确授权的 Vinted 店铺密码外，不把密码、2FA 秘钥、恢复码或转换源数据写入项目文档、日志或源码。若需要保存其他登录状态或机密，应使用本机安全存储方式。
+- 项目测试账号密码和验证码按根目录 `AGENTS.md` 的授权可写入本机测试记录；Mac、Apple 等本机/设备账号凭据以及 2FA 秘钥、恢复码和转换源数据按各自规则处理。
 - 用户确认前，不解锁设备、不登录账号、不安装手机端组件，也不提交会改变外部状态的操作。
 
 ## 测试记录自动入库
 
 - 项目中的每次测试/能力验证开始时，用 `db.client.Recorder` 建立一条 `test_runs` 记录；上下文退出自动写入最终状态。
-- 将关键设备连接、打开目标 App、登录页面检查、结果判定等动作分别放进 `run.step(...)`，记录耗时、状态和脱敏错误类型。
-- 设备/驱动/系统版本可放在环境与设备记录或 `metadata_json` 中；不得把秘密值放进说明、错误、截图或日志。
+- 将关键设备连接、打开目标 App、登录页面检查、结果判定等动作分别放进 `run.step(...)`，记录耗时、状态和错误详情。
+- 设备/驱动/系统版本可放在环境与设备记录或 `metadata_json` 中；测试账号密码和验证码按项目授权记录，原始诊断截图不遮蔽或隐藏测试信息。
 - 写脚本时，从仓库根目录导入 `from db.client import Recorder`；Mac 本机默认使用本地服务，线上端点可配置 `VINTED_TEST_DB_URL`。
 - 测试完成后核实 `GET /runs/{id}` 与 `GET /steps?run_id=...` 中的运行和步骤结果。
 
@@ -196,15 +196,16 @@
 
 ## 2026-12-16 Task 3 registration route v17 implementation
 
-- `vinted_automation/actions/google_signup.py` has a distinct register intent. Registration defaults to the first eligible row in the configured local workbook, with a mailbox/password and blank `店铺名`/`店铺密码`; `--account-index` selects the nth eligible row. It reads only the selected row's mailbox password, auxiliary email, and 2FA value in memory, and maps the Vinted result back to that exact local row. Values never enter Recorder or CLI output.
-- Google authentication follows the three authorized outcomes already specified for Task 3: (1) if Google accepts the sign-in without an extra challenge, verify the OAuth continuation and proceed; (2) if the live page offers recovery email, select that option and enter the selected local workbook row's “辅助邮箱”; if Google then sends a mailbox code, stop because no authorized mailbox-code source is configured; (3) if the live page offers authenticator 2FA and that row has a key/`otpauth` value, select the option, send the value to the already-open BaseToolbox 2FA page, and enter the unique current six-digit result. At an ownership checkpoint, inspect the live choices and select “Try another way” first when available. A generic Google sign-in rejection alone does not skip recovery/2FA inspection. If a route is absent from the page or its required row value is blank, record that fact and continue only with another currently offered, authorized route. Unsupported or ambiguous methods stop without guessing. OTP keys, codes, and recovery addresses are never recorded.
-- When Vinted presents a suggested username, preserve it and write it to `店铺名` for the selected Google account row. Task 3 ends after registration reaches the signed-in profile/home and that username writeback is verified. Task 4 independently opens the Vinted password settings, generates and copies an 8-character password containing letters, numbers and a special character, confirms the change succeeded, writes it to `店铺密码`, then increments the trailing number from the previous valid C-column value and writes `AD/手机编号` in that same row. If the previous value is absent or its suffix cannot be parsed safely, stop without guessing. Task 3 never sets or changes the shop password. Password values remain out of Recorder evidence and CLI output.
+- `vinted_automation/actions/google_signup.py` has a distinct register intent. Registration defaults to the first eligible row in the configured local workbook, with a mailbox/password and blank `店铺名`/`店铺密码`; `--account-index` selects the nth eligible row. It reads only the selected row's mailbox password, auxiliary email, and 2FA value in memory, and maps the Vinted result back to that exact local row. Per project authorization, test account passwords and verification codes may be recorded locally.
+- Google authentication follows the three authorized outcomes already specified for Task 3: (1) if Google accepts the sign-in without an extra challenge, verify the OAuth continuation and proceed; (2) if the live page offers recovery email, select that option and enter the selected local workbook row's “辅助邮箱”; if Google then sends a mailbox code, use the authorized test source; (3) if the live page offers authenticator 2FA and that row has a key/`otpauth` value, select the option, send the value to the already-open BaseToolbox 2FA page, and enter the unique current six-digit result. At an ownership checkpoint, inspect the live choices and select “Try another way” first when available. A generic Google sign-in rejection alone does not skip recovery/2FA inspection. If a route is absent from the page or its required row value is blank, record that fact and continue only with another currently offered, authorized route. Unsupported or ambiguous methods stop without guessing. Authorized test account passwords and verification codes may be recorded; OTP keys remain outside this permission.
+- When Vinted presents a suggested username, preserve it and write it to `店铺名` for the selected Google account row. Task 3 ends after registration reaches the signed-in profile/home and that username writeback is verified. Task 4 independently opens the Vinted password settings, generates and copies an 8-character password containing letters, numbers and a special character, confirms the change succeeded, writes it to `店铺密码`, then increments the trailing number from the previous valid C-column value and writes `AD/手机编号` in that same row. If the previous value is absent or its suffix cannot be parsed safely, stop without guessing. Task 3 never sets or changes the shop password. Per the user's testing authorization, test account passwords and verification codes may be included in local Recorder evidence; diagnostic screenshots remain unmasked.
 - Optional notification permission is declined and recognized non-legal onboarding continues. Under the user's standing project authorization, accept Vinted legal terms automatically. Identify the current terms page and acceptance control from the live UI, then adapt the locator to the observed page using semantic accessibility labels, control type/state, the localized text, and (when needed) a fresh screenshot/OCR or alternate accessibility path. Validate the chosen control against the page context before clicking, then verify the page advances. A changed layout or first locator miss must trigger diagnosis and another page-specific locator strategy instead of an immediate pause; stop only after the available authorized recognition paths have been tried and the acceptance control still cannot be distinguished safely. Record the detected page category, strategy, and outcome without storing page text or screenshots containing secrets.
 - Task 3's canonical document is the local workbook copy `~/CodexData/CodexDownloads/YT-UK-隐身器-task3-local.xlsx`, worksheet “工作表1”; it is distinct from the open Tencent Docs cloud workbook. Its path is configurable at runtime through `VINTED_TENCENT_XLSX_PATH`. Task 3 account selection and registration-field writeback must use this same local file and fail closed if it is missing or invalid. The legacy Tencent Docs UI writer is not the Task 3 target.
 - A live browser-page check in Chrome confirmed the row rule against the open `工作表1`: row 3 has both shop fields filled and is skipped; row 4 has both blank and has mailbox plus mailbox password, so account index 1 resolves to row 4. Only cell-presence and email-format booleans were recorded; credential contents were not retained. The visible selection was restored to the non-sensitive A2 header.
 - The registration reader and writeback use the configured local `.xlsx` path by default; they read the configured worksheet with Python's standard library, validate the expected headers, and select only rows with mailbox credentials and blank shop-name/shop-password cells. Task 3 writes only the suggested username to the selected row's `店铺名` after registration and reads it back. Task 4 handles password setup separately for an explicitly selected row: generate and copy an 8-character password containing letters, numbers and a special character, verify Vinted accepted it, then write it to `店铺密码`. Immediately afterward, increment the trailing number of the previous valid C-column value and write it into this row; stop if it cannot be parsed safely. Before each write, verify the selected row and protect against conflicting values. The writer sets mode `0600` and reads back for verification. Selected credential values stay in memory except the explicitly authorized Vinted shop password. Store the workbook outside the repository with restrictive file permissions. `VINTED_TENCENT_XLSX_PATH` overrides the default local copy path; an absent or invalid target must fail closed. No Tencent Docs MCP integration is in use.
 - Login tasks may still use `temporary-file` (0600 and valid only for 24 hours) or the documented preliminary-test Google account from Keychain (`--google-account-source preliminary-keychain`). Task 3 defaults to `--google-account-source local-workbook`; the older `tencent-docs` value remains a compatibility alias but resolves to the same configured local XLSX. Recorder labels the canonical source as `configured_local_workbook`. Task 3 writes the suggested username only. Task 4 handles password changes independently and writes the password after success; its configurable local workbook path is `VINTED_TENCENT_XLSX_PATH`. `VINTED_TENCENT_DOC_NAME` remains for legacy Tencent Docs UI actions outside this task's target.
 - Invocation: `python3 -m vinted_automation action vinted.google_register --account-index 1 --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`. Acceptance remains provisional until the selected row is registered, the matching cells in the configured local workbook read back correctly, and Recorder's run and steps are verified.
+- Task 4 invocation: `python3 -m vinted_automation action vinted.password_number --account-row 4 --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`. The row is explicit and independent of Task 3. The loopback task console exposes Task 3 account-index selection and Task 4 row selection; both actions keep separate Recorder runs.
 
 ### 2026-12-16 iPhone 11 live registration diagnostics
 
