@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import secrets
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -28,9 +29,25 @@ ACTIONS = {
     "vinted.reinstall": "Vinted uninstall/reinstall",
     "environment.refresh": "Environment refresh",
     "vinted.google_register": "Vinted Google registration",
+    "vinted.safari_register": "Vinted Safari private registration",
     "vinted.password_number": "Vinted password and AD/phone number maintenance",
 }
 ACTIVE = threading.Lock()
+ACK_LOCK = threading.Lock()
+PENDING_ACKS: dict[str, Path] = {}
+REQUESTED_ACKS: set[str] = set()
+ACCEPTED_ACKS: set[str] = set()
+
+
+def _allowed_origin(handler) -> bool:
+    origin = handler.headers.get("Origin", "")
+    host = handler.headers.get("Host", "")
+    allowed = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+    if origin:
+        return (host in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+                and origin == f"http://{host}" and origin in allowed)
+    return (handler.headers.get("Sec-Fetch-Site") == "same-origin"
+            and host in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"})
 
 
 def _read_db(path: str):
@@ -99,30 +116,52 @@ def _run_action(ws, action_id, account_index=1, account_row=None):
         _event(ws, "error", message="Another action is already running")
         return
     try:
+        ack_path = None
+        ack_token = None
         _event(ws, "status", status="starting", action=action_id,
                message="Starting the independent action")
         started = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         command = [sys.executable, "-m", "vinted_automation", "action", action_id]
-        if action_id == "vinted.google_register":
+        if action_id in {"vinted.google_register", "vinted.safari_register"}:
             command.extend(["--account-index", str(account_index)])
         if action_id == "vinted.password_number":
             if not isinstance(account_row, int) or account_row < 3:
                 _event(ws, "error", message="Task 4 requires a valid workbook row")
                 return
             command.extend(["--account-row", str(account_row)])
+        child_env = os.environ.copy()
+        if action_id == "environment.refresh":
+            ack_dir = Path.home() / "CodexData" / "vinted-automation" / "cua-acks"
+            ack_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ack_dir.chmod(0o700)
+            ack_path = ack_dir / "pending.json"
+            token_path = ack_dir / "pending.token"
+            try:
+                ack_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            child_env["VINTED_CUA_ACK_PATH"] = str(ack_path)
+            ack_token = secrets.token_urlsafe(32)
+            child_env["VINTED_CUA_ACK_TOKEN"] = ack_token
+            token_path.write_text(ack_token)
+            token_path.chmod(0o600)
+            with ACK_LOCK:
+                PENDING_ACKS[ack_token] = ack_path
+            command.extend(["--browser-mode", "cua"])
         for flag, env_name in (("--wda-url", "VINTED_WDA_URL"),
                                ("--udid", "VINTED_XCODE_UDID"),
                                ("--device-id", "VINTED_COREDEVICE_ID")):
             value = os.environ.get(env_name)
             if value:
                 command.extend([flag, value])
-        process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(command, cwd=ROOT, env=child_env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True)
         _event(ws, "status", status="running", action=action_id,
                message="Action process started; waiting for Recorder steps")
         run_id = None
         seen_steps = {}
+        verification_request_sent = False
         last_runs_error = None
         process_exit_deadline = None
         while True:
@@ -150,6 +189,18 @@ def _run_action(ws, action_id, account_index=1, account_row=None):
                             _event(ws, "step", step={k: step.get(k) for k in
                                    ("seq", "action", "target", "status", "duration_ms",
                                     "error_type", "error_message")})
+                        if (action_id == "environment.refresh" and ack_token
+                                and not verification_request_sent
+                                and step.get("action") == "Reuse matching open IP refresh tab"
+                                and step.get("status") == "running"):
+                            with ACK_LOCK:
+                                if ack_token in PENDING_ACKS:
+                                    REQUESTED_ACKS.add(ack_token)
+                            verification_request_sent = _event(
+                                ws, "ip_verification_required", run_id=run_id,
+                                token=ack_token,
+                                message=("在 Chrome 中打开已授权的 IP 刷新标签。确认刷新前页面允许刷新；如显示倒计时，等它结束后再重载。"
+                                         "重载后确认链接有效、IP 已更换且显示两个不同 IPv6，再回到此控制台提交核验。"))
                     run = _read_db("/runs/" + run_id)
                     if run.get("status") in {"passed", "failed", "blocked", "cancelled"}:
                         # Re-read after observing the terminal run state so a final
@@ -199,6 +250,17 @@ def _run_action(ws, action_id, account_index=1, account_row=None):
     except Exception as exc:
         _event(ws, "error", message=f"Action could not start ({type(exc).__name__})")
     finally:
+        if 'ack_path' in locals() and ack_path:
+            try:
+                ack_path.unlink(missing_ok=True)
+                (ack_path.parent / "pending.token").unlink(missing_ok=True)
+            except OSError:
+                pass
+        if ack_token:
+            with ACK_LOCK:
+                PENDING_ACKS.pop(ack_token, None)
+                REQUESTED_ACKS.discard(ack_token)
+                ACCEPTED_ACKS.discard(ack_token)
         ACTIVE.release()
 
 
@@ -222,6 +284,24 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/api/ip-verification":
+            if self.headers.get("Host", "") not in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}:
+                self.send_error(403)
+                return
+            with ACK_LOCK:
+                token = next((item for item in REQUESTED_ACKS
+                              if item in PENDING_ACKS and item not in ACCEPTED_ACKS), None)
+                active = bool(PENDING_ACKS)
+                accepted = any(item in ACCEPTED_ACKS for item in PENDING_ACKS)
+            body = json.dumps({"active": active, "pending": token is not None,
+                               "receipt_submitted": accepted, "token": token}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path != "/":
             self.send_error(404)
             return
@@ -234,10 +314,66 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        if self.path != "/api/ip-verification" or not _allowed_origin(self):
+            self.send_error(403 if self.path == "/api/ip-verification" else 404)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if size < 1 or size > 4096:
+                return self.respond(400, {"error": "invalid_payload_size"})
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                return self.respond(400, {"error": "invalid_verification"})
+            token = payload.get("token")
+            ready = payload.get("refresh_ready_before_reload") is True
+            success = (payload.get("page_loaded") is True
+                       and payload.get("link_valid") is True
+                       and payload.get("ip_changed") is True
+                       and payload.get("ipv6_count") == 2
+                       and payload.get("ipv6_distinct") is True)
+            wait_seconds = payload.get("cooldown_wait_seconds", 0)
+            remaining = payload.get("cooldown_seconds_remaining", 0)
+            cooldown_notice = payload.get("cooldown_notice_present") is True
+            if (not isinstance(token, str) or not ready or not success
+                    or not isinstance(wait_seconds, int) or isinstance(wait_seconds, bool)
+                    or not 0 <= wait_seconds <= 86400
+                    or not isinstance(remaining, int) or isinstance(remaining, bool)
+                    or not 0 <= remaining <= 86400):
+                return self.respond(400, {"error": "verification_incomplete"})
+            with ACK_LOCK:
+                matched_key = next((key for key in PENDING_ACKS
+                                    if key in REQUESTED_ACKS
+                                    and secrets.compare_digest(key, token)), None)
+                ack_path = PENDING_ACKS.get(matched_key) if matched_key else None
+                if ack_path is None:
+                    return self.respond(409, {"error": "verification_expired"})
+                data = {"token": token, "page_loaded": True,
+                        "refresh_ready_before_reload": True,
+                        "page_can_refresh_now": remaining == 0,
+                        "cooldown_wait_seconds": wait_seconds,
+                        "cooldown_notice_present": cooldown_notice or remaining > 0,
+                        "cooldown_seconds_remaining": remaining,
+                        "link_valid": True, "ip_changed": True,
+                        "ipv6_count": 2, "ipv6_distinct": True}
+                ack_path.write_text(json.dumps(data))
+                ack_path.chmod(0o600)
+                ACCEPTED_ACKS.add(matched_key)
+            return self.respond(200, {"accepted": True})
+        except (ValueError, OSError, json.JSONDecodeError):
+            return self.respond(400, {"error": "invalid_verification"})
+
+    def respond(self, status: int, payload: dict):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _websocket(self):
-        origin = self.headers.get("Origin", "")
-        host = self.headers.get("Host", "")
-        if origin not in {f"http://{host}", f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}:
+        if not _allowed_origin(self):
             self.send_error(403)
             return
         key = self.headers.get("Sec-WebSocket-Key")

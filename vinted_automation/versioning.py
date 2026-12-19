@@ -6,10 +6,20 @@ from functools import lru_cache
 ROOT = Path(__file__).resolve().parent
 ACTION_FILES = {
     'wlan.toggle': ('actions/wlan.py', 'localization.py', 'locales/eu_candidates.json'),
-    'environment.refresh': ('actions/environment_refresh.py', 'workflow_config.py'),
+    'environment.refresh': ('actions/environment_refresh.py', 'workflow_config.py',
+                            'native/chrome_ip_page_status.swift'),
     'vinted.reinstall': ('actions/reinstall.py', 'actions/wlan.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
     'vinted.google_signup': ('actions/google_signup.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
-    'vinted.google_register': ('actions/google_signup.py', 'actions/tencent_docs.py', 'workflow_config.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'native/google_auth_ocr.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
+    'vinted.google_register': ('actions/google_signup.py', 'actions/slider_challenge.py',
+                               'actions/audio_challenge.py', 'actions/human_verification.py',
+                               'actions/tencent_docs.py', 'workflow_config.py', 'actions/reinstall.py',
+                               'credentials.py', 'native/app_store_sheet.swift',
+                               'native/google_auth_ocr.swift', 'offline_ocr.py', 'localization.py',
+                               'locales/eu_candidates.json'),
+    'vinted.safari_register': ('actions/safari_register.py', 'actions/slider_challenge.py',
+                               'actions/audio_challenge.py', 'actions/human_verification.py',
+                               'actions/tencent_docs.py', 'actions/google_signup.py',
+                               'workflow_config.py'),
     'vinted.password_number': ('actions/google_signup.py', 'actions/tencent_docs.py',
                                'actions/amg_backup_rename.py', 'workflow_config.py'),
 }

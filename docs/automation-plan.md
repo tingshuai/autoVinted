@@ -171,18 +171,21 @@
 - WLAN、卸载/安装、Google 登录已有独立动作脚本。其余任务也应采用独立任务名；不得由编排层串联。各任务单独记录和验证，跨任务数据只作为显式输入传递。
 - 完整无人值守是最终方向。系统先尝试所有已有授权且符合服务规则的恢复方法；无法通过授权恢复的身份验证必须保留现场，等待最小持有人动作并支持续跑。
 
-## 已确认的独立任务定义（2026-12-14，2026-12-15 更新）
+## 已确认的独立任务定义（2026-12-14，2026-12-15 更新；2026-12-19 增加 3.1）
 
 各任务的名称、边界、腾讯文档字段映射和动作细节以根目录 `AGENTS.md` 为准。以下编号只用于识别任务，不表示执行顺序或依赖：
 
 1. `vinted.reinstall` — 确认 Wi-Fi 已连接、关闭 Shadowrocket 代理，从官方商店重装 Vinted；安装完成后关闭 Wi-Fi，并核验 Vinted 仍已安装。
 2. `environment.refresh` — 开启 Shadowrocket 代理、刷新 IP，并在 AMG 执行“一键新机”。
 3. `vinted.google_register` — 按本次显式输入执行 Google/Vinted 注册，并将建议用户名写回该行“店铺名”；不设置或修改店铺密码。
+3.1. `vinted.safari_register` — 与任务 3 相同的本地工作簿与写回规则，唯一差异是在 Safari 隐身模式完成注册；滑块/语音验证按 [Vinted验证](Vinted验证.md) 由脚本处理。
 4. `vinted.password_number` — 对本次显式指定账号设置 Vinted 店铺密码并写回同一行“店铺密码”，随后按 C 列上一条有效编号的末尾数字自增 1 写入“AD/手机编号”，复制此编号并将 AMG 当前唯一核验的选中备份重命名为此编号；任一前置条件或后置核验失败时停止。
+
+Vinted 人机验证（滑块 / 语音）的问题记录与已定方案见 [Vinted验证](Vinted验证.md)。
 
 每项任务独立定义结果检查、失败/阻塞状态和恢复点；执行或重试某项不会自动执行其他项。共享外部状态须在每次调用时重新核验。根据 2026-12-15 用户授权，注册任务可直接勾选承诺性条款；Vinted 店铺密码只由 Task 4 设置、写回并按授权记录，范围以根目录 `AGENTS.md` 为准。
 
-`environment.refresh` 的独立入口为 `python3 -m vinted_automation action environment.refresh --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`。它逐项开启并核验 Shadowrocket 唯一代理开关，在 Chrome 已打开标签中按精确 host/path 匹配授权 IP 刷新页并重载，最后在 AMG 唯一可见的“一键新机”控件上触发一次。备份后置条件通过 AMG 本地官方 API 读取当前备份身份，并等待它从操作前身份发生变化；不再根据无障碍树当前暴露的可见单元格数量推断总记录数。脚本不会创建或输出带授权 query 的 URL；页面未匹配、控件不唯一/不可见、或当前备份身份无法读取/变化时失败停止。此动作会改变网络出口并触发 AMG 新机状态，调用前需确保是预期的独立任务。脚本验收可用 `python3 -m unittest discover -s tests -p test_environment_refresh.py -v`；mock 验收不触发真机或浏览器操作。
+`environment.refresh` 的独立入口为 `python3 -m vinted_automation action environment.refresh --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`。它逐项开启并核验 Shadowrocket 唯一代理开关。网页控制台启动时，macOS TCC 不允许 LaunchAgent 子进程读取 Chrome 辅助功能树，因此第 4 步会在控制台显示本机核验面板：操作人切换到已打开的授权 IP 页面，确认刷新前页面已可刷新（若有倒计时，等归零并记录等待秒数），重载后核对“链接有效”“IP 已更换”和恰好两个不同 IPv6，再提交回执。回执经一次性任务令牌绑定，Recorder 只保存页面状态、地址数量和倒计时秒数，不保存 IP 值或授权 URL query；未收到回执会在 10 分钟后失败并说明原因。独立 CLI 的 Apple Events/AX 路线仍受本机 TCC 权限限制。通过核验后，任务等待 AMG 的精确“一键新机”语义控件成为唯一可见元素（最多 25 秒），仅在可见后点击一次；若仍不可见则记录数量、可见性、父控件和框位置并停止，不使用坐标点击。备份后置条件通过 AMG 本地官方 API 读取当前备份身份，并等待它从操作前身份发生变化；不再根据无障碍树当前暴露的可见单元格数量推断总记录数。页面未匹配、IP 后置条件不满足、控件不唯一/不可见、或当前备份身份无法读取/变化时失败停止。此动作会改变网络出口并触发 AMG 新机状态，调用前需确保是预期的独立任务。脚本验收可用 `python3 -m unittest discover -s tests -p test_environment_refresh.py -v`；mock 验收不触发真机或浏览器操作。
 
 ## 已确认执行物料与界面定位（2026-12-14）
 
@@ -205,6 +208,14 @@
 - Login tasks may still use `temporary-file` (0600 and valid only for 24 hours) or the documented preliminary-test Google account from Keychain (`--google-account-source preliminary-keychain`). Task 3 defaults to `--google-account-source local-workbook`; the older `tencent-docs` value remains a compatibility alias but resolves to the same configured local XLSX. Recorder labels the canonical source as `configured_local_workbook`. Task 3 writes the suggested username only. Task 4 handles password changes independently and writes the password after success; its configurable local workbook path is `VINTED_TENCENT_XLSX_PATH`. `VINTED_TENCENT_DOC_NAME` remains for legacy Tencent Docs UI actions outside this task's target.
 - Invocation: `python3 -m vinted_automation action vinted.google_register --account-index 1 --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`. Acceptance remains provisional until the selected row is registered, the matching cells in the configured local workbook read back correctly, and Recorder's run and steps are verified.
 - Task 4 invocation: `python3 -m vinted_automation action vinted.password_number --account-row 4 --wda-url <WDA隧道地址> --udid <iPhone-UDID> --device-id <CoreDevice-ID>`. The row is explicit and independent of Task 3. The loopback task console exposes Task 3 account-index selection and Task 4 row selection; both actions keep separate Recorder runs.
+
+## 2026-12-17 Task 3 provider-aware email registration
+
+- Task 3 now chooses its registration provider from the selected local workbook email domain. `gmail.com` and `googlemail.com` keep the existing Google OAuth route. Other domains use Vinted's separate “Continue with email” route; this does not replace or alter the Google route. The WDA session preserves Vinted on cold start and waits up to 60 seconds for the registration screen before reporting a missing entry.
+- On the email route, the script fills the selected row's mailbox address and password, generates a random username, saves that username in the existing row-bound 0600 checkpoint, checks every visible Vinted registration checkbox (including the newsletter option) as the user explicitly instructed, verifies the entered values in memory, and presses Continue. A retry/resume reuses the saved username for the same row/account instead of generating another one. Successful completion still writes the username to `店铺名`; Task 3 does not modify `店铺密码` after registration.
+- Live Task 3 run `76bdc21d-f7d1-4dd3-ac16-c2b306c30fa2` used the separate email route for the selected non-Google mailbox, entered the generated username and workbook credentials, checked both visible registration boxes, and pressed Continue. Vinted then presented a human-verification slider. At the user's request, the unique “Retry the verification” control was clicked in Recorder run `edbdf79d-a1de-40a6-bedf-ccaea0b94d09`; the challenge remains visible. No CAPTCHA was solved automatically. The random username remains in its row-bound checkpoint and will be reused when the authorized challenge is completed.
+- The initial Google-provider run `e2d4e72a-935b-491d-b05a-7455b4dfd4f3` showed that the non-Google mailbox was rejected by Google (“Couldn't find this account”). The route split addresses that provider mismatch. The subsequent launch race was also corrected by preserving the running Vinted app and polling for a semantic registration control instead of failing on the startup splash.
+- Regression checks cover Google-domain retention, non-Google routing, and exact email-form identification in `tests/test_task3_registration_routes.py`. The current live run remains blocked only at Vinted's human-verification challenge; after the holder completes that challenge, resume Task 3 against the same explicit workbook row so the saved username is written back and verified.
 
 ### 2026-12-16 iPhone 11 live registration diagnostics
 
@@ -253,3 +264,9 @@
 
 - 用户决定取消独立任务五：Task 4 在编号写回核验后，将同一编号复制到剪贴板，打开 AMG，并把唯一核验的当前选中备份重命名为该编号。流程先核对 WDA 选中记录与 AMG 官方本地 API 返回的名称，再检查重名；改名后重新载入列表并核验当前记录名称及记录数量。
 - AMG 子步骤现处于 Task 4 同一个 Recorder run；独立 `amg.backup.rename` 调用入口和优化注册项已移除。控制台显示四个任务，Task 4 明确包含 AMG 重命名。该集成版本做了编译、CLI 注册表和部署核验；没有为测试集成而再次修改已设置的店铺密码，也没有据此声称本次 Task 4+AMG 真机端到端已通过。
+
+## 2026-12-18 Task 3 live password-field locator v35
+
+- The reported WDA lookup failure came from the iOS password visibility toggle changing the same named password control between `XCUIElementTypeSecureTextField` and `XCUIElementTypeTextField`. An interrupted attempt can leave the password revealed, so a retry that only searched for the secure-field class failed before completing the form. Task 3 now reacquires visible named controls from the current accessibility tree with an exact XPath; it recognizes both password control classes and hides a retained revealed field before re-entry.
+- The connected iPhone 11 locator verification run `6f3c1a9a-37c6-4547-a58e-ec53541edee2` passed for the username, email, and password controls without reading their values. The Task 3 regression suite, including secure/revealed password class coverage, passed in Recorder run `d37478e3-af0d-4fbf-ad20-9459a9437e6b`; syntax verification passed in `563a488f-0339-4842-a8b3-7d084a74e7aa`.
+- The v35 web-console run `a03b24b8-70fc-4b37-ba85-2e75760052ab` passed form filling and submission on the iPhone, then stopped at Vinted's human-verification slider. The original diagnostic screenshot is stored outside the repository at `~/CodexData/vinted-automation/evidence/blocked-a03b24b8-70fc-4b37-ba85-2e75760052ab.png`. The selected account's username checkpoint is retained for resume; Task 3 remains incomplete until the account holder completes the challenge, registration reaches a verified Vinted home/profile, and the local workbook writeback is read back. This single partial run does not mark the action mature or frozen.

@@ -13,6 +13,7 @@
 ## 项目文档
 
 - [自动化范围与执行环境](docs/automation-plan.md)：已提到的候选操作、当前电脑检查结果、候选技术路线和待确认事项。
+- [Vinted 验证](docs/Vinted验证.md)：滑块 / 语音验证码问题记录、已定方案与任务 3.1 边界。
 - [本地测试数据库](docs/test-database.md)：本地 SQLite 测试记录结构、服务及数据约定。
 - [自优化闭环](docs/self-optimizing-loop.md)：从测试结果、路线选择、动作脚本到成熟冻结和回归解冻的闭环规则。
 

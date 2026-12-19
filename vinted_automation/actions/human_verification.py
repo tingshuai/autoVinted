@@ -1,0 +1,45 @@
+"""Orchestrate Vinted human verification: slider first, then audio."""
+
+from __future__ import annotations
+
+from .audio_challenge import audio_challenge_visible, solve_audio, switch_to_audio
+from .slider_challenge import slider_visible, solve_slider
+from ..wda import WDAClient, WDAError
+
+
+def challenge_visible(client: WDAClient, source: str | None = None) -> bool:
+    text = (source or client.source()).casefold()
+    cues = (
+        "verify you're human", "verify you are human", "slide right",
+        "secure your access", "please type the numbers you hear",
+        "retry the verification", "reload the verification",
+        "switch to the audio verification",
+    )
+    if any(cue in text for cue in cues):
+        return True
+    return slider_visible(client) or audio_challenge_visible(client)
+
+
+def resolve_human_verification(client: WDAClient) -> dict:
+    """Apply the documented plan. Digits and page text are not returned."""
+    if not challenge_visible(client):
+        return {"cleared": True, "mode": "absent"}
+
+    if audio_challenge_visible(client) and not slider_visible(client):
+        result = solve_audio(client)
+        return {**result, "mode": "audio"}
+
+    slider = solve_slider(client, attempts=2)
+    if slider.get("cleared"):
+        return {**slider, "mode": "slider"}
+    if slider.get("reason") == "session_blocked":
+        return {**slider, "mode": "slider"}
+
+    # Slider still visible: fall back to audio per docs/Vinted验证.md.
+    try:
+        switch_to_audio(client)
+    except WDAError as exc:
+        return {**slider, "mode": "slider", "audio_switch_failed": str(exc),
+                "cleared": False, "reason": "audio_switch_failed"}
+    audio = solve_audio(client)
+    return {**audio, "mode": "audio", "slider_attempts": slider.get("attempts", 0)}

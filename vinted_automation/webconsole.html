@@ -49,6 +49,11 @@
     .pill { display: inline-block; border-radius: 20px; background: #edf2f5; padding: 3px 9px; margin-left: 8px; font-size: 12px; }
     .run-card { position: sticky; top: 16px; min-height: 280px; }
     .state-legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; color: #5b6770; font-size: 12px; }
+    #ip-verification { border: 1px solid #d5a83c; background: #fff9e9; border-radius: 8px; padding: 14px; margin: 12px 0; }
+    #ip-verification[hidden] { display: none; }
+    #ip-verification label { display: block; margin: 10px 0; }
+    #ip-verification input[type="number"] { width: 100px; }
+    #ip-verification-state { color: #6d520d; }
     .legend-item { display: inline-flex; align-items: center; gap: 5px; }
     .legend-dot { width: 9px; height: 9px; border-radius: 50%; background: #aab4bc; }
     .legend-dot.running { background: #3478b9; } .legend-dot.passed { background: #23865b; }
@@ -81,6 +86,9 @@
       <div class="task-entry" data-task="vinted.google_register" data-status="pending" aria-label="任务三，未执行">
         <span class="task-number" aria-hidden="true">3</span><div class="task-main"><span class="task-title">Google/Vinted 注册</span><div class="task-controls"><label for="task3-account-index">账号序号</label><input id="task3-account-index" type="number" min="1" max="28" value="1"><button data-action="vinted.google_register">运行任务三</button><button class="details-button" data-details="vinted.google_register" aria-label="查看任务三详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
+      <div class="task-entry" data-task="vinted.safari_register" data-status="pending" aria-label="任务3.1，未执行">
+        <span class="task-number" aria-hidden="true">3.1</span><div class="task-main"><span class="task-title">Safari 隐身注册</span><div class="task-controls"><label for="task31-account-index">账号序号</label><input id="task31-account-index" type="number" min="1" max="28" value="1"><button data-action="vinted.safari_register">运行任务3.1</button><button class="details-button" data-details="vinted.safari_register" aria-label="查看任务3.1详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
+      </div>
       <div class="task-entry" data-task="vinted.password_number" data-status="pending" aria-label="任务四，未执行">
         <span class="task-number" aria-hidden="true">4</span><div class="task-main"><span class="task-title">修改密码、自增编号并重命名 AMG 备份</span><div class="task-controls"><label for="task4-account-row">工作表行号</label><input id="task4-account-row" type="number" min="3" placeholder="选择账号行"><button class="secondary" data-action="vinted.password_number">运行任务四</button><button class="details-button" data-details="vinted.password_number" aria-label="查看任务四详情">ⓘ 查看步骤</button></div></div><span class="task-status">未执行</span>
       </div>
@@ -89,6 +97,16 @@
   </section>
   <section class="card run-card">
     <h2 id="run-title">运行状态</h2><p id="summary" class="muted">等待启动任务。</p>
+    <section id="ip-verification" hidden aria-live="polite" aria-labelledby="ip-verification-title">
+      <strong id="ip-verification-title">需要核验已授权的 IP 刷新页面</strong>
+      <p id="ip-verification-message">切换到 Chrome 中已打开的刷新页。先确认刷新前允许刷新；若有倒计时，请等待结束后再重载。重载后确认“链接有效”“IP 已更换”和恰好两个不同 IPv6，再回到这里提交。</p>
+      <label><input id="ip-ready-confirm" type="checkbox"> 我已确认刷新前页面允许刷新，且已等待任何倒计时结束</label>
+      <label>刷新前等待倒计时秒数（未等待填 0） <input id="ip-cooldown-wait" type="number" min="0" max="86400" value="0"></label>
+      <label><input id="ip-result-confirm" type="checkbox"> 我已确认刷新后页面显示链接有效、IP 已更换和恰好两个不同 IPv6</label>
+      <label>刷新后页面显示的剩余冷却秒数（没有则填 0） <input id="ip-cooldown-remaining" type="number" min="0" max="86400" value="0"></label>
+      <button id="ip-verification-submit" type="button">提交 IP 页面核验</button>
+      <p id="ip-verification-state" role="status"></p>
+    </section>
     <ol id="steps" aria-live="polite" aria-label="任务步骤日志"></ol>
     <div class="state-legend" aria-label="任务颜色状态说明">
       <span class="legend-item"><i class="legend-dot"></i>未执行</span><span class="legend-item"><i class="legend-dot running"></i>执行中</span><span class="legend-item"><i class="legend-dot passed"></i>已完成</span><span class="legend-item"><i class="legend-dot failed"></i>失败</span><span class="legend-item"><i class="legend-dot blocked"></i>需处理</span>
@@ -106,6 +124,11 @@
     const steps = document.querySelector('#steps');
     const title = document.querySelector('#run-title');
     const buttons = [...document.querySelectorAll('button[data-action]')];
+    const ipVerification = document.querySelector('#ip-verification');
+    const ipVerificationMessage = document.querySelector('#ip-verification-message');
+    const ipVerificationState = document.querySelector('#ip-verification-state');
+    const ipVerificationSubmit = document.querySelector('#ip-verification-submit');
+    let ipVerificationToken = null;
     const taskEntries = [...document.querySelectorAll('.task-entry[data-task]')];
     const taskStatusLabels = {pending: '未执行', running: '执行中', passed: '已完成', failed: '失败', blocked: '需处理', cancelled: '已取消'};
     let activeAction = null;
@@ -137,7 +160,7 @@
         title: '任务二：网络与设备环境更新',
         steps: [
           '检查并开启 Shadowrocket 代理。',
-          '复用 Chrome 中已打开且匹配的授权 IP 刷新页面并重载。',
+          '切换到 Chrome 已打开的授权 IP 页面；如有冷却倒计时，等归零再重载，核对成功结果后回控制台提交回执。',
           '打开 AMG 并核验“一键新机”控件。',
           '在 AMG 中触发一次“一键新机”。',
           '通过 AMG 当前备份身份核验“一键新机”已切换到新备份。',
@@ -152,6 +175,16 @@
           '接受 Vinted 建议用户名并完成注册。',
           '将用户名写回所选账号行“店铺名”并读取核验。',
           '任务三结束，不在本任务设置店铺密码。'
+        ]
+      },
+      'vinted.safari_register': {
+        title: '任务3.1：Safari 隐身注册',
+        steps: [
+          '读取所选本地工作簿账号（规则与任务三相同）。',
+          '用 WDA 打开 Safari 并进入隐身模式。',
+          '打开 Vinted 注册页，填写邮箱注册表单。',
+          '按 docs/Vinted验证.md：先滑块后人机轨迹，失败再走音频录屏听写填入。',
+          '将用户名写回所选账号行“店铺名”并读取核验；不设置店铺密码。'
         ]
       },
       'vinted.password_number': {
@@ -170,6 +203,7 @@
       'vinted.reinstall': '任务一：官方重装 Vinted',
       'environment.refresh': '任务二：网络与设备环境更新',
       'vinted.google_register': '任务三：Google/Vinted 注册',
+      'vinted.safari_register': '任务3.1：Safari 隐身注册',
       'vinted.password_number': '任务四：密码、编号与 AMG 备份重命名'
     };
     const statusNames = {
@@ -183,6 +217,28 @@
       HTTPError: '设备控制请求失败', URLError: '设备连接请求失败', TimeoutError: '操作超时'
     };
     const stepNames = {
+      'Load the authorized Google test account': '读取授权的 Google 测试账号',
+      'Check for first-launch wireless data permission': '检查首次启动的无线数据权限',
+      'Choose Vinted registration (not login)': '选择 Vinted 注册（不是登录）',
+      'Inspect Google authentication choice for Vinted registration': '检查 Vinted 注册的 Google 认证方式',
+      'Select Google as the Vinted registration method': '选择 Google 作为 Vinted 注册方式',
+      'Continue through the iOS Google sign-in handoff': '继续 iOS Google 登录授权',
+      'Inspect the optional Google account chooser': '检查 Google 账号选择页',
+      'Enter the authorized Google account identifier': '输入授权的 Google 账号',
+      'Submit the authorized Google account identifier': '提交 Google 账号',
+      'Enter the authorized Google password': '输入授权的 Google 密码',
+      'Verify password entry without saving its content': '核对密码输入内容',
+      'Submit the authorized Google password': '提交 Google 密码',
+      'Wait for a recognizable Google authentication result': '等待并识别 Google 认证结果',
+      "Classify Google's additional verification branch": '识别 Google 附加验证页面',
+      'Choose Google recovery email verification': '选择 Google 辅助邮箱验证',
+      "Enter the selected row's authorized recovery email": '输入所选账号行的授权辅助邮箱',
+      'Submit the selected recovery email': '提交辅助邮箱',
+      "Select Google's Try another way option": '选择 Google“尝试其他方式”',
+      'Continue through the verified Google OAuth consent': '继续 Google 对 Vinted 的授权',
+      'Scroll the verified Google consent page to reveal Continue': '滚动 Google 授权页以显示继续按钮',
+      'Capture an original screenshot of the blocked page': '保存当前页面原始诊断截图',
+      'Record the exact automation failure and UI classification': '记录具体自动化错误及界面分类',
       'Discover iPhone and ensure WDA is ready': '检查 iPhone 连接并确认 WDA 就绪',
       'Create target iOS automation session': '创建目标 iOS 自动化会话',
       'Record device region locale for localization diagnostics': '记录设备区域设置',
@@ -230,21 +286,66 @@
       'Verify Shadowrocket proxy after IP and AMG actions': '核验 IP 刷新和 AMG 操作后的代理状态'
     };
     const localizedStatus = status => statusNames[status] || '状态未知';
+    function showIpVerification(data) {
+      ipVerificationToken = data.token;
+      ipVerification.hidden = false;
+      ipVerificationMessage.textContent = data.message || '在 Chrome 中核对已打开的 IP 刷新页面，完成页面检查后提交回执。';
+      ipVerificationState.textContent = '等待你提交经过页面核对的回执。';
+      activeAction = 'environment.refresh';
+      setTaskStatus(activeAction, 'running');
+      buttons.forEach(button => button.disabled = true);
+      title.textContent = '运行状态：等待 IP 页面核验';
+    }
     let socket;
+    let ipVerificationPollTimer = null;
+    async function pollIpVerification() {
+      try {
+        const response = await fetch('/api/ip-verification');
+        if (response.ok) {
+          const data = await response.json();
+          if (data.active) {
+            if (activeAction !== 'environment.refresh') {
+              activeAction = 'environment.refresh';
+              setTaskStatus(activeAction, 'running');
+              buttons.forEach(button => button.disabled = true);
+              title.textContent = '运行状态：任务二执行中';
+            }
+            if (data.pending && data.token) showIpVerification({token: data.token});
+            else if (data.receipt_submitted) {
+              ipVerification.hidden = false;
+              ipVerificationToken = null;
+              ipVerificationState.textContent = '页面核验回执已送达，任务正在继续执行。';
+            } else {
+              summary.textContent = '任务二正在运行，等待 IP 页面核验步骤。';
+            }
+            ipVerificationPollTimer = setTimeout(pollIpVerification, 1000);
+            return;
+          }
+        }
+      } catch (_) {}
+      ipVerificationPollTimer = null;
+    }
     function connect() {
       socket = new WebSocket(`ws://${location.host}/ws`);
-      socket.onopen = () => { statusEl.textContent = '已连接'; statusEl.className = 'ok'; };
+      socket.onopen = () => {
+        statusEl.textContent = '已连接'; statusEl.className = 'ok';
+        if (!ipVerificationPollTimer) pollIpVerification();
+      };
       socket.onclose = () => { statusEl.textContent = '连接中断，正在重连'; statusEl.className = 'bad'; setTimeout(connect, 1500); };
       socket.onerror = () => { statusEl.textContent = '连接异常'; statusEl.className = 'bad'; };
       socket.onmessage = event => {
         const data = JSON.parse(event.data);
         if (data.type === 'status') {
+          ipVerification.hidden = true;
+          ipVerificationToken = null;
           activeAction = data.action;
           setTaskStatus(data.action, data.status === 'starting' ? 'running' : data.status);
           title.textContent = `运行状态：${localizedStatus(data.status)}`;
           summary.textContent = `${actionNames[data.action] || '任务'}${data.status === 'running' ? '正在执行。步骤状态会实时更新。' : '即将启动。'}`;
         } else if (data.type === 'run') {
           summary.textContent = `运行记录 ID：${data.run_id}`;
+        } else if (data.type === 'ip_verification_required') {
+          showIpVerification(data);
         } else if (data.type === 'step') {
           const s = data.step;
           let item = document.querySelector(`[data-seq="${s.seq}"]`);
@@ -263,6 +364,8 @@
             item.append(detail);
           }
         } else if (data.type === 'complete') {
+          ipVerification.hidden = true;
+          ipVerificationToken = null;
           setTaskStatus(activeAction, data.status);
           title.textContent = `运行结束：${localizedStatus(data.status)}`;
           const result = data.status === 'passed' ? '任务完成，结果检查通过。' : data.status === 'blocked' ? '任务已暂停，需要完成页面提示的持有人操作。' : data.status === 'failed' ? '任务失败，请检查失败步骤和运行记录。' : '任务已结束。';
@@ -286,6 +389,9 @@
       if (button.dataset.action === 'vinted.google_register') {
         request.account_index = Number(document.querySelector('#task3-account-index').value);
       }
+      if (button.dataset.action === 'vinted.safari_register') {
+        request.account_index = Number(document.querySelector('#task31-account-index').value);
+      }
       if (button.dataset.action === 'vinted.password_number') {
         const value = document.querySelector('#task4-account-row').value;
         if (!value) {
@@ -298,6 +404,36 @@
       }
       socket.send(JSON.stringify(request));
     }));
+    ipVerificationSubmit.addEventListener('click', async () => {
+      if (!ipVerificationToken) { ipVerificationState.textContent = '核验请求已过期，请重新启动任务二。'; return; }
+      if (!document.querySelector('#ip-ready-confirm').checked || !document.querySelector('#ip-result-confirm').checked) {
+        ipVerificationState.textContent = '请先完成并确认页面上的两项检查。'; return;
+      }
+      const waitSeconds = Number(document.querySelector('#ip-cooldown-wait').value);
+      const remaining = Number(document.querySelector('#ip-cooldown-remaining').value);
+      if (!Number.isInteger(waitSeconds) || waitSeconds < 0 || !Number.isInteger(remaining) || remaining < 0) {
+        ipVerificationState.textContent = '倒计时秒数必须是非负整数。'; return;
+      }
+      ipVerificationSubmit.disabled = true;
+      ipVerificationState.textContent = '正在提交本机核验回执…';
+      try {
+        const response = await fetch('/api/ip-verification', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({token: ipVerificationToken, page_loaded: true,
+            refresh_ready_before_reload: true, link_valid: true, ip_changed: true,
+            ipv6_count: 2, ipv6_distinct: true,
+            cooldown_wait_seconds: waitSeconds,
+            cooldown_notice_present: remaining > 0,
+            cooldown_seconds_remaining: remaining})
+        });
+        if (!response.ok) throw new Error('verification_receipt_rejected');
+        ipVerificationToken = null;
+        ipVerificationState.textContent = `回执已送达；记录刷新前等待 ${waitSeconds} 秒，刷新后剩余冷却 ${remaining} 秒。`;
+      } catch (_) {
+        ipVerificationState.textContent = '回执未送达，请保持页面并重试；若任务已结束，请重新启动任务二。';
+        ipVerificationSubmit.disabled = false;
+      }
+    });
     document.querySelectorAll('button[data-details]').forEach(button => button.addEventListener('click', () => {
       const detail = taskDetails[button.dataset.details];
       detailsTitle.textContent = detail.title;

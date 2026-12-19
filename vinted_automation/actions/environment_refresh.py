@@ -9,6 +9,9 @@ import subprocess
 import sys
 import time
 import json
+import os
+from pathlib import Path
+import secrets
 import re
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -24,45 +27,67 @@ SWITCH_XPATH = "//XCUIElementTypeSwitch"
 NEW_DEVICE_XPATH = ("//XCUIElementTypeButton[@label='一键新机' or @name='一键新机'] | "
                     "//XCUIElementTypeStaticText[@label='一键新机' or @name='一键新机'] | "
                     "//XCUIElementTypeOther[@label='一键新机' or @name='一键新机']")
+IP_RESULT_TIMEOUT_SECONDS = 180
+IP_REFRESH_READY_TIMEOUT_SECONDS = 60
 
 
 def _unique_visible(client: WDAClient, xpath: str,
-                    resources: WorkflowResources | None = None) -> tuple[str, dict]:
-    """Fail closed on missing, hidden, or ambiguous controls."""
-    try:
-        root = ET.fromstring(client.source())
-    except ET.ParseError as exc:
-        raise WDAError("Invalid app accessibility source") from exc
-    pmap = {child: parent for parent in root.iter() for child in parent}
-    matches = [node for node in root.iter() if _matches_xpath_node(node, xpath)]
-    if len(matches) != 1:
-        raise WDAError("Expected one visible semantic control")
-    label = matches[0].get("label") or matches[0].get("name") or ""
-    visible = matches[0].get("visible", "true").lower() == "true"
-    diagnostic = {"accessibility_visible": visible, "reference_geometry_used": False}
-    if not visible:
-        # This device reports the visibly rendered Shadowrocket switch as
-        # invisible to XCTest. Permit it only at the previously confirmed frame,
-        # with a visible parent and the matching iPhone 11 point dimensions.
-        resources = resources or WorkflowResources()
-        frame = tuple(int(float(matches[0].get(key, "-1")))
-                      for key in ("x", "y", "width", "height"))
-        parent = pmap.get(matches[0])
-        parent_visible = parent is not None and parent.get("visible", "false").lower() == "true"
-        window = client.request("GET", f"/session/{client.session_id}/window/rect").get("value", {})
-        screen_points = (int(window.get("width", -1)), int(window.get("height", -1)))
-        if (xpath != SWITCH_XPATH or not parent_visible or
-                frame != resources.shadowrocket_switch_reference_frame or
-                screen_points != resources.reference_screen_points):
-            raise WDAError("Semantic control visibility/geometry did not match the verified layout")
-        diagnostic = {"accessibility_visible": False, "reference_geometry_used": True,
-                      "parent_visible": True}
-        return None, diagnostic
-    if xpath == SWITCH_XPATH:
-        element = client.find("xpath", xpath, timeout=2)
-    else:
-        element = client.find("xpath", xpath, timeout=2)
-    return element, diagnostic
+                    resources: WorkflowResources | None = None, *,
+                    wait_timeout: float | None = None,
+                    sleep=time.sleep) -> tuple[str, dict]:
+    """Find one visible semantic control; wait for AMG's main screen to settle."""
+    resources = resources or WorkflowResources()
+    if wait_timeout is None:
+        wait_timeout = 25 if xpath == NEW_DEVICE_XPATH else 0
+    deadline = time.monotonic() + wait_timeout
+    last_state = {"match_count": 0}
+    while True:
+        try:
+            root = ET.fromstring(client.source())
+        except ET.ParseError as exc:
+            raise WDAError("Invalid app accessibility source") from exc
+        pmap = {child: parent for parent in root.iter() for child in parent}
+        matches = [node for node in root.iter() if _matches_xpath_node(node, xpath)]
+        if len(matches) > 1:
+            raise WDAError("Expected one visible semantic control; multiple exact controls were exposed")
+        if len(matches) == 1:
+            node = matches[0]
+            visible = node.get("visible", "true").lower() == "true"
+            frame = tuple(int(float(node.get(key, "-1")))
+                          for key in ("x", "y", "width", "height"))
+            parent = pmap.get(node)
+            parent_visible = parent is not None and parent.get("visible", "false").lower() == "true"
+            last_state = {"match_count": 1, "accessibility_visible": visible,
+                          "parent_visible": parent_visible, "frame": frame}
+            if visible:
+                try:
+                    element = client.find("xpath", xpath, timeout=2)
+                    return element, {"accessibility_visible": True,
+                                     "reference_geometry_used": False}
+                except WDAError:
+                    if xpath != NEW_DEVICE_XPATH or time.monotonic() >= deadline:
+                        raise
+                    last_state["element_lookup_succeeded"] = False
+            elif xpath == SWITCH_XPATH:
+                # This device reports the visibly rendered Shadowrocket switch as
+                # invisible to XCTest. Permit it only at the confirmed frame,
+                # with a visible parent and matching iPhone 11 point dimensions.
+                window = client.request("GET", f"/session/{client.session_id}/window/rect").get("value", {})
+                screen_points = (int(window.get("width", -1)), int(window.get("height", -1)))
+                if (not parent_visible or frame != resources.shadowrocket_switch_reference_frame or
+                        screen_points != resources.reference_screen_points):
+                    raise WDAError("Semantic proxy switch visibility/geometry did not match the verified layout")
+                return None, {"accessibility_visible": False,
+                              "reference_geometry_used": True, "parent_visible": True}
+        if xpath != NEW_DEVICE_XPATH or time.monotonic() >= deadline:
+            raise WDAError(
+                "AMG one-tap control did not become uniquely visible; "
+                f"observed match_count={last_state['match_count']}, "
+                f"visible={last_state.get('accessibility_visible')}, "
+                f"parent_visible={last_state.get('parent_visible')}, "
+                f"frame={last_state.get('frame')}; no tap was sent"
+            )
+        sleep(.5)
 
 
 def _matches_xpath_node(node: ET.Element, xpath: str) -> bool:
@@ -124,11 +149,67 @@ class ChromeRefresh:
 
     def __init__(self, resources: WorkflowResources | None = None):
         self.resources = resources or WorkflowResources()
+        self.last_result = {
+            "page_loaded": False,
+            "link_valid": False,
+            "ip_changed": False,
+            "ipv6_address_count": 0,
+            "old_new_ipv6_distinct": False,
+        }
+        self.last_wait_seconds = 0
+        self.last_accessibility_diagnostic = ""
 
     def reload_existing(self) -> bool:
-        # URL values stay inside AppleScript variables; stdout is a fixed status token.
+        # The response page shows a cooldown after a successful change. Do not
+        # reload while that timer is active: doing so submits another request
+        # too early and can replace the successful response with a throttle page.
+        self.inspect_existing_result()
+        remaining = int(self.last_result.get("cooldown_seconds_remaining", 0))
+        if remaining > 0:
+            if remaining > 1800:
+                raise IPRefreshTimeout("The IP refresh cooldown exceeds the supported wait limit")
+            self.last_wait_seconds = remaining + 2
+            time.sleep(self.last_wait_seconds)
+        ready_deadline = time.monotonic() + IP_REFRESH_READY_TIMEOUT_SECONDS
+        while True:
+            self.inspect_existing_result()
+            if self.last_result.get("can_refresh_now_present"):
+                break
+            if self.last_result.get("service_error_notice_present"):
+                raise WDAError("IP refresh page reports a service error; no refresh request was sent")
+            if time.monotonic() >= ready_deadline:
+                raise IPRefreshTimeout(
+                    "IP refresh page did not confirm readiness before timeout; no refresh request was sent"
+                )
+            # The service can briefly replace its success/cooldown text while
+            # publishing the next allowed state. Treat an absent readiness cue
+            # as unknown and poll; never reload until the explicit ready cue appears.
+            time.sleep(1)
+        return self._read_existing_result(reload_page=True)
+
+    def inspect_existing_result(self) -> bool:
+        """Check the currently loaded authorized response without triggering another refresh."""
+        return self._read_existing_result(reload_page=False)
+
+    def _read_existing_result(self, *, reload_page: bool) -> bool:
+        # The authorized URL stays inside AppleScript variables. The page is
+        # inspected in place and only booleans/counts return to Python; neither
+        # its URL query nor the old/new IP values are emitted or recorded.
         host = self.resources.ip_refresh_host
         path = self.resources.ip_refresh_path
+        reload_commands = '''tell application "System Events" to keystroke "r" using {command down}
+        repeat 60 times
+          delay 1
+          if (loading of t) is false then
+            return "page_loaded"
+          end if
+        end repeat
+        return "timeout"'''
+        inspect_commands = '''if (loading of t) is false then
+          return "page_loaded"
+        end if
+        return "timeout"'''
+        page_commands = reload_commands if reload_page else inspect_commands
         script = f'''tell application "Google Chrome"
   repeat with w in windows
     repeat with i from 1 to count of tabs of w
@@ -138,12 +219,7 @@ class ChromeRefresh:
         set active tab index of w to i
         set index of w to 1
         activate
-        tell application "System Events" to keystroke "r" using {{command down}}
-        repeat 60 times
-          delay 1
-          if (loading of t) is false then return "reloaded"
-        end repeat
-        return "timeout"
+        {page_commands}
       end if
     end repeat
   end repeat
@@ -162,8 +238,62 @@ return "not_found"'''
                     f"Chrome/System Events Apple Event timed out: {diagnostic or 'timeout'}")
             raise WDAError(f"Chrome AppleScript failed: {diagnostic or 'no diagnostic text returned'}")
         outcome = result.stdout.strip()
-        if outcome == "reloaded":
-            return True
+        if outcome == "page_loaded":
+            helper = Path(__file__).resolve().parents[1] / "native" / "chrome_ip_page_status.swift"
+            bundled_helper = (Path.home() / "CodexData/vinted-webconsole/ChromeAXVerifier.app/Contents"
+                             / "MacOS/ChromeAXVerifier")
+            helper_command = ([str(bundled_helper)] if bundled_helper.is_file()
+                              else ["/usr/bin/swift", str(helper)])
+            # The service can finish updating the response page after Chrome
+            # reports that navigation has completed. Real-device runs have
+            # shown this can exceed one minute, so keep polling status flags
+            # without issuing another refresh request for up to three minutes.
+            deadline = time.monotonic() + (IP_RESULT_TIMEOUT_SECONDS if reload_page else 0)
+            while True:
+                try:
+                    status = subprocess.run(helper_command, capture_output=True,
+                                            text=True, timeout=30)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise WDAError(f"Chrome accessibility verification could not run ({type(exc).__name__})") from exc
+                if status.returncode:
+                    diagnostic = sanitize_diagnostic(status.stderr or status.stdout)
+                    self.last_accessibility_diagnostic = diagnostic
+                    if "accessibility_permission_required" in diagnostic:
+                        raise WDAError(
+                            "Chrome page verification requires Accessibility permission for the installed verifier app"
+                        )
+                    raise WDAError(f"Chrome accessibility verification failed: {diagnostic or 'no safe diagnostic'}")
+                self.last_accessibility_diagnostic = ""
+                fields = dict(part.split("=", 1) for part in status.stdout.strip().split("|")
+                              if "=" in part)
+                try:
+                    link_valid = fields["link_valid"] == "true"
+                    ip_changed = fields["ip_changed"] == "true"
+                    count = int(fields["ipv6_address_count"])
+                    addresses_distinct = fields["old_new_ipv6_distinct"] == "true"
+                    cooldown_notice = fields["cooldown_notice_present"] == "true"
+                    cooldown_seconds = int(fields["cooldown_seconds_remaining"])
+                    can_refresh_now = fields["can_refresh_now_present"] == "true"
+                    service_error = fields["service_error_notice_present"] == "true"
+                except (KeyError, ValueError) as exc:
+                    raise WDAError("Chrome accessibility verification returned an invalid status") from exc
+                self.last_result = {
+                    "page_loaded": True,
+                    "link_valid": link_valid,
+                    "ip_changed": ip_changed,
+                    "ipv6_address_count": count,
+                    "old_new_ipv6_distinct": addresses_distinct,
+                    "cooldown_notice_present": cooldown_notice,
+                    "cooldown_seconds_remaining": cooldown_seconds,
+                    "can_refresh_now_present": can_refresh_now,
+                    "service_error_notice_present": service_error,
+                    "verification_mode": "native accessibility tree",
+                }
+                if link_valid and ip_changed and count == 2 and addresses_distinct:
+                    return True
+                if not reload_page or time.monotonic() >= deadline:
+                    return False
+                time.sleep(1)
         if outcome == "not_found":
             raise AuthorizedTabNotFound(
                 "No already-open tab matched the authorized IP refresh host and path")
@@ -190,16 +320,51 @@ class IPRefreshTimeout(WDAError):
 
 
 class CUARefreshAck:
-    """Bridge for hosts where Chrome Apple Events are unavailable.
+    """Wait for a run-scoped, token-bound Computer Use page verification."""
 
-    The operator reloads the already-open, pre-verified tab in Computer Use,
-    checks its result without copying the URL or response body, then sends the
-    fixed acknowledgement token to this waiting action process.
-    """
+    def __init__(self, ack_path: str | None = None, token: str | None = None,
+                 timeout: float = 600):
+        ack_path = ack_path or os.environ.get("VINTED_CUA_ACK_PATH")
+        self.ack_path = Path(ack_path) if ack_path else None
+        self.token = token or os.environ.get("VINTED_CUA_ACK_TOKEN", "")
+        self.timeout = timeout
+        self.last_result = {}
+        self.last_wait_seconds = 0
 
     def reload_existing(self) -> bool:
-        print("Computer Use: reload the already-open authorized IP tab; after verifying a successful response, enter REFRESHED.", flush=True)
-        return sys.stdin.readline().strip() == "REFRESHED"
+        if self.ack_path is None or not self.token:
+            raise WDAError("Computer Use acknowledgement channel is not configured")
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            try:
+                data = json.loads(self.ack_path.read_text())
+            except (OSError, ValueError):
+                time.sleep(.25)
+                continue
+            if not secrets.compare_digest(str(data.get("token", "")), self.token):
+                raise WDAError("Computer Use acknowledgement token mismatch")
+            self.last_wait_seconds = max(0, int(data.get("cooldown_wait_seconds", 0)))
+            flags = (data.get("page_loaded") is True,
+                     data.get("refresh_ready_before_reload") is True,
+                     data.get("link_valid") is True,
+                     data.get("ip_changed") is True, data.get("ipv6_count") == 2,
+                     data.get("ipv6_distinct") is True)
+            self.last_result = {"page_loaded": flags[0],
+                                "refresh_ready_verified_before_reload": flags[1],
+                                "can_refresh_now_present": data.get("page_can_refresh_now") is True,
+                                "link_valid": flags[2], "ip_changed": flags[3],
+                                "ipv6_address_count": 2 if flags[4] else 0,
+                                "old_new_ipv6_distinct": flags[5],
+                                "cooldown_notice_present": data.get("cooldown_notice_present") is True,
+                                "cooldown_seconds_remaining": max(0, int(data.get("cooldown_seconds_remaining", 0))),
+                                "cooldown_wait_seconds": self.last_wait_seconds,
+                                "verification_mode": "operator_confirmed_browser_page"}
+            try:
+                self.ack_path.unlink()
+            except OSError:
+                pass
+            return all(flags)
+        raise WDAError("Timed out waiting for Computer Use IP page verification")
 
 
 def run(run, *, wda_url: str, udid: str, device_id: str,
@@ -254,11 +419,38 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
         with run.step("Reuse matching open IP refresh tab", target="authorized Chrome tab",
                       metadata={"action_id": "environment.refresh", "phase": "ip_refresh",
                                 "url_query_recorded": False}) as sid:
-            refreshed = browser.reload_existing()
-            run.record_evidence(sid, {"matching_existing_tab_found_and_reloaded": refreshed,
-                                      "full_url_recorded": False})
+            try:
+                refreshed = browser.reload_existing()
+            except Exception:
+                state = getattr(browser, "last_result", {}) or {}
+                safe_keys = ("page_loaded", "link_valid", "ip_changed", "ipv6_address_count",
+                             "old_new_ipv6_distinct", "cooldown_notice_present",
+                             "cooldown_seconds_remaining", "can_refresh_now_present",
+                             "service_error_notice_present", "verification_mode")
+                run.record_evidence(sid, {key: state[key] for key in safe_keys if key in state}
+                                    | {"refresh_request_sent": False,
+                                       "chrome_ax_diagnostic": getattr(
+                                           browser, "last_accessibility_diagnostic", "")[:300],
+                                       "full_url_recorded": False,
+                                       "ip_values_recorded": False})
+                raise
+            page_result = getattr(browser, "last_result", None) or {
+                "page_loaded": refreshed,
+                "link_valid": refreshed,
+                "ip_changed": refreshed,
+                "ipv6_address_count": 2 if refreshed else 0,
+                "old_new_ipv6_distinct": refreshed,
+                "verification_mode": "computer_use_acknowledgement",
+            }
+            run.record_evidence(sid, {"matching_existing_tab_found_and_reloaded": bool(
+                                          page_result.get("page_loaded")),
+                                      **page_result, "full_url_recorded": False,
+                                      "ip_values_recorded": False,
+                                      "cooldown_wait_seconds": getattr(browser, "last_wait_seconds", 0)})
             if not refreshed:
-                raise WDAError("Authorized IP refresh tab was not found or did not finish reloading")
+                if not page_result.get("page_loaded"):
+                    raise WDAError("Authorized IP refresh tab was not found or did not finish reloading")
+                raise WDAError("IP refresh page did not confirm a valid link, changed IP, and two distinct IPv6 addresses")
 
         with run.step("Open AMG and inspect one-tap new-device control", target=resources.amg_bundle_id,
                       metadata={"action_id": "environment.refresh", "phase": "amg_preflight"}) as sid:

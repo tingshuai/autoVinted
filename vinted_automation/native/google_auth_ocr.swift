@@ -91,7 +91,14 @@ var result: [String: Any] = [
     "account_chooser_visible": containsAny(["choose an account", "select an account", "use another account"]),
     "email_entry_visible": containsAny(["email or phone", "enter your email", "email address"]),
     "password_entry_visible": containsAny(["enter your password", "welcome back"]),
-    "oauth_consent_visible": containsAny(["continue to vinted", "google will share", "allow vinted"]),
+    // These are OAuth-consent-specific phrases. Generic strings such as
+    // "Sign in with Google", the Vinted logo, "email address", or "continue
+    // signing in" also appear on identity checks and must not classify them
+    // as consent pages.
+    "oauth_consent_visible": containsAny([
+        "continue to vinted", "google will share", "allow vinted",
+        "you'll share this info", "you’ll share this info"
+    ]),
     "notification_permission_visible": containsAny([
         "would like to send you notifications", "send you notifications",
         "notifications may include alerts"

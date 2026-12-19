@@ -115,6 +115,45 @@ class WDAClient:
     def back(self):
         self.request("POST", self._session_path("/back"), {})
 
+    def drag(self, x0: float, y0: float, x1: float, y1: float, *, steps: int = 34):
+        """Drag with an eased, slightly uneven touch path in window points."""
+        import math
+        import random
+        rect = self.request("GET", self._session_path("/window/rect")).get("value", {})
+        width, height = rect.get("width"), rect.get("height")
+        if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+            raise WDAError("WDA did not return a screen size for dragging")
+
+        def clamp(value, limit):
+            return max(1, min(int(limit) - 2, int(round(value))))
+
+        actions = [
+            {"type": "pointerMove", "duration": 0, "x": clamp(x0, width), "y": clamp(y0, height)},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": random.randint(120, 220)},
+        ]
+        overshoot = 6 if x1 > x0 else -6
+        for index in range(1, steps + 1):
+            t = index / steps
+            ease = t * t * (3 - 2 * t)
+            wobble = math.sin(t * math.pi * 4) * random.uniform(0.2, 1.1)
+            x = x0 + (x1 - x0) * ease
+            if 0.82 < t < 0.94:
+                x += overshoot * (t - 0.82) / 0.12
+            y = y0 + wobble
+            if t > 0.96:
+                x = x1
+                y = y1
+            duration = random.randint(18, 36) if t < 0.7 else random.randint(28, 55)
+            actions.append({"type": "pointerMove", "duration": duration,
+                            "x": clamp(x, width), "y": clamp(y, height)})
+        actions.append({"type": "pause", "duration": random.randint(80, 150)})
+        actions.append({"type": "pointerUp", "button": 0})
+        self.request("POST", self._session_path("/actions"), {"actions": [{
+            "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
+            "actions": actions,
+        }]})
+
     def tap_relative(self, x_ratio: float, y_ratio: float):
         rect = self.request("GET", self._session_path("/window/rect")).get("value", {})
         width, height = rect.get("width"), rect.get("height")

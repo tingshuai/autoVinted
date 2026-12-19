@@ -125,6 +125,11 @@ def find_localized(client, key: str, *, timeout: float = 10, element_types=('XCU
             for node in root.iter():
                 if node.tag not in element_types:
                     continue
+                # Google/iOS can expose a disabled duplicate of the same CTA
+                # (for example, a stale WebView button plus the active button).
+                # It must not make a valid enabled control ambiguous.
+                if node.get('visible') in ('false', '0') or node.get('enabled') in ('false', '0'):
+                    continue
                 node_matches = [node.get(attr, '') for attr in ('name', 'label')
                                 if normalize(node.get(attr, '')) in choices]
                 if node_matches:

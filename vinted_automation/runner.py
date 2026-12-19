@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from .actions import environment_refresh, google_signup, reinstall, wlan
+from .actions import environment_refresh, google_signup, reinstall, safari_register, wlan
 from .actions.google_signup import HumanRequired
 from .wda import WDAClient, WDAError
 from .workflow_config import WorkflowResources
@@ -24,8 +24,11 @@ ACTION_CONFIG = {
     "vinted.google_signup": ("Vinted Google login", google_signup.VINTED_BUNDLE_ID, google_signup.run,
                               "vinted-google-oauth-v2", "vinted.google_signup"),
     "vinted.google_register": ("Vinted Google registration", google_signup.VINTED_BUNDLE_ID,
-                                google_signup.run, "vinted-google-oauth-register-v31",
+                                google_signup.run, "vinted-provider-aware-register-v36",
                                 "vinted.google_register"),
+    "vinted.safari_register": ("Vinted Safari private registration",
+                               safari_register.SAFARI_BUNDLE_ID, safari_register.run,
+                               "safari-private-register-v1", "vinted.safari_register"),
     "vinted.password_number": ("Vinted password and AD/phone number maintenance",
                                google_signup.VINTED_BUNDLE_ID, google_signup.run,
                                "vinted-password-number-v6", "vinted.password_number"),
@@ -69,10 +72,11 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    google_account_source: str = "temporary-file",
                    resume_registration: bool = False,
                    accept_terms_authorized: bool = False,
-                   account_row: int | None = None):
-    if resume_registration and action_id != "vinted.google_register":
-        raise ValueError("Registration resume is valid only for vinted.google_register")
-    if action_id == "vinted.google_register" and use_existing_google_account:
+                   account_row: int | None = None,
+                   mailbox_code: str | None = None):
+    if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
+        raise ValueError("Registration resume is valid only for registration tasks")
+    if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
         raise ValueError("Registration cannot use the login-only existing-account shortcut")
     if action_id == "vinted.password_number" and (
             account_row is None or account_row < WorkflowResources().tencent_first_data_row):
@@ -118,7 +122,12 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 client.status()
                 client.create_session(bundle_id=bundle_id, udid=lease.udid,
                                       preserve_app=bool(resume_registration or
-                                                        action_id == "vinted.password_number"))
+                                                        action_id in {
+                                                            "vinted.google_register",
+                                                            "vinted.safari_register",
+                                                            "vinted.password_number",
+                                                        }))
+                client.udid = lease.udid
             with action_run.step("Record device region locale for localization diagnostics",
                                  target="WDA device info", metadata={"action_id": label}) as step_id:
                 try:
@@ -139,6 +148,15 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = google_signup.set_vinted_password_for_task4(
                     action_run, client, account_index=account_index, account_row=account_row,
                     action_id=label, resources=WorkflowResources())
+            elif action_id == "vinted.safari_register":
+                if resume_registration and account_row is None:
+                    raise ValueError("Resuming Task 3.1 requires the explicit --account-row")
+                result = action_fn(action_run, client, account_index=account_index, account=account,
+                                   google_account_source=google_account_source or "local-workbook",
+                                   resume_registration=resume_registration,
+                                   account_row=account_row,
+                                   accept_terms_authorized=True,
+                                   mailbox_code=mailbox_code)
             else:
                 if action_id == "vinted.google_register" and resume_registration and account_row is None:
                     raise ValueError("Resuming Task 3 requires the explicit --account-row")
@@ -168,18 +186,23 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             return {"status": "blocked", "run_id": action_run.run_id,
                     "page": exc.page, "options": exc.options,
                     "screenshot_path": screenshot_path}
-        except WDAError:
+        except WDAError as exc:
             try:
                 _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
             except Exception:
                 pass
             # Do not collect page source: authentication screens can contain secrets.
             # An unknown UI failure can have causes other than an unsupported language.
-            with action_run.step("Record unrecognized or unavailable UI for localization review",
+            with action_run.step("Record the exact automation failure and UI classification",
                                  target=label, metadata={"action_id": label,
                                  "category": "ui_unrecognized_or_unavailable",
                                  "language": "unknown", "device_region_locale": device_locale,
-                                 "screen_content_recorded": False}) as step_id:
+                                 "screen_content_recorded": False,
+                                 "exception_type": type(exc).__name__}) as step_id:
+                action_run.record_evidence(step_id, {
+                    "exception_type": type(exc).__name__,
+                    "screen_content_recorded": False,
+                })
                 language = {'language': 'unknown'}
                 if client and client.session_id:
                     try:
@@ -189,7 +212,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                         pass
                 action_run.record_evidence(step_id, {'ui_language_guess': language,
                                                     'screen_content_recorded': False})
-            raise
+                raise exc
         except Exception:
             try:
                 _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)

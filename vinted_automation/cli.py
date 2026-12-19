@@ -37,6 +37,8 @@ def _parser():
                         help="Defaults to the configured local XLSX for registration, or the 24-hour test file for login")
     action.add_argument("--resume-registration", action="store_true",
                         help="Resume registration at the current Google/Vinted checkpoint; re-enter the selected workbook account only if Google returned to its credential form")
+    action.add_argument("--mailbox-code", default=os.environ.get("VINTED_MAILBOX_CODE"),
+                        help="Mailbox verification code for Task 3.1 email verification resume")
     action.add_argument("--use-existing-google-account", action="store_true",
                         help="Use a uniquely available signed-in Google account without entering credentials")
     action.add_argument("--browser-mode", choices=("apple-script", "cua"), default="apple-script",
@@ -61,14 +63,16 @@ def main(argv=None):
     store_password = None
     if args.action_id == "vinted.google_register" and args.use_existing_google_account:
         _parser().error("--use-existing-google-account is a login-only option")
-    if args.resume_registration and args.action_id != "vinted.google_register":
-        _parser().error("--resume-registration is valid only for vinted.google_register")
+    if args.resume_registration and args.action_id not in {
+            "vinted.google_register", "vinted.safari_register"}:
+        _parser().error("--resume-registration is valid only for registration tasks")
     if args.resume_registration and args.account_row is None:
-        _parser().error("resuming Task 3 requires --account-row so the saved username is matched to the same account")
+        _parser().error("resuming registration requires --account-row so the saved username is matched to the same account")
     if args.action_id == "vinted.password_number" and args.account_row is None:
         _parser().error("vinted.password_number requires --account-row")
     google_account_source = args.google_account_source or (
-        "local-workbook" if args.action_id == "vinted.google_register" else "temporary-file")
+        "local-workbook" if args.action_id in {"vinted.google_register", "vinted.safari_register"}
+        else "temporary-file")
     result = execute_action(args.action_id, wda_url=args.wda_url, udid=args.udid,
                             device_id=args.device_id,
                             account_index=args.account_index,
@@ -77,7 +81,8 @@ def main(argv=None):
                             store_password=store_password,
                             google_account_source=google_account_source,
                             resume_registration=args.resume_registration,
-                            account_row=args.account_row)
+                            account_row=args.account_row,
+                            mailbox_code=args.mailbox_code)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("status") == "passed" else 3
 

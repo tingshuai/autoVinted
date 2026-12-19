@@ -60,6 +60,14 @@ ACTION_REGISTRY = {
         "legacy_patterns": (),
         "manual_gate": True,
     },
+    "vinted.safari_register": {
+        "name": "Vinted Safari private registration",
+        "risk_order": 3,
+        "routes": ["safari-private-register-v1"],
+        "default_route": "safari-private-register-v1",
+        "legacy_patterns": (),
+        "manual_gate": True,
+    },
     "vinted.password_number": {
         "name": "Vinted password and AD/phone number maintenance",
         "risk_order": 3,
