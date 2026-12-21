@@ -14,21 +14,27 @@ ACTION_FILES = {
                                'actions/audio_challenge.py', 'actions/human_verification.py',
                                'actions/tencent_docs.py', 'workflow_config.py', 'actions/reinstall.py',
                                'credentials.py', 'native/app_store_sheet.swift',
-                               'native/google_auth_ocr.swift', 'offline_ocr.py', 'localization.py',
+                               'native/google_auth_ocr.swift', 'actions/mailbox_verification.py',
+                               'actions/mailbox_code_provider.py',
+                               'offline_ocr.py', 'localization.py',
                                'locales/eu_candidates.json'),
     'vinted.safari_register': ('actions/safari_register.py', 'actions/slider_challenge.py',
                                'actions/audio_challenge.py', 'actions/human_verification.py',
                                'actions/tencent_docs.py', 'actions/google_signup.py',
-                               'workflow_config.py'),
+                               'workflow_config.py', 'actions/mailbox_verification.py',
+                               'actions/mailbox_code_provider.py'),
     'vinted.password_number': ('actions/google_signup.py', 'actions/tencent_docs.py',
-                               'actions/amg_backup_rename.py', 'workflow_config.py'),
+                               'actions/amg_backup_rename.py', 'workflow_config.py',
+                               'clipboard.py'),
 }
 
 @lru_cache(maxsize=1)
 def _ocr_dependency_digest():
     from .offline_ocr import BINARY, FALLBACKS
     digest = sha256()
-    tessdata = BINARY.parent.parent / 'share' / 'tessdata'
+    windows_tessdata = BINARY.parent / 'tessdata'
+    tessdata = (windows_tessdata if windows_tessdata.is_dir()
+                else BINARY.parent.parent / 'share' / 'tessdata')
     for path in (BINARY, *(tessdata / f'{name}.traineddata' for name in sorted(set(FALLBACKS)))):
         digest.update(path.name.encode())
         if path.is_file():
@@ -42,7 +48,9 @@ def _ocr_dependency_digest():
 
 def action_version(action_id: str) -> str:
     digest = sha256()
-    for name in ('wda.py', 'runner.py', '../db/client.py',
+    for name in ('wda.py', 'wda_bootstrap.py', 'ios_version_guard.py', 'paths.py',
+                 'actions/errors.py',
+                 'runner.py', '../db/client.py',
                  'native/detect_ui_language.swift', *ACTION_FILES[action_id]):
         digest.update(name.encode())
         digest.update((ROOT / name).resolve().read_bytes())

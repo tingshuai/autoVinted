@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from db.client import Recorder
 import base64
+import os
 import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .actions import environment_refresh, google_signup, reinstall, safari_register, wlan
-from .actions.google_signup import HumanRequired
+from .actions.errors import HumanRequired
+from .ios_version_guard import assert_ios_version_unchanged
+from .paths import codex_data_dir
 from .wda import WDAClient, WDAError
 from .workflow_config import WorkflowResources
 from .versioning import action_version
@@ -35,6 +38,18 @@ ACTION_CONFIG = {
 }
 
 
+def _verify_ios_version(run, lease):
+    with run.step("Verify iOS system version remained unchanged",
+                  target="connected iPhone iOS version",
+                  metadata={"ios_update_operations": 0}) as step_id:
+        current_version = assert_ios_version_unchanged(lease.udid, lease.os_version)
+        run.record_evidence(step_id, {
+            "ios_version_before": lease.os_version,
+            "ios_version_after": current_version,
+            "unchanged": True,
+        })
+
+
 def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str) -> str | None:
     """Save the original diagnostic image outside the repository."""
     if client is None or not client.session_id:
@@ -52,7 +67,7 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str)
             return None
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         image = base64.b64decode(encoded, validate=True)
-        evidence_dir = Path.home() / "CodexData" / "vinted-automation" / "evidence"
+        evidence_dir = codex_data_dir() / "vinted-automation" / "evidence"
         evidence_dir.mkdir(parents=True, exist_ok=True)
         destination = evidence_dir / f"blocked-{run_id}.png"
         destination.write_bytes(image)
@@ -67,7 +82,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    device_id: str | None = None, cycle_id: str | None = None,
                    allow_destructive: bool = False, account_index: int = 1,
                    strategy_id: str | None = None, account=None,
-                   use_existing_google_account: bool = False, browser_mode: str = "apple-script",
+                   use_existing_google_account: bool = False,
+                   browser_mode: str | None = None,
                    store_password: str | None = None,
                    google_account_source: str = "temporary-file",
                    resume_registration: bool = False,
@@ -82,11 +98,17 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             account_row is None or account_row < WorkflowResources().tencent_first_data_row):
         raise ValueError("vinted.password_number requires a valid explicit --account-row")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
-    strategy_id = strategy_id or default_strategy
+    if browser_mode is None:
+        browser_mode = "cua" if os.name == "nt" else "apple-script"
+    if strategy_id is None:
+        strategy_id = default_strategy
+        if os.name == "nt" and action_id == "vinted.reinstall":
+            strategy_id = "appium-appstore-windows-v1"
     script_hash = action_version(action_id)
     run = Recorder(title, device_id="iphone11", app_name=bundle_id, flow_version=script_hash,
                    labels=[f"action:{label}", f"strategy:{strategy_id}",
-                           "driver:wda-direct"] +
+                           ("driver:appium-xcuitest-windows" if os.name == "nt"
+                            else "driver:wda-direct")] +
                           ([f"cycle:{cycle_id}"] if cycle_id else []))
     client = None
     lease = None
@@ -105,7 +127,16 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                               "device_model": "iPhone 11", "ios_version": lease.os_version,
                               "driver": "WDA direct"},
                 )
-                client = WDAClient(lease.url)
+                with action_run.step("Record read-only iOS system version baseline",
+                                     target="connected iPhone iOS version",
+                                     metadata={"ios_update_operations": 0}) as step_id:
+                    action_run.record_evidence(step_id, {
+                        "ios_version_before": lease.os_version,
+                        "version_read_only": True,
+                        "ios_update_operations": 0,
+                    })
+                client = WDAClient(lease.url, appium_mode=lease.appium_mode,
+                                   platform_version=lease.os_version)
                 client.udid = lease.udid
 
             if action_id == "environment.refresh":
@@ -113,6 +144,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                            else None)
                 result = action_fn(action_run, wda_url=lease.url, udid=lease.udid,
                                    device_id=lease.device_id, browser=browser)
+                _verify_ios_version(action_run, lease)
                 action_run.finish("passed", result_code="action_passed",
                                   summary="Proxy enabled, authorized IP tab refreshed, and AMG one-tap action checked.")
                 return {"status": "passed", **result}
@@ -143,7 +175,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             if action_id == "wlan.toggle":
                 result = action_fn(action_run, client, strategy_id=strategy_id)
             elif action_id == "vinted.reinstall":
-                result = action_fn(action_run, client, device_id or lease.device_id)
+                result = action_fn(action_run, client, device_id or lease.device_id,
+                                   strategy_id=strategy_id)
             elif action_id == "vinted.password_number":
                 result = google_signup.set_vinted_password_for_task4(
                     action_run, client, account_index=account_index, account_row=account_row,
@@ -168,12 +201,16 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                    resume_registration=resume_registration,
                                    account_row=account_row,
                                    accept_terms_authorized=(accept_terms_authorized or
-                                       action_id == "vinted.google_register"))
+                                       action_id == "vinted.google_register"),
+                                   mailbox_code=mailbox_code)
+            _verify_ios_version(action_run, lease)
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}
         except HumanRequired as exc:
             preserve = True
+            if lease:
+                _verify_ios_version(action_run, lease)
             screenshot_path = None
             try:
                 screenshot_path = _capture_safe_blocked_screenshot(client, action_run,
@@ -187,6 +224,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     "page": exc.page, "options": exc.options,
                     "screenshot_path": screenshot_path}
         except WDAError as exc:
+            if lease:
+                _verify_ios_version(action_run, lease)
             try:
                 _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
             except Exception:
@@ -214,6 +253,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                     'screen_content_recorded': False})
                 raise exc
         except Exception:
+            if lease:
+                _verify_ios_version(action_run, lease)
             try:
                 _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
             except Exception:

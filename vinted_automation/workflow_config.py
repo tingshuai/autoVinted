@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 import re
+from .paths import codex_downloads_dir
 
 
 @dataclass(frozen=True)
@@ -21,8 +22,7 @@ class WorkflowResources:
     )
     tencent_local_workbook_path: str = field(
         default_factory=lambda: os.environ.get("VINTED_TENCENT_XLSX_PATH") or os.path.join(
-            os.path.expanduser("~"), "CodexData", "CodexDownloads",
-            "YT-UK-隐身器-task3-local.xlsx",
+            str(codex_downloads_dir() / "YT-UK-隐身器-task3-local.xlsx"),
         )
     )
     tencent_sheet_name: str = "工作表1"

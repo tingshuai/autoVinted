@@ -1,0 +1,73 @@
+# Windows iOS 控制改造
+
+## 目标与边界
+
+在 `codex/windows-ios-automation` 分支将各具名 iPhone 任务改为可在 Windows 独立运行；任务之间仍互不串联。控制通道计划使用 Windows Appium/XCUITest、RemoteXPC 与设备上已由 Xcode 签名安装的 WDA。Windows 不使用 Xcode。所有真机步骤都必须在开始与结束时只读核对 iOS 版本；不能打开或触发 iOS“软件更新”。
+
+## 当前执行环境
+
+- Windows 11 x64，Node 22.18.0，Python 3.12.10。
+- Appium 3.9.1、XCUITest Driver 12.22.8 和 RemoteXPC 依赖安装在 `D:\CodexData\CodexDownloads\vinted-windows\`；`APPIUM_HOME` 指向其下 `appium-home`。
+- Apple Mobile Device Service 正在运行。Appium USBMUX 已发现一台通过 USB 连接且已配对的 iPhone 11；只读 Lockdown 查询确认当前系统为 iOS 18.5。
+- 不需要把 Windows/Mac 项目目录互相同步来控制手机。该运行工作区是 Windows 分支工作区。
+
+## 验证记录
+
+- Appium Driver Doctor 确认 RemoteXPC 可导入；Windows 不提供 Xcode、`xcodebuild` 或模拟器能力，这是预期限制。
+- WDA 会话探测使用 `usePreinstalledWDA=true`，未请求构建、安装、更新或重签 WDA，也未启动任何 iOS 系统更新。管理员 RemoteXPC 隧道现已在 43000 正常响应：按设备查询返回隧道地址、RSD 端口和服务目录；Appium 3.9.1 在 4723 健康。
+- 最新 Recorder 真机 smoke 已成功连接 RemoteXPC 并由设备进程控制报告启动预装 XCTest runner，但 runner 随即退出，8100 没有 WDA HTTP 服务；Appium 最终报告无法启动预装 WDA。该次失败发生在 WDA 启动阶段，未创建控制会话或操作 Vinted。`lsof` 缺失只是主机端清理旧监听进程的诊断警告，不是隧道故障；日志没有暴露 runner 退出原因。尚不能确认预装 WDA runner 与当前设备/XCTest 环境兼容或可启动。
+- 用户确认手机已解锁并停留在主屏幕后，已再次执行 Recorder WDA smoke；结果相同：RemoteXPC 与 Appium 可用，runner 被报告启动但设备 8100 仍拒绝连接，45 秒后客户端超时。手机解锁状态因此不是充分条件；当前证据指向 runner 启动后退出或其包/运行配置不匹配，但 Windows 端日志不足以区分两者。
+- 最新真机 Recorder `run` 状态为 failed，并记录了隧道连接和 WDA 启动失败两步。后置只读检查另建 Recorder，确认设备仍为 iPhone 11 / iOS 18.5；iOS 更新操作计数为 0。
+- 已增加 Windows Appium 会话桥接：任务继续使用相同动作接口，由 Appium 管理预装 WDA 会话；受影响的应用启动、设备信息、点击和密码键入命令映射到 Appium/XCUITest 命令。桥接单元测试通过，真机请求尚待隧道后验证。
+- Task 1 的应用清单与卸载分支已支持 Appium：`mobile: listApps` 以空 `applicationType` 请求系统和用户 App，再验证 Vinted bundle ID；卸载通过 `mobile: removeApp` 后再次核验完整清单。该逻辑的 2 项模拟测试通过，尚未对真机卸载 App。
+- 加入 Windows iOS 版本只读基线与后置核验，并设置 Windows 默认浏览器辅助模式为 CUA；默认工作簿、运行记录、截图与 OCR 路径改为 `D:\CodexData` 下的可配置位置。
+- Tesseract 5.4.0 已解包部署到 `D:\CodexData\CodexDownloads\vinted-ocr\env`，25 个 `tessdata_fast` 语言模型固定到仓库记录的模型提交。NSIS 安装器会忽略目标目录并写入 C 盘；该临时安装已卸载。最终只保留 D 盘副本，版本、语言清单和合成 App Store OCR smoke test 已核验通过。
+- Task 3/3.1 在 Windows 检测到 Vinted 人机验证时会记录并暂停，要求人在 iPhone 上完成后再恢复注册；Windows 不自动处理滑块或语音挑战。恢复时，已接入心蓝 BHMailer HTTP API 的可选自动取码：只按当前工作簿行邮箱调用 `mailFind`，默认要求主题含 `Vinted`、提取 6 位数字验证码，并拒绝超出新鲜度窗口的结果；只在确认 iPhone 正处于 Vinted 邮箱验证页时提交。若验证码格式不同，可通过 `VINTED_BHMAILER_FIELDS` 指定提取表达式。若 API 未配置，仍可从邮箱客户端复制验证码传入 `--mailbox-code` 或 `VINTED_MAILBOX_CODE`。
+- 自动取码的实现依据 BHMailer 官方 API 文档；该 API 插件需另行购买/启用。配置项为 `VINTED_BHMAILER_BASE_URL`、`VINTED_BHMAILER_UID`、`VINTED_BHMAILER_SIGN`，可选 `VINTED_BHMAILER_TITLE`、`VINTED_BHMAILER_FROM`、`VINTED_BHMAILER_RULE`、`VINTED_BHMAILER_FIELDS` 和 `VINTED_BHMAILER_MAX_AGE_MINUTES`。授权 ID / API Key 不写入工作簿、源码、Recorder 或日志。尚未对真实 API 做连通验证，因为当前运行环境未配置该插件凭据。
+- Google 认证页的 Windows 截图分类使用本地 Tesseract 文本线索；没有凭 OCR 文本推断点击坐标。对必须精确选择的 Google 安全验证选项，AX/OCR 无法唯一定位时仍会安全停止。该分支新增单元覆盖。
+- Task 1 若出现 Apple App Store 密码页，Windows 会暂停并要求在 iPhone 上完成账号验证；Mac Keychain 密码不会传到 Windows，也不会由 Windows 调用 macOS Keychain 命令。
+- Recorder 运行 `0274f689-582a-4305-adf1-731c5113a818` 已核实 9 项桥接、设备清单/卸载逻辑和 iOS 版本保护测试通过；运行状态为 passed，含 1 个步骤记录。
+- RemoteXPC 隧道已通过 HTTP API 验证；目前无法验证 WDA 会话、控件树、截图/触控或任何 Vinted 任务，原因是设备上的预装 XCTest runner 启动后没有开放 WDA 8100 端口。
+
+Windows 分支的运行器固定检查回环隧道注册表 `127.0.0.1:43000`。D 盘 `start-ios-tunnel.ps1` 先只读识别唯一已配对 iPhone 及 iOS 版本，再将 `--udid` 传给 Appium，跳过本项目不用的 Apple TV 无线发现。脚本修正参数分隔符后，HTTP Registry 查询已验证可用。
+
+```powershell
+# 先在当前运行旧隧道命令的管理员 PowerShell 按 Ctrl+C，再执行：
+& 'D:\CodexData\CodexDownloads\vinted-windows\start-ios-tunnel.ps1'
+```
+
+## iOS 更新保护
+
+- `AGENTS.md` 定义项目最高优先级的 iOS 系统更新禁止项。
+- `vinted_automation/ios_version_guard.py` 只读查询连接设备的 iOS 版本，并在版本发生变化时停止流程。
+- `runner.py` 在标准任务成功、认证阻塞和设备错误路径中核验任务前后 iOS 版本。
+- 本轮当前设备版本读回为 iOS 18.5。已执行的 Windows 安装仅涉及 Appium 主机软件；没有调用任何手机系统更新命令或更新界面。
+
+## 尚未完成
+
+- WDA runner 启动问题已修复并通过 Windows XCTest 会话、Appium 接入和 WDA 交互 smoke；需在后续真机任务运行中持续监测 runner 生命周期。
+- 处理仅存在于 Mac 的 Apple Keychain 凭据依赖，不能把 Mac 凭据复制进 Windows。
+- 取得可用的 BHMailer HTTP API 插件并配置授权 ID / API Key 后，验证自动取码；完成任务二和任务四的 Chrome/AMG 真机回归。
+- Task 2 的 IP 页面目前使用 token 绑定的 CUA 人工核验 ACK；尚未接入 Windows Chrome DOM/AX 的自动 IP 前后值验证。不会复用完整授权 URL或记录其 query。
+- 分别执行各任务的 Windows 真机验收；WDA 只读会话现已在 Windows 通过，尚未逐项执行 Vinted 任务。
+- 对每项任务分别核验 Recorder 运行和步骤记录；不以单个 WDA 会话通过宣称全部任务已移植。
+
+## 会话接续点（2026-12-21）
+
+- Git 分支：`codex/windows-ios-automation`；改造代码、测试和本报告仍在工作区，尚未提交。
+- 早期失败复测 Recorder：`f11c5a04-9a60-484f-8de5-f7f17e166f1d`；其后置 iOS 版本核验为 `c25e2429-e254-4d5e-934b-1b9657a09c57`。失败原因现由下方 crash 与 syslog 取证明确。
+- 主机准备物料都放在 `D:\CodexData\CodexDownloads\vinted-windows\`。当前辅助脚本 `wda_readonly_smoke.py` 和 `start-ios-tunnel.ps1` 位于此目录；Appium 日志在该目录的 `appium-debug.stdout.log`。日志可能含设备标识，查看/摘录时需脱敏。
+- 新窗口先检查本文件、根 `AGENTS.md` 和本报告，再确认管理员隧道注册表 43000 与 Appium 4723 健康。若本机进程仍在就复用；若重启过，重新运行隧道脚本并启动 Appium，然后用 `PYTHONPATH=D:\work\workspace\autoVinted;D:\CodexData\CodexDownloads\vinted-python-testdeps` 执行 `D:\CodexData\CodexDownloads\vinted-windows\wda_readonly_smoke.py`。每次真实验证都必须新建 Recorder，并复核 iOS 版本不变。
+- 下一项工作是分别执行各具名任务的 Windows 真机验收；Windows runner 启动故障已有无需安装或重签的修复。
+- 最近完整控制通道 smoke Recorder：`d8a0b6e9-7d90-4d43-b71c-98068d37078c`，5 个步骤通过，覆盖 XCTest-managed WDA 启动、Settings 无障碍树、PNG 截图、点按搜索框、Home 键与重开 Settings、结束时 iOS 18.5 后置核验。完整 Vinted 任务真机验收尚未完成。
+
+## 2026-12-21 runner 退出取证续记
+
+- 诊断运行 `dd14d376-4eb4-4b58-8e65-3bf20410565a` 通过 RemoteXPC CrashReportsService 读回设备 `.ips`。发现 9 份 runner 崩溃报告，今天的多份记录都为 `EXC_CRASH / SIGABRT`；最近崩溃的 `lastExceptionBacktrace` 落在 `+[XCTRunnerDaemonSession sharedSession]` → `XCUIDevice.localDevice`。设备 iOS 前后均为 18.5。
+- Recorder `6aed01e5-1af3-4171-aa81-8546828b9144` 的实时 syslog 给出了明确异常：`NSInternalInconsistencyException`，`Failed to initiate daemon session`；连接 `com.apple.testmanagerd` 时返回 `No such process`。这说明 WDA runner 是因没有可用的 XCTest `testmanagerd` 会话而 abort，不是 8100 转发自身拒绝、屏幕锁定或普通 HTTP 启动延迟。
+- 已安装包的只读清单（Recorder `28d244d2-0eeb-4682-a65b-2260de46a76d`）确认存在已签名的 `WebDriverAgentRunner.xctrunner` 和 `TrustCheck`；没有执行安装、重签或更新。
+- 对照 Appium XCUITest Driver 12.22.8 的本地实现，`usePreinstalledWDA` 的 Windows 启动路径在 `wda-host-ops.js` 里只通过 DVT `ProcessControl.launch` 直接启动 runner，并设置 WDA 端口环境变量；这条路径没有建立 XCTest control/exec 会话或下发 `XCTestConfiguration`。与设备报告的缺失 daemon session 相符，当前首要根因是 runner 以普通进程方式启动，缺少 XCTest 测试会话启动上下文。
+- 为验证修复方向，已用 RemoteXPC 包自带的 `XCTestRunner` 做了两次只读包状态下的启动实验（`23ad39fc-7206-4f24-851e-5655e501c211`、`60959c58-de8a-4912-859c-7944d31d6f6d`）。它们成功依次进入 `start_services`、`init_exec`、`launch_runner` 和 `authorize`，证明该 API 能启动 `testmanagerd` 并授权 runner；但到 `start_plan` 时 RemoteXPC socket 被关闭，WDA 仍未开放 8100。第二次的 syslog 显示 `testmanagerd` 跟踪到 runner PID 后，控制会话约一秒内断开并清理，尚未定位触发断开的具体 XCTest 配置/协议问题。
+- 两次 RemoteXPC XCTestRunner 实验起初仍在 `start_plan` 失败。根因是传入的 `xctestBundleId` 后缀错误：该 RemoteXPC API 从 bundle ID 最后一段生成 `PlugIns/<name>.xctest` 路径，传 `.xctest` 会错误地查找 `PlugIns/xctest.xctest`。改成产品 bundle ID `com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner` 后，Recorder `bd987328-a5d7-4aa9-8f8d-cbf1b2b763a0` 通过：完整 XCTest 会话进入 `start_plan`，WDA `/status` 就绪，成功创建 WDA 会话并读回 42,131 字节无障碍树。iOS 前后均为 18.5。
+- 已将 Windows WDA host 改为由 `vinted_automation/windows_wda_host.mjs` 通过 RemoteXPC `XCTestRunner` 正式建立 XCTest control/exec 会话，保持已签名 runner 运行并转发设备 8100；Appium 随后通过 `webDriverAgentUrl=http://127.0.0.1:8100` 接入现有 WDA。代码路径在 `wda_bootstrap.py` 与 `wda.py`。没有使用 Xcode，也没有安装、重签或更新 WDA。
+- 修复后的正式只读 smoke Recorder 已通过：确认设备仍为 iPhone 11 / iOS 18.5，Appium session 成功创建并读取非空 Settings 无障碍树；结束时 helper 正常关闭，iOS 版本保持不变，未触发系统更新。该通过只验收 WDA 控制通道，不代表四个 Vinted 任务已完成真机验收。

@@ -1,6 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 from vinted_automation.actions.safari_register import _email_verification_visible
+from vinted_automation.actions.mailbox_verification import email_verification_visible
+from vinted_automation.actions.google_signup import _classify_google_tesseract_text
+from vinted_automation.actions.human_verification import resolve_human_verification
 
 
 class _FakeClient:
@@ -31,6 +35,33 @@ class HumanVerificationHelpersTests(unittest.TestCase):
         </App>
         """
         self.assertFalse(_email_verification_visible(_FakeClient(source)))
+
+    def test_shared_mailbox_detector_accepts_email_page_and_rejects_slider(self):
+        email_page = """<App><StaticText name="Email verification"/>
+          <StaticText name="Enter the verification code"/></App>"""
+        slider_page = """<App><StaticText name="Verify you're human"/>
+          <StaticText name="Enter the verification code"/></App>"""
+        self.assertTrue(email_verification_visible(_FakeClient(email_page)))
+        self.assertFalse(email_verification_visible(_FakeClient(slider_page)))
+
+    def test_windows_requires_human_to_complete_vinted_challenge(self):
+        with patch("vinted_automation.actions.human_verification.challenge_visible", return_value=True), \
+             patch("vinted_automation.actions.human_verification.os.name", "nt"), \
+             patch("vinted_automation.actions.human_verification.solve_slider") as slider, \
+             patch("vinted_automation.actions.human_verification.solve_audio") as audio:
+            result = resolve_human_verification(_FakeClient("<App/>"))
+        self.assertEqual(result, {"cleared": False, "mode": "manual",
+                                  "reason": "human_action_required"})
+        slider.assert_not_called()
+        audio.assert_not_called()
+
+    def test_windows_google_ocr_classifies_cues_without_inventing_coordinates(self):
+        flags = _classify_google_tesseract_text(
+            "Google\nVerify you're human\nTry another way\nAuthenticator app")
+        self.assertTrue(flags["captcha_visible"])
+        self.assertTrue(flags["try_another_way_visible"])
+        self.assertEqual(flags["authenticator_option_exact_count"], 1)
+        self.assertIsNone(flags["try_another_way_position"])
 
 
 if __name__ == "__main__":

@@ -13,10 +13,11 @@ from collections import Counter
 
 from db.client import Recorder
 from .versioning import action_version
+from .paths import codex_data_dir
 
 DB_URL = os.environ.get("VINTED_TEST_DB_URL", "http://127.0.0.1:8765").rstrip("/")
-STATE_PATH = Path.home() / "CodexData/vinted-automation/optimizer-state.json"
-REPORT_DIR = Path.home() / "CodexData/vinted-automation/reports"
+STATE_PATH = codex_data_dir() / "vinted-automation/optimizer-state.json"
+REPORT_DIR = codex_data_dir() / "vinted-automation/reports"
 FREEZE_SUCCESSES = 5
 
 ACTION_REGISTRY = {
@@ -39,7 +40,7 @@ ACTION_REGISTRY = {
     "vinted.reinstall": {
         "name": "Vinted uninstall/reinstall",
         "risk_order": 2,
-        "routes": ["devicectl-appstore-v10"],
+        "routes": ["devicectl-appstore-v10", "appium-appstore-windows-v1"],
         "default_route": "devicectl-appstore-v10",
         "legacy_patterns": ("reinstall vinted",),
         "manual_gate": False,

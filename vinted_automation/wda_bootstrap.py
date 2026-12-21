@@ -21,12 +21,36 @@ WDA_PROJECT = (Path.home() / "CodexData/CodexDownloads/vinted-ios/appium-home/no
 
 
 class WDALease:
-    def __init__(self, url: str, coredevice_id: str, udid: str, os_version: str, process=None):
+    def __init__(self, url: str, coredevice_id: str, udid: str, os_version: str, process=None,
+                 appium_mode: bool = False, server_process=None):
         self.url, self.device_id, self.udid = url, coredevice_id, udid
         self.os_version, self.process = os_version, process
+        self.appium_mode = appium_mode
+        self.server_process = server_process
         self.environment_fingerprint = f"iphone11-ios{os_version}-wda-direct"
 
     def close(self):
+        if self.appium_mode and self.process and self.process.poll() is None:
+            try:
+                self.process.stdin.write("stop\n")
+                self.process.stdin.flush()
+                self.process.wait(timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+        if self.server_process and self.server_process.poll() is None:
+            self.server_process.terminate()
+            try:
+                self.server_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.server_process.kill()
+                self.server_process.wait(timeout=5)
+        if self.appium_mode:
+            return
         if self.process and self.process.poll() is None:
             self.process.terminate()
             try:
@@ -146,6 +170,8 @@ def _ready(url: str) -> bool:
 
 def ensure_wda(*, run=None, wda_url: str | None = None, udid: str | None = None,
                device_id: str | None = None, timeout: int = 120) -> WDALease:
+    if os.name == "nt":
+        return _ensure_wda_windows(udid=udid, timeout=timeout)
     core_id, device_udid, os_version = discover_device()
     if device_id:
         core_id = device_id
@@ -181,3 +207,125 @@ def ensure_wda(*, run=None, wda_url: str | None = None, udid: str | None = None,
         time.sleep(2)
     lease.close()
     raise WDAError("WDA did not become ready before timeout")
+
+
+def _windows_appium_home() -> Path:
+    return Path(os.environ.get(
+        "APPIUM_HOME", r"D:\CodexData\CodexDownloads\vinted-windows\appium-home"
+    ))
+
+
+def _windows_device_inventory() -> list[dict]:
+    module = (_windows_appium_home() / "node_modules" / "appium-xcuitest-driver"
+              / "node_modules" / "appium-ios-device" / "build" / "lib" / "utilities.js")
+    if not module.is_file():
+        raise WDAError("Windows Appium XCUITest tools are missing from CodexDownloads")
+    script = (
+        "const u=require(process.argv[1]);u.getConnectedDevices()"
+        ".then(async ids=>{const a=[];for(const id of ids){"
+        "a.push({udid:id,name:await u.getDeviceName(id),osVersion:await u.getOSVersion(id)});"
+        "}process.stdout.write(JSON.stringify(a))})"
+        ".catch(e=>{process.stderr.write(e.name);process.exitCode=1});"
+    )
+    result = subprocess.run(["node", "-e", script, str(module)], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=40)
+    if result.returncode:
+        raise WDAError("Windows USB device inventory could not be read")
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise WDAError("Windows USB device inventory returned invalid data") from exc
+    return rows if isinstance(rows, list) else []
+
+
+def _ensure_wda_windows(*, udid: str | None, timeout: int) -> WDALease:
+    rows = _windows_device_inventory()
+    if udid:
+        rows = [row for row in rows if row.get("udid", "").lower() == udid.lower()]
+    if len(rows) != 1:
+        raise WDAError("Windows requires one explicitly selected, USB-paired iOS device")
+    row = rows[0]
+    device_udid = row.get("udid")
+    os_version = row.get("osVersion")
+    if not device_udid or not os_version:
+        raise WDAError("Windows USB inventory did not report the device identity and iOS version")
+
+    # The tunnel is intentionally provisioned by an elevated host process. The task
+    # runner only attaches to its loopback registry and never attempts UAC elevation.
+    tunnel_registry = "http://127.0.0.1:43000/remotexpc/tunnels"
+    try:
+        with urlopen(f"{tunnel_registry}/{device_udid}?waitMs=1000", timeout=3) as response:
+            tunnel = json.loads(response.read())
+    except Exception as exc:
+        raise WDAError(
+            "Windows RemoteXPC tunnel is unavailable; start the Appium tunnel-creation "
+            "script from an elevated PowerShell and keep it running"
+        ) from exc
+    if not isinstance(tunnel, dict) or not tunnel.get("address"):
+        raise WDAError("Windows RemoteXPC registry has no connected iPhone tunnel")
+
+    appium_home = _windows_appium_home()
+    appium_entry = appium_home.parent / "node_modules" / "appium" / "index.js"
+    if not appium_entry.is_file():
+        raise WDAError("Windows Appium server is missing from CodexDownloads")
+    base_url = "http://127.0.0.1:4723"
+    owned_process = None
+    try:
+        with urlopen(base_url + "/status", timeout=2):
+            pass
+    except Exception:
+        env = os.environ.copy()
+        env["APPIUM_HOME"] = str(appium_home)
+        owned_process = subprocess.Popen(
+            ["node", str(appium_entry), "--address", "127.0.0.1", "--port", "4723",
+             "--log-level", "warn"], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+        deadline = time.monotonic() + min(timeout, 60)
+        while time.monotonic() < deadline:
+            if owned_process.poll() is not None:
+                raise WDAError("Windows Appium server exited before becoming ready")
+            try:
+                with urlopen(base_url + "/status", timeout=2):
+                    break
+            except Exception:
+                time.sleep(0.5)
+        else:
+            owned_process.terminate()
+            raise WDAError("Windows Appium server did not become ready")
+    helper = Path(__file__).with_name("windows_wda_host.mjs")
+    if not helper.is_file():
+        if owned_process:
+            owned_process.terminate()
+        raise WDAError("Windows RemoteXPC XCTest host helper is missing from the project")
+    env = os.environ.copy()
+    env["APPIUM_HOME"] = str(appium_home)
+    process = subprocess.Popen(
+        ["node", str(helper), device_udid, os_version], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        errors="replace", env=env,
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+    )
+    deadline = time.monotonic() + min(timeout, 90)
+    try:
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                detail = process.stderr.read(500) if process.stderr else ""
+                raise WDAError("Windows XCTest host failed to start WDA" + (f": {detail.strip()}" if detail else ""))
+            line = process.stdout.readline() if process.stdout else ""
+            if line.strip() == "READY":
+                return WDALease(base_url, "windows-usbmux", device_udid, os_version,
+                                process, appium_mode=True, server_process=owned_process)
+            if not line:
+                time.sleep(0.1)
+        raise WDAError("Windows XCTest host did not report WDA readiness before timeout")
+    except Exception:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        if owned_process:
+            owned_process.terminate()
+        raise

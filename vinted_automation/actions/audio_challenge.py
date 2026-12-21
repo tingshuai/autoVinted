@@ -19,9 +19,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from ..wda import WDAClient, WDAError
+from ..paths import codex_data_dir, codex_downloads_dir
 
-EVIDENCE = Path.home() / "CodexData" / "vinted-automation" / "evidence"
-AUDIO_TOOLS = Path.home() / "CodexData" / "CodexDownloads" / "vinted-audio"
+EVIDENCE = codex_data_dir() / "vinted-automation" / "evidence"
+AUDIO_TOOLS = codex_downloads_dir() / "vinted-audio"
 
 
 def _venv_bin(name: str) -> Path:
@@ -31,7 +32,7 @@ def _venv_bin(name: str) -> Path:
 def _ffmpeg() -> Path:
     for candidate in (
         AUDIO_TOOLS / "ffmpeg",
-        Path.home() / "CodexData" / "CodexDownloads" / "ffmpeg",
+        codex_downloads_dir() / "ffmpeg",
         Path("/opt/homebrew/bin/ffmpeg"),
         Path("/usr/local/bin/ffmpeg"),
     ):

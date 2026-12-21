@@ -132,8 +132,10 @@ class LocalXlsxAccountSelectionTests(unittest.TestCase):
 
     def test_default_task3_path_and_environment_override(self):
         with patch.dict(os.environ, {}, clear=True):
+            expected_root = (r"D:\CodexData\CodexDownloads" if os.name == "nt"
+                             else "CodexDownloads")
             self.assertTrue(WorkflowResources().tencent_local_workbook_path.endswith(
-                "CodexDownloads/YT-UK-隐身器-task3-local.xlsx"))
+                os.path.join(expected_root, "YT-UK-隐身器-task3-local.xlsx")))
         with patch.dict(os.environ, {"VINTED_TENCENT_XLSX_PATH": str(self.path)}):
             self.assertEqual(WorkflowResources().tencent_local_workbook_path, str(self.path))
 
@@ -150,7 +152,8 @@ class LocalXlsxAccountSelectionTests(unittest.TestCase):
         self.assertEqual(cells[4]["G"], "NewPass!8")
         self.assertEqual(cells[3]["E"], "old-shop")
         self.assertEqual(cells[3]["G"], "old-password")
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
     def test_task4_number_write_checks_header_and_previous_value(self):
         with patch.dict(os.environ, {"VINTED_TENCENT_XLSX_PATH": str(self.path)}):

@@ -292,26 +292,35 @@ def _update_registration_record_xlsx(path: Path, row: int, *, store_name: str | 
             if device_number is not None:
                 put_inline_text(number_column, device_number)
             replacement = ElementTree.tostring(worksheet, encoding="utf-8", xml_declaration=True)
+            archive_items = [
+                (item, replacement if item.filename == sheet_path else source.read(item.filename))
+                for item in source.infolist()
+            ]
+            # Windows does not allow replacing a file while its source ZIP is
+            # still open. Close it before writing and atomically swapping in
+            # the temporary workbook.
 
-            directory = path.parent
-            fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=directory)
+        directory = path.parent
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=directory)
+        try:
+            # Windows has no os.fchmod; the temporary name is private in
+            # the same directory and receives the restrictive mode before
+            # it is atomically moved into place.
+            os.chmod(temporary_name, 0o600)
+            with os.fdopen(fd, "wb") as raw:
+                with zipfile.ZipFile(raw, "w") as output:
+                    for item, payload in archive_items:
+                        output.writestr(item, payload)
+                raw.flush()
+                os.fsync(raw.fileno())
+            os.replace(temporary_name, path)
+            os.chmod(path, 0o600)
+        except Exception:
             try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "wb") as raw:
-                    with zipfile.ZipFile(raw, "w") as output:
-                        for item in source.infolist():
-                            payload = replacement if item.filename == sheet_path else source.read(item.filename)
-                            output.writestr(item, payload)
-                    raw.flush()
-                    os.fsync(raw.fileno())
-                os.replace(temporary_name, path)
-                os.chmod(path, 0o600)
-            except Exception:
-                try:
-                    os.unlink(temporary_name)
-                except OSError:
-                    pass
-                raise
+                os.unlink(temporary_name)
+            except OSError:
+                pass
+            raise
     except TencentDocsReviewRequired:
         raise
     except (OSError, KeyError, ValueError, zipfile.BadZipFile, ElementTree.ParseError) as exc:

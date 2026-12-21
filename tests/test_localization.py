@@ -55,8 +55,11 @@ class LocalizationTests(unittest.TestCase):
     def test_unknown_and_ambiguous_controls_fail_closed(self):
         hidden_duplicate = ('<App><XCUIElementTypeButton label="Next" visible="true"/>'
                             '<XCUIElementTypeButton label="Next" visible="false"/></App>')
-        for document in (xml('Invented text'), xml('Next', 'Next'), hidden_duplicate):
+        for document in (xml('Invented text'), xml('Next', 'Next'),
+                         '<App><XCUIElementTypeButton label="Next" visible="true"/>'
+                         '<XCUIElementTypeButton label="Next" visible="true"/></App>'):
             with self.assertRaises(WDAError): find_localized(FakeClient(document), 'next', timeout=.01)
+        self.assertEqual(find_localized(FakeClient(hidden_duplicate), 'next', timeout=.1), 'element')
     def test_device_socket_timeout_is_a_recordable_wda_error(self):
         with patch('vinted_automation.wda.urlopen', side_effect=socket.timeout('timed out')):
             with self.assertRaises(WDAError): WDAClient('http://localhost:1').status()
@@ -134,14 +137,14 @@ class LocalizationTests(unittest.TestCase):
             source = store/'Localizable.strings'
             target = root/'catalog.json'
             original = copy.deepcopy(catalog())
-            target.write_text(json.dumps(original, ensure_ascii=False))
+            target.write_text(json.dumps(original, ensure_ascii=False), encoding='utf-8')
             with source.open('wb') as f:
                 plistlib.dump({'ITEM_OFFER_BUTTON_GRATIS':'NEW-STORE-GET-TEST',
                                'ITEM_OFFER_BUTTON_INSTALL':'INSTALLER'}, f)
             result = optimize_store_labels(root/'resources', catalog_path=target)
             self.assertEqual(result['status'], 'updated')
             self.assertGreater(result['after'], result['before'])
-            updated = json.loads(target.read_text())
+            updated = json.loads(target.read_text(encoding='utf-8'))
             self.assertEqual(updated['locales'], original['locales'])
             self.assertIn('NEW-STORE-GET-TEST', updated['variants']['fr']['get'])
             self.assertEqual(optimize_store_labels(root/'resources', catalog_path=target)['status'], 'no_improvement')
@@ -159,7 +162,8 @@ class LocalizationTests(unittest.TestCase):
             file.write_bytes(b'good')
             manifest={'ios_version':'18.5','files':{'fr':hashlib.sha256(b'good').hexdigest()}}
             (root/'manifest.json').write_text(json.dumps(manifest))
-            with patch('vinted_automation.localization_optimizer.Path.home', return_value=home), \
+            with patch('vinted_automation.localization_optimizer.codex_downloads_dir',
+                       return_value=home/'CodexData/CodexDownloads'), \
                  patch('vinted_automation.localization_optimizer.subprocess.run', return_value=SimpleNamespace(stdout=b'{"runtimes":[]}')):
                 self.assertEqual(discover_store_resources('18.5'), root)
                 self.assertIsNone(discover_store_resources('18.6'))
@@ -169,7 +173,7 @@ class LocalizationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp); source=root/'resources/fr.lproj/Localizable.strings'
             source.parent.mkdir(parents=True);target=root/'catalog.json'
-            target.write_text(json.dumps(copy.deepcopy(catalog()),ensure_ascii=False))
+            target.write_text(json.dumps(copy.deepcopy(catalog()),ensure_ascii=False), encoding='utf-8')
             with source.open('wb') as f:
                 plistlib.dump({'ALWAYS_REQUIRE_OPTION':'NEW-MEDIA-CONFIRM-TEST',
                                'SIGN_IN_BUTTON_TITLE':'Se connecter'},f)

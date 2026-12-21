@@ -13,12 +13,17 @@ class WDAError(RuntimeError):
 
 
 class WDAClient:
-    def __init__(self, base_url: str, *, session_id: str | None = None, timeout: float = 20):
+    def __init__(self, base_url: str, *, session_id: str | None = None, timeout: float = 20,
+                 appium_mode: bool = False, platform_version: str | None = None):
         self.base_url = base_url.rstrip("/")
         self.session_id = session_id
         self.timeout = timeout
+        self.appium_mode = appium_mode
+        self.platform_version = platform_version
 
     def request(self, method: str, path: str, payload: dict | None = None):
+        if self.appium_mode:
+            method, path, payload = self._translate_appium_request(method, path, payload)
         body = None if payload is None else json.dumps(payload).encode()
         req = Request(self.base_url + path, data=body,
                       headers={"Content-Type": "application/json"}, method=method)
@@ -31,6 +36,56 @@ class WDAClient:
         if isinstance(value, dict) and value.get("error"):
             raise WDAError(f"WDA command failed: {value.get('error')}")
         return result
+
+    def _translate_appium_request(self, method: str, path: str, payload: dict | None):
+        """Route the stable task client through Appium's single managed WDA session."""
+        if method == "POST" and path == "/session":
+            requested = payload or {}
+            caps = (requested.get("capabilities") or {}).get("alwaysMatch") or requested.get("desiredCapabilities", {})
+            appium_caps = {
+                "platformName": "iOS",
+                "appium:automationName": "XCUITest",
+                "appium:deviceName": caps.get("deviceName", "iPhone 11"),
+                "appium:noReset": True,
+                "appium:webDriverAgentUrl": "http://127.0.0.1:8100",
+            }
+            if caps.get("bundleId"):
+                appium_caps["appium:bundleId"] = caps["bundleId"]
+            if caps.get("udid"):
+                appium_caps["appium:udid"] = caps["udid"]
+            if self.platform_version:
+                appium_caps["appium:platformVersion"] = self.platform_version
+            appium_caps["appium:shouldTerminateApp"] = caps.get("shouldTerminateApp", True)
+            appium_caps["appium:forceAppLaunch"] = caps.get("forceAppLaunch", True)
+            return method, "/session", {"capabilities": {"alwaysMatch": appium_caps}}
+
+        if method == "POST" and path == "/wda/apps/launch":
+            return "POST", self._session_path("/execute/sync"), {
+                "script": "mobile: activateApp",
+                "args": [{"bundleId": (payload or {}).get("bundleId")}],
+            }
+        if method == "GET" and path == "/wda/device/info":
+            return "POST", self._session_path("/execute/sync"), {
+                "script": "mobile: deviceInfo", "args": []
+            }
+        if "/wda/tap" in path and method == "POST":
+            point = payload or {}
+            return "POST", self._session_path("/actions"), {"actions": [{
+                "type": "pointer", "id": "touch", "parameters": {"pointerType": "touch"},
+                "actions": [
+                    {"type": "pointerMove", "duration": 0,
+                     "x": int(round(point["x"])), "y": int(round(point["y"]))},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": 120},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            }]}
+        if "/wda/keys" in path and method == "POST":
+            text = "".join((payload or {}).get("value", []))
+            return "POST", self._session_path("/element/active/value"), {
+                "text": text, "value": list(text)
+            }
+        return method, path, payload
 
     def status(self):
         result = self.request("GET", "/status")
@@ -111,6 +166,11 @@ class WDAClient:
 
     def launch(self, bundle_id: str):
         self.request("POST", "/wda/apps/launch", {"bundleId": bundle_id})
+
+    def press_button(self, name: str):
+        self.request("POST", self._session_path("/execute/sync"), {
+            "script": "mobile: pressButton", "args": [{"name": name}],
+        })
 
     def back(self):
         self.request("POST", self._session_path("/back"), {})

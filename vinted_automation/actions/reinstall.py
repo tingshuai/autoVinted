@@ -6,6 +6,7 @@ import subprocess
 import time
 import base64
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -15,6 +16,7 @@ from ..wda import WDAClient, WDAError
 from . import wlan
 from ..localization import CATALOG, find_localized, has_localized
 from ..offline_ocr import recognize_sheet
+from .errors import HumanRequired
 
 VINTED_BUNDLE_ID = "lt.manodrabuziai.fr"
 APP_STORE_BUNDLE_ID = "com.apple.AppStore"
@@ -29,6 +31,10 @@ def _detect_install_sheet(client: WDAClient, *, allow_fallback: bool = False,
     # text stay in memory; the recognizer outputs only a decision and coordinates.
     encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
     screen = base64.b64decode(encoded)
+    if os.name == "nt":
+        # Swift/Vision and xcrun are macOS-only. Windows uses the configured
+        # local Tesseract binary and fails closed when it is unavailable.
+        return recognize_sheet(screen, modes=fallback_modes if allow_fallback else ('install',))
     result = subprocess.run(["xcrun", "swift", str(SHEET_RECOGNIZER), str(CATALOG)],
                             input=screen, capture_output=True, timeout=45)
     if result.returncode:
@@ -48,6 +54,12 @@ def _detect_install_sheet(client: WDAClient, *, allow_fallback: bool = False,
 
 
 def _apple_password() -> str:
+    if os.name == "nt":
+        raise HumanRequired(
+            "Complete App Store authentication on the iPhone, then resume the Windows task; the authorized password remains in the Mac Keychain",
+            page="App Store authentication",
+            options=["complete_apple_account_authentication_on_device_then_resume_task"],
+        )
     result = subprocess.run(
         ["security", "find-generic-password", "-s", APPLE_CREDENTIAL_SERVICE, "-w"],
         text=True, capture_output=True, timeout=10,
@@ -206,7 +218,7 @@ def _open_official_vinted_listing(client: WDAClient, device_id: str):
     while time.monotonic() < deadline:
         source = client.source()
         if "Vinted Limited" in source:
-            if app_is_installed(device_id, VINTED_BUNDLE_ID):
+            if app_is_installed(device_id, VINTED_BUNDLE_ID, client=client):
                 return "installed_during_store_navigation", None
             try:
                 button = _store_action_button(client, "get", source=source)
@@ -248,7 +260,11 @@ def _store_action_button(client: WDAClient, key: str, *, source: str | None = No
     return client.find("xpath", f"//{kind}[@label={literal} or @name={literal}]", timeout=3)
 
 
-def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
+def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
+        strategy_id: str | None = None) -> dict:
+    strategy_id = strategy_id or (
+        "appium-appstore-windows-v1" if client.appium_mode else "devicectl-appstore-v10"
+    )
     client.udid = getattr(client, "udid", None)
     _switch_session(run, client, wlan.SETTINGS_BUNDLE_ID, "iOS Settings")
     _ensure_wifi_enabled(run, client)
@@ -258,14 +274,16 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
 
     with run.step("Check Vinted in the full app inventory", target=VINTED_BUNDLE_ID,
                   metadata={"action_id": "vinted.reinstall", "inventory_scope": "include-all-apps"}) as step_id:
-        installed_before = app_is_installed(device_id, VINTED_BUNDLE_ID)
+        installed_before = app_is_installed(device_id, VINTED_BUNDLE_ID, client=client)
         run.record_evidence(step_id, {"installed": installed_before})
 
-    with run.step("Uninstall Vinted with CoreDevice", target=VINTED_BUNDLE_ID,
-                  metadata={"action_id": "vinted.reinstall", "strategy_id": "devicectl-appstore-v10",
+    uninstall_step = ("Uninstall Vinted through Appium/XCUITest" if client.appium_mode
+                      else "Uninstall Vinted with CoreDevice")
+    with run.step(uninstall_step, target=VINTED_BUNDLE_ID,
+                  metadata={"action_id": "vinted.reinstall", "strategy_id": strategy_id,
                             "local_app_data_deletion_expected": True,
                             "cloud_account_data_deleted": False}):
-        removed = uninstall_app(device_id, VINTED_BUNDLE_ID)
+        removed = uninstall_app(device_id, VINTED_BUNDLE_ID, client=client)
 
     with run.step("Open the official Vinted App Store listing", target="Vinted Limited",
                   metadata={"action_id": "vinted.reinstall", "source": "official-app-store",
@@ -278,7 +296,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
     with run.step("Download Vinted from its official listing", target="App Store Get button",
                   metadata={"action_id": "vinted.reinstall", "source": "official-app-store"}) as step_id:
         action_deadline = time.monotonic() + 45
-        while get_button is None and not app_is_installed(device_id, VINTED_BUNDLE_ID):
+        while get_button is None and not app_is_installed(device_id, VINTED_BUNDLE_ID, client=client):
             try:
                 source = client.source()
                 if "Vinted Limited" in source:
@@ -288,7 +306,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
             if get_button is not None or time.monotonic() >= action_deadline:
                 break
             time.sleep(1)
-        installed_during_store_navigation = app_is_installed(device_id, VINTED_BUNDLE_ID)
+        installed_during_store_navigation = app_is_installed(device_id, VINTED_BUNDLE_ID, client=client)
         if installed_during_store_navigation:
             run.record_evidence(step_id, {"installed_in_full_inventory": True,
                                           "official_publisher_verified": True,
@@ -308,7 +326,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
             stalled_since = time.monotonic()
             next_sheet_check = stalled_since + 5
             while True:
-                if app_is_installed(device_id, VINTED_BUNDLE_ID):
+                if app_is_installed(device_id, VINTED_BUNDLE_ID, client=client):
                     break
                 if time.monotonic() >= deadline:
                     raise WDAError("Vinted did not appear in the full app inventory before timeout")
@@ -372,7 +390,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
                                   target="Official Vinted App Store listing",
                                   metadata={"action_id": "vinted.reinstall", "retry_limit": 1}) as retry_step:
                         download_reissued = False
-                        if not app_is_installed(device_id, VINTED_BUNDLE_ID):
+                        if not app_is_installed(device_id, VINTED_BUNDLE_ID, client=client):
                             try:
                                 if "Vinted Limited" not in source:
                                     _, get_button = _open_official_vinted_listing(client, device_id)
@@ -460,7 +478,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
     with run.step("Verify Vinted remains installed with Wi-Fi off", target=VINTED_BUNDLE_ID,
                   metadata={"action_id": "vinted.reinstall", "inventory_scope": "include-all-apps",
                             "wifi_expected_off": True}) as final_step:
-        installed_after_wifi_off = app_is_installed(device_id, VINTED_BUNDLE_ID)
+        installed_after_wifi_off = app_is_installed(device_id, VINTED_BUNDLE_ID, client=client)
         run.record_evidence(final_step, {"installed_in_full_inventory": installed_after_wifi_off,
                                          "wifi_disabled": True})
         if not installed_after_wifi_off:
@@ -469,4 +487,4 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240) -> dict:
     return {"action_id": "vinted.reinstall", "installed_before": installed_before,
             "uninstalled": removed, "installed_after": True,
             "wifi_enabled": False, "shadowrocket_proxy_enabled": False,
-            "strategy_id": "devicectl-appstore-v10"}
+            "strategy_id": strategy_id}

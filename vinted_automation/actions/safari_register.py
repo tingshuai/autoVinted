@@ -28,6 +28,7 @@ from .google_signup import (
     _save_task3_username_checkpoint,
 )
 from .human_verification import challenge_visible, resolve_human_verification
+from .mailbox_verification import acquire_email_verification_code
 from .tencent_docs import TencentDocsReviewRequired, update_store_record
 
 SAFARI_BUNDLE_ID = "com.apple.mobilesafari"
@@ -290,11 +291,15 @@ def _solve_or_stop(run: Recorder, client: WDAClient, *, wait_seconds: float = 0)
             "reason": result.get("reason"),
         })
     if not result.get("cleared"):
-        raise HumanRequired(
-            "Vinted human verification was not cleared after slider and audio attempts",
-            page="Vinted CAPTCHA",
-            options=["review_live_verification_page"],
-        )
+        if result.get("reason") == "human_action_required":
+            raise HumanRequired(
+                "Complete Vinted's human verification on the iPhone, then resume this registration",
+                page="Vinted human verification",
+                options=["complete_on_device_then_resume_registration"],
+            )
+        raise HumanRequired("Vinted human verification could not be confirmed",
+                            page="Vinted human verification",
+                            options=["review_live_verification_page"])
 
 
 def _find_mailbox_code_field(client: WDAClient) -> str:
@@ -347,28 +352,16 @@ def submit_mailbox_verification_code(run: Recorder, client: WDAClient, code: str
 
 def _stop_at_email_verification(run: Recorder, client: WDAClient, *,
                                 account_email: str,
-                                mailbox_code: str | None = None) -> None:
+                                mailbox_code: str | None = None,
+                                action_id: str = "vinted.safari_register") -> None:
     blob = _visible_blob(client)
     if not _email_verification_visible(client, blob):
         return
-    if mailbox_code:
-        submit_mailbox_verification_code(run, client, mailbox_code)
-        return
-    with run.step("Stop at mailbox email verification code",
-                  target="Vinted Safari email verification",
-                  metadata={"action_id": "vinted.safari_register",
-                            "mailbox_code_recorded": False,
-                            "account_row_bound": True}) as step_id:
-        run.record_evidence(step_id, {
-            "email_verification_visible": True,
-            "mailbox_domain": (account_email or "").split("@")[-1],
-            "mailbox_code_recorded": False,
-        })
-    raise HumanRequired(
-        "Vinted emailed a mailbox verification code; no authorized code source is wired for this provider yet",
-        page="Vinted Safari email verification",
-        options=["provide_mailbox_code_or_authorize_mailbox_reader"],
-    )
+    mailbox_code = acquire_email_verification_code(
+        run, account_email=account_email, supplied_code=mailbox_code,
+        action_id=action_id)
+    submit_mailbox_verification_code(run, client, mailbox_code)
+    return
 
 
 def run(run: Recorder, client: WDAClient, *, account_index: int = 1,

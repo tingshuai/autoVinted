@@ -25,7 +25,13 @@ from ..credentials import (load_preliminary_google_account, load_registration_ac
 from ..wda import WDAClient, WDAError
 from ..localization import _xpath_literal, find_localized, has_localized
 from ..workflow_config import WorkflowResources
+from ..paths import codex_data_dir
+from ..clipboard import copy_text, paste_text
 from .reinstall import _detect_install_sheet
+from .errors import HumanRequired
+from .mailbox_verification import (acquire_email_verification_code,
+                                   email_verification_visible,
+                                   submit_email_verification_code)
 from .tencent_docs import (TencentDocsReviewRequired, increment_trailing_number,
                            update_store_record, _read_xlsx_sheet)
 
@@ -41,7 +47,7 @@ TRY_ANOTHER_WAY = [
 def _task3_checkpoint_path(account_row: int) -> Path:
     root = Path(os.environ.get(
         "VINTED_TASK3_CHECKPOINT_DIR",
-        str(Path.home() / "CodexData" / "vinted-automation" / "task3-checkpoints"),
+        str(codex_data_dir() / "vinted-automation" / "task3-checkpoints"),
     )).expanduser()
     return root / f"suggested-username-row-{account_row}.json"
 
@@ -114,13 +120,6 @@ def _delete_task3_username_checkpoint(account_row: int | None) -> None:
         _task3_checkpoint_path(account_row).unlink()
     except FileNotFoundError:
         pass
-
-
-class HumanRequired(WDAError):
-    def __init__(self, message: str, *, page: str, options: list[str] | None = None):
-        super().__init__(message)
-        self.page = page
-        self.options = options or []
 
 
 def _click_next(client: WDAClient):
@@ -558,7 +557,7 @@ def _google_ocr_page_text(client: WDAClient) -> str:
 
 
 def _google_vision_page_flags(client: WDAClient) -> dict:
-    """Classify authentication and CAPTCHA screen cues with Apple Vision, without returning page text."""
+    """Classify Google page cues with native Vision or Windows local OCR."""
     empty = {"engine": "vision", "recognized_line_count": 0,
              "identity_verification_cue": False, "try_another_way_visible": False,
              "captcha_visible": False, "account_chooser_visible": False,
@@ -577,6 +576,17 @@ def _google_vision_page_flags(client: WDAClient) -> dict:
     try:
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         image = base64.b64decode(encoded, validate=True)
+        if os.name == "nt":
+            from ..offline_ocr import BINARY
+            if not BINARY.is_file():
+                return {**empty, "engine": "tesseract_unavailable"}
+            result = subprocess.run([str(BINARY), "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                                    input=image, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=30, check=False)
+            if result.returncode:
+                return {**empty, "engine": "tesseract_unavailable"}
+            return _classify_google_tesseract_text(
+                result.stdout.decode("utf-8", errors="replace"), empty)
         result = subprocess.run(["xcrun", "swift", str(GOOGLE_AUTH_OCR)], input=image,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=30, check=False)
@@ -586,6 +596,48 @@ def _google_vision_page_flags(client: WDAClient) -> dict:
         return {key: parsed.get(key, default) for key, default in empty.items()}
     except (OSError, ValueError, subprocess.SubprocessError, WDAError, json.JSONDecodeError):
         return {**empty, "engine": "vision_unavailable"}
+
+
+def _classify_google_tesseract_text(raw_text: str, empty: dict | None = None) -> dict:
+    """Return conservative text-only cues; Windows never guesses tap coordinates."""
+    if empty is None:
+        empty = {"engine": "tesseract_text_only", "recognized_line_count": 0,
+                 "identity_verification_cue": False, "try_another_way_visible": False,
+                 "captcha_visible": False, "account_chooser_visible": False,
+                 "email_entry_visible": False, "password_entry_visible": False,
+                 "oauth_consent_visible": False, "generic_google_error_visible": False,
+                 "google_something_went_wrong": False, "google_signin_rejected": False,
+                 "google_browser_rejected": False, "google_retry_later": False,
+                 "recovery_email_option_visible": False, "recovery_phone_option_visible": False,
+                 "device_confirmation_option_visible": False, "authenticator_option_visible": False,
+                 "try_another_way_exact_count": 0, "try_another_way_position": None,
+                 "recovery_email_option_exact_count": 0, "recovery_email_option_position": None,
+                 "try_again_exact_count": 0, "try_again_position": None,
+                 "authenticator_option_exact_count": 0, "authenticator_option_position": None}
+    text = raw_text.casefold()
+    has = lambda *terms: any(term in text for term in terms)
+    return {**empty, "engine": "tesseract_text_only",
+            "recognized_line_count": sum(bool(line.strip()) for line in text.splitlines()),
+            "identity_verification_cue": has("verify it's you", "verify it’s you", "identity"),
+            "try_another_way_visible": has("try another way"),
+            "captcha_visible": has("captcha", "verify you're human", "verify you are human",
+                                    "i'm not a robot", "i am not a robot"),
+            "account_chooser_visible": has("choose an account", "select an account"),
+            "email_entry_visible": has("email or phone", "enter your email"),
+            "password_entry_visible": has("enter your password", "show password"),
+            "oauth_consent_visible": has("vinted", "google") and has("allow", "continue"),
+            "generic_google_error_visible": has("something went wrong", "try again later"),
+            "google_something_went_wrong": has("something went wrong"),
+            "google_signin_rejected": has("couldn't sign you in", "could not sign you in"),
+            "google_browser_rejected": has("browser or app may not be secure"),
+            "google_retry_later": has("try again later", "too many failed attempts"),
+            "recovery_email_option_visible": has("recovery email", "get a verification code at"),
+            "recovery_phone_option_visible": has("recovery phone", "text message"),
+            "device_confirmation_option_visible": has("check your phone", "tap yes on your phone"),
+            "authenticator_option_visible": has("authenticator app", "google authenticator"),
+            "try_again_exact_count": text.count("try again"),
+            "recovery_email_option_exact_count": text.count("recovery email"),
+            "authenticator_option_exact_count": text.count("authenticator app")}
 
 
 def _human_verification_visible(client: WDAClient, source: str) -> bool:
@@ -601,11 +653,11 @@ def _human_verification_visible(client: WDAClient, source: str) -> bool:
 
 
 def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_id: str) -> None:
-    """Solve slider then audio per docs/Vinted验证.md. Stop only if both fail."""
+    """Record the checkpoint and require a person to complete it on Windows."""
     from .human_verification import challenge_visible, resolve_human_verification
     if not challenge_visible(client, source):
         return
-    with run.step("Solve Vinted slider then audio verification", target="Vinted human verification",
+    with run.step("Pause at Vinted human verification", target="Vinted human verification",
                   metadata={"action_id": action_id, "page_text_recorded": False,
                             "challenge_answer_recorded": False}) as step_id:
         result = resolve_human_verification(client)
@@ -620,6 +672,10 @@ def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_i
         })
     if result.get("cleared"):
         return
+    if result.get("reason") == "human_action_required":
+        raise HumanRequired("Complete Vinted's human verification on the iPhone, then resume this registration",
+                            page="Vinted human verification",
+                            options=["complete_on_device_then_resume_registration"])
     if result.get("reason") == "slider_not_visible" and not challenge_visible(client):
         return
     raise HumanRequired("Vinted human verification was not cleared after slider and audio attempts",
@@ -1580,7 +1636,7 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
     with run.step("Generate and copy the Task 4 shop password",
                   target="local clipboard", metadata={"length": 8,
                   "contains_letters_digits_special": True, "password_value_recorded": False}):
-        subprocess.run(["pbcopy"], input=store_password.encode(), check=True)
+        copy_text(store_password)
 
     with run.step("Enter and submit new Vinted shop password",
                   target="Vinted Password form", metadata={"field_count": 2,
@@ -1653,8 +1709,8 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
                                       "number_value_recorded": False})
     with run.step("Copy verified AD number for AMG backup name", target="local clipboard",
                   metadata={"action_id": action_id, "number_value_recorded": False}) as step_id:
-        subprocess.run(["pbcopy"], input=next_number.encode(), check=True)
-        clipboard = subprocess.run(["pbpaste"], capture_output=True, check=True).stdout.decode()
+        copy_text(next_number)
+        clipboard = paste_text()
         if clipboard != next_number:
             raise HumanRequired("Copied AD number did not match the verified workbook value",
                                 page="Task 4 number copy", options=["review_clipboard_copy"])
@@ -1701,7 +1757,8 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                                   account_row: int | None = None,
                                   account_email: str | None = None,
                                   registered_username: str | None = None,
-                                  accept_terms_authorized: bool = False) -> dict:
+                                  accept_terms_authorized: bool = False,
+                                  mailbox_code: str | None = None) -> dict:
     """Finish only recognizable Vinted registration pages; unknown screens stop safely."""
     suggested_username = registered_username
 
@@ -1710,6 +1767,12 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     with run.step("Use Vinted's suggested username", target="Vinted username registration form",
                   metadata={"action_id": action_id, "suggested_value_recorded": False}) as step_id:
         source = client.source()
+        if email_verification_visible(client, source):
+            mailbox_code = acquire_email_verification_code(
+                run, account_email=account_email, supplied_code=mailbox_code,
+                action_id=action_id)
+            submit_email_verification_code(run, client, mailbox_code, action_id=action_id)
+            source = client.source()
         _stop_at_human_verification(run, client, source, action_id=action_id)
         integrated_signup = _is_vinted_username_form(source)
         if (not integrated_signup and not _is_google_auth_surface(client, source)
@@ -1754,6 +1817,12 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     # Handle only non-committal welcome steps and notification permission.
     for _ in range(6):
         source = client.source()
+        if email_verification_visible(client, source):
+            mailbox_code = acquire_email_verification_code(
+                run, account_email=account_email, supplied_code=mailbox_code,
+                action_id=action_id)
+            submit_email_verification_code(run, client, mailbox_code, action_id=action_id)
+            source = client.source()
         _stop_at_human_verification(run, client, source, action_id=action_id)
         lower = source.lower()
         if (not _is_google_auth_surface(client, source) and any(term in lower for term in (
@@ -2011,7 +2080,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         google_account_source: str = "temporary-file",
         resume_registration: bool = False,
         account_row: int | None = None,
-        accept_terms_authorized: bool = False) -> dict:
+        accept_terms_authorized: bool = False,
+        mailbox_code: str | None = None) -> dict:
     if intent not in {"login", "register"}:
         raise ValueError("intent must be login or register")
     if intent == "register" and use_existing_google_account:
@@ -2190,7 +2260,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                         account_row=account.sheet_row if account else None,
                         account_email=account.email if account else None,
                         action_id=action_id,
-                        accept_terms_authorized=accept_terms_authorized)
+                        accept_terms_authorized=accept_terms_authorized,
+                        mailbox_code=mailbox_code)
             with run.step("Inspect the current Vinted registration checkpoint",
                           target=VINTED_BUNDLE_ID,
                           metadata={"action_id": action_id,
@@ -2227,7 +2298,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                                       account_row=account.sheet_row if account else None,
                                                       account_email=account.email if account else None,
                                                       action_id=action_id,
-                                                      accept_terms_authorized=accept_terms_authorized)
+                                                      accept_terms_authorized=accept_terms_authorized,
+                                                      mailbox_code=mailbox_code)
         if not resume_google_signin and not resume_email_signup:
           with run.step("Choose Vinted registration (not login)", target=VINTED_BUNDLE_ID,
                       metadata={"action_id": "vinted.google_register",
@@ -2299,6 +2371,24 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
             client.click(signup)
 
     if intent == "register" and account and not _google_mailbox(account.email):
+        source = client.source()
+        if email_verification_visible(client, source):
+            mailbox_code = acquire_email_verification_code(
+                run, account_email=account.email, supplied_code=mailbox_code,
+                action_id=action_id)
+            submit_email_verification_code(run, client, mailbox_code, action_id=action_id)
+            username = _load_task3_username_checkpoint(
+                account_row=account.sheet_row, account_email=account.email)
+            if not username:
+                raise HumanRequired("The saved Vinted username does not match the selected workbook account",
+                                    page="Vinted registration resume",
+                                    options=["review_selected_workbook_row"])
+            return _complete_vinted_registration(
+                run, client, store_password=store_password,
+                account_index=target_account_index, account_row=account.sheet_row,
+                account_email=account.email, registered_username=username,
+                action_id=action_id, accept_terms_authorized=accept_terms_authorized,
+                mailbox_code=mailbox_code)
         with run.step("Choose Vinted email and password registration method",
                       target="Vinted registration methods",
                       metadata={"action_id": action_id, "mailbox_type": "non_google",
@@ -2315,7 +2405,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
             account_index=target_account_index, account_row=account.sheet_row,
             account_email=account.email, registered_username=username,
             action_id=action_id,
-            accept_terms_authorized=accept_terms_authorized)
+            accept_terms_authorized=accept_terms_authorized,
+            mailbox_code=mailbox_code)
 
     google = None
     if intent == "register" and resume_registration and resume_google_signin:
@@ -2593,7 +2684,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                               account_row=account.sheet_row if account else None,
                                               account_email=account.email if account else None,
                                               action_id=action_id,
-                                              accept_terms_authorized=accept_terms_authorized)
+                                              accept_terms_authorized=accept_terms_authorized,
+                                              mailbox_code=mailbox_code)
     if not any(term in lower for term in ("home_tab", "profile_tab")):
         raise WDAError("Google authentication did not establish a verified Vinted login")
     return {"action_id": action_id, "strategy_id": "vinted-google-oauth-register-v31"

@@ -274,7 +274,8 @@ def _note_slider_source(client: WDAClient) -> dict:
         source = client.source()
     except WDAError:
         return {"source_saved": False}
-    evidence = Path.home() / "CodexData/vinted-automation/evidence"
+    from ..paths import codex_data_dir
+    evidence = codex_data_dir() / "vinted-automation/evidence"
     evidence.mkdir(parents=True, exist_ok=True)
     path = evidence / "slider-source.xml"
     path.write_text(source)

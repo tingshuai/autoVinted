@@ -9,8 +9,11 @@ import subprocess
 import time
 import unicodedata
 from .localization import labels, normalize
+from .paths import codex_downloads_dir
 
-BINARY = Path(os.environ.get('VINTED_TESSERACT', str(Path.home() / 'CodexData/CodexDownloads/vinted-ocr/env/bin/tesseract')))
+_default_tesseract = (codex_downloads_dir() / 'vinted-ocr' / 'env' /
+                      ('tesseract.exe' if os.name == 'nt' else Path('bin') / 'tesseract'))
+BINARY = Path(os.environ.get('VINTED_TESSERACT', str(_default_tesseract)))
 # Each official EU language has an installed model. Explicit subsets bound the
 # time/memory of a single invocation; absence is an unknown result, never a tap.
 GROUPS = (

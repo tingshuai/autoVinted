@@ -16,6 +16,10 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 
 # 本项目最高优先级默认操作语义
 
+- **Windows 专用分支隔离（本项目最高语义）：**`codex/windows-ios-automation` 是为 Windows 环境准备和验收独立 iOS 自动化任务的专用分支。该分支的全部提交与推送仅更新此分支；除非用户明确要求向主分支集成，否则不得自动合并、变基、挑拣或以其他方式把本分支内容带入 `origin/master`（或其他主分支）。完成工作时优先将已授权的完整改动提交并推送到 `origin/codex/windows-ios-automation`，保留分支提交历史，不得强推覆盖远端历史。
+- **禁止更新 iOS 系统（本项目最高语义）：**任何项目任务、能力验证或排障都不得发起、下载、安装、确认或自动触发 iOS 系统更新；不得进入“软件更新”页面执行更新，也不得把系统更新作为修复手段。任务开始时只读记录目标 iPhone 当前 iOS 版本；结束时再次只读核验版本完全一致。遇到系统更新提示时不点“更新”“现在安装”或“今晚更新”，保持原状态并转到任务所需的其他页面；若无法安全绕开则停止并报告。App Store 更新单个应用与 iOS 系统更新是不同操作，任务一仅允许按已定义流程安装 Vinted App。
+- **Windows iOS 流程改造授权：**用户明确要求在 `codex/windows-ios-automation` 分支把独立 iOS 任务改造为 Windows 运行。本分支该项任务允许采用 Windows Appium/XCUITest、RemoteXPC 和设备上已签名安装的 WDA；这项明确授权仅覆盖本分支的 Windows 迁移，不改变其他任务默认在 Mac 使用 WDA 真机直连的规则。Windows 不安装或启动 Xcode，不自动重签/安装 WDA；需要签名时再走已授权 Mac 工具链。仍必须遵守上一条 iOS 系统更新禁止项。
+
 - **iPhone 真机控制唯一方案（本项目最高语义）：**真机控制方案固定命名为“WDA 真机直连”：iPhone 通过 USB 连接本机 Mac，由 Xcode 签名并启动 WebDriverAgent（WDA）测试运行器，经 CoreDevice 隧道连接 WDA，再通过无障碍树、截图和触控完成操作。不得使用苹果 iPhone 镜像（iPhone Mirroring）查看或操作测试手机，也不得将其作为备用、诊断或故障排查入口；不为此登录 iCloud 或尝试修复镜像。WDA 不可用时，只排查 USB 配对、Xcode/WDA 签名与运行、CoreDevice 隧道和 WDA 会话，直至恢复或确认具体外部阻塞。仅当用户之后明确更改本条授权时，才可采用其他手机控制方案。
 - **Vinted 独立任务清单（本项目最高语义）：**以下四项分别命名、单独调用和记录，不设端到端总控任务或隐式先后依赖；调用一项不得自动启动、重试或修改另一项。编号只用于识别任务，不表示执行顺序。任务四内部按其已记录步骤完成密码、编号及 AMG 当前备份重命名。
   1. **`vinted.reinstall` — Vinted 官方重装：**开启并连接 Wi-Fi；关闭 Shadowrocket 代理；卸载 Vinted 并从官方 App Store 重新安装；确认安装完成后关闭 Wi-Fi 并复核 Vinted 仍已安装。卸载清除本地数据是预期行为，不删除云端账号/数据。

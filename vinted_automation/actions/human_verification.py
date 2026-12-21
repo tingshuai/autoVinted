@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from .audio_challenge import audio_challenge_visible, solve_audio, switch_to_audio
 from .slider_challenge import slider_visible, solve_slider
 from ..wda import WDAClient, WDAError
@@ -21,9 +23,11 @@ def challenge_visible(client: WDAClient, source: str | None = None) -> bool:
 
 
 def resolve_human_verification(client: WDAClient) -> dict:
-    """Apply the documented plan. Digits and page text are not returned."""
+    """Keep human-only verification under direct human control on Windows."""
     if not challenge_visible(client):
         return {"cleared": True, "mode": "absent"}
+    if os.name == "nt":
+        return {"cleared": False, "mode": "manual", "reason": "human_action_required"}
 
     if audio_challenge_visible(client) and not slider_visible(client):
         result = solve_audio(client)

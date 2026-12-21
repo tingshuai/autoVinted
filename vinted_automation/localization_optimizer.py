@@ -14,6 +14,7 @@ import tempfile
 import hashlib
 import re
 from pathlib import Path
+from .paths import codex_downloads_dir
 
 from .localization import CATALOG, EXTRAS, catalog, normalize
 
@@ -44,7 +45,7 @@ def discover_store_resources(ios_version: str, *, kind: str = 'store') -> Path |
     # and each cached resource must still match its recorded digest.
     if not re.fullmatch(r'\d+\.\d+(?:\.\d+)?', ios_version):
         return None
-    cache = Path.home() / 'CodexData/CodexDownloads/vinted-ios' / f'runtime-{ios_version}' / f'{kind}-resources'
+    cache = codex_downloads_dir() / 'vinted-ios' / f'runtime-{ios_version}' / f'{kind}-resources'
     try:
         manifest = json.loads((cache / 'manifest.json').read_text())
         files = manifest['files']
