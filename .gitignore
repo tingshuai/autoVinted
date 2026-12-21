@@ -3,3 +3,7 @@ __pycache__/
 docs/temporary-google-test-accounts.md
 reports/
 .vinted-automation-state.json
+desktop_app/node_modules/
+desktop_app/out/
+desktop_app/dist/
+desktop_app/.vite/

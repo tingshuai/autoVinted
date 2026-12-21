@@ -1,0 +1,58 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseTxt, runQueue } from '../dist-electron/shared.js';
+import { BitBrowserApi, fillBoundVerificationCode, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
+
+test('stage 1: three-column TXT preserves order, trims edges and maps all 15 JSON fields including 2FA', () => {
+  const parsed = parseTxt(' one@example.test ---- Pass A ---- TOTP-X \r\n\r\ntwo@example.test ---- pass-B ---- TOTP-Y');
+  assert.equal(parsed.totalLines, 2); assert.equal(parsed.rows.length, 2); assert.equal(parsed.errors.length, 0);
+  assert.deepEqual(parsed.rows.map(row => row.fields['店铺邮箱']), ['one@example.test', 'two@example.test']);
+  assert.equal(parsed.rows[0].fields['店铺邮箱密码'], 'Pass A'); assert.equal(parsed.rows[0].fields['2FA'], 'TOTP-X');
+  assert.equal(parsed.rows[1].fields['2FA'], 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 15);
+  for (const key of ['店铺类型','AD/手机编号','国家','店铺名','注册日期','店铺密码','辅助邮箱','店铺接码电话','邮箱接码电话','IP','IP到期时间','店铺状态']) assert.equal(parsed.rows[0].fields[key], null);
+});
+test('stage 1: malformed and empty columns point to the physical source line', () => {
+  const parsed = parseTxt('\nvalid@example.test ---- pass ---- totp\nbad@example.test ---- pass\n---- pass ---- totp\nextra ---- pass ---- totp ---- fourth');
+  assert.deepEqual(parsed.errors.map(e => e.row), [3,4,5]); assert.equal(parsed.rows[0].row, 2);
+});
+test('stage 2: refresh links are independent per account and do not change TXT field mapping', () => {
+  const rows = parseTxt('one@example.test ---- p1 ---- t1\ntwo@example.test ---- p2 ---- t2').rows;
+  rows[0].refreshUrl = 'https://refresh.example.test/a'; rows[1].refreshUrl = 'https://refresh.example.test/b';
+  assert.notEqual(rows[0].refreshUrl, rows[1].refreshUrl); assert.equal(rows[0].fields['2FA'], 't1'); assert.equal(rows[1].fields['2FA'], 't2');
+});
+test('stage 3 mock: IP refresher validates success, HTTP errors and rejects non-HTTPS remote links', async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async () => new Response('success'); await refreshIp('https://refresh.example.test/account');
+  globalThis.fetch = async () => new Response('nope'); await assert.rejects(() => refreshIp('https://refresh.example.test/account'), /成功标记/);
+  globalThis.fetch = async () => new Response('', { status: 503 }); await assert.rejects(() => refreshIp('https://refresh.example.test/account'), /503/);
+  await assert.rejects(() => refreshIp('http://refresh.example.test/account'), /HTTPS/);
+});
+test('stage 4 mock: BitBrowser API methods bind requests to the specified window id', async t => {
+  const original = globalThis.fetch, calls = []; t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => { calls.push([String(url), JSON.parse(init.body)]); const body = JSON.parse(init.body); return Response.json({ success: true, data: String(url).endsWith('/browser/detail') ? { id: body.id } : String(url).endsWith('/browser/pids/alive') ? { 'window-17': 321 } : [{ id: 'window-17' }] }); };
+  const api = new BitBrowserApi('http://127.0.0.1:54345');
+  assert.equal((await api.detail('window-17')).id, 'window-17'); await api.open('window-17'); await api.pids('window-17'); await api.close('window-17');
+  assert.equal(calls.length, 4); assert.ok(calls.every(([, body]) => body.ids?.[0] === 'window-17' || body.id === 'window-17'));
+  globalThis.fetch = async () => new Response('', { status: 500 }); await assert.rejects(() => api.list(), /HTTP 500/);
+});
+test('stage 6 mock: mailbox result is strictly bound to the requesting account and one code', async t => {
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (_url, init) => { assert.equal(JSON.parse(init.body).email, 'one@example.test'); return Response.json({ email: 'one@example.test', code: '481205' }); };
+  const mailbox = new XinlanMailbox('https://mailbox.example.test/api', 'mock-key');
+  assert.equal(await mailbox.codeFor('one@example.test'), '481205');
+  globalThis.fetch = async () => Response.json({ email: 'two@example.test', code: '481205' }); await assert.rejects(() => mailbox.codeFor('one@example.test'), /不匹配/);
+  globalThis.fetch = async () => Response.json({ email: 'one@example.test', body: 'none' }); await assert.rejects(() => mailbox.codeFor('one@example.test'), /唯一验证码/);
+  globalThis.fetch = async () => Response.json({ email: 'one@example.test', body: 'codes 123456 and 654321' }); await assert.rejects(() => mailbox.codeFor('one@example.test'), /唯一验证码/);
+  let filled = null;
+  const page = { locator: () => ({ count: async () => 1, isVisible: async () => true, fill: async code => { filled = code; } }) };
+  globalThis.fetch = async (_url, init) => Response.json({ email: JSON.parse(init.body).email, code: '314159' });
+  assert.deepEqual(await fillBoundVerificationCode(page, mailbox, 'one@example.test'), { filled: true }); assert.equal(filled, '314159');
+  const ambiguous = { locator: () => ({ count: async () => 2, isVisible: async () => true, fill: async () => assert.fail('ambiguous input must not be filled') }) };
+  assert.deepEqual(await fillBoundVerificationCode(ambiguous, mailbox, 'one@example.test'), { filled: false });
+});
+test('stage 7 mock: queue concurrency is bounded and stop leaves unstarted items untouched', async () => {
+  let active = 0, max = 0, stopped = false; const done = [];
+  await runQueue([0,1,2,3,4,5], 2, async item => { active++; max = Math.max(max, active); if (active === 2) stopped = true; await new Promise(resolve => setTimeout(resolve, 8)); done.push(item); active--; }, () => stopped);
+  assert.equal(max, 2); assert.equal(done.length, 2); assert.ok(done.every(item => item < 2));
+});
