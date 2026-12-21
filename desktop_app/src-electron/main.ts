@@ -13,7 +13,7 @@ function launchWorker() {
   worker.on('message', message => mainWindow?.webContents.send('worker:event', message));
 }
 app.whenReady().then(() => {
-  mainWindow = new BrowserWindow({ width: 1460, height: 960, minWidth: 1100, minHeight: 740,
+  mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
     webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
   if (process.env.VITE_DEV_SERVER_URL) void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   else void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));

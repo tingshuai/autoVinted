@@ -1,6 +1,8 @@
-# Vinted BitBrowser Desktop
+# AutoVinted
 
-Windows desktop shell built with Electron, TypeScript, React and Vite. The renderer uses Vite HMR; queue work runs in a separate Node worker process. The preload exposes only TXT parsing, queue start/stop, worker restart, window close and event subscription.
+Windows desktop app built with Electron, TypeScript, React and Vite. The renderer uses Vite HMR; queue work runs in a separate Node worker process. The preload exposes only TXT parsing, queue start/stop, worker restart, window close and event subscription.
+
+The AutoVinted mark is a custom AV monogram: lime represents the automated path and the paired strokes form the Vinted “V” over a deep green field.
 
 ## Run
 

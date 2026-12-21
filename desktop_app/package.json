@@ -1,5 +1,5 @@
 {
-  "name": "vinted-bitbrowser-desktop",
+  "name": "autovinted",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -35,7 +35,7 @@
   "main": "dist-electron/main.js",
   "build": {
     "appId": "com.vinted.bitbrowser.desktop",
-    "productName": "Vinted BitBrowser Desktop",
+    "productName": "AutoVinted",
     "files": [
       "dist/**",
       "dist-electron/**",

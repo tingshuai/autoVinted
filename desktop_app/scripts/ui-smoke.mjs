@@ -4,7 +4,9 @@ import electronPath from 'electron';
 const app = await electron.launch({ executablePath: electronPath, args: ['.'], cwd: process.cwd(), timeout: 30000 });
 try {
   const page = await app.firstWindow();
-  await page.getByRole('heading', { name: 'BitBrowser 工作台' }).waitFor({ timeout: 20000 });
+  await page.getByRole('heading', { name: 'AutoVinted' }).waitFor({ timeout: 20000 });
+  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getFocusedWindow()?.getTitle()), 'AutoVinted');
+  assert.equal(await page.getByRole('img', { name: 'AutoVinted' }).count(), 1);
   assert.equal(await page.getByRole('button', { name: '启动队列' }).count(), 1);
   assert.equal(await page.getByRole('button', { name: '停止调度' }).count(), 1);
   assert.equal(await page.getByText('LOCAL WORKER · RESTRICTED IPC').count(), 1);
