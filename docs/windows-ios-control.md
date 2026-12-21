@@ -11,6 +11,11 @@
 - Apple Mobile Device Service 正在运行。Appium USBMUX 已发现一台通过 USB 连接且已配对的 iPhone 11；只读 Lockdown 查询确认当前系统为 iOS 18.5。
 - 不需要把 Windows/Mac 项目目录互相同步来控制手机。该运行工作区是 Windows 分支工作区。
 
+## RemoteXPC 隧道生命周期
+
+- 每次启动 Windows iOS 真机任务前，只读核验 iPhone/iOS、RemoteXPC 注册表和隧道进程。若此前启动过隧道且没有 Recorder 真机任务正在运行，先关闭旧隧道窗口及其子进程，再通过提升权限的 PowerShell 重新运行 `D:\CodexData\CodexDownloads\vinted-windows\start-ios-tunnel.ps1`；从未启动过才直接启动。任务运行期间保持隧道，禁止重启。
+- 这是用户在 2026-12-21 明确授权的常规恢复步骤。复用可用的提升权限入口自动完成；只有必须由持有人通过 UAC 确认且没有可用授权入口时才请求该确认，不再让用户重复运行一个已成功执行的脚本。
+
 ## 验证记录
 
 - Appium Driver Doctor 确认 RemoteXPC 可导入；Windows 不提供 Xcode、`xcodebuild` 或模拟器能力，这是预期限制。
@@ -71,3 +76,11 @@ Windows 分支的运行器固定检查回环隧道注册表 `127.0.0.1:43000`。
 - 两次 RemoteXPC XCTestRunner 实验起初仍在 `start_plan` 失败。根因是传入的 `xctestBundleId` 后缀错误：该 RemoteXPC API 从 bundle ID 最后一段生成 `PlugIns/<name>.xctest` 路径，传 `.xctest` 会错误地查找 `PlugIns/xctest.xctest`。改成产品 bundle ID `com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner` 后，Recorder `bd987328-a5d7-4aa9-8f8d-cbf1b2b763a0` 通过：完整 XCTest 会话进入 `start_plan`，WDA `/status` 就绪，成功创建 WDA 会话并读回 42,131 字节无障碍树。iOS 前后均为 18.5。
 - 已将 Windows WDA host 改为由 `vinted_automation/windows_wda_host.mjs` 通过 RemoteXPC `XCTestRunner` 正式建立 XCTest control/exec 会话，保持已签名 runner 运行并转发设备 8100；Appium 随后通过 `webDriverAgentUrl=http://127.0.0.1:8100` 接入现有 WDA。代码路径在 `wda_bootstrap.py` 与 `wda.py`。没有使用 Xcode，也没有安装、重签或更新 WDA。
 - 修复后的正式只读 smoke Recorder 已通过：确认设备仍为 iPhone 11 / iOS 18.5，Appium session 成功创建并读取非空 Settings 无障碍树；结束时 helper 正常关闭，iOS 版本保持不变，未触发系统更新。该通过只验收 WDA 控制通道，不代表四个 Vinted 任务已完成真机验收。
+
+## 2026-12-21 Task 1 Windows live attempt
+
+- 用户已在管理员环境执行隧道脚本后，RemoteXPC 注册表可用；Recorder `a048a019-f1b4-4ab8-8349-2b5b8c619afc` 记录 iPhone 11 / iOS 18.5、Wi-Fi 已连接、Shadowrocket 代理关闭、Vinted 未安装，以及官方发布者 Vinted Limited 的 App Store 页面通过核验。
+- 安装流程先显示官方 App Store 的 Vinted Install 确认面板，点击后系统要求输入 Apple Account 密码。Windows 端不能读取 Mac Keychain 凭据，且本机 OCR 初版未识别这两个系统面板，最终等到应用清单超时。任务记录为失败，Vinted 安装状态未确认。原始截图保存在 `D:\CodexData\vinted-automation\evidence\blocked-a048a019-f1b4-4ab8-8349-2b5b8c619afc.png`。
+- 已修复 Tesseract 在遮罩背景下漏掉底部 Install 按钮的问题：要求整页 OCR 同时确认 App Store 与 Vinted、且没有密码提示，再只 OCR 底部中央区域中的唯一高置信度 Install 文案。并加入 `Sign in to Apple Account` + 密码 + 交易授权文案的安全分类。密码页在 Windows 只会转成持有人处理状态；不会把 Mac Keychain 密码传入 Windows。
+- Windows CLI 必须将工作区和 `D:\CodexData\CodexDownloads\vinted-python-testdeps` 都放入 `PYTHONPATH`，否则系统 Python 无法导入既有 Pillow 依赖，任务在创建 Recorder 前就退出。控制台的运行环境仍需按项目控制台部署规则另行处理。
+- 使用本次原始截图进行的 OCR 实测分别识别出 `install` 与 `authorized_password`，且密码提示不会被当作可点击安装按钮。此项分类验证不代表 Vinted 已安装；完整 Task 1 仍需持有人完成 Apple Account 密码验证，再完成全量清单及 Wi-Fi 关闭后的后置核验。

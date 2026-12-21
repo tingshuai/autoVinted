@@ -432,11 +432,19 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                         with run.step("Submit authorized Apple Account password on identified system sheet",
                                       target="App Store authentication",
                                       metadata={"action_id": "vinted.reinstall", "value_recorded": False}):
-                            client.tap_relative(float(sheet["x"]), float(sheet["y"]))
-                            password = _apple_password()
-                            client.request("POST", client._session_path("/wda/keys"), {"value": list(password)})
-                            del password
-                            client.request("POST", client._session_path("/wda/keys"), {"value": ["\n"]})
+                            if os.name == "nt":
+                                # The Windows host cannot read the Mac Keychain
+                                # credential. Leave the verified Apple Account
+                                # prompt untouched for the holder to complete.
+                                _apple_password()
+                            else:
+                                client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                                password = _apple_password()
+                                client.request("POST", client._session_path("/wda/keys"),
+                                               {"value": list(password)})
+                                del password
+                                client.request("POST", client._session_path("/wda/keys"),
+                                               {"value": ["\n"]})
                         password_submitted = True
                         authentication_dismissed = True
                         state = "password_submitted"

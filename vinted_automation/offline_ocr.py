@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 import unicodedata
+from PIL import Image
 from .localization import labels, normalize
 from .paths import codex_downloads_dir
 
@@ -89,11 +90,23 @@ def _classify_tsv(tsv: str, modes=('install',), *, account_verified_by_vision=Fa
             if len(found) == 1:
                 return {'state': 'always_require', 'x': found[0][0], 'y': found[0][1],
                         'engine': 'tesseract'}
-        if 'authorized_password' in modes and is_store and (account_verified_by_vision or APPLE_ACCOUNT in combined) and any(
-                term in folded_combined for term in _ocr_labels('apple_sign_in')):
+        apple_account_password_prompt = (
+            'sign in to apple account' in folded_combined
+            and 'authorize this transaction' in folded_combined
+            and any(_ocr_fold(term) in folded_combined
+                    for term in (*PASSWORD_WORDS, *labels('password')))
+        )
+        if ('authorized_password' in modes and is_store and
+                (account_verified_by_vision or APPLE_ACCOUNT in combined or
+                 apple_account_password_prompt) and any(
+                    term in folded_combined for term in _ocr_labels('apple_sign_in'))):
             found = find_line('password')
             if len(found) == 1:
                 return {'state': 'authorized_password', 'x': found[0][0], 'y': found[0][1], 'engine': 'tesseract'}
+            if apple_account_password_prompt:
+                # Windows must stop for the account holder; it does not need a
+                # guessed tap coordinate or access to the Mac Keychain secret.
+                return {'state': 'authorized_password', 'engine': 'tesseract'}
         if 'install' not in modes or 'vinted' not in combined or not is_store:
             return {'state': 'unknown'}
         if any(_ocr_fold(term) in folded_combined for term in (*PASSWORD_WORDS, *labels('password'))):
@@ -121,6 +134,9 @@ def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_
     # Greek all-caps iOS labels require a single-block layout for reliable OCR.
     candidates += [('eng+ell', '6'), ('pol', '11')]
     candidates += [(f'eng+{model}' if model != 'eng' else 'eng', '11') for model in FALLBACKS]
+    saw_store = False
+    saw_vinted = False
+    saw_password = False
     for group, psm in candidates:
         try:
             remaining = deadline - time.monotonic()
@@ -131,12 +147,54 @@ def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_
                                timeout=min(15, remaining))
             if p.returncode:
                 continue
-            result = _classify_tsv(p.stdout.decode('utf-8', errors='replace'), modes=modes,
+            tsv = p.stdout.decode('utf-8', errors='replace')
+            rows = list(csv.DictReader(io.StringIO(tsv), delimiter='\t'))
+            words = [row['text'] for row in rows
+                     if row.get('text', '').strip() and float(row.get('conf', '-1')) >= 25]
+            folded = _ocr_fold(' '.join(words))
+            saw_store = saw_store or 'app store' in folded or 'appstore' in folded
+            saw_vinted = saw_vinted or 'vinted' in folded
+            saw_password = saw_password or any(
+                _ocr_fold(term) in folded for term in (*PASSWORD_WORDS, *labels('password')))
+            result = _classify_tsv(tsv, modes=modes,
                                    account_verified_by_vision=account_verified_by_vision)
             if result['state'] != 'unknown':
                 return result
         except (OSError, subprocess.TimeoutExpired):
             continue
+    if 'install' in modes and saw_store and saw_vinted and not saw_password:
+        # The App Store bottom sheet dims the page enough that full-page OCR
+        # can miss its single Install label. Read just the known bottom-center
+        # button region, then map that unique high-confidence word back to the
+        # original screenshot. The page-level store/publisher checks above are
+        # still required before this positional fallback is allowed.
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as screenshot:
+                width, height = screenshot.size
+                left, top = round(width * .302), round(height * .882)
+                right, bottom = round(width * .701), round(height * .972)
+                crop = screenshot.crop((left, top, right, bottom))
+                encoded = io.BytesIO()
+                crop.save(encoded, format='PNG')
+            p = subprocess.run([str(BINARY), 'stdin', 'stdout', '-l', 'eng', '--psm', '7', 'tsv'],
+                               input=encoded.getvalue(), stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=15)
+            if p.returncode == 0:
+                rows = list(csv.DictReader(io.StringIO(p.stdout.decode('utf-8', errors='replace')),
+                                           delimiter='\t'))
+                install_labels = _ocr_labels('install')
+                matches = [row for row in rows
+                           if row.get('text', '').strip()
+                           and _ocr_fold(row['text']) in install_labels
+                           and float(row.get('conf', '-1')) >= 90]
+                if len(matches) == 1:
+                    row = matches[0]
+                    x = left + int(row['left']) + int(row['width']) / 2
+                    y = top + int(row['top']) + int(row['height']) / 2
+                    return {'state': 'install', 'x': x / width, 'y': y / height,
+                            'engine': 'tesseract-bottom-sheet'}
+        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+            pass
     return {'state': 'unknown', 'engine': 'tesseract'}
 
 def recognize_install(image_bytes: bytes) -> dict:
