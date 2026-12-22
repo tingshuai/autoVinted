@@ -5,12 +5,24 @@ import csv
 import io
 import os
 from pathlib import Path
+import sys
 import subprocess
 import time
 import unicodedata
+
+from .paths import codex_downloads_dir
+
+if os.name == 'nt':
+    # The Windows console starts action workers with the system interpreter,
+    # which does not necessarily inherit the CLI's PYTHONPATH. Reuse the
+    # preinstalled CodexData dependency directory so importing this module
+    # cannot abort a task before its Recorder run is created.
+    _windows_dependencies = codex_downloads_dir() / 'vinted-python-testdeps'
+    if _windows_dependencies.is_dir() and str(_windows_dependencies) not in sys.path:
+        sys.path.insert(0, str(_windows_dependencies))
+
 from PIL import Image
 from .localization import labels, normalize
-from .paths import codex_downloads_dir
 
 _default_tesseract = (codex_downloads_dir() / 'vinted-ocr' / 'env' /
                       ('tesseract.exe' if os.name == 'nt' else Path('bin') / 'tesseract'))
