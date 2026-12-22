@@ -18,6 +18,10 @@ ROW_XPATH = ("//XCUIElementTypeButton[@label='WLAN' or @label='Wi-Fi' or "
 BACK_XPATH = '//XCUIElementTypeNavigationBar/XCUIElementTypeButton[1]'
 
 
+class WLANUnavailable(WDAError):
+    pass
+
+
 def _switch_element(client: WDAClient, timeout: float = 4):
     return client.find('xpath', SWITCH_XPATH, timeout=timeout)
 
@@ -47,7 +51,7 @@ def _switch_snapshot(client: WDAClient) -> tuple[str, dict[str, float]]:
         if value in {'0', '1'} and all(v == v and abs(v) < 5000 for v in frame.values()):
             matches.append((value, frame))
     if len(matches) != 1:
-        raise WDAError('WLAN switch value and frame were not uniquely available')
+        raise WLANUnavailable('WLAN switch value and frame were not uniquely available')
     return matches[0]
 
 
@@ -70,8 +74,14 @@ def _tap_switch(client: WDAClient) -> None:
 def _wait_switch(client: WDAClient, expected: str, timeout: float = 12):
     deadline = time.monotonic() + timeout
     while True:
-        if _switch(client) == expected:
-            return
+        try:
+            if _switch(client) == expected:
+                return
+        except WLANUnavailable as exc:
+            # Settings rebuilds the accessibility tree when Wi-Fi changes.
+            # Wait for the switch to reappear without issuing another tap.
+            if time.monotonic() >= deadline:
+                raise WDAError('WLAN switch was unavailable while verifying the new state') from exc
         if time.monotonic() >= deadline:
             raise WDAError('WLAN switch did not reach the expected state')
         time.sleep(.5)
@@ -80,12 +90,12 @@ def _wait_switch(client: WDAClient, expected: str, timeout: float = 12):
 def _open_wlan(client: WDAClient) -> str:
     # On repeat runs Settings can already be on the Wi-Fi page. Never click
     # an accessibility match called WLAN until its element type is known.
-    try:
-        _switch_element(client, timeout=1)
-        return 'already_open'
-    except WDAError:
-        pass
-    for _ in range(5):
+    for attempt in range(5):
+        try:
+            _switch_element(client, timeout=1)
+            return 'already_open' if attempt == 0 else 'opened_from_settings'
+        except WDAError:
+            pass
         try:
             row = client.find('xpath', ROW_XPATH, timeout=2)
         except WDAError:

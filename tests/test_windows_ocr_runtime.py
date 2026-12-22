@@ -11,6 +11,23 @@ from vinted_automation.wda import WDAError
 
 
 class WindowsOcrRuntimeTests(unittest.TestCase):
+    def test_final_install_authentication_does_not_reissue_get(self):
+        self.assertFalse(reinstall._should_reissue_get_after_auth(
+            authentication_dismissed=True,
+            get_retried_after_auth=True,
+            final_install_auth_submitted=False,
+        ))
+        self.assertFalse(reinstall._should_reissue_get_after_auth(
+            authentication_dismissed=True,
+            get_retried_after_auth=False,
+            final_install_auth_submitted=True,
+        ))
+        self.assertTrue(reinstall._should_reissue_get_after_auth(
+            authentication_dismissed=True,
+            get_retried_after_auth=False,
+            final_install_auth_submitted=False,
+        ))
+
     def test_tesseract_reads_synthetic_app_store_install_button(self):
         self.assertTrue(BINARY.is_file(), f"Tesseract is missing at {BINARY}")
         image = Image.new("RGB", (600, 1000), "white")
@@ -134,13 +151,19 @@ class WindowsOcrRuntimeTests(unittest.TestCase):
                 self.calls.append(("tap", x, y))
 
         client = Client()
-        with patch.object(reinstall, "_apple_password", return_value="fixture-secret"):
+        with (patch.object(reinstall, "_apple_password", return_value="fixture-secret"),
+              patch.object(reinstall.time, "sleep"),
+              patch.object(reinstall, "_detect_install_sheet", side_effect=[
+                  {"state": "unknown"},
+                  {"state": "apple_sign_in", "x": 0.49, "y": 0.53},
+              ]) as detect):
             reinstall._submit_ocr_store_password(client, {"x": 0.5, "y": 0.6})
+        self.assertEqual(detect.call_count, 2)
         self.assertEqual(client.calls[0], ("tap", 0.5, 0.6))
         self.assertEqual(client.calls[1][1:], ("/execute/sync", {
             "script": "mobile: keys", "args": [{"keys": list("fixture-secret")}],
         }))
-        self.assertEqual(client.calls[2], ("tap", 0.5, 0.56))
+        self.assertEqual(client.calls[2], ("tap", 0.49, 0.53))
 
 
 if __name__ == "__main__":

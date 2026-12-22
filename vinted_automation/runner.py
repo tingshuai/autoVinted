@@ -136,7 +136,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                         "ios_update_operations": 0,
                     })
                 client = WDAClient(lease.url, appium_mode=lease.appium_mode,
-                                   platform_version=lease.os_version)
+                                   platform_version=lease.os_version,
+                                   appium_wda_url=lease.appium_wda_url)
                 client.udid = lease.udid
 
             if action_id == "environment.refresh":

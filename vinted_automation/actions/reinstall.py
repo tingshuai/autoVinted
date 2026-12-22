@@ -112,14 +112,20 @@ def _submit_ocr_store_password(client: WDAClient, sheet: dict) -> None:
     if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
         raise WDAError("App Store authentication field was not uniquely located")
     client.tap_relative(float(x), float(y))
+    time.sleep(0.25)
     password = _apple_password()
     try:
         _send_appium_keyboard_keys(client, list(password))
     finally:
         del password
-    # The native sheet may not expose its Sign In button in the AX tree. Its
-    # unique, OCR-verified transaction layout places the button at screen center.
-    client.tap_relative(0.5, 0.56)
+    # The keyboard can move the native sheet. Use fresh frames while it settles.
+    for _ in range(3):
+        time.sleep(1)
+        submit = _detect_install_sheet(client, allow_fallback=True, fallback_modes=('apple_sign_in',))
+        if submit.get('state') == 'apple_sign_in':
+            client.tap_relative(float(submit['x']), float(submit['y']))
+            return
+    raise WDAError("App Store Sign In button was not uniquely located after password entry")
 
 
 def _store_password_field_filled(client: WDAClient, field: str) -> bool:
@@ -323,6 +329,14 @@ def _store_action_button(client: WDAClient, key: str, *, source: str | None = No
     return client.find("xpath", f"//{kind}[@label={literal} or @name={literal}]", timeout=3)
 
 
+def _should_reissue_get_after_auth(*, authentication_dismissed: bool,
+                                   get_retried_after_auth: bool,
+                                   final_install_auth_submitted: bool) -> bool:
+    """Only a first Get-time auth may need a Get retry; final Install auth resumes in place."""
+    return (authentication_dismissed and not get_retried_after_auth and
+            not final_install_auth_submitted)
+
+
 def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
         strategy_id: str | None = None) -> dict:
     strategy_id = strategy_id or (
@@ -457,7 +471,10 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                       not authentication_dismissed and "XCUIElementTypeSecureTextField" not in source):
                     authentication_dismissed = True
                     state = "app_store_authentication_dismissed"
-                elif authentication_dismissed and not get_retried_after_auth:
+                elif _should_reissue_get_after_auth(
+                        authentication_dismissed=authentication_dismissed,
+                        get_retried_after_auth=get_retried_after_auth,
+                        final_install_auth_submitted=final_install_auth_submitted):
                     with run.step("Resume Vinted download after App Store authentication",
                                   target="Official Vinted App Store listing",
                                   metadata={"action_id": "vinted.reinstall", "retry_limit": 1}) as retry_step:
@@ -494,11 +511,6 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                     next_sheet_check = time.monotonic() + 8
                     if sheet.get("state") == "authorized_password":
                         raise WDAError("App Store Apple Account sheet remained after authorized password submission")
-                    if final_install_auth_submitted:
-                        # The Store can return to Get after authenticating the
-                        # final Install confirmation. Permit one fresh Get tap.
-                        get_retried_after_auth = False
-                        final_install_auth_submitted = False
                     if sheet.get("state") == "install" and not install_clicked:
                         with run.step("Confirm visually identified Vinted install sheet", target="App Store Install",
                                       metadata={"action_id": "vinted.reinstall", "method": "recognized button position"}):

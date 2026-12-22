@@ -14,12 +14,14 @@ class WDAError(RuntimeError):
 
 class WDAClient:
     def __init__(self, base_url: str, *, session_id: str | None = None, timeout: float = 20,
-                 appium_mode: bool = False, platform_version: str | None = None):
+                 appium_mode: bool = False, platform_version: str | None = None,
+                 appium_wda_url: str | None = None):
         self.base_url = base_url.rstrip("/")
         self.session_id = session_id
         self.timeout = timeout
         self.appium_mode = appium_mode
         self.platform_version = platform_version
+        self.appium_wda_url = appium_wda_url or "http://127.0.0.1:8100"
 
     def request(self, method: str, path: str, payload: dict | None = None):
         if self.appium_mode:
@@ -47,7 +49,7 @@ class WDAClient:
                 "appium:automationName": "XCUITest",
                 "appium:deviceName": caps.get("deviceName", "iPhone 11"),
                 "appium:noReset": True,
-                "appium:webDriverAgentUrl": "http://127.0.0.1:8100",
+                "appium:webDriverAgentUrl": self.appium_wda_url,
             }
             if caps.get("bundleId"):
                 appium_caps["appium:bundleId"] = caps["bundleId"]

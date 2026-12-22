@@ -6,7 +6,8 @@ from vinted_automation.wda import WDAClient
 class WDAAppiumBridgeTests(unittest.TestCase):
     def setUp(self):
         self.client = WDAClient("http://127.0.0.1:4723", appium_mode=True,
-                                platform_version="18.5")
+                                platform_version="18.5",
+                                appium_wda_url="http://127.0.0.1:51876")
         self.client.session_id = "session-id"
 
     def test_translates_session_caps_to_preinstalled_wda(self):
@@ -19,15 +20,15 @@ class WDAAppiumBridgeTests(unittest.TestCase):
         caps = payload["capabilities"]["alwaysMatch"]
         self.assertEqual((method, path), ("POST", "/session"))
         self.assertEqual(caps["appium:platformVersion"], "18.5")
-        self.assertEqual(caps["appium:usePreinstalledWDA"], True)
+        self.assertEqual(caps["appium:webDriverAgentUrl"], "http://127.0.0.1:51876")
         self.assertEqual(caps["appium:bundleId"], "app.id")
         self.assertEqual(caps["appium:shouldTerminateApp"], False)
 
     def test_maps_wda_app_activation_to_appium(self):
         method, path, payload = self.client._translate_appium_request(
             "POST", "/wda/apps/launch", {"bundleId": "app.id"})
-        self.assertEqual((method, path), ("POST", "/session/session-id/appium/app/activate"))
-        self.assertEqual(payload, {"bundleId": "app.id"})
+        self.assertEqual((method, path), ("POST", "/session/session-id/execute/sync"))
+        self.assertEqual(payload, {"script": "mobile: activateApp", "args": [{"bundleId": "app.id"}]})
 
     def test_maps_reference_tap_to_touch_action(self):
         method, path, payload = self.client._translate_appium_request(

@@ -108,6 +108,13 @@ def _classify_tsv(tsv: str, modes=('install',), *, account_verified_by_vision=Fa
             and any(_ocr_fold(term) in folded_combined
                     for term in (*PASSWORD_WORDS, *labels('password')))
         )
+        if 'apple_sign_in' in modes and is_store and (
+                apple_account_password_prompt or
+                (APPLE_ACCOUNT in combined and 'authorize this transaction' in folded_combined)):
+            found = find_line('apple_sign_in')
+            if len(found) == 1:
+                return {'state': 'apple_sign_in', 'x': found[0][0], 'y': found[0][1],
+                        'engine': 'tesseract'}
         if ('authorized_password' in modes and is_store and
                 (account_verified_by_vision or APPLE_ACCOUNT in combined or
                  apple_account_password_prompt) and any(
@@ -157,6 +164,8 @@ def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_
     # Greek all-caps iOS labels require a single-block layout for reliable OCR.
     candidates += [('eng+ell', '6'), ('pol', '11')]
     candidates += [(f'eng+{model}' if model != 'eng' else 'eng', '11') for model in FALLBACKS]
+    if modes == ('apple_sign_in',):
+        candidates = [('eng', '11'), ('eng', '6')]
     saw_store = False
     saw_vinted = False
     saw_password = False
@@ -175,6 +184,21 @@ def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_
             words = [row['text'] for row in rows
                      if row.get('text', '').strip() and float(row.get('conf', '-1')) >= 25]
             folded = _ocr_fold(' '.join(words))
+            if ('apple_sign_in' in modes and 'app store' in folded
+                    and 'sign in to apple account' in folded
+                    and 'authorize this transaction' in folded):
+                with Image.open(io.BytesIO(image_bytes)) as screenshot:
+                    width, height = screenshot.size
+                    left, top = round(width * .39), round(height * .54)
+                    right, bottom = round(width * .61), round(height * .58)
+                    encoded = io.BytesIO()
+                    screenshot.crop((left, top, right, bottom)).save(encoded, format='PNG')
+                button = subprocess.run([str(BINARY), 'stdin', 'stdout', '-l', 'eng', '--psm', '7'],
+                                        input=encoded.getvalue(), stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, timeout=10)
+                if button.returncode == 0 and _ocr_fold(button.stdout.decode().strip()) in _ocr_labels('apple_sign_in'):
+                    return {'state': 'apple_sign_in', 'x': (left + right) / (2 * width),
+                            'y': (top + bottom) / (2 * height), 'engine': 'tesseract-transaction-button'}
             saw_store = saw_store or 'app store' in folded or 'appstore' in folded
             saw_vinted = saw_vinted or 'vinted' in folded
             saw_password = saw_password or any(

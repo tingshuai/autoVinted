@@ -11,6 +11,7 @@ import tempfile
 import time
 from urllib.request import urlopen
 
+from .paths import codex_data_dir
 from .wda import WDAError
 
 TEAM_ID = "FG3WQSHC46"
@@ -22,14 +23,24 @@ WDA_PROJECT = (Path.home() / "CodexData/CodexDownloads/vinted-ios/appium-home/no
 
 class WDALease:
     def __init__(self, url: str, coredevice_id: str, udid: str, os_version: str, process=None,
-                 appium_mode: bool = False, server_process=None):
+                 appium_mode: bool = False, server_process=None, appium_wda_url: str | None = None):
         self.url, self.device_id, self.udid = url, coredevice_id, udid
         self.os_version, self.process = os_version, process
         self.appium_mode = appium_mode
         self.server_process = server_process
+        self.appium_wda_url = appium_wda_url
+        self.device_lock = None
         self.environment_fingerprint = f"iphone11-ios{os_version}-wda-direct"
 
     def close(self):
+        try:
+            self._close_processes()
+        finally:
+            if self.device_lock is not None:
+                self.device_lock.close()
+                self.device_lock = None
+
+    def _close_processes(self):
         if self.appium_mode and self.process and self.process.poll() is None:
             try:
                 self.process.stdin.write("stop\n")
@@ -171,7 +182,7 @@ def _ready(url: str) -> bool:
 def ensure_wda(*, run=None, wda_url: str | None = None, udid: str | None = None,
                device_id: str | None = None, timeout: int = 120) -> WDALease:
     if os.name == "nt":
-        return _ensure_wda_windows(udid=udid, timeout=timeout)
+        return _ensure_exclusive_wda_windows(udid=udid, timeout=timeout)
     core_id, device_udid, os_version = discover_device()
     if device_id:
         core_id = device_id
@@ -213,6 +224,26 @@ def _windows_appium_home() -> Path:
     return Path(os.environ.get(
         "APPIUM_HOME", r"D:\CodexData\CodexDownloads\vinted-windows\appium-home"
     ))
+
+
+def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int) -> WDALease:
+    import msvcrt
+
+    lock_path = codex_data_dir() / "vinted-automation" / "windows-wda.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = lock_path.open("a+b")
+    try:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise WDAError("Another Windows task is already controlling the USB iPhone") from exc
+        lease = _ensure_wda_windows(udid=udid, timeout=timeout)
+    except BaseException:
+        lock.close()
+        raise
+    lease.device_lock = lock
+    return lease
 
 
 def _windows_device_inventory() -> list[dict]:
@@ -313,9 +344,11 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int) -> WDALease:
                 detail = process.stderr.read(500) if process.stderr else ""
                 raise WDAError("Windows XCTest host failed to start WDA" + (f": {detail.strip()}" if detail else ""))
             line = process.stdout.readline() if process.stdout else ""
-            if line.strip() == "READY":
+            ready = re.fullmatch(r"READY ([0-9]{1,5})", line.strip())
+            if ready and 0 < int(ready[1]) <= 65535:
                 return WDALease(base_url, "windows-usbmux", device_udid, os_version,
-                                process, appium_mode=True, server_process=owned_process)
+                                process, appium_mode=True, server_process=owned_process,
+                                appium_wda_url=f"http://127.0.0.1:{ready[1]}")
             if not line:
                 time.sleep(0.1)
         raise WDAError("Windows XCTest host did not report WDA readiness before timeout")

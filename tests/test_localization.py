@@ -92,6 +92,18 @@ class LocalizationTests(unittest.TestCase):
                 return ('<App><XCUIElementTypeSwitch label="WLAN" x="1" y="1" width="5" height="5" value="1"/>'
                         '<XCUIElementTypeSwitch label="WLAN" x="2" y="2" width="5" height="5" value="0"/></App>')
         with self.assertRaises(WDAError): wlan._switch(SwitchClient())
+
+    def test_wifi_wait_handles_a_temporary_missing_switch(self):
+        class SwitchClient:
+            snapshots = iter(('<App/>',
+                              '<App><XCUIElementTypeSwitch label="WLAN" x="323" y="348" '
+                              'width="51" height="32" value="1"/></App>'))
+
+            def source(self):
+                return next(self.snapshots)
+
+        wlan._wait_switch(SwitchClient(), '1', timeout=2)
+
     def test_wifi_restores_after_interrupted_off_step(self):
         class FakeRun:
             @contextmanager

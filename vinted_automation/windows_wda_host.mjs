@@ -27,8 +27,9 @@ const targetBundleId = 'com.vinted.qa.FG3WQSHC46.TrustCheck';
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const facade = new RemoteXPCFacade(udid, version, logger, true);
 const XCTestRunner = await facade.getXCTestRunner();
-const forwarder = await facade.createDevicePortForwarder(8100, 8100);
+const forwarder = await facade.createDevicePortForwarder(0, 8100);
 await forwarder.start();
+const localPort = forwarder.server.address().port;
 
 const runner = new XCTestRunner({
   udid,
@@ -47,13 +48,16 @@ const runner = new XCTestRunner({
 
 let stopping = false;
 const stopRequested = new Promise((resolve) => {
+  const stop = () => {
+    stopping = true;
+    resolve();
+  };
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (data) => {
-    if (data.includes('stop')) {
-      stopping = true;
-      resolve();
-    }
+    if (data.includes('stop')) stop();
   });
+  process.stdin.once('end', stop);
+  process.stdin.once('error', stop);
   process.stdin.resume();
 });
 
@@ -74,10 +78,10 @@ try {
       lastHeartbeat = Date.now();
     }
     try {
-      const response = await fetch('http://127.0.0.1:8100/status', { signal: AbortSignal.timeout(900) });
+      const response = await fetch(`http://127.0.0.1:${localPort}/status`, { signal: AbortSignal.timeout(900) });
       if (response.ok) {
         ready = true;
-        process.stdout.write('READY\n');
+        process.stdout.write(`READY ${localPort}\n`);
         break;
       }
     } catch {}
@@ -90,6 +94,7 @@ try {
   process.stderr.write(`${error.name}: ${error.message}\n`);
   process.exitCode = 1;
 } finally {
+  process.stdin.destroy();
   await runner.close().catch(() => {});
   await forwarder.stop().catch(() => {});
 }
