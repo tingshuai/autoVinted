@@ -16,7 +16,11 @@ async function ensureDatabase() {
   await database.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
   await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
   await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
+  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS ip_refresh_url TEXT`);
+  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_id TEXT`);
+  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_seq TEXT`);
   await database.query(`UPDATE email_accounts SET fields = jsonb_build_object('shop_email', jsonb_build_object('label','店铺邮箱','value',email)) WHERE fields IS NULL`);
+  await database.query(`UPDATE email_accounts SET fields = jsonb_set(fields, '{shop_status}', jsonb_build_object('label','店铺状态','value','未注册'), true) WHERE fields->'shop_status' IS NULL OR fields->'shop_status'->>'value' IS NULL`);
   databaseReady = true;
 }
 function launchWorker() {
@@ -35,12 +39,38 @@ ipcMain.handle('accounts:parse', (_event, text: string) => parseTxt(text));
 ipcMain.handle('email-accounts:list', async () => {
   await ensureDatabase();
   const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports ORDER BY imported_at DESC, id DESC');
-  const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
+  const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, e.ip_refresh_url, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
   return { imports: result.rows, emails: emails.rows };
 });
 ipcMain.handle('email-accounts:set-enabled', async (_event, id: number, enabled: boolean) => {
   await ensureDatabase();
   const result = await database.query('UPDATE email_accounts SET enabled=$2 WHERE id=$1 RETURNING id, enabled', [id, enabled]);
+  if (!result.rowCount) throw new Error('邮箱账号不存在');
+  return result.rows[0];
+});
+ipcMain.handle('email-accounts:set-shop-status', async (_event, id: number, shopStatus: string) => {
+  await ensureDatabase();
+  if (!['已注册', '未注册'].includes(shopStatus)) throw new Error('店铺状态无效');
+  const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) WHERE id=$1 RETURNING id, fields`, [id, shopStatus]);
+  if (!result.rowCount) throw new Error('邮箱账号不存在');
+  return result.rows[0];
+});
+ipcMain.handle('email-accounts:update-refresh-url', async (_event, id: number, refreshUrl: string) => {
+  await ensureDatabase();
+  const value = refreshUrl.trim();
+  if (value) {
+    const url = new URL(value);
+    if (url.protocol !== 'https:') throw new Error('IP 刷新链接必须使用 HTTPS');
+  }
+  const result = await database.query('UPDATE email_accounts SET ip_refresh_url=$2 WHERE id=$1 RETURNING id, ip_refresh_url', [id, value || null]);
+  if (!result.rowCount) throw new Error('邮箱账号不存在');
+  return result.rows[0];
+});
+ipcMain.handle('email-accounts:bind-window', async (_event, id: number, adPhoneNumber: string, windowId: string, windowSeq: string) => {
+  await ensureDatabase();
+  const adNumber = adPhoneNumber.trim();
+  if (!adNumber || !windowId.trim()) throw new Error('BitBrowser 窗口绑定信息不完整');
+  const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 RETURNING id, fields, bitbrowser_window_id, bitbrowser_window_seq`, [id, adNumber, windowId, windowSeq || null]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   return result.rows[0];
 });

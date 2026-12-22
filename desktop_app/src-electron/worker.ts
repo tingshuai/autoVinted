@@ -1,5 +1,5 @@
 import { chromium, type Browser, type BrowserContext } from 'playwright';
-import { runQueue, type Account } from './shared.js';
+import { browserBinding, runQueue, type Account } from './shared.js';
 import { BitBrowserApi, fillBoundVerificationCode, refreshIp, XinlanMailbox } from './adapters.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const mailbox = process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs) : null;
@@ -8,10 +8,11 @@ let stopped = false;
 const sessions = new Map<string, { browser: Browser; context: BrowserContext; page: import('playwright').Page }>();
 const emit = (event: unknown) => process.send?.(event);
 async function createWindow(account: Account) {
+  const binding = browserBinding(account);
   const items: any[] = await bitbrowser.list();
-  const existing = items.find(item => item.name === `Vinted-${account.row}` || item.remark === `vinted-row-${account.row}`);
+  const existing = items.find(item => item.name === binding.name || item.remark === binding.remark);
   if (existing) return existing;
-  const result = await bitbrowser.post('/browser/update', { name: `Vinted-${account.row}`, remark: `vinted-row-${account.row}`,
+  const result = await bitbrowser.post('/browser/update', { name: binding.name, remark: binding.remark,
     platform: 'https://www.vinted.com/', platformIcon: 'vinted', url: '', userName: '', password: '',
     browserFingerPrint: { coreVersion: '156', version: '156', ostype: 'PC', os: 'Win32',
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
@@ -47,7 +48,11 @@ async function runOne(account: Account) {
     status('窗口已创建', undefined, { windowId: account.windowId, windowSeq: account.windowSeq });
     status('窗口启动中'); const pid = await bitbrowser.pids(account.windowId);
     const { page } = await openCdp(account.windowId);
-    status('网页已打开', undefined, { windowId: account.windowId, windowSeq: account.windowSeq, pid });
+    const detail = await bitbrowser.detail(account.windowId);
+    const windowSeq = String(window.seq ?? window.serial ?? detail?.seq ?? detail?.serial ?? '');
+    const adPhoneNumber = windowSeq || account.windowId;
+    emit({ type: 'window-binding', row: account.row, adPhoneNumber, windowId: account.windowId, windowSeq });
+    status('网页已打开', undefined, { windowId: account.windowId, windowSeq: windowSeq || account.windowSeq, pid });
     await page.goto('https://www.vinted.com', { waitUntil: 'domcontentloaded', timeout: timeoutMs });
     const title = await page.title();
     const loginVisible = await page.getByRole('link', { name: /log in|sign in/i }).first().isVisible().catch(() => false);

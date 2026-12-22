@@ -13,8 +13,11 @@ try {
   assert.equal(await page.getByLabel('工作台').count(), 1);
   assert.equal(await page.getByLabel('邮箱账号').count(), 1);
   await page.getByLabel('邮箱账号').click();
-  await page.getByRole('heading', { name: '邮箱列表' }).waitFor();
-  await page.getByText('POSTGRESQL READY').waitFor();
+  await page.getByRole('heading', { name: '邮箱账号' }).waitFor();
+  await page.getByText('数据库', { exact: false }).waitFor();
+  assert.equal(await page.getByLabel(/店铺状态/).first().innerText(), '未注册');
+  assert.equal(await page.getByRole('combobox', { name: /店铺状态/ }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '打开', exact: true }).first().isEnabled(), true);
   assert.equal(await page.getByRole('button', { name: '导入 TXT' }).count(), 1);
   const fileSelector = page.getByRole('combobox', { name: '选择导入文件' });
   await fileSelector.click();

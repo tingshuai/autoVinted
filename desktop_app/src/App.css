@@ -63,9 +63,9 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .mail-accounts-table td { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 .mail-accounts-table .mail-index { position: sticky; left: 0; z-index: 1; width: 52px; min-width: 52px; max-width: 52px; padding-left: 0; padding-right: 0; text-align: center; background: #fff; box-shadow: 8px 0 12px -12px #18231d; }
 .mail-accounts-table thead .mail-index { z-index: 3; background: #f8faf7; }
-.mail-accounts-table .mail-actions { position: sticky; right: 0; z-index: 1; width: 132px; min-width: 132px; max-width: 132px; background: #fff; box-shadow: -8px 0 12px -12px #18231d; }
+.mail-accounts-table .mail-actions { position: sticky; right: 0; z-index: 1; width: 160px; min-width: 160px; max-width: 160px; background: #fff; box-shadow: -8px 0 12px -12px #18231d; }
 .mail-accounts-table thead .mail-actions { z-index: 3; background: #f8faf7; }
-.mail-action-controls { display: flex; align-items: center; justify-content: flex-start; gap: 20px; }
+.mail-action-controls { display: flex; align-items: center; justify-content: flex-start; gap: 8px; }
 .mail-accounts-table .mail-primary { font-weight: 700; }
 .accounts-table thead { background: #f8faf7; }
 .accounts-table thead th { position: sticky; top: 0; z-index: 2; background: #f8faf7; }
@@ -74,7 +74,9 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .accounts-table td p { font-size: 13px; }
 .row-num { color: #879188; font-variant-numeric: tabular-nums; }
 .url-input { width: 100%; min-width: 210px; height: 36px; padding: 0 10px; border: 1px solid #e2e8e0; border-radius: 8px; outline: 0; font: 14px 'DM Sans', 'Microsoft YaHei', sans-serif; }
-.url-input:focus { border-color: #8fae91; box-shadow: 0 0 0 3px #91b69320; }
+.url-input:focus { border-color: #8fae91; box-shadow: 0 0 0 3px #91b69320; }.refresh-link { display: block; width: 280px; max-width: 280px; overflow: hidden; padding: 8px 0; border: 0; background: transparent; color: #326b9a; font: 14px 'DM Sans', 'Microsoft YaHei', sans-serif; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.refresh-link:hover { color: #204f79; text-decoration: underline; }
+.copy-toast { position: fixed; top: 22px; left: 50%; z-index: 1000; transform: translateX(-50%); padding: 12px 18px; border: 1px solid #dbe8dc; border-radius: 9px; background: #fff; color: #294b32; box-shadow: 0 8px 28px #18231d24; font-size: 14px; }
 .detail { max-width: 260px; color: #616d64; font-size: 13px !important; line-height: 1.45; }
 .empty { padding: 46px; color: #89938b; text-align: center; }
 .json-scroll { background: #fbfcfa; }

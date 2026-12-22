@@ -20,8 +20,16 @@ export const JSON_FIELDS = FIELD_DEFINITIONS.map(field => field.key);
 export function toStructuredAccount(values) {
     return Object.fromEntries(FIELD_DEFINITIONS.map(field => [field.key, {
             label: field.label,
-            value: values[field.key] ?? null,
+            value: field.key === 'shop_status' ? (values[field.key] ?? '未注册') : (values[field.key] ?? null),
         }]));
+}
+export function browserBinding(account) {
+    const email = (account.fields.shop_email ?? '').trim().toLowerCase();
+    let emailHash = 2166136261;
+    for (let index = 0; index < email.length; index++)
+        emailHash = Math.imul(emailHash ^ email.charCodeAt(index), 16777619);
+    const emailKey = email ? (emailHash >>> 0).toString(16).padStart(8, '0') : `row${account.row}`;
+    return { name: `Vinted-${emailKey}`, remark: `vinted-account:${emailKey}` };
 }
 export async function runQueue(items, concurrency, execute, isStopped = () => false) {
     const limit = Math.max(1, Math.min(8, Math.floor(Number(concurrency) || 1)));

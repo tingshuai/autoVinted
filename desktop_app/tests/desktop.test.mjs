@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
+import { browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
 import { BitBrowserApi, fillBoundVerificationCode, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
 
 test('stage 1: three-column TXT preserves order, trims edges and maps all 16 JSON fields including 2FA', () => {
@@ -34,6 +34,14 @@ test('structured account data uses stable keys with labels and values', () => {
   assert.deepEqual(account.shop_email_password, { label: '店铺邮箱密码', value: 'MailPass' });
   assert.deepEqual(account.two_factor_auth, { label: '2FA', value: 'TOTP-X' });
   assert.deepEqual(account.shop_name, { label: '店铺名', value: null });
+  assert.deepEqual(account.shop_status, { label: '店铺状态', value: '未注册' });
+});
+test('email account produces a unique deterministic BitBrowser profile binding before AD number assignment', () => {
+  const account = { row: 3, fields: { shop_email: 'test@example.test', ad_phone_number: 'AD-1042' } };
+  const binding = browserBinding(account);
+  assert.match(binding.name, /^Vinted-[a-f0-9]{8}$/);
+  assert.match(binding.remark, /vinted-account:[a-f0-9]{8}/);
+  assert.equal(browserBinding({ row: 8, fields: { shop_email: 'test@example.test', ad_phone_number: null } }).name, binding.name);
 });
 test('stage 2: refresh links are independent per account and do not change TXT field mapping', () => {
   const rows = parseTxt('one@example.test ---- p1 ---- t1\ntwo@example.test ---- p2 ---- t2').rows;

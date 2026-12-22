@@ -28,8 +28,16 @@ export type StructuredAccount = Record<typeof FIELD_DEFINITIONS[number]['key'], 
 export function toStructuredAccount(values: Record<string, string | null>): StructuredAccount {
   return Object.fromEntries(FIELD_DEFINITIONS.map(field => [field.key, {
     label: field.label,
-    value: values[field.key] ?? null,
+    value: field.key === 'shop_status' ? (values[field.key] ?? '未注册') : (values[field.key] ?? null),
   }])) as StructuredAccount;
+}
+
+export function browserBinding(account: Pick<Account, 'row' | 'fields'>) {
+  const email = (account.fields.shop_email ?? '').trim().toLowerCase();
+  let emailHash = 2166136261;
+  for (let index = 0; index < email.length; index++) emailHash = Math.imul(emailHash ^ email.charCodeAt(index), 16777619);
+  const emailKey = email ? (emailHash >>> 0).toString(16).padStart(8, '0') : `row${account.row}`;
+  return { name: `Vinted-${emailKey}`, remark: `vinted-account:${emailKey}` };
 }
 
 export async function runQueue<T>(items: T[], concurrency: number, execute: (item: T, index: number) => Promise<void>, isStopped: () => boolean = () => false) {

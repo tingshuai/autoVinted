@@ -20,22 +20,35 @@ try {
   await page.locator('input[type=file]').first().setInputFiles(input);
   await page.getByRole('cell', { name: 'smoke-one@example.invalid' }).first().waitFor();
   await page.getByRole('cell', { name: 'smoke-two@example.invalid' }).first().waitFor();
+  const batch = await database.query('SELECT id FROM email_imports WHERE filename=$1 ORDER BY id DESC LIMIT 1', [filename]);
+  await database.query('UPDATE email_accounts SET enabled=false WHERE import_id=$1 AND email=$2', [batch.rows[0].id, 'smoke-one@example.invalid']);
+  await page.reload(); await page.getByRole('heading', { name: 'AutoVinted' }).waitFor(); await page.getByLabel('邮箱账号').click();
+  await page.getByRole('cell', { name: 'smoke-one@example.invalid' }).first().waitFor();
+  const refreshUrl = page.getByLabel('smoke-one@example.invalid IP 刷新链接');
+  await refreshUrl.fill('https://refresh.invalid/account-one'); await refreshUrl.press('Tab');
+  await app.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.getByRole('button', { name: 'smoke-one@example.invalid IP 刷新链接，点击复制' }).click();
+  await page.getByRole('status').filter({ hasText: 'IP 刷新链接已复制' }).waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'https://refresh.invalid/account-one');
+  assert.equal(await page.getByRole('button', { name: '打开', exact: true }).first().isEnabled(), true);
   const selector = page.getByRole('combobox', { name: '选择导入文件' });
   await selector.click();
   await page.getByRole('option', { name: '全部' }).first().waitFor();
   await page.getByRole('option', { name: '全部' }).first().click();
-  await page.getByText(`${before.rows[0].count + 2} EMAILS`).waitFor();
+  assert.equal(await page.locator('.mail-stats b').first().innerText(), String(before.rows[0].count + 2));
   await selector.click();
   await page.getByRole('option', { name: `${filename} · 2 个账号` }).first().click();
   await page.getByText('第 1 / 1 页 · 每页 20 条').waitFor();
-  const stored = await database.query("SELECT i.id, i.email_count, count(e.id)::int AS stored_count, bool_and(e.fields->'shop_email'->>'label'='店铺邮箱' AND e.fields->'shop_email'->>'value'=e.email AND e.fields->'shop_email_password'->>'value' IS NOT NULL AND e.fields->'two_factor_auth'->>'value' IS NOT NULL) AS structured FROM email_imports i JOIN email_accounts e ON e.import_id=i.id WHERE i.filename=$1 GROUP BY i.id ORDER BY i.id DESC LIMIT 1", [filename]);
+  const stored = await database.query("SELECT i.id, i.email_count, count(e.id)::int AS stored_count, bool_and(e.fields->'shop_email'->>'label'='店铺邮箱' AND e.fields->'shop_email'->>'value'=e.email AND e.fields->'shop_email_password'->>'value' IS NOT NULL AND e.fields->'two_factor_auth'->>'value' IS NOT NULL AND e.fields->'shop_status'->>'value'='未注册') AS structured, bool_or(e.email='smoke-one@example.invalid' AND e.ip_refresh_url='https://refresh.invalid/account-one' AND e.enabled=false) AS binding_saved FROM email_imports i JOIN email_accounts e ON e.import_id=i.id WHERE i.filename=$1 GROUP BY i.id ORDER BY i.id DESC LIMIT 1", [filename]);
   assert.equal(stored.rows[0]?.email_count, 2);
   assert.equal(stored.rows[0]?.stored_count, 2);
   assert.equal(stored.rows[0]?.structured, true);
+  assert.equal(stored.rows[0]?.binding_saved, true);
   await database.query('DELETE FROM email_imports WHERE id=$1', [stored.rows[0].id]);
   console.log('All/files filtering and the per-file structured account records were verified in PostgreSQL.');
 } finally {
   await app.close();
+  await database.query('DELETE FROM email_imports WHERE filename=$1', [filename]);
   await database.end();
   await rm(input, { force: true });
 }
