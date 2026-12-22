@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
+import fs from 'node:fs';
 import { fork } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let mainWindow = null;
 let worker = null;
 const database = new pg.Pool({ host: '127.0.0.1', port: 54329, database: 'autovinted', user: 'autovinted' });
+const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
+let systemConfig = { refreshUrl: '', socks5: '' };
 let databaseReady = false;
 async function ensureDatabase() {
     if (databaseReady)
@@ -30,6 +33,10 @@ function launchWorker() {
     worker.on('message', message => mainWindow?.webContents.send('worker:event', message));
 }
 app.whenReady().then(() => {
+    try {
+        systemConfig = { ...systemConfig, ...JSON.parse(fs.readFileSync(systemConfigPath, 'utf8')) };
+    }
+    catch { /* first launch */ }
     mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
     if (process.env.VITE_DEV_SERVER_URL)
@@ -39,6 +46,16 @@ app.whenReady().then(() => {
     launchWorker();
 });
 ipcMain.handle('accounts:parse', (_event, text) => parseTxt(text));
+ipcMain.handle('system-config:get', () => systemConfig);
+ipcMain.handle('system-config:set', (_event, config) => {
+    const refreshUrl = config.refreshUrl.trim();
+    if (refreshUrl && new URL(refreshUrl).protocol !== 'https:')
+        throw new Error('刷新链接必须使用 HTTPS');
+    systemConfig = { refreshUrl, socks5: config.socks5.trim() };
+    fs.mkdirSync(path.dirname(systemConfigPath), { recursive: true });
+    fs.writeFileSync(systemConfigPath, JSON.stringify(systemConfig, null, 2), { mode: 0o600 });
+    return systemConfig;
+});
 ipcMain.handle('email-accounts:list', async () => {
     await ensureDatabase();
     const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports ORDER BY imported_at DESC, id DESC');
@@ -138,7 +155,7 @@ ipcMain.handle('worker:restart', () => { launchWorker(); return { ok: true }; })
 ipcMain.handle('queue:start', (_event, accounts, concurrency) => {
     if (!worker?.connected)
         throw new Error('Worker is unavailable');
-    worker.send({ type: 'start', accounts, concurrency });
+    worker.send({ type: 'start', accounts, concurrency, systemConfig });
     return { accepted: true };
 });
 ipcMain.handle('queue:stop', () => { worker?.send({ type: 'stop' }); return { accepted: true }; });

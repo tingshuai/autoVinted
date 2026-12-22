@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import './App.css';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
-import { Activity, Mail } from 'lucide-react';
+import { Activity, Mail, Settings } from 'lucide-react';
 import {
-  AppShell, Alert, Badge, Button, FileButton, Group, NavLink, Paper, Switch,
+  AppShell, Badge, Button, FileButton, Group, NavLink, Notification, Paper, Switch,
   Modal, ScrollArea, Select, SimpleGrid, Stack, Table, Text, Title,
 } from '@mantine/core';
 
@@ -13,6 +13,8 @@ declare global {
   interface Window {
     desktop: {
       importTxt: (text: string) => Promise<ImportResult>;
+      getSystemConfig: () => Promise<{refreshUrl:string;socks5:string}>;
+      setSystemConfig: (config:{refreshUrl:string;socks5:string}) => Promise<{refreshUrl:string;socks5:string}>;
       setEmailEnabled: (id:number,enabled:boolean) => Promise<{id:number;enabled:boolean}>;
       setShopStatus: (id:number,shopStatus:string) => Promise<{id:number;fields:Record<string,{label:string;value:string|null}>}>;
       updateRefreshUrl: (id:number,refreshUrl:string) => Promise<{id:number;ip_refresh_url:string|null}>;
@@ -37,14 +39,22 @@ export default function App() {
   const [queue, setQueue] = useState('idle');
   const [concurrency, setConcurrency] = useState('1');
   const [schemaHelpOpen, setSchemaHelpOpen] = useState(false);
-  const [notice, setNotice] = useState('导入 TXT 后为每个账号绑定独立 IP 刷新链接。');
+  const [notice, setNotice] = useState('');
   const [page, setPage] = useState<'status'|'mail'>('status');
+  const [configOpen, setConfigOpen] = useState(false);
+  const [systemConfig, setSystemConfig] = useState({refreshUrl:'',socks5:''});
   const [mail, setMail] = useState<{imports:{id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;ip_refresh_url:string|null;fields: Record<string,{label:string;value:string|null}>}[]}>({imports:[],emails:[]});
   const [selectedImport, setSelectedImport] = useState('');
   const [mailPage, setMailPage] = useState(1);
   const [dbStatus, setDbStatus] = useState('连接中');
   const [toast, setToast] = useState('');
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 4500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   useEffect(() => { void window.desktop.listEmailAccounts().then(value => {setMail(value);setSelectedImport('');setDbStatus('已连接');}).catch(() => setDbStatus('连接失败')); }, []);
+  useEffect(() => { void window.desktop.getSystemConfig().then(setSystemConfig).catch(()=>{}); }, []);
   useEffect(() => window.desktop.onEvent(event => {
     if (event.type === 'account') setRows(current => current.map(row => row.row === event.account.row ? { ...row, ...event.account } : row));
     if (event.type === 'window-binding') void window.desktop.bindAccountWindow(event.row,event.adPhoneNumber,event.windowId,event.windowSeq).then(async()=>{setMail(await window.desktop.listEmailAccounts());setNotice(`BitBrowser 窗口 ${event.windowId} 已打开；AD/手机编号已绑定为 ${event.adPhoneNumber}。`);}).catch(error=>setNotice(error instanceof Error?error.message:'窗口编号绑定失败'));
@@ -74,6 +84,7 @@ export default function App() {
       window.setTimeout(() => setToast(''), 3200);
     }
   }
+  async function saveSystemConfig() { try { const saved=await window.desktop.setSystemConfig(systemConfig); setSystemConfig(saved); setNotice('系统配置已保存到本机。'); } catch(error) { setNotice(error instanceof Error?error.message:'系统配置保存失败'); } }
   async function openAccountWindow(item: (typeof mail.emails)[number]) {
     const fields = Object.fromEntries(Object.entries(item.fields).map(([key, field]) => [key, field.value]));
     const row: Row = {row:item.id,fields,refreshUrl:item.ip_refresh_url ?? '',status:'待处理'};
@@ -91,20 +102,32 @@ export default function App() {
     </AppShell.Navbar>
     <AppShell.Main className="main-area">
       <Stack className="dashboard" gap="md">
-        {page === 'status' && <Group className="page-header" justify="space-between" align="center" wrap="nowrap">
+        {page !== 'mail' && <Group className="page-header" justify="space-between" align="center" wrap="nowrap">
           <div>
             <Text className="eyebrow">BITBROWSER DESKTOP / ACCOUNT OPERATIONS</Text>
             <Title order={1}>AutoVinted</Title>
-            <Text c="dimmed">{page === 'status' ? '账号调度、运行状态与系统概览' : '导入邮箱文件，集中查看并保存邮箱账号'}</Text>
+            <Text c="dimmed">账号调度、运行状态与系统概览</Text>
           </div>
+          <Group gap="sm" wrap="nowrap">
+          <Button variant="default" leftSection={<Settings size={16} />} onClick={() => setConfigOpen(true)}>系统配置</Button>
           <Paper className="worker-pill" withBorder radius="md" p="xs">
             <Group gap="xs" wrap="nowrap"><span className={`worker-dot ${queue === 'running' ? 'pulse' : ''}`} /><Text fw={600}>Worker {queue === 'running' ? '运行中' : '就绪'}</Text>
               <Button variant="subtle" size="sm" disabled={running} onClick={async () => { await window.desktop.restartWorker(); setNotice('独立 Worker 已重启。'); }}>重启 Worker</Button>
             </Group>
           </Paper>
+          </Group>
         </Group>}
 
-        {page === 'status' && <Alert className="notice" variant="light" color="green" title={null}>{notice}</Alert>}
+        <Modal opened={configOpen} onClose={() => setConfigOpen(false)} title="系统配置" centered size="lg">
+          <Stack>
+            <Text c="dimmed">刷新链接与 SOCKS5 由你手动填写，配置保存在本机应用数据目录。</Text>
+            <label className="system-config-field">刷新链接<input className="url-input" value={systemConfig.refreshUrl} onChange={e=>setSystemConfig({...systemConfig,refreshUrl:e.target.value})} placeholder="https://…" /></label>
+            <label className="system-config-field">SOCKS5 配置<input className="url-input" value={systemConfig.socks5} onChange={e=>setSystemConfig({...systemConfig,socks5:e.target.value})} placeholder="user:password@host:port 或 host:port" /></label>
+            <Group justify="flex-end"><Button onClick={()=>void saveSystemConfig()}>保存</Button></Group>
+          </Stack>
+        </Modal>
+
+        {page !== 'mail' && notice && <Notification className="notice-notification" color="green" withCloseButton onClose={() => setNotice('')} aria-live="polite">{notice}</Notification>}
         {toast && <div className="copy-toast" role="status">{toast}</div>}
 
         {page === 'mail' ? <>

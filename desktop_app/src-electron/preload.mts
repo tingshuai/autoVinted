@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('desktop', {
+  getSystemConfig: () => ipcRenderer.invoke('system-config:get'),
+  setSystemConfig: (config: {refreshUrl:string;socks5:string}) => ipcRenderer.invoke('system-config:set', config),
   importTxt: (text: string) => ipcRenderer.invoke('accounts:parse', text),
   listEmailAccounts: () => ipcRenderer.invoke('email-accounts:list'),
   setEmailEnabled: (id: number, enabled: boolean) => ipcRenderer.invoke('email-accounts:set-enabled', id, enabled),

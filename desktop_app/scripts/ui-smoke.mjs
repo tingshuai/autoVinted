@@ -12,6 +12,11 @@ try {
   assert.equal(await page.getByRole('button', { name: '停止调度' }).count(), 1);
   assert.equal(await page.getByLabel('工作台').count(), 1);
   assert.equal(await page.getByLabel('邮箱账号').count(), 1);
+  await page.getByLabel('工作台').click();
+  assert.equal(await page.getByRole('heading', { name: '系统配置' }).count(), 1);
+  assert.equal(await page.getByLabel('刷新链接').count(), 1);
+  assert.equal(await page.getByLabel('SOCKS5 配置').count(), 1);
+  assert.equal(await page.getByRole('button', { name: '保存', exact: true }).count(), 1);
   await page.getByLabel('邮箱账号').click();
   await page.getByRole('heading', { name: '邮箱账号' }).waitFor();
   await page.getByText('数据库', { exact: false }).waitFor();

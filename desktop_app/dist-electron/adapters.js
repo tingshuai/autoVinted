@@ -31,6 +31,52 @@ export async function refreshIp(url, timeout = 15000) {
     if (!/success|成功|ok|刷新/i.test(body))
         throw new Error('IP 刷新响应未包含可核验的成功标记');
 }
+export function parseRefreshCountdown(body) {
+    try {
+        const data = JSON.parse(body);
+        for (const key of ['countdown', 'countDown', 'remaining', 'remainingSeconds', 'secondsRemaining', 'retryAfter', 'retry_after', 'waitSeconds']) {
+            const value = data?.[key] ?? data?.data?.[key];
+            if (Number.isFinite(Number(value)) && Number(value) > 0)
+                return Math.ceil(Number(value));
+        }
+    }
+    catch { /* HTML/text response */ }
+    const match = body.match(/(?:countdown|countDown|remaining(?:Seconds)?|secondsRemaining|retryAfter|retry_after|waitSeconds|倒计时)[^\d]{0,30}(\d{1,5})/i) ?? body.match(/(\d{1,5})\s*(?:秒|seconds?)/i);
+    return match ? Number(match[1]) : 0;
+}
+export function parseSocks5Config(raw) {
+    const value = raw.trim().replace(/^socks5:\/\//i, '');
+    const uri = value.match(/^(?:([^:@]+):([^@]+)@)?(\[[^\]]+\]|[^:/]+):(\d{1,5})$/);
+    const legacy = value.match(/^(\[[^\]]+\]|[^:]+):(\d{1,5}):([^:]+):(.+)$/);
+    const host = uri?.[3] ?? legacy?.[1];
+    const port = Number(uri?.[4] ?? legacy?.[2]);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535)
+        throw new Error('系统 SOCKS5 格式应为 host:port、user:password@host:port 或 host:port:user:password');
+    return { proxyMethod: 2, proxyType: 'socks5', host: host.replace(/^\[|\]$/g, ''), port,
+        proxyUserName: uri?.[1] ?? legacy?.[3] ?? '', proxyPassword: uri?.[2] ?? legacy?.[4] ?? '' };
+}
+export async function waitRefreshReady(url, timeout = 15000, onWait = () => { }, maxCountdownSeconds = 600) {
+    const target = new URL(url);
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+        const response = await fetch(target, { redirect: 'error', signal: AbortSignal.timeout(Math.min(5000, Math.max(1, deadline - Date.now()))) });
+        const body = await response.text();
+        if (response.ok) {
+            const seconds = parseRefreshCountdown(body);
+            if (!/success|成功|ok|刷新/i.test(body))
+                throw new Error('刷新链接响应未包含可核验的成功标记');
+            if (!seconds)
+                return;
+            if (seconds > maxCountdownSeconds)
+                throw new Error('刷新链接返回的倒计时超出 10 分钟上限');
+            onWait(seconds);
+            await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+            return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    throw new Error('读取刷新链接状态超时');
+}
 export class XinlanMailbox {
     url;
     key;

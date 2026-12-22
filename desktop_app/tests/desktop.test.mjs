@@ -1,7 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
-import { BitBrowserApi, fillBoundVerificationCode, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
+import { BitBrowserApi, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
+
+test('system config parses SOCKS5 host, port and optional credentials from supported formats', () => {
+  assert.deepEqual(parseSocks5Config('socks5://user:pass@proxy.example.test:1080'), {proxyMethod:2,proxyType:'socks5',host:'proxy.example.test',port:1080,proxyUserName:'user',proxyPassword:'pass'});
+  assert.deepEqual(parseSocks5Config('proxy.example.test:1080:user:pass'), {proxyMethod:2,proxyType:'socks5',host:'proxy.example.test',port:1080,proxyUserName:'user',proxyPassword:'pass'});
+  assert.equal(parseSocks5Config('proxy.example.test:1080').proxyPassword, '');
+  assert.throws(() => parseSocks5Config('proxy.example.test:70000'));
+});
+test('refresh countdown parser reads JSON and localized response text', () => {
+  assert.equal(parseRefreshCountdown('{"success":true,"data":{"remainingSeconds":23}}'), 23);
+  assert.equal(parseRefreshCountdown('刷新成功，请在 17 秒后重试'), 17);
+  assert.equal(parseRefreshCountdown('{"success":true}'), 0);
+});
 
 test('stage 1: three-column TXT preserves order, trims edges and maps all 16 JSON fields including 2FA', () => {
   const parsed = parseTxt(' one@example.test ---- Pass A ---- TOTP-X \r\n\r\ntwo@example.test ---- pass-B ---- TOTP-Y');
