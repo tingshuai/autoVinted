@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('desktop', {
+  getRefreshStatus: () => ipcRenderer.invoke('ip-refresh:get'),
   getSystemConfig: () => ipcRenderer.invoke('system-config:get'),
   setSystemConfig: (config: {refreshUrl:string;socks5:string}) => ipcRenderer.invoke('system-config:set', config),
   importTxt: (text: string) => ipcRenderer.invoke('accounts:parse', text),
   listEmailAccounts: () => ipcRenderer.invoke('email-accounts:list'),
+  openBoundWindow: (id: number) => ipcRenderer.invoke('email-accounts:open-window', id),
   setEmailEnabled: (id: number, enabled: boolean) => ipcRenderer.invoke('email-accounts:set-enabled', id, enabled),
   setShopStatus: (id: number, shopStatus: string) => ipcRenderer.invoke('email-accounts:set-shop-status', id, shopStatus),
   updateRefreshUrl: (id: number, refreshUrl: string) => ipcRenderer.invoke('email-accounts:update-refresh-url', id, refreshUrl),

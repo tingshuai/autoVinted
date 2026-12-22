@@ -136,11 +136,26 @@ async function checkSocks5(raw) {
         check.stdin.end(options.join('\n') + '\n');
     });
 }
-function reloadAuthorizedIpTab() {
-    const script = fileURLToPath(new URL('../scripts/refresh-authorized-chrome-tab.ps1', import.meta.url));
-    const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { encoding: 'utf8', timeout: 75000, windowsHide: true }).trim();
-    if (result !== 'reloaded')
-        throw new Error('Authorized Chrome IP refresh tab did not return its completion marker');
+function refreshInBackground(url) {
+    return new Promise((resolve, reject) => {
+        const requestId = randomUUID();
+        const receive = (message) => {
+            if (message?.type !== 'ip-refresh-result' || message.requestId !== requestId)
+                return;
+            process.off('message', receive);
+            if (message.error)
+                reject(new Error(message.error));
+            else
+                resolve();
+        };
+        process.on('message', receive);
+        process.send({ type: 'ip-refresh-request', requestId, url }, error => {
+            if (!error)
+                return;
+            process.off('message', receive);
+            reject(new Error('无法联系 IP 刷新后台'));
+        });
+    });
 }
 async function runOne(account, systemConfig) {
     const status = (value, detail, extra = {}) => emit({ type: 'account', account: { row: account.row, status: value, detail, ...extra } });
@@ -171,11 +186,8 @@ async function runOne(account, systemConfig) {
         if (!systemConfig.socks5)
             throw new Error('请先在工作台配置 SOCKS5');
         unlock = await reserveStartup();
-        status('等待刷新倒计时');
         status('IP 刷新中');
-        if (new URL(refreshUrl).hostname !== 'rotate.changeip.cloud' || new URL(refreshUrl).pathname !== '/backend/api_v1/proxy/change-ip')
-            throw new Error('Configured IP refresh link does not match the authorized host and path');
-        await step('Refresh the authorized IP page once', async () => reloadAuthorizedIpTab(), { host: new URL(refreshUrl).hostname, path: new URL(refreshUrl).pathname });
+        await step('Refresh IP in the background and verify the new address', () => refreshInBackground(refreshUrl));
         status('SOCKS5 检查中');
         await step('Verify SOCKS5 access to Vinted before opening the window', () => checkSocks5(systemConfig.socks5));
         status('IP 刷新完成');

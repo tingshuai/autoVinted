@@ -4,9 +4,18 @@ import { fork } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { BitBrowserApi } from './adapters.js';
 import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
+import { IpRefresh } from './ip-refresh.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let mainWindow = null;
+let refreshStatus = null;
+const ipRefresh = new IpRefresh(status => {
+    refreshStatus = status;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('worker:event', { type: 'ip-refresh', status });
+    }
+});
 let worker = null;
 let tray = null;
 const brandingPath = path.join(app.getAppPath(), app.isPackaged ? 'dist' : 'public', 'VT-bit');
@@ -70,6 +79,14 @@ function launchWorker() {
         if (worker !== child)
             return;
         const message = rawMessage;
+        if (message?.type === 'ip-refresh-request') {
+            const respond = (error) => {
+                if (child.connected)
+                    child.send({ type: 'ip-refresh-result', requestId: message.requestId, error }, () => { });
+            };
+            void ipRefresh.run(message.url).then(() => respond(), (error) => respond(error.message));
+            return;
+        }
         updateTrayFromWorker(message);
         if (message?.type !== 'window-binding') {
             mainWindow?.webContents.send('worker:event', message);
@@ -103,6 +120,7 @@ app.whenReady().then(() => {
     mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
         icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
+    mainWindow.removeMenu();
     tray = new Tray(path.join(brandingPath, 'tray', 'idle.ico'));
     tray.on('click', () => {
         mainWindow?.restore();
@@ -116,6 +134,7 @@ app.whenReady().then(() => {
     launchWorker();
 });
 ipcMain.handle('accounts:parse', (_event, text) => parseTxt(text));
+ipcMain.handle('ip-refresh:get', () => refreshStatus);
 ipcMain.handle('system-config:get', () => systemConfig);
 ipcMain.handle('system-config:set', (_event, config) => {
     const refreshUrl = config.refreshUrl.trim();
@@ -231,6 +250,17 @@ ipcMain.handle('registration:start', async (_event, requested) => {
     return { accepted: true };
 });
 ipcMain.handle('queue:stop', () => { worker?.send({ type: 'stop' }); return { accepted: true }; });
+ipcMain.handle('email-accounts:open-window', async (_event, id) => {
+    const rowId = String(id);
+    if (!/^[1-9]\d{0,18}$/.test(rowId))
+        throw new Error('邮箱账号行无效');
+    await ensureDatabase();
+    const result = await database.query('SELECT bitbrowser_window_id FROM email_accounts WHERE id=$1', [rowId]);
+    const windowId = result.rows[0]?.bitbrowser_window_id?.trim();
+    if (!windowId)
+        throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
+    await new BitBrowserApi().open(windowId);
+});
 ipcMain.handle('bitbrowser:close', (_event, windowId) => new Promise((resolve, reject) => {
     worker?.send({ type: 'close', windowId }, error => error ? reject(error) : resolve({ accepted: true }));
 }));

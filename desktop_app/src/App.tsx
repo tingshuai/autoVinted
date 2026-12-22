@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import './App.css';
+import type { RefreshStatus } from '../src-electron/ip-refresh';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { Activity, Mail, RefreshCw, Settings } from 'lucide-react';
 import {
@@ -8,11 +9,10 @@ import {
 } from '@mantine/core';
 
 type Row = { row: number; fields: Record<string, string | null>; refreshUrl: string; status: string; detail?: string; windowId?: string; windowSeq?: number };
-type ImportResult = { rows: Row[]; errors: { row: number; message: string }[]; totalLines: number };
 declare global {
   interface Window {
     desktop: {
-      importTxt: (text: string) => Promise<ImportResult>;
+      getRefreshStatus: () => Promise<RefreshStatus | null>;
       getSystemConfig: () => Promise<{refreshUrl:string;socks5:string}>;
       setSystemConfig: (config:{refreshUrl:string;socks5:string}) => Promise<{refreshUrl:string;socks5:string}>;
       setEmailEnabled: (id:number,enabled:boolean) => Promise<{id:number;enabled:boolean}>;
@@ -26,6 +26,7 @@ declare global {
       stop: () => Promise<unknown>;
       restartWorker: () => Promise<unknown>;
       closeWindow: (id: string) => Promise<unknown>;
+      openBoundWindow: (id: number) => Promise<void>;
       onEvent: (fn: (e: any) => void) => () => void;
     };
   }
@@ -35,7 +36,7 @@ const fields = FIELD_DEFINITIONS;
 
 export default function App() {
   const [rows, setRows] = useState<Row[]>([]);
-  const [errors, setErrors] = useState<ImportResult['errors']>([]);
+  const [ipRefresh, setIpRefresh] = useState<RefreshStatus | null>(null);
   const [queue, setQueue] = useState('idle');
   const [concurrency, setConcurrency] = useState('1');
   const [schemaHelpOpen, setSchemaHelpOpen] = useState(false);
@@ -56,6 +57,20 @@ export default function App() {
   }, [notice]);
   useEffect(() => { void window.desktop.listEmailAccounts().then(value => {setMail(value);setSelectedImport('');setDbStatus('已连接');}).catch(() => setDbStatus('连接失败')); }, []);
   useEffect(() => { void window.desktop.getSystemConfig().then(setSystemConfig).catch(()=>{}); }, []);
+  useEffect(() => {
+    let received = false;
+    let active = true;
+    const unsubscribe = window.desktop.onEvent(event => {
+      if (event.type === 'ip-refresh') {
+        received = true;
+        setIpRefresh(event.status);
+      }
+    });
+    void window.desktop.getRefreshStatus().then(status => {
+      if (active && !received) setIpRefresh(status);
+    }).catch(() => {});
+    return () => { active = false; unsubscribe(); };
+  }, []);
   useEffect(() => window.desktop.onEvent(event => {
     if (event.type === 'account') setRows(current => current.map(row => row.row === event.account.row ? { ...row, ...event.account } : row));
     if (event.type === 'window-binding-complete') void window.desktop.listEmailAccounts().then(setMail).then(()=>setNotice(`BitBrowser 窗口 ${event.windowId} 已打开；AD/手机编号已绑定为 ${event.adPhoneNumber}。`)).catch(error=>setNotice(error instanceof Error?error.message:'窗口绑定完成，但邮箱列表刷新失败'));
@@ -102,16 +117,19 @@ export default function App() {
   }
   async function saveSystemConfig() { try { const saved=await window.desktop.setSystemConfig(systemConfig); setSystemConfig(saved); setConfigOpen(false); setNotice('系统配置已保存到本机。'); } catch(error) { setNotice(error instanceof Error?error.message:'系统配置保存失败'); } }
   async function openAccountWindow(item: (typeof mail.emails)[number]) {
-    const fields = Object.fromEntries(Object.entries(item.fields).map(([key, field]) => [key, field.value]));
-    const row: Row = {row:item.id,fields,refreshUrl:item.ip_refresh_url ?? '',status:'待处理'};
-    setRows([row]); setErrors([]); setPage('status'); setNotice('正在为邮箱账号打开窗口；连接成功后自动绑定 AD/手机编号。');
-    await window.desktop.start([row], 1);
+    try {
+      await window.desktop.openBoundWindow(item.id);
+      setToast('已打开绑定的比特浏览器窗口');
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : '打开绑定窗口失败');
+    }
+    window.setTimeout(() => setToast(''), 4500);
   }
   async function startAccount(item: (typeof mail.emails)[number]) {
     const fields = Object.fromEntries(Object.entries(item.fields).map(([key, field]) => [key, field.value]));
     const row: Row = {row:item.id,fields,refreshUrl:item.ip_refresh_url ?? '',status:'待处理'};
     setRows(current => current.some(existing => existing.row === row.row) ? current.map(existing => existing.row === row.row ? row : existing) : [...current, row]);
-    setErrors([]); setPage('status'); setNotice('已单独启动该账号的阶段一流程。');
+    setPage('status'); setNotice('已单独启动该账号的阶段一流程。');
     await window.desktop.start([row], 1);
   }
   async function startRegistration(item: (typeof mail.emails)[number]) {
@@ -133,22 +151,6 @@ export default function App() {
     </AppShell.Navbar>
     <AppShell.Main className="main-area">
       <Stack className="dashboard" gap="md">
-        {page !== 'mail' && <Group className="page-header" justify="space-between" align="center" wrap="nowrap">
-          <div>
-            <Text className="eyebrow">BITBROWSER DESKTOP / ACCOUNT OPERATIONS</Text>
-            <Title order={1}>AutoVinted</Title>
-            <Text c="dimmed">账号调度、运行状态与系统概览</Text>
-          </div>
-          <Group gap="sm" wrap="nowrap">
-          <Button variant="default" leftSection={<Settings size={16} />} onClick={() => setConfigOpen(true)}>系统配置</Button>
-          <Paper className="worker-pill" withBorder radius="md" p="xs">
-            <Group gap="xs" wrap="nowrap"><span className={`worker-dot ${queue === 'running' ? 'pulse' : ''}`} /><Text fw={600}>Worker {queue === 'running' ? '运行中' : '就绪'}</Text>
-              <Button variant="subtle" size="sm" disabled={running} onClick={async () => { await window.desktop.restartWorker(); setNotice('独立 Worker 已重启。'); }}>重启 Worker</Button>
-            </Group>
-          </Paper>
-          </Group>
-        </Group>}
-
         <Modal opened={configOpen} onClose={() => setConfigOpen(false)} title="系统配置" centered size="lg">
           <Stack>
 
@@ -169,29 +171,36 @@ export default function App() {
             <Text mt="sm">切换文件下拉选项会筛选对应文件的邮箱；选择“全部”会显示所有文件中的邮箱。示例邮箱、密码和 2FA 均为占位内容。</Text>
           </Modal>
           <Group className="file-picker-row" justify="space-between" align="end"><div><Title order={3}>已导入文件</Title><Text c="dimmed">选择“全部”查看所有文件中的邮箱；选择具体文件只显示该文件记录。</Text></div><Group gap="xs" align="end"><Select aria-label="选择导入文件" value={selectedImport} onChange={value => {setSelectedImport(value ?? '');setMailPage(1);}} data={[{value:'',label:'全部'}, ...mail.imports.map(item=>({value:String(item.id),label:`${item.filename} · ${item.email_count} 个账号`}))]} w={420} /><Button variant="default" leftSection={<RefreshCw size={16} />} loading={refreshingMail} disabled={refreshingMail} onClick={() => void refreshEmailAccounts()}>刷新</Button></Group></Group>
-          <Paper className="panel" withBorder radius="lg"><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th className="mail-index">序号</Table.Th>{fields.map(field=><Table.Th key={field.key}>{field.label}</Table.Th>)}<Table.Th>IP 刷新链接</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th className="mail-actions">操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map((item,index)=><Table.Tr key={item.id}><Table.Td className="mail-index">{(mailPage-1)*20+index+1}</Table.Td>{fields.map(field=><Table.Td key={field.key} className={field.key==='shop_email'?'mail-primary':''}>{field.key === 'shop_status' ? <Badge aria-label={`${item.email} 店铺状态`} color={(item.fields?.shop_status?.value ?? '未注册') === '已注册' ? 'green' : 'gray'} variant="light">{item.fields?.shop_status?.value ?? '未注册'}</Badge> : (field.key === 'ad_phone_number' ? item.fields?.[field.key]?.value || undefined : item.fields?.[field.key]?.value) ?? '—'}</Table.Td> )}<Table.Td>{item.ip_refresh_url ? <button className="refresh-link" title="点击复制 IP 刷新链接" aria-label={`${item.email} IP 刷新链接，点击复制`} onClick={()=>void copyRefreshUrl(item.ip_refresh_url!)}>{item.ip_refresh_url}</button> : <input className="url-input" aria-label={`${item.email} IP 刷新链接`} defaultValue="" placeholder="HTTPS 刷新链接" onBlur={event=>{const value=event.currentTarget.value.trim();if(value)void updateRefreshUrl(item.id,value);}} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls"><Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startAccount(item)}>启动</Button><Button variant="default" size="sm" disabled={running} onClick={()=>void openAccountWindow(item)}>打开</Button>{item.bitbrowser_window_id&&<Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startRegistration(item)}>邮箱注册</Button>}<Switch aria-label={`${item.email} 启用`} checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id);const fresh=await window.desktop.listEmailAccounts();setMail(fresh);setMailPage(page=>Math.min(page,Math.max(1,Math.ceil(fresh.emails.filter(email=>!selectedImport||String(email.import_id)===selectedImport).length/20))));setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+4} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">邮箱总数 {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
+          <Paper className="panel" withBorder radius="lg"><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th className="mail-index">序号</Table.Th>{fields.map(field=><Table.Th key={field.key}>{field.label}</Table.Th>)}<Table.Th>IP 刷新链接</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th className="mail-actions">操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map((item,index)=><Table.Tr key={item.id}><Table.Td className="mail-index">{(mailPage-1)*20+index+1}</Table.Td>{fields.map(field=><Table.Td key={field.key} className={field.key==='shop_email'?'mail-primary':''}>{field.key === 'shop_status' ? <Badge aria-label={`${item.email} 店铺状态`} color={(item.fields?.shop_status?.value ?? '未注册') === '已注册' ? 'green' : 'gray'} variant="light">{item.fields?.shop_status?.value ?? '未注册'}</Badge> : (field.key === 'ad_phone_number' ? item.fields?.[field.key]?.value || undefined : item.fields?.[field.key]?.value) ?? '—'}</Table.Td> )}<Table.Td>{item.ip_refresh_url ? <button className="refresh-link" title="点击复制 IP 刷新链接" aria-label={`${item.email} IP 刷新链接，点击复制`} onClick={()=>void copyRefreshUrl(item.ip_refresh_url!)}>{item.ip_refresh_url}</button> : <input className="url-input" aria-label={`${item.email} IP 刷新链接`} defaultValue="" placeholder="HTTPS 刷新链接" onBlur={event=>{const value=event.currentTarget.value.trim();if(value)void updateRefreshUrl(item.id,value);}} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls"><Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startAccount(item)}>启动</Button><Button variant="default" size="sm" disabled={running || !item.bitbrowser_window_id?.trim()} onClick={()=>void openAccountWindow(item)}>打开</Button>{item.bitbrowser_window_id&&<Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startRegistration(item)}>邮箱注册</Button>}<Switch aria-label={`${item.email} 启用`} checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id);const fresh=await window.desktop.listEmailAccounts();setMail(fresh);setMailPage(page=>Math.min(page,Math.max(1,Math.ceil(fresh.emails.filter(email=>!selectedImport||String(email.import_id)===selectedImport).length/20))));setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+4} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">邮箱总数 {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
         </> : <>
 
-        <Group className="toolbar" justify="space-between" wrap="nowrap" gap="sm">
-          <FileButton onChange={async file => { if (!file) return; const parsed = await window.desktop.importTxt(await file.text()); setRows(parsed.rows); setErrors(parsed.errors); setNotice(`读取 ${parsed.totalLines} 行：${parsed.rows.length} 行有效，${parsed.errors.length} 行错误。`); }} accept=".txt,text/plain">{props => <Button variant="default" {...props}>导入任务 TXT</Button>}</FileButton>
-          <Group gap="sm" wrap="nowrap">
-            <Select aria-label="并发上限" label="并发上限" value={concurrency} onChange={value => value && setConcurrency(value)} data={[1,2,3,4,5,6,7,8].map(n => String(n))} allowDeselect={false} w={112} />
-            <Button variant="default" disabled={running || !mail.emails.some(item => item.enabled && item.fields?.shop_status?.value !== '已注册')} onClick={() => { const pending = mail.emails.filter(item => item.enabled && item.fields?.shop_status?.value !== '已注册').map(item => ({ row:item.id, fields:Object.fromEntries(Object.entries(item.fields).map(([key,field])=>[key,field.value])), refreshUrl:item.ip_refresh_url ?? '', status:'待处理' })); setRows(pending); setErrors([]); void window.desktop.start(pending, Number(concurrency)); }}>启动队列</Button>
-            <Button color="red" variant="light" disabled={queue !== 'running'} onClick={() => void window.desktop.stop()}>停止调度</Button>
-          </Group>
-        </Group>
+        <div className="workbench-header">
+          <IpRefreshCard status={ipRefresh} />
+          <div className="workbench-controls">
+            <div className="workbench-actions" role="group" aria-label="系统与 Worker">
+              <div className="worker-pill"><span className={`worker-dot ${queue === 'running' ? 'pulse' : ''}`} /><Text fw={600}>Worker {queue === 'running' ? '运行中' : '就绪'}</Text></div>
+              <Button variant="default" disabled={running} onClick={async () => { await window.desktop.restartWorker(); setNotice('独立 Worker 已重启。'); }}>重启 Worker</Button>
+              <Button variant="default" leftSection={<Settings size={16} />} onClick={() => setConfigOpen(true)}>系统配置</Button>
+            </div>
+            <div className="workbench-actions" role="group" aria-label="队列调度">
+              <Select className="concurrency-control" label="并发上限" value={concurrency} onChange={value => value && setConcurrency(value)} data={[1,2,3,4,5,6,7,8].map(n => String(n))} allowDeselect={false} />
+              <Button variant="filled" color="green" disabled={running || !mail.emails.some(item => item.enabled && item.fields?.shop_status?.value !== '已注册')} onClick={() => { const pending = mail.emails.filter(item => item.enabled && item.fields?.shop_status?.value !== '已注册').map(item => ({ row:item.id, fields:Object.fromEntries(Object.entries(item.fields).map(([key,field])=>[key,field.value])), refreshUrl:item.ip_refresh_url ?? '', status:'待处理' })); setRows(pending); void window.desktop.start(pending, Number(concurrency)); }}>启动队列</Button>
+              <Button color="red" variant="light" disabled={queue !== 'running'} onClick={() => void window.desktop.stop()}>停止调度</Button>
+            </div>
+          </div>
+        </div>
 
         <SimpleGrid className="metrics" cols={5} spacing="sm">
           <Metric label="账号总数" value={rows.length} tone="green" />
           <Metric label="等待处理" value={totals['待处理'] ?? 0} />
           <Metric label="执行中" value={rows.filter(x => /中$/.test(x.status)).length} />
           <Metric label="成功 / 暂停" value={(totals['成功'] ?? 0) + (totals['等待人工指示'] ?? 0)} />
-          <Metric label="失败 / 解析错误" value={(totals['失败'] ?? 0) + errors.length} tone="red" />
+          <Metric label="失败" value={(totals['失败'] ?? 0)} tone="red" />
         </SimpleGrid>
 
         <Paper className="panel" withBorder radius="lg">
           <Group className="panel-head" justify="space-between" align="center">
-            <div><Title order={2}>账号任务</Title><Text c="dimmed">刷新链接在系统配置中统一手动设置，任务详情持续更新。</Text></div>
+            <Title order={2}>账号任务</Title>
             <Text className="count">{rows.length} ACCOUNTS</Text>
           </Group>
           <ScrollArea className="table-scroll" type="auto" scrollbarSize={10}>
@@ -203,12 +212,11 @@ export default function App() {
                 <Table.Td>{row.windowId ? <><Text fw={600}>#{row.windowSeq || '—'}</Text><Text size="sm" c="dimmed">{row.windowId}</Text></> : '—'}</Table.Td>
                 <Table.Td className="detail">{row.detail ?? '等待调度'}</Table.Td>
                 <Table.Td>{row.status === '失败' && <Button variant="subtle" size="sm" disabled={running} onClick={() => { setRows(current => current.map(item => item.row === row.row ? { ...item, status: '待处理', detail: undefined } : item)); void window.desktop.start([{ ...row, status: '待处理', detail: undefined }], 1); }}>重试</Button>}{row.windowId && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!)}>关闭</Button>}</Table.Td>
-              </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={5} className="empty">选择 TXT 文件，预览有效行和错误位置。</Table.Td></Table.Tr>}</Table.Tbody>
+              </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={5} className="empty">启动队列或从邮箱账号启动单个任务。</Table.Td></Table.Tr>}</Table.Tbody>
             </Table>
           </ScrollArea>
         </Paper>
 
-        {errors.length > 0 && <Paper className="errors" withBorder radius="md" p="md"><Title order={3}>解析错误 <Badge color="red">{errors.length}</Badge></Title>{errors.map(e => <Text key={e.row} mt="xs"><Text span fw={700} c="red">第 {e.row} 行</Text>　{e.message}</Text>)}</Paper>}
         </>}
       </Stack>
     </AppShell.Main>
@@ -216,5 +224,38 @@ export default function App() {
 }
 
 function Metric({ label, value, tone = '' }: { label: string; value: number; tone?: string }) {
-  return <Paper className={`metric ${tone}`} withBorder radius="md" p="md"><Text c="dimmed">{label}</Text><Title order={2}>{value}</Title></Paper>;
+  return <Paper className={`metric ${tone}`} withBorder radius="md"><Text c="dimmed">{label}</Text><Text className="metric-value">{value}</Text></Paper>;
+}
+
+function IpRefreshCard({ status }: { status: RefreshStatus | null }) {
+  const readyAt = status?.readyAt;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!readyAt) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [readyAt]);
+  const seconds = readyAt ? Math.max(0, Math.ceil((readyAt - now) / 1000)) : 0;
+  const phase = status?.phase;
+  const title = phase === 'changed' ? 'IP 已更换' : phase === 'running' ? '正在更换 IP…' :
+    phase === 'cooldown' ? '等待刷新冷却' : phase === 'failed' ? 'IP 更换失败' : '等待刷新 IP';
+  return <Paper className="ip-refresh-card" withBorder radius="md" p="sm" aria-label="IP 刷新状态">
+    <div role="status">
+      <div className="ip-refresh-heading">
+        <Title order={2} c={phase === 'changed' ? 'green.8' : phase === 'failed' ? 'red.8' : undefined}>{title}</Title>
+        {status?.valid && <Badge variant="light" color="green">链接有效</Badge>}
+      </div>
+      {status?.before && <div className="ip-addresses">
+        <span>{status.before.includes(':') ? 'IPv6' : 'IPv4'}</span>
+        <span className="ip-before">{status.before}</span>
+        <span aria-hidden="true">↳</span>
+        <span>{status.after ?? (phase === 'running' ? '等待中' : '—')}</span>
+      </div>}
+      {(status?.detail || status?.elapsed !== undefined) &&
+        <Text size="sm" c="dimmed">{status.detail ?? `用时 ${status.elapsed} 秒`}</Text>}
+    </div>
+    {readyAt && <Text size="sm" c="dimmed">{seconds ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒后可再次更换` : '可再次更换'}</Text>}
+  </Paper>;
 }
