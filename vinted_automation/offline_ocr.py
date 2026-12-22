@@ -130,7 +130,14 @@ def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_
     if not BINARY.is_file():
         return {'state': 'unknown', 'engine': 'unavailable'}
     deadline = time.monotonic() + 60
-    candidates = [(group, '11') for group in GROUPS]
+    # iOS App Store's Apple Account sheet is an English system overlay even
+    # when the storefront uses another language. Check it first so Windows
+    # can classify the authorized-password stop before expensive multilingual
+    # OCR retries (which can otherwise consume the whole install timeout).
+    candidates = []
+    if 'authorized_password' in modes:
+        candidates.extend([('eng', '11'), ('eng', '6')])
+    candidates.extend((group, '11') for group in GROUPS)
     # Greek all-caps iOS labels require a single-block layout for reliable OCR.
     candidates += [('eng+ell', '6'), ('pol', '11')]
     candidates += [(f'eng+{model}' if model != 'eng' else 'eng', '11') for model in FALLBACKS]

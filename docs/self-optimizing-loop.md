@@ -139,6 +139,12 @@ WDA 会话由脚本创建并在结束时删除；WDA Runner 与 CoreDevice 隧�
 
 - `devicectl-appstore-v10` 已在 iPhone 11 / iOS 18.5 完成真机端到端验收。运行 ID：`c2e52dd1-e8c5-4a8c-b48a-9bf8553c6d95`；30 个步骤全部通过。
 - 验收覆盖 App Store 下载完成、切换到 iOS Settings、进入 WLAN 设置、关闭 Wi-Fi、确认开关关闭，以及在 Wi-Fi 关闭后用完整 App 清单核验 Vinted 仍已安装。最终 Recorder 证据确认 `wifi_disabled_verified=true`、`installed_in_full_inventory=true`。
+
+## 2026-12-22 Task 1 Windows Apple Account prompt recognition
+
+- Windows Recorder run `a048a019-f1b4-4ab8-8349-2b5b8c619afc` reached the official Vinted listing and tapped Install. App Store then displayed its Apple Account transaction-password sheet. The run repeatedly classified the system overlay as unknown and ultimately failed with `Vinted did not appear in the full app inventory before timeout`; the original screenshot confirmed the Apple Account prompt.
+- `offline_ocr.recognize_sheet` now tries the English Apple Account password classifier before multilingual OCR when that prompt is an allowed mode. This removes the expensive retry loop and lets the existing Windows flow stop as `holder_action_required` instead of waiting for an install timeout; Windows still does not read the Mac Keychain or enter the Apple password.
+- The actual saved prompt screenshot now classifies as `authorized_password` in 0.31 seconds. The synthetic Windows OCR test covers the prompt classification, and both Windows OCR tests pass. This verifies the failure diagnosis and prompt handling; it does not claim the App Store authentication or reinstall completed.
 - v10 当前同环境完整通过样本为 1 次，仍为 provisional；达到连续 5 次完整通过前不标记成熟。
 - 失败步骤的 Recorder `error_message` 现在保存经秘密脱敏的异常详情，前端将详情紧跟在对应步骤后并以红色显示；终态到达时会重新读取步骤，避免最终失败仍显示为执行中。旧运行若只保存了通用脱敏占位内容，无法事后还原原始错误。
 - v9 在当前设备与系统组合下只有 1 次完整通过，仍为 provisional；候选路线未达到连续 5 次成熟门槛。
