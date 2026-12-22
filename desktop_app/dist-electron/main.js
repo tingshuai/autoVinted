@@ -15,6 +15,7 @@ async function ensureDatabase() {
     await database.query(`CREATE TABLE IF NOT EXISTS email_imports (id BIGSERIAL PRIMARY KEY, filename TEXT NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now(), email_count INTEGER NOT NULL DEFAULT 0)`);
     await database.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
     await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
+    await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
     await database.query(`UPDATE email_accounts SET fields = jsonb_build_object('shop_email', jsonb_build_object('label','店铺邮箱','value',email)) WHERE fields IS NULL`);
     databaseReady = true;
 }
@@ -37,8 +38,35 @@ ipcMain.handle('accounts:parse', (_event, text) => parseTxt(text));
 ipcMain.handle('email-accounts:list', async () => {
     await ensureDatabase();
     const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports ORDER BY imported_at DESC, id DESC');
-    const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
+    const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
     return { imports: result.rows, emails: emails.rows };
+});
+ipcMain.handle('email-accounts:set-enabled', async (_event, id, enabled) => {
+    await ensureDatabase();
+    const result = await database.query('UPDATE email_accounts SET enabled=$2 WHERE id=$1 RETURNING id, enabled', [id, enabled]);
+    if (!result.rowCount)
+        throw new Error('邮箱账号不存在');
+    return result.rows[0];
+});
+ipcMain.handle('email-accounts:delete', async (_event, id) => {
+    await ensureDatabase();
+    const client = await database.connect();
+    try {
+        await client.query('BEGIN');
+        const deleted = await client.query('DELETE FROM email_accounts WHERE id=$1 RETURNING import_id', [id]);
+        if (!deleted.rowCount)
+            throw new Error('邮箱账号不存在');
+        await client.query('UPDATE email_imports SET email_count=(SELECT count(*)::int FROM email_accounts WHERE import_id=$1) WHERE id=$1', [deleted.rows[0].import_id]);
+        await client.query('COMMIT');
+        return { ok: true };
+    }
+    catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    }
+    finally {
+        client.release();
+    }
 });
 ipcMain.handle('email-accounts:import', async (_event, filename, contents) => {
     await ensureDatabase();

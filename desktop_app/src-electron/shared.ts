@@ -12,6 +12,7 @@ export const FIELD_DEFINITIONS = [
   { key: 'shop_email', label: '店铺邮箱' },
   { key: 'shop_email_password', label: '店铺邮箱密码' },
   { key: 'two_factor_auth', label: '2FA' },
+  { key: 'login_credentials', label: 'OAuth2令牌' },
   { key: 'recovery_email', label: '辅助邮箱' },
   { key: 'shop_verification_phone', label: '店铺接码电话' },
   { key: 'email_verification_phone', label: '邮箱接码电话' },
@@ -43,11 +44,17 @@ export function parseTxt(text: string) {
   text.split(/\r?\n/).forEach((line, index) => {
     if (!line.trim()) return;
     const parts = line.split(/-{4,}/).map(value => value.trim());
-    if (parts.length !== 3 || parts.some(value => !value)) {
-      errors.push({ row: index + 1, message: `需要恰好 3 个非空字段（当前 ${parts.length} 列）` }); return;
+    const third = parts.slice(2).join('----');
+    const isLoginCredential = /^(?:M\.C\d+_(?:SN|BAY|BL)\d+\.\d+\.UMsaArtifacts\.|.{120,})/is.test(third);
+    if (parts.length < 3 || parts.slice(0, 3).some(value => !value) || (parts.length > 3 && !isLoginCredential)) {
+      errors.push({ row: index + 1, message: `需要至少 3 个非空字段（当前 ${parts.length} 列）` }); return;
     }
     const fields = Object.fromEntries(JSON_FIELDS.map(field => [field, null])) as Record<string, string | null>;
-    [fields['shop_email'], fields['shop_email_password'], fields['two_factor_auth']] = parts;
+    fields['shop_email'] = parts[0];
+    fields['shop_email_password'] = parts[1];
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(third)) fields['recovery_email'] = third;
+    else if (isLoginCredential) fields['login_credentials'] = third;
+    else fields['two_factor_auth'] = third;
     rows.push({ row: index + 1, fields, refreshUrl: '', status: '待处理' });
   });
   return { rows, errors, totalLines: text.split(/\r?\n/).filter(line => line.trim()).length };

@@ -3,7 +3,7 @@ import './App.css';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { Activity, Mail } from 'lucide-react';
 import {
-  AppShell, Alert, Badge, Button, FileButton, Group, NavLink, Paper,
+  AppShell, Alert, Badge, Button, FileButton, Group, NavLink, Paper, Switch,
   Modal, ScrollArea, Select, SimpleGrid, Stack, Table, Text, Title,
 } from '@mantine/core';
 
@@ -13,7 +13,9 @@ declare global {
   interface Window {
     desktop: {
       importTxt: (text: string) => Promise<ImportResult>;
-      listEmailAccounts: () => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;fields: Record<string,{label:string;value:string|null}>}[]}>;
+      setEmailEnabled: (id:number,enabled:boolean) => Promise<{id:number;enabled:boolean}>;
+      deleteEmailAccount: (id:number) => Promise<{ok:boolean}>;
+      listEmailAccounts: () => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;fields: Record<string,{label:string;value:string|null}>}[]}>;
       importEmailFile: (filename:string, contents:string) => Promise<{imported:number}>;
       start: (rows: Row[], concurrency: number) => Promise<unknown>;
       stop: () => Promise<unknown>;
@@ -34,7 +36,7 @@ export default function App() {
   const [schemaHelpOpen, setSchemaHelpOpen] = useState(false);
   const [notice, setNotice] = useState('导入 TXT 后为每个账号绑定独立 IP 刷新链接。');
   const [page, setPage] = useState<'status'|'mail'>('status');
-  const [mail, setMail] = useState<{imports:{id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;fields: Record<string,{label:string;value:string|null}>}[]}>({imports:[],emails:[]});
+  const [mail, setMail] = useState<{imports:{id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;fields: Record<string,{label:string;value:string|null}>}[]}>({imports:[],emails:[]});
   const [selectedImport, setSelectedImport] = useState('');
   const [mailPage, setMailPage] = useState(1);
   const [dbStatus, setDbStatus] = useState('连接中');
@@ -85,7 +87,7 @@ export default function App() {
             <Text mt="sm">切换文件下拉选项会筛选对应文件的邮箱；选择“全部”会显示所有文件中的邮箱。示例邮箱、密码和 2FA 均为占位内容。</Text>
           </Modal>
           <Group className="file-picker-row" justify="space-between" align="end"><div><Title order={3}>已导入文件</Title><Text c="dimmed">选择“全部”查看所有文件中的邮箱；选择具体文件只显示该文件记录。</Text></div><Select aria-label="选择导入文件" value={selectedImport} onChange={value => {setSelectedImport(value ?? '');setMailPage(1);}} data={[{value:'',label:'全部'}, ...mail.imports.map(item=>({value:String(item.id),label:`${item.filename} · ${item.email_count} 个账号`}))]} w={420} /></Group>
-          <Paper className="panel" withBorder radius="lg"><Group className="panel-head" justify="space-between"><div><Title order={2}>邮箱列表</Title><Text c="dimmed">邮箱内容及导入来源保存在本机 Docker PostgreSQL。</Text></div><Text className="count">{selectedEmails.length} EMAILS</Text></Group><ScrollArea className="table-scroll"><Table className="accounts-table" verticalSpacing="md" horizontalSpacing="lg" highlightOnHover><Table.Thead><Table.Tr><Table.Th>序号</Table.Th><Table.Th>邮箱地址</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map((item,index)=><Table.Tr key={item.id}><Table.Td>{(mailPage-1)*20+index+1}</Table.Td><Table.Td fw={600}>{item.email}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={4} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
+          <Paper className="panel" withBorder radius="lg"><Group className="panel-head" justify="space-between"><div><Title order={2}>邮箱列表</Title><Text c="dimmed">显示导入的全部账号字段；邮箱内容及来源保存在本机 Docker PostgreSQL。</Text></div><Text className="count">{selectedEmails.length} EMAILS</Text></Group><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th>序号</Table.Th>{fields.map(field=><Table.Th key={field.key}>{field.label}</Table.Th>)}<Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th>启用</Table.Th><Table.Th>操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map((item,index)=><Table.Tr key={item.id}><Table.Td>{(mailPage-1)*20+index+1}</Table.Td>{fields.map(field=><Table.Td key={field.key} className={field.key==='shop_email'?'mail-primary':''}>{item.fields?.[field.key]?.value ?? '—'}</Table.Td>)}<Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td><Switch aria-label={`${item.email} 启用`} checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /></Table.Td><Table.Td><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id);const fresh=await window.desktop.listEmailAccounts();setMail(fresh);setMailPage(page=>Math.min(page,Math.max(1,Math.ceil(fresh.emails.filter(email=>!selectedImport||String(email.import_id)===selectedImport).length/20))));setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+5} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
         </> : <>
 
         <Group className="toolbar" justify="space-between" wrap="nowrap" gap="sm">

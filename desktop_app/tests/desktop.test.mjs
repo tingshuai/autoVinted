@@ -3,13 +3,24 @@ import assert from 'node:assert/strict';
 import { parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
 import { BitBrowserApi, fillBoundVerificationCode, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
 
-test('stage 1: three-column TXT preserves order, trims edges and maps all 15 JSON fields including 2FA', () => {
+test('stage 1: three-column TXT preserves order, trims edges and maps all 16 JSON fields including 2FA', () => {
   const parsed = parseTxt(' one@example.test ---- Pass A ---- TOTP-X \r\n\r\ntwo@example.test ---- pass-B ---- TOTP-Y');
   assert.equal(parsed.totalLines, 2); assert.equal(parsed.rows.length, 2); assert.equal(parsed.errors.length, 0);
   assert.deepEqual(parsed.rows.map(row => row.fields.shop_email), ['one@example.test', 'two@example.test']);
   assert.equal(parsed.rows[0].fields.shop_email_password, 'Pass A'); assert.equal(parsed.rows[0].fields.two_factor_auth, 'TOTP-X');
-  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 15);
-  for (const key of ['shop_type','ad_phone_number','country','shop_name','registration_date','shop_password','recovery_email','shop_verification_phone','email_verification_phone','ip_address','ip_expires_at','shop_status']) assert.equal(parsed.rows[0].fields[key], null);
+  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 16);
+  for (const key of ['shop_type','ad_phone_number','country','shop_name','registration_date','shop_password','recovery_email','login_credentials','shop_verification_phone','email_verification_phone','ip_address','ip_expires_at','shop_status']) assert.equal(parsed.rows[0].fields[key], null);
+});
+test('stage 1: third TXT column is classified as recovery email, 2FA or full login credential payload', () => {
+  const parsed = parseTxt([
+    'one@example.test----mailpass----recovery@example.test',
+    'two@example.test----mailpass----g______v7x',
+    'three@example.test----mailpass----M.C532_SN1.0.UMsaArtifacts.----opaque-login-payload----9e5f94bc-e8a4-4e73-b8be-63364c29d753',
+  ].join('\n'));
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.rows[0].fields.recovery_email, 'recovery@example.test');
+  assert.equal(parsed.rows[1].fields.two_factor_auth, 'g______v7x');
+  assert.equal(parsed.rows[2].fields.login_credentials, 'M.C532_SN1.0.UMsaArtifacts.----opaque-login-payload----9e5f94bc-e8a4-4e73-b8be-63364c29d753');
 });
 test('stage 1: malformed and empty columns point to the physical source line', () => {
   const parsed = parseTxt('\nvalid@example.test ---- pass ---- totp\nbad@example.test ---- pass\n---- pass ---- totp\nextra ---- pass ---- totp ---- fourth');
@@ -18,7 +29,7 @@ test('stage 1: malformed and empty columns point to the physical source line', (
 test('structured account data uses stable keys with labels and values', () => {
   const row = parseTxt('one@example.test ---- MailPass ---- TOTP-X').rows[0];
   const account = toStructuredAccount(row.fields);
-  assert.equal(Object.keys(account).length, 15);
+  assert.equal(Object.keys(account).length, 16);
   assert.deepEqual(account.shop_email, { label: '店铺邮箱', value: 'one@example.test' });
   assert.deepEqual(account.shop_email_password, { label: '店铺邮箱密码', value: 'MailPass' });
   assert.deepEqual(account.two_factor_auth, { label: '2FA', value: 'TOTP-X' });

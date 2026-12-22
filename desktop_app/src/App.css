@@ -58,6 +58,10 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .count { color: #829087; font-size: 13px; font-weight: 700; letter-spacing: 1px; }
 .table-scroll, .json-scroll { flex: 1 1 0; min-height: 0; }
 .accounts-table { min-width: 980px; }
+.mail-accounts-table { min-width: 2400px; }
+.mail-accounts-table th, .mail-accounts-table td { white-space: nowrap; }
+.mail-accounts-table td { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+.mail-accounts-table .mail-primary { font-weight: 700; }
 .accounts-table thead { background: #f8faf7; }
 .accounts-table thead th { position: sticky; top: 0; z-index: 2; background: #f8faf7; }
 .accounts-table th { color: #748078; font-size: 13px; font-weight: 600; white-space: nowrap; }
