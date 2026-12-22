@@ -24,6 +24,7 @@ APP_STORE_BUNDLE_ID = "com.apple.AppStore"
 SHADOWROCKET_BUNDLE_ID = "com.liguangming.Shadowrocket"
 APPLE_CREDENTIAL_SERVICE = "com.vinted.xcode.apple-account"
 SHEET_RECOGNIZER = Path(__file__).resolve().parents[1] / "native" / "app_store_sheet.swift"
+OCR_STORE_AUTH_SETTLE_SECONDS = 30
 
 
 def _detect_install_sheet(client: WDAClient, *, allow_fallback: bool = False,
@@ -35,7 +36,8 @@ def _detect_install_sheet(client: WDAClient, *, allow_fallback: bool = False,
     if os.name == "nt":
         # Swift/Vision and xcrun are macOS-only. Windows uses the configured
         # local Tesseract binary and fails closed when it is unavailable.
-        return recognize_sheet(screen, modes=fallback_modes if allow_fallback else ('install',))
+        return recognize_sheet(screen, modes=fallback_modes if allow_fallback else ('install',),
+                               require_enabled_sign_in=True)
     result = subprocess.run(["xcrun", "swift", str(SHEET_RECOGNIZER), str(CATALOG)],
                             input=screen, capture_output=True, timeout=45)
     if result.returncode:
@@ -111,21 +113,30 @@ def _submit_ocr_store_password(client: WDAClient, sheet: dict) -> None:
     x, y = sheet.get("x"), sheet.get("y")
     if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
         raise WDAError("App Store authentication field was not uniquely located")
-    client.tap_relative(float(x), float(y))
-    time.sleep(0.25)
     password = _apple_password()
     try:
-        _send_appium_keyboard_keys(client, list(password))
+        for attempt in range(2):
+            client.tap_relative(float(x), float(y))
+            time.sleep(1)
+            _send_appium_keyboard_keys(client, list(password))
+            # Fresh frames account for the keyboard moving the system sheet.
+            for _ in range(3):
+                time.sleep(1)
+                submit = _detect_install_sheet(client, allow_fallback=True,
+                                               fallback_modes=('apple_sign_in',))
+                if submit.get('state') == 'apple_sign_in':
+                    client.tap_relative(float(submit['x']), float(submit['y']))
+                    return
+            if attempt == 0 and submit.get("state") == "apple_sign_in_disabled":
+                fresh = _detect_install_sheet(client, allow_fallback=True,
+                                              fallback_modes=('authorized_password',))
+                if fresh.get("state") == "authorized_password":
+                    x, y = fresh["x"], fresh["y"]
+                    continue
+            break
     finally:
         del password
-    # The keyboard can move the native sheet. Use fresh frames while it settles.
-    for _ in range(3):
-        time.sleep(1)
-        submit = _detect_install_sheet(client, allow_fallback=True, fallback_modes=('apple_sign_in',))
-        if submit.get('state') == 'apple_sign_in':
-            client.tap_relative(float(submit['x']), float(submit['y']))
-            return
-    raise WDAError("App Store Sign In button was not uniquely located after password entry")
+    raise WDAError("App Store Sign In button was not uniquely located and enabled after password entry")
 
 
 def _store_password_field_filled(client: WDAClient, field: str) -> bool:
@@ -397,6 +408,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
             last_state = None
             password_submitted = False
             ocr_password_submitted = False
+            ocr_password_submitted_at = 0.0
             authentication_dismissed = False
             get_retried_after_auth = False
             install_clicked = False
@@ -510,14 +522,17 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                                                          "credential_recorded": False})
                     next_sheet_check = time.monotonic() + 8
                     if sheet.get("state") == "authorized_password":
-                        raise WDAError("App Store Apple Account sheet remained after authorized password submission")
-                    if sheet.get("state") == "install" and not install_clicked:
-                        with run.step("Confirm visually identified Vinted install sheet", target="App Store Install",
-                                      metadata={"action_id": "vinted.reinstall", "method": "recognized button position"}):
-                            client.tap_relative(float(sheet["x"]), float(sheet["y"]))
-                        install_clicked = True
-                    authentication_dismissed = True
-                    state = "app_store_authentication_dismissed"
+                        if time.monotonic() - ocr_password_submitted_at >= OCR_STORE_AUTH_SETTLE_SECONDS:
+                            raise WDAError("App Store Apple Account sheet remained after waiting for the submitted transaction")
+                        state = "waiting_for_app_store_authentication_response"
+                    else:
+                        if sheet.get("state") == "install" and not install_clicked:
+                            with run.step("Confirm visually identified Vinted install sheet", target="App Store Install",
+                                          metadata={"action_id": "vinted.reinstall", "method": "recognized button position"}):
+                                client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                            install_clicked = True
+                        authentication_dismissed = True
+                        state = "app_store_authentication_dismissed"
                 elif get_retried_after_auth and not install_clicked and time.monotonic() >= next_sheet_check:
                     with run.step("Check for App Store install confirmation after authentication",
                                   target="Official Vinted Install confirmation",
@@ -559,6 +574,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                                                             "submit_key_sent": True})
                         password_submitted = True
                         ocr_password_submitted = True
+                        ocr_password_submitted_at = time.monotonic()
                         auth_after_install_expected = False
                         final_install_auth_submitted = True
                         state = "final_install_authentication_submitted"
@@ -603,6 +619,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                                                             "submit_key_sent": True})
                         password_submitted = True
                         ocr_password_submitted = os.name == "nt"
+                        ocr_password_submitted_at = time.monotonic()
                         authentication_dismissed = not ocr_password_submitted
                         state = "password_submitted"
                     else:

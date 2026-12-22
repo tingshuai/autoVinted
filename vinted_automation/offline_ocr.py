@@ -149,7 +149,26 @@ def _classify_tsv(tsv: str, modes=('install',), *, account_verified_by_vision=Fa
     except (KeyError, ValueError, TypeError, ZeroDivisionError):
         return {'state': 'unknown'}
 
-def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_by_vision=False) -> dict:
+def _sign_in_button_state(image_bytes: bytes, decision: dict) -> dict:
+    with Image.open(io.BytesIO(image_bytes)) as screenshot:
+        width, height = screenshot.size
+        x, y = decision['x'], decision['y']
+        left, right = round(width * (x - .085)), round(width * (x + .085))
+        top, bottom = round(height * (y - .012)), round(height * (y + .012))
+        button = screenshot.crop((left, top, right, bottom)).convert('RGB')
+    pixels = list(button.getdata())
+    # iOS renders the enabled transaction button blue and the empty-field
+    # button gray. Ignore the white label and require a substantial fill.
+    if sum(b - r >= 65 and g - r >= 30 for r, g, b in pixels) > len(pixels) / 4:
+        return decision
+    if sum(max(r, g, b) - min(r, g, b) <= 18 and 80 <= r <= 180
+           for r, g, b in pixels) > len(pixels) / 4:
+        return {'state': 'apple_sign_in_disabled', 'engine': decision['engine']}
+    return {'state': 'unknown', 'engine': decision['engine']}
+
+
+def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_by_vision=False,
+                    require_enabled_sign_in=False) -> dict:
     if not BINARY.is_file():
         return {'state': 'unknown', 'engine': 'unavailable'}
     deadline = time.monotonic() + 60
@@ -197,14 +216,21 @@ def recognize_sheet(image_bytes: bytes, *, modes=('install',), account_verified_
                                         input=encoded.getvalue(), stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, timeout=10)
                 if button.returncode == 0 and _ocr_fold(button.stdout.decode().strip()) in _ocr_labels('apple_sign_in'):
-                    return {'state': 'apple_sign_in', 'x': (left + right) / (2 * width),
-                            'y': (top + bottom) / (2 * height), 'engine': 'tesseract-transaction-button'}
+                    decision = {'state': 'apple_sign_in', 'x': (left + right) / (2 * width),
+                                'y': (top + bottom) / (2 * height), 'engine': 'tesseract-transaction-button'}
+                    if not require_enabled_sign_in:
+                        return decision
+                    decision = _sign_in_button_state(image_bytes, decision)
+                    if decision['state'] != 'unknown':
+                        return decision
             saw_store = saw_store or 'app store' in folded or 'appstore' in folded
             saw_vinted = saw_vinted or 'vinted' in folded
             saw_password = saw_password or any(
                 _ocr_fold(term) in folded for term in (*PASSWORD_WORDS, *labels('password')))
             result = _classify_tsv(tsv, modes=modes,
                                    account_verified_by_vision=account_verified_by_vision)
+            if require_enabled_sign_in and result['state'] == 'apple_sign_in':
+                result = _sign_in_button_state(image_bytes, result)
             if result['state'] != 'unknown':
                 return result
         except (OSError, subprocess.TimeoutExpired):

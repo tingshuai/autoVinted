@@ -5,12 +5,24 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw, ImageFont
 
-from vinted_automation.offline_ocr import BINARY, recognize_install, recognize_sheet
+from vinted_automation.offline_ocr import BINARY, _sign_in_button_state, recognize_install, recognize_sheet
 from vinted_automation.actions import reinstall
 from vinted_automation.wda import WDAError
 
 
 class WindowsOcrRuntimeTests(unittest.TestCase):
+    def test_ocr_sign_in_distinguishes_disabled_and_enabled_button(self):
+        decision = {"state": "apple_sign_in", "x": .5, "y": .56, "engine": "tesseract"}
+        for fill, expected in (((145, 147, 148), "apple_sign_in_disabled"),
+                               ((0, 122, 255), "apple_sign_in")):
+            with self.subTest(fill=fill):
+                image = Image.new("RGB", (400, 900), "white")
+                ImageDraw.Draw(image).rounded_rectangle((150, 482, 250, 526), radius=8, fill=fill)
+                encoded = io.BytesIO()
+                image.save(encoded, format="PNG")
+                result = _sign_in_button_state(encoded.getvalue(), decision)
+                self.assertEqual(result["state"], expected)
+
     def test_final_install_authentication_does_not_reissue_get(self):
         self.assertFalse(reinstall._should_reissue_get_after_auth(
             authentication_dismissed=True,
