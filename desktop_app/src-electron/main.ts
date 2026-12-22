@@ -2,11 +2,20 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import { fork, ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
 import { parseTxt } from './shared.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let mainWindow: BrowserWindow | null = null;
 let worker: ChildProcess | null = null;
+const database = new pg.Pool({ host: '127.0.0.1', port: 54329, database: 'autovinted', user: 'autovinted' });
+let databaseReady = false;
+async function ensureDatabase() {
+  if (databaseReady) return;
+  await database.query(`CREATE TABLE IF NOT EXISTS email_imports (id BIGSERIAL PRIMARY KEY, filename TEXT NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now(), email_count INTEGER NOT NULL DEFAULT 0)`);
+  await database.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
+  databaseReady = true;
+}
 function launchWorker() {
   if (worker && !worker.killed) worker.kill();
   worker = fork(path.join(__dirname, 'worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
@@ -20,6 +29,26 @@ app.whenReady().then(() => {
   launchWorker();
 });
 ipcMain.handle('accounts:parse', (_event, text: string) => parseTxt(text));
+ipcMain.handle('email-accounts:list', async () => {
+  await ensureDatabase();
+  const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports ORDER BY imported_at DESC, id DESC');
+  const emails = await database.query('SELECT e.id, e.email, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
+  return { imports: result.rows, emails: emails.rows };
+});
+ipcMain.handle('email-accounts:import', async (_event, filename: string, contents: string) => {
+  await ensureDatabase();
+  const emails = [...new Set((contents.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(value => value.toLowerCase()))];
+  if (!emails.length) throw new Error('文件中没有找到有效邮箱地址');
+  const client = await database.connect();
+  try {
+    await client.query('BEGIN');
+    const batch = await client.query('INSERT INTO email_imports(filename,email_count) VALUES($1,$2) RETURNING id', [path.basename(filename), emails.length]);
+    for (const email of emails) await client.query('INSERT INTO email_accounts(import_id,email) VALUES($1,$2)', [batch.rows[0].id, email]);
+    await client.query('COMMIT');
+    return { imported: emails.length };
+  } catch (error) { await client.query('ROLLBACK'); throw error; }
+  finally { client.release(); }
+});
 ipcMain.handle('worker:restart', () => { launchWorker(); return { ok: true }; });
 ipcMain.handle('queue:start', (_event, accounts, concurrency) => {
   if (!worker?.connected) throw new Error('Worker is unavailable');
@@ -29,4 +58,4 @@ ipcMain.handle('queue:stop', () => { worker?.send({ type: 'stop' }); return { ac
 ipcMain.handle('bitbrowser:close', (_event, windowId: string) => new Promise((resolve, reject) => {
   worker?.send({ type: 'close', windowId }, error => error ? reject(error) : resolve({ accepted: true }));
 }));
-app.on('before-quit', () => worker?.kill());
+app.on('before-quit', () => { worker?.kill(); void database.end(); });

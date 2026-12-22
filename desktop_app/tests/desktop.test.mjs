@@ -6,10 +6,10 @@ import { BitBrowserApi, fillBoundVerificationCode, refreshIp, XinlanMailbox } fr
 test('stage 1: three-column TXT preserves order, trims edges and maps all 15 JSON fields including 2FA', () => {
   const parsed = parseTxt(' one@example.test ---- Pass A ---- TOTP-X \r\n\r\ntwo@example.test ---- pass-B ---- TOTP-Y');
   assert.equal(parsed.totalLines, 2); assert.equal(parsed.rows.length, 2); assert.equal(parsed.errors.length, 0);
-  assert.deepEqual(parsed.rows.map(row => row.fields['店铺邮箱']), ['one@example.test', 'two@example.test']);
-  assert.equal(parsed.rows[0].fields['店铺邮箱密码'], 'Pass A'); assert.equal(parsed.rows[0].fields['2FA'], 'TOTP-X');
-  assert.equal(parsed.rows[1].fields['2FA'], 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 15);
-  for (const key of ['店铺类型','AD/手机编号','国家','店铺名','注册日期','店铺密码','辅助邮箱','店铺接码电话','邮箱接码电话','IP','IP到期时间','店铺状态']) assert.equal(parsed.rows[0].fields[key], null);
+  assert.deepEqual(parsed.rows.map(row => row.fields.shop_email), ['one@example.test', 'two@example.test']);
+  assert.equal(parsed.rows[0].fields.shop_email_password, 'Pass A'); assert.equal(parsed.rows[0].fields.two_factor_auth, 'TOTP-X');
+  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 15);
+  for (const key of ['shop_type','ad_phone_number','country','shop_name','registration_date','shop_password','recovery_email','shop_verification_phone','email_verification_phone','ip_address','ip_expires_at','shop_status']) assert.equal(parsed.rows[0].fields[key], null);
 });
 test('stage 1: malformed and empty columns point to the physical source line', () => {
   const parsed = parseTxt('\nvalid@example.test ---- pass ---- totp\nbad@example.test ---- pass\n---- pass ---- totp\nextra ---- pass ---- totp ---- fourth');
@@ -18,7 +18,7 @@ test('stage 1: malformed and empty columns point to the physical source line', (
 test('stage 2: refresh links are independent per account and do not change TXT field mapping', () => {
   const rows = parseTxt('one@example.test ---- p1 ---- t1\ntwo@example.test ---- p2 ---- t2').rows;
   rows[0].refreshUrl = 'https://refresh.example.test/a'; rows[1].refreshUrl = 'https://refresh.example.test/b';
-  assert.notEqual(rows[0].refreshUrl, rows[1].refreshUrl); assert.equal(rows[0].fields['2FA'], 't1'); assert.equal(rows[1].fields['2FA'], 't2');
+  assert.notEqual(rows[0].refreshUrl, rows[1].refreshUrl); assert.equal(rows[0].fields.two_factor_auth, 't1'); assert.equal(rows[1].fields.two_factor_auth, 't2');
 });
 test('stage 3 mock: IP refresher validates success, HTTP errors and rejects non-HTTPS remote links', async t => {
   const original = globalThis.fetch;

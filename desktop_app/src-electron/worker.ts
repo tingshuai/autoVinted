@@ -55,7 +55,7 @@ async function runOne(account: Account) {
     status('网页已打开', `已绑定独立 CDP 会话；登录入口可见：${loginVisible}`, { windowId: account.windowId, windowSeq: account.windowSeq, url: new URL(page.url()).origin });
     if (loginVisible) status('等待人工指示', '仅验证公开首页；真实登录未执行');
     if (mailbox) {
-      const result = await fillBoundVerificationCode(page, mailbox, account.fields['店铺邮箱'] ?? '');
+      const result = await fillBoundVerificationCode(page, mailbox, account.fields['shop_email'] ?? '');
       if (result.filled) { status('等待人工指示', '验证码已填入当前账号绑定的唯一验证码输入框；未提交登录表单'); emit({ type: 'code-ready', row: account.row, windowId: account.windowId }); }
     }
   } catch (error) { status('失败', error instanceof Error ? error.message : String(error)); }

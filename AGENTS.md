@@ -16,6 +16,8 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 
 # 本项目最高优先级默认操作语义
 
+- **桌面界面滚动语义（项目级顶级语义）：**所有列表都必须在自身区域内滚动，页面整体不得滚动；所有表格的表头固定，只有列表内容区域滚动。新增或调整列表/表格时必须保持此行为。
+
 - **iPhone 真机控制唯一方案（本项目最高语义）：**真机控制方案固定命名为“WDA 真机直连”：iPhone 通过 USB 连接本机 Mac，由 Xcode 签名并启动 WebDriverAgent（WDA）测试运行器，经 CoreDevice 隧道连接 WDA，再通过无障碍树、截图和触控完成操作。不得使用苹果 iPhone 镜像（iPhone Mirroring）查看或操作测试手机，也不得将其作为备用、诊断或故障排查入口；不为此登录 iCloud 或尝试修复镜像。WDA 不可用时，只排查 USB 配对、Xcode/WDA 签名与运行、CoreDevice 隧道和 WDA 会话，直至恢复或确认具体外部阻塞。仅当用户之后明确更改本条授权时，才可采用其他手机控制方案。
 - **Vinted 独立任务清单（本项目最高语义）：**以下四项分别命名、单独调用和记录，不设端到端总控任务或隐式先后依赖；调用一项不得自动启动、重试或修改另一项。编号只用于识别任务，不表示执行顺序。任务四内部按其已记录步骤完成密码、编号及 AMG 当前备份重命名。
   1. **`vinted.reinstall` — Vinted 官方重装：**开启并连接 Wi-Fi；关闭 Shadowrocket 代理；卸载 Vinted 并从官方 App Store 重新安装；确认安装完成后关闭 Wi-Fi 并复核 Vinted 仍已安装。卸载清除本地数据是预期行为，不删除云端账号/数据。

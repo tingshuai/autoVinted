@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('desktop', {
   importTxt: (text: string) => ipcRenderer.invoke('accounts:parse', text),
+  listEmailAccounts: () => ipcRenderer.invoke('email-accounts:list'),
+  importEmailFile: (filename: string, contents: string) => ipcRenderer.invoke('email-accounts:import', filename, contents),
   start: (accounts: unknown[], concurrency: number) => ipcRenderer.invoke('queue:start', accounts, concurrency),
   stop: () => ipcRenderer.invoke('queue:stop'),
   restartWorker: () => ipcRenderer.invoke('worker:restart'),

@@ -2,7 +2,24 @@ export type Account = {
   row: number; fields: Record<string, string | null>; refreshUrl: string;
   status: string; windowId?: string; windowSeq?: number; detail?: string;
 };
-export const JSON_FIELDS = ['店铺类型','AD/手机编号','国家','店铺名','注册日期','店铺密码','店铺邮箱','店铺邮箱密码','2FA','辅助邮箱','店铺接码电话','邮箱接码电话','IP','IP到期时间','店铺状态'] as const;
+export const FIELD_DEFINITIONS = [
+  { key: 'shop_type', label: '店铺类型' },
+  { key: 'ad_phone_number', label: 'AD/手机编号' },
+  { key: 'country', label: '国家' },
+  { key: 'shop_name', label: '店铺名' },
+  { key: 'registration_date', label: '注册日期' },
+  { key: 'shop_password', label: '店铺密码' },
+  { key: 'shop_email', label: '店铺邮箱' },
+  { key: 'shop_email_password', label: '店铺邮箱密码' },
+  { key: 'two_factor_auth', label: '2FA' },
+  { key: 'recovery_email', label: '辅助邮箱' },
+  { key: 'shop_verification_phone', label: '店铺接码电话' },
+  { key: 'email_verification_phone', label: '邮箱接码电话' },
+  { key: 'ip_address', label: 'IP' },
+  { key: 'ip_expires_at', label: 'IP到期时间' },
+  { key: 'shop_status', label: '店铺状态' },
+] as const;
+export const JSON_FIELDS = FIELD_DEFINITIONS.map(field => field.key);
 
 export async function runQueue<T>(items: T[], concurrency: number, execute: (item: T, index: number) => Promise<void>, isStopped: () => boolean = () => false) {
   const limit = Math.max(1, Math.min(8, Math.floor(Number(concurrency) || 1)));
@@ -20,7 +37,7 @@ export function parseTxt(text: string) {
       errors.push({ row: index + 1, message: `需要恰好 3 个非空字段（当前 ${parts.length} 列）` }); return;
     }
     const fields = Object.fromEntries(JSON_FIELDS.map(field => [field, null])) as Record<string, string | null>;
-    [fields['店铺邮箱'], fields['店铺邮箱密码'], fields['2FA']] = parts;
+    [fields['shop_email'], fields['shop_email_password'], fields['two_factor_auth']] = parts;
     rows.push({ row: index + 1, fields, refreshUrl: '', status: '待处理' });
   });
   return { rows, errors, totalLines: text.split(/\r?\n/).filter(line => line.trim()).length };

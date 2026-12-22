@@ -71,7 +71,7 @@ async function runOne(account) {
         if (loginVisible)
             status('等待人工指示', '仅验证公开首页；真实登录未执行');
         if (mailbox) {
-            const result = await fillBoundVerificationCode(page, mailbox, account.fields['店铺邮箱'] ?? '');
+            const result = await fillBoundVerificationCode(page, mailbox, account.fields['shop_email'] ?? '');
             if (result.filled) {
                 status('等待人工指示', '验证码已填入当前账号绑定的唯一验证码输入框；未提交登录表单');
                 emit({ type: 'code-ready', row: account.row, windowId: account.windowId });

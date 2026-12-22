@@ -2,7 +2,11 @@
 
 Windows desktop app built with Electron, TypeScript, React and Vite. The renderer uses Vite HMR; queue work runs in a separate Node worker process. The preload exposes only TXT parsing, queue start/stop, worker restart, window close and event subscription.
 
-The AutoVinted mark is a custom AV monogram: lime represents the automated path and the paired strokes form the Vinted “V” over a deep green field.
+The renderer UI uses Mantine Core with a shared light theme. The account table scrolls inside the dashboard while the surrounding controls stay fixed to the window.
+
+The navigation includes system status and email accounts. Email TXT/CSV imports are parsed in Electron's main process and archived in the local Docker PostgreSQL database (`127.0.0.1:54329`, database `autovinted`). The database container is `autovinted-postgres`; its persistent data directory is `D:\CodexData\CodexDownloads\autovinted-postgres`.
+
+The AutoVinted mark is a custom clothing hanger with a small automation sparkle, drawn in lime and soft white over a deep green field.
 
 ## Run
 
