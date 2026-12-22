@@ -22,8 +22,49 @@ def _switch_element(client: WDAClient, timeout: float = 4):
     return client.find('xpath', SWITCH_XPATH, timeout=timeout)
 
 
+def _switch_snapshot(client: WDAClient) -> tuple[str, dict[str, float]]:
+    """Read the uniquely labelled WLAN switch from the current AX tree.
+
+    Some iOS Settings transitions leave Appium element IDs stale even though
+    the live accessibility tree is current. Reading value and frame together
+    from one tree avoids a second request through that stale element handle.
+    """
+    try:
+        root = ET.fromstring(client.source())
+    except ET.ParseError as exc:
+        raise WDAError('Invalid Settings accessibility tree') from exc
+    names = {'wlan', 'wi-fi', 'wifi', '无线局域网'}
+    matches = []
+    for node in root.iter('XCUIElementTypeSwitch'):
+        label = (node.get('label') or node.get('name') or '').strip().casefold()
+        if label not in names or node.get('visible', 'true').casefold() in {'false', '0'}:
+            continue
+        value = node.get('value')
+        try:
+            frame = {key: float(node.get(key, 'nan')) for key in ('x', 'y', 'width', 'height')}
+        except (TypeError, ValueError):
+            continue
+        if value in {'0', '1'} and all(v == v and abs(v) < 5000 for v in frame.values()):
+            matches.append((value, frame))
+    if len(matches) != 1:
+        raise WDAError('WLAN switch value and frame were not uniquely available')
+    return matches[0]
+
+
 def _switch(client: WDAClient) -> str:
-    return client.attribute(_switch_element(client), 'value')
+    return _switch_snapshot(client)[0]
+
+
+def _tap_switch(client: WDAClient) -> None:
+    """Tap the center of the one visible WLAN switch from its live AX frame."""
+    _, frame = _switch_snapshot(client)
+    rect = client.request('GET', client._session_path('/window/rect')).get('value', {})
+    width, height = rect.get('width'), rect.get('height')
+    if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+        raise WDAError('WDA did not return a screen size for WLAN switch tapping')
+    x = frame['x'] + frame['width'] / 2
+    y = frame['y'] + frame['height'] / 2
+    client.tap_relative(x / width, y / height)
 
 
 def _wait_switch(client: WDAClient, expected: str, timeout: float = 12):
@@ -90,7 +131,7 @@ def run(run, client: WDAClient, *, strategy_id: str = 'wda-settings-accessibilit
     with run.step('Ensure WLAN starts enabled', target='iOS WLAN switch',
                   metadata={'action_id': 'wlan.toggle'}) as step_id:
         if _switch(client) != '1':
-            client.click(_switch_element(client))
+            _tap_switch(client)
             _wait_switch(client, '1')
         run.record_evidence(step_id, {'switch_enabled': True})
 
@@ -100,12 +141,12 @@ def run(run, client: WDAClient, *, strategy_id: str = 'wda-settings-accessibilit
                       metadata={'action_id': 'wlan.toggle'}) as step_id:
             # Arm before clicking so an exception during the click still restores.
             restore_armed = True
-            client.click(_switch_element(client))
+            _tap_switch(client)
             _wait_switch(client, '0')
             run.record_evidence(step_id, {'switch_enabled': False})
         with run.step('Turn WLAN on and verify switch state', target='iOS WLAN switch',
                       metadata={'action_id': 'wlan.toggle'}) as step_id:
-            client.click(_switch_element(client))
+            _tap_switch(client)
             _wait_switch(client, '1')
             restore_armed = False
             run.record_evidence(step_id, {'switch_enabled': True})
@@ -114,7 +155,7 @@ def run(run, client: WDAClient, *, strategy_id: str = 'wda-settings-accessibilit
             with run.step('Restore WLAN after interrupted toggle', target='iOS WLAN switch',
                           metadata={'action_id': 'wlan.toggle'}) as step_id:
                 if _switch(client) != '1':
-                    client.click(_switch_element(client))
+                    _tap_switch(client)
                     _wait_switch(client, '1')
                 run.record_evidence(step_id, {'switch_enabled': True})
 

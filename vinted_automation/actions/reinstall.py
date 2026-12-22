@@ -16,6 +16,7 @@ from ..wda import WDAClient, WDAError
 from . import wlan
 from ..localization import CATALOG, find_localized, has_localized
 from ..offline_ocr import recognize_sheet
+from .. import credential_store
 from .errors import HumanRequired
 
 VINTED_BUNDLE_ID = "lt.manodrabuziai.fr"
@@ -55,8 +56,18 @@ def _detect_install_sheet(client: WDAClient, *, allow_fallback: bool = False,
 
 def _apple_password() -> str:
     if os.name == "nt":
+        # A user may provide the App Store credential for this one Windows
+        # task run. Consume it from the process environment once; never save
+        # it in Recorder, a file, or a command-line argument.
+        supplied = os.environ.pop("VINTED_APP_STORE_PASSWORD", None)
+        if supplied:
+            return supplied
+        try:
+            return credential_store.read()
+        except OSError:
+            pass
         raise HumanRequired(
-            "Complete App Store authentication on the iPhone, then resume the Windows task; the authorized password remains in the Mac Keychain",
+            "App Store authentication requires the authorized password to be stored in Windows Credential Manager",
             page="App Store authentication",
             options=["complete_apple_account_authentication_on_device_then_resume_task"],
         )
@@ -71,10 +82,62 @@ def _apple_password() -> str:
 
 def _type_store_password(client: WDAClient):
     password = _apple_password()
-    field = client.find("xpath", "//XCUIElementTypeSecureTextField", timeout=4)
-    client.send_keys(field, password)
-    # The password is held only in process memory and is never returned or logged.
-    client.click(find_localized(client, 'apple_sign_in', timeout=4))
+    try:
+        field = client.find("xpath", "//XCUIElementTypeSecureTextField", timeout=4)
+        # The App Store prompt is a system sheet. Focus it explicitly before
+        # typing; Appium can otherwise acknowledge send_keys while leaving the
+        # secure field empty on some iOS versions.
+        client.click(field)
+        time.sleep(0.25)
+        client.send_keys(field, password)
+        input_method = "element_send_keys"
+        if not _store_password_field_filled(client, field):
+            # WDA's keyboard route is a second supported path for the native
+            # Apple Account sheet. Never submit until the accessibility value
+            # confirms that the field is no longer empty/placeholder text.
+            _send_appium_keyboard_keys(client, list(password))
+            input_method = "wda_keys_fallback"
+        if not _store_password_field_filled(client, field):
+            raise WDAError("App Store password field remained empty after secure input")
+        client.click(find_localized(client, 'apple_sign_in', timeout=4))
+        return input_method
+    finally:
+        # The password is held only in process memory and is never returned or logged.
+        del password
+
+
+def _submit_ocr_store_password(client: WDAClient, sheet: dict) -> None:
+    """Enter the authorized credential into the OCR-identified native sheet."""
+    x, y = sheet.get("x"), sheet.get("y")
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        raise WDAError("App Store authentication field was not uniquely located")
+    client.tap_relative(float(x), float(y))
+    password = _apple_password()
+    try:
+        _send_appium_keyboard_keys(client, list(password))
+    finally:
+        del password
+    # The native sheet may not expose its Sign In button in the AX tree. Its
+    # unique, OCR-verified transaction layout places the button at screen center.
+    client.tap_relative(0.5, 0.56)
+
+
+def _store_password_field_filled(client: WDAClient, field: str) -> bool:
+    try:
+        value = client.attribute(field, "value")
+    except WDAError:
+        return False
+    normalized = " ".join(value.casefold().split()) if isinstance(value, str) else ""
+    return normalized not in {"", "password", "密码", "密碼"}
+
+
+def _send_appium_keyboard_keys(client: WDAClient, keys: list[str]) -> None:
+    # Appium's legacy /wda/keys translation targets /element/active/value and
+    # fails for Apple's native sheet when its field is not in the AX tree.
+    # The XCUITest mobile: keys command sends directly to the focused app UI.
+    client.request("POST", client._session_path("/execute/sync"), {
+        "script": "mobile: keys", "args": [{"keys": keys}],
+    })
 
 
 def _switch_session(run, client: WDAClient, bundle_id: str, app_label: str):
@@ -153,10 +216,10 @@ def _ensure_wifi_enabled(run, client: WDAClient):
             switch_before = wlan._switch(client)
         if switch_before == "1" and not connected_before:
             # Recycle Wi-Fi once so iOS can rejoin an already saved network.
-            client.click(wlan._switch_element(client))
+            wlan._tap_switch(client)
             wlan._wait_switch(client, "0")
         if wlan._switch(client) != "1":
-            client.click(wlan._switch_element(client))
+            wlan._tap_switch(client)
             wlan._wait_switch(client, "1")
         client.click(client.find('xpath', wlan.BACK_XPATH, timeout=5))
         deadline = time.monotonic() + 20
@@ -319,9 +382,12 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
             deadline = time.monotonic() + app_wait
             last_state = None
             password_submitted = False
+            ocr_password_submitted = False
             authentication_dismissed = False
             get_retried_after_auth = False
             install_clicked = False
+            auth_after_install_expected = False
+            final_install_auth_submitted = False
             session_recovered = False
             stalled_since = time.monotonic()
             next_sheet_check = stalled_since + 5
@@ -346,10 +412,15 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                 lower = source.lower()
                 if any(s in lower for s in ("cannot connect to app store", "无法连接到 app store", "unable to download app", "无法下载 app")):
                     raise WDAError("App Store reported a connection or download error")
+                if password_submitted and has_localized(source, 'wrong_password'):
+                    raise WDAError("App Store rejected the authorized Apple Account password")
                 if "XCUIElementTypeSecureTextField" in source and not password_submitted:
                     with run.step("Submit authorized App Store password", target="App Store authentication",
-                                  metadata={"action_id": "vinted.reinstall", "value_recorded": False}):
-                        _type_store_password(client)
+                                  metadata={"action_id": "vinted.reinstall", "value_recorded": False}) as password_step:
+                        input_method = _type_store_password(client)
+                        run.record_evidence(password_step, {"password_field_nonempty_before_submit": True,
+                                                            "input_method": input_method,
+                                                            "credential_recorded": False})
                     password_submitted = True
                     state = "password_submitted"
                 elif not install_clicked and has_localized(source, 'install', ('XCUIElementTypeButton',)):
@@ -382,7 +453,8 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                             client.click(button)
                     authentication_dismissed = True
                     state = "password_protection_preserved"
-                elif password_submitted and not authentication_dismissed and "XCUIElementTypeSecureTextField" not in source:
+                elif (password_submitted and not ocr_password_submitted and
+                      not authentication_dismissed and "XCUIElementTypeSecureTextField" not in source):
                     authentication_dismissed = True
                     state = "app_store_authentication_dismissed"
                 elif authentication_dismissed and not get_retried_after_auth:
@@ -399,6 +471,9 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                                 if get_button is not None:
                                     client.click(get_button)
                                     download_reissued = True
+                                    # App Store requires a fresh Install tap
+                                    # after Apple Account authentication.
+                                    install_clicked = False
                             except WDAError:
                                 # Authentication can start a Store managed download
                                 # without leaving a reusable Get button in the AX tree.
@@ -406,8 +481,75 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                         get_retried_after_auth = True
                         run.record_evidence(retry_step, {"official_publisher_verified": True,
                                                          "download_reissued_once": download_reissued,
+                                                         "install_confirmation_armed_again": download_reissued,
                                                          "waiting_for_store_managed_download": not download_reissued})
                     state = "download_reissued_after_auth" if download_reissued else "waiting_for_store_managed_download"
+                elif ocr_password_submitted and not authentication_dismissed and time.monotonic() >= next_sheet_check:
+                    with run.step("Verify App Store authentication response", target="Apple Account sheet",
+                                  metadata={"action_id": "vinted.reinstall", "screen_content_recorded": False}) as auth_check:
+                        sheet = _detect_install_sheet(client, allow_fallback=True)
+                        run.record_evidence(auth_check, {"sheet_state": sheet.get("state", "unknown"),
+                                                         "engine": sheet.get("engine", "tesseract"),
+                                                         "credential_recorded": False})
+                    next_sheet_check = time.monotonic() + 8
+                    if sheet.get("state") == "authorized_password":
+                        raise WDAError("App Store Apple Account sheet remained after authorized password submission")
+                    if final_install_auth_submitted:
+                        # The Store can return to Get after authenticating the
+                        # final Install confirmation. Permit one fresh Get tap.
+                        get_retried_after_auth = False
+                        final_install_auth_submitted = False
+                    if sheet.get("state") == "install" and not install_clicked:
+                        with run.step("Confirm visually identified Vinted install sheet", target="App Store Install",
+                                      metadata={"action_id": "vinted.reinstall", "method": "recognized button position"}):
+                            client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                        install_clicked = True
+                    authentication_dismissed = True
+                    state = "app_store_authentication_dismissed"
+                elif get_retried_after_auth and not install_clicked and time.monotonic() >= next_sheet_check:
+                    with run.step("Check for App Store install confirmation after authentication",
+                                  target="Official Vinted Install confirmation",
+                                  metadata={"action_id": "vinted.reinstall", "screen_content_recorded": False}) as install_check:
+                        sheet = _detect_install_sheet(client, allow_fallback=True)
+                        run.record_evidence(install_check, {"sheet_state": sheet.get("state", "unknown"),
+                                                            "engine": sheet.get("engine", "tesseract")})
+                    next_sheet_check = time.monotonic() + 8
+                    if sheet.get("state") == "install":
+                        with run.step("Confirm Vinted installation after Apple Account authentication",
+                                      target="App Store Install", metadata={"action_id": "vinted.reinstall",
+                                      "method": "recognized button position"}):
+                            client.tap_relative(float(sheet["x"]), float(sheet["y"]))
+                        install_clicked = True
+                        password_submitted = False
+                        ocr_password_submitted = False
+                        authentication_dismissed = False
+                        auth_after_install_expected = True
+                        next_sheet_check = time.monotonic() + 2
+                        state = "install_confirmed_after_authentication"
+                    elif sheet.get("state") == "authorized_password":
+                        raise WDAError("App Store requested Apple Account authentication again after submission")
+                elif auth_after_install_expected and time.monotonic() >= next_sheet_check:
+                    with run.step("Check Apple Account response to final Install confirmation",
+                                  target="Apple Account authentication sheet",
+                                  metadata={"action_id": "vinted.reinstall", "screen_content_recorded": False}) as auth_check:
+                        sheet = _detect_install_sheet(client, allow_fallback=True)
+                        run.record_evidence(auth_check, {"sheet_state": sheet.get("state", "unknown"),
+                                                         "engine": sheet.get("engine", "tesseract"),
+                                                         "credential_recorded": False})
+                    next_sheet_check = time.monotonic() + 8
+                    if sheet.get("state") == "authorized_password":
+                        with run.step("Submit authorized Apple Account password for final Install",
+                                      target="App Store authentication",
+                                      metadata={"action_id": "vinted.reinstall", "value_recorded": False}) as auth_step:
+                            _submit_ocr_store_password(client, sheet)
+                            run.record_evidence(auth_step, {"input_method": "ocr_field_plus_wda_keys",
+                                                            "credential_recorded": False,
+                                                            "submit_key_sent": True})
+                        password_submitted = True
+                        ocr_password_submitted = True
+                        auth_after_install_expected = False
+                        final_install_auth_submitted = True
+                        state = "final_install_authentication_submitted"
                 elif not password_submitted and 'label="loading"' in lower and time.monotonic() >= next_sheet_check:
                     with run.step("Diagnose stalled App Store confirmation sheet", target="App Store",
                                   metadata={"action_id": "vinted.reinstall", "screen_content_recorded": False}) as diagnostic:
@@ -431,12 +573,10 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                     elif sheet.get("state") == "authorized_password":
                         with run.step("Submit authorized Apple Account password on identified system sheet",
                                       target="App Store authentication",
-                                      metadata={"action_id": "vinted.reinstall", "value_recorded": False}):
+                                      metadata={"action_id": "vinted.reinstall", "value_recorded": False}) as auth_step:
                             if os.name == "nt":
-                                # The Windows host cannot read the Mac Keychain
-                                # credential. Leave the verified Apple Account
-                                # prompt untouched for the holder to complete.
-                                _apple_password()
+                                _submit_ocr_store_password(client, sheet)
+                                input_method = "ocr_field_plus_wda_keys"
                             else:
                                 client.tap_relative(float(sheet["x"]), float(sheet["y"]))
                                 password = _apple_password()
@@ -445,8 +585,13 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                                 del password
                                 client.request("POST", client._session_path("/wda/keys"),
                                                {"value": ["\n"]})
+                                input_method = "vision_field_plus_wda_keys"
+                            run.record_evidence(auth_step, {"input_method": input_method,
+                                                            "credential_recorded": False,
+                                                            "submit_key_sent": True})
                         password_submitted = True
-                        authentication_dismissed = True
+                        ocr_password_submitted = os.name == "nt"
+                        authentication_dismissed = not ocr_password_submitted
                         state = "password_submitted"
                     else:
                         state = "waiting_for_installation"
@@ -474,7 +619,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                             "phase": "post_install_wifi_off"}) as wifi_step:
         state_before = wlan._switch(client)
         if state_before != "0":
-            client.click(wlan._switch_element(client))
+            wlan._tap_switch(client)
             wlan._wait_switch(client, "0")
         state_after = wlan._switch(client)
         run.record_evidence(wifi_step, {"wifi_enabled_before": state_before == "1",

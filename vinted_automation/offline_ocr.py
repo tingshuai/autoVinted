@@ -116,9 +116,13 @@ def _classify_tsv(tsv: str, modes=('install',), *, account_verified_by_vision=Fa
             if len(found) == 1:
                 return {'state': 'authorized_password', 'x': found[0][0], 'y': found[0][1], 'engine': 'tesseract'}
             if apple_account_password_prompt:
-                # Windows must stop for the account holder; it does not need a
-                # guessed tap coordinate or access to the Mac Keychain secret.
-                return {'state': 'authorized_password', 'engine': 'tesseract'}
+                # iOS often renders the secure field placeholder too faintly
+                # for OCR. The exact Apple transaction sheet has a stable
+                # centered password field; this target is used only after the
+                # title, transaction text, App Store label, and Sign In action
+                # have all been recognized.
+                return {'state': 'authorized_password', 'x': 0.5, 'y': 0.49,
+                        'engine': 'tesseract-known-apple-sheet-layout'}
         if 'install' not in modes or 'vinted' not in combined or not is_store:
             return {'state': 'unknown'}
         if any(_ocr_fold(term) in folded_combined for term in (*PASSWORD_WORDS, *labels('password'))):

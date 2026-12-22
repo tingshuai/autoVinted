@@ -1,9 +1,13 @@
 import io
+import os
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw, ImageFont
 
 from vinted_automation.offline_ocr import BINARY, recognize_install, recognize_sheet
+from vinted_automation.actions import reinstall
+from vinted_automation.wda import WDAError
 
 
 class WindowsOcrRuntimeTests(unittest.TestCase):
@@ -26,16 +30,117 @@ class WindowsOcrRuntimeTests(unittest.TestCase):
         image = Image.new("RGB", (828, 1792), "white")
         draw = ImageDraw.Draw(image)
         font = ImageFont.load_default(size=40)
-        draw.text((80, 620), "App Store", fill="black", font=font)
-        draw.text((80, 760), "Sign in to Apple Account", fill="black", font=font)
-        draw.text((80, 850), "Enter the password for laozanm311@163.com", fill="black", font=font)
-        draw.text((80, 910), "to authorize this transaction.", fill="black", font=font)
-        draw.text((300, 1120), "Sign In", fill="black", font=font)
+        draw.text((80, 500), "App Store", fill="black", font=font)
+        draw.text((220, 640), "Sign in to Apple Account", fill="black", font=font)
+        draw.text((80, 710), "Enter the password for laozanm311@163.com", fill="black", font=font)
+        draw.text((235, 760), "to authorize this transaction.", fill="black", font=font)
+        draw.text((330, 1000), "Sign In", fill="black", font=font)
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         result = recognize_sheet(buffer.getvalue(), modes=("authorized_password",))
         self.assertEqual(result.get("state"), "authorized_password", result)
-        self.assertEqual(result.get("engine"), "tesseract")
+        self.assertEqual(result.get("engine"), "tesseract-known-apple-sheet-layout")
+        self.assertEqual((result.get("x"), result.get("y")), (0.5, 0.49))
+
+    def test_windows_apple_password_is_consumed_once_from_process_environment(self):
+        with patch.dict(os.environ, {"VINTED_APP_STORE_PASSWORD": "one-run-fixture"}):
+            self.assertEqual(reinstall._apple_password(), "one-run-fixture")
+            self.assertNotIn("VINTED_APP_STORE_PASSWORD", os.environ)
+
+    def test_windows_apple_password_falls_back_to_credential_manager(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VINTED_APP_STORE_PASSWORD", None)
+            with patch.object(reinstall.credential_store, "read", return_value="vault-fixture"):
+                self.assertEqual(reinstall._apple_password(), "vault-fixture")
+
+    def test_store_password_fallback_verifies_field_before_sign_in(self):
+        class Client:
+            def __init__(self):
+                self.value = "Password"
+                self.clicks = []
+
+            def find(self, *args, **kwargs):
+                return "secure-field"
+
+            def click(self, element):
+                self.clicks.append(element)
+
+            def send_keys(self, element, text):
+                pass  # Simulate Appium acknowledging input without entering it.
+
+            def attribute(self, element, name):
+                return self.value
+
+            def _session_path(self, suffix):
+                return suffix
+
+            def request(self, method, path, payload):
+                self.value = "••••••••"
+                return {"value": None}
+
+        client = Client()
+        with patch.object(reinstall, "_apple_password", return_value="fixture-secret"), \
+                patch.object(reinstall, "find_localized", return_value="sign-in"), \
+                patch.object(reinstall.time, "sleep"):
+            method = reinstall._type_store_password(client)
+        self.assertEqual(method, "wda_keys_fallback")
+        self.assertEqual(client.clicks, ["secure-field", "sign-in"])
+
+    def test_store_password_does_not_submit_when_field_stays_empty(self):
+        class Client:
+            clicks = []
+
+            def find(self, *args, **kwargs):
+                return "secure-field"
+
+            def click(self, element):
+                self.clicks.append(element)
+
+            def send_keys(self, element, text):
+                pass
+
+            def attribute(self, element, name):
+                return "Password"
+
+            def _session_path(self, suffix):
+                return suffix
+
+            def request(self, method, path, payload):
+                return {"value": None}
+
+        client = Client()
+        with patch.object(reinstall, "_apple_password", return_value="fixture-secret"), \
+                patch.object(reinstall, "find_localized", return_value="sign-in"), \
+                patch.object(reinstall.time, "sleep"), self.assertRaises(WDAError):
+            reinstall._type_store_password(client)
+        self.assertEqual(client.clicks, ["secure-field"])
+
+    def test_ocr_store_password_enters_and_submits_injected_credential(self):
+        class Client:
+            def __init__(self):
+                self.calls = []
+
+            def tap_relative(self, x, y):
+                self.calls.append(("tap", x, y))
+
+            def _session_path(self, suffix):
+                return suffix
+
+            def request(self, method, path, payload):
+                self.calls.append((method, path, payload))
+                return {"value": None}
+
+            def tap_relative(self, x, y):
+                self.calls.append(("tap", x, y))
+
+        client = Client()
+        with patch.object(reinstall, "_apple_password", return_value="fixture-secret"):
+            reinstall._submit_ocr_store_password(client, {"x": 0.5, "y": 0.6})
+        self.assertEqual(client.calls[0], ("tap", 0.5, 0.6))
+        self.assertEqual(client.calls[1][1:], ("/execute/sync", {
+            "script": "mobile: keys", "args": [{"keys": list("fixture-secret")}],
+        }))
+        self.assertEqual(client.calls[2], ("tap", 0.5, 0.56))
 
 
 if __name__ == "__main__":

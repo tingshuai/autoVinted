@@ -67,6 +67,31 @@ class LocalizationTests(unittest.TestCase):
         connected = '<App><XCUIElementTypeButton label="WLAN, test network"/><XCUIElementTypeButton label="Bluetooth, Not Connected"/></App>'
         self.assertTrue(wlan._network_connected(connected))
         self.assertFalse(wlan._network_connected('<App><XCUIElementTypeButton label="WLAN, Not Connected"/></App>'))
+    def test_wifi_switch_uses_live_ax_frame_without_stale_element_lookup(self):
+        class SwitchClient:
+            def __init__(self):
+                self.taps = []
+            def source(self):
+                return ('<App><XCUIElementTypeSwitch label="WLAN" x="323" y="348" '
+                        'width="51" height="32" value="1" visible="true"/></App>')
+            def request(self, method, path):
+                self.assert_path = (method, path)
+                return {'value': {'width': 414, 'height': 896}}
+            def _session_path(self, suffix): return '/session/current' + suffix
+            def tap_relative(self, x, y): self.taps.append((x, y))
+            def attribute(self, *args): raise AssertionError('stale element attribute lookup used')
+        client = SwitchClient()
+        self.assertEqual(wlan._switch(client), '1')
+        wlan._tap_switch(client)
+        self.assertEqual(len(client.taps), 1)
+        self.assertAlmostEqual(client.taps[0][0], 348.5 / 414)
+        self.assertAlmostEqual(client.taps[0][1], 364 / 896)
+    def test_wifi_switch_fails_closed_when_multiple_live_switches_match(self):
+        class SwitchClient:
+            def source(self):
+                return ('<App><XCUIElementTypeSwitch label="WLAN" x="1" y="1" width="5" height="5" value="1"/>'
+                        '<XCUIElementTypeSwitch label="WLAN" x="2" y="2" width="5" height="5" value="0"/></App>')
+        with self.assertRaises(WDAError): wlan._switch(SwitchClient())
     def test_wifi_restores_after_interrupted_off_step(self):
         class FakeRun:
             @contextmanager
@@ -77,12 +102,15 @@ class LocalizationTests(unittest.TestCase):
             def find(self, using, value, **kw):
                 if value == wlan.SWITCH_XPATH: return 'wifi'
                 raise WDAError('unexpected selector')
-            def attribute(self, element, key):
+            def source(self):
                 if self.fail:
                     self.fail=False
                     raise WDAError('simulated device interruption')
-                return self.value
-            def click(self, element):
+                return (f'<App><XCUIElementTypeSwitch label="WLAN" x="323" y="348" '
+                        f'width="51" height="32" value="{self.value}"/></App>')
+            def request(self, method, path): return {'value': {'width': 414, 'height': 896}}
+            def _session_path(self, suffix): return '/session/current' + suffix
+            def tap_relative(self, x, y):
                 self.value = '0' if self.value == '1' else '1'
                 if self.value == '0': self.fail=True
         client=FakeWifi()
