@@ -16,6 +16,12 @@ export const FIELD_DEFINITIONS = [
     { key: 'shop_status', label: '店铺状态' },
 ];
 export const JSON_FIELDS = FIELD_DEFINITIONS.map(field => field.key);
+export function toStructuredAccount(values) {
+    return Object.fromEntries(FIELD_DEFINITIONS.map(field => [field.key, {
+            label: field.label,
+            value: values[field.key] ?? null,
+        }]));
+}
 export async function runQueue(items, concurrency, execute, isStopped = () => false) {
     const limit = Math.max(1, Math.min(8, Math.floor(Number(concurrency) || 1)));
     let next = 0;

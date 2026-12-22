@@ -94,31 +94,33 @@
 
 - TXT 为无表头文本；每个非空行按图示顺序包含三个字段：店铺邮箱、店铺邮箱密码、2FA。字段之间以连续至少 4 个 ASCII 连字符 `-` 分隔；每行必须恰好拆出 3 个非空字段。空行忽略，导入顺序保留。
 - 解析时只清理字段两端空白，保留字段内部字符和大小写。分隔符出现次数或字段数不符时，标记对应行解析失败并展示行号，不挪列、不猜字段。
-- 结构化 JSON 使用数组；每个 TXT 数据行对应一个对象。字段名严格使用下列名称，`2FA` 是新增字段，放在 `店铺邮箱密码` 后。TXT 未提供的字段用 JSON `null` 表示；三列输入分别映射到 `店铺邮箱`、`店铺邮箱密码` 和 `2FA`。
+- 结构化账号数据按来源文件分别保存；每个文件批次关联一个账号数组，每个 TXT 数据行对应一个对象。正式字段用稳定英文键，每个键的值形如 `{ "label": "中文字段名", "value": "值或 null" }`。TXT 未提供的字段 `value` 为 JSON `null`；三列输入分别映射到 `shop_email`、`shop_email_password` 和 `two_factor_auth`。
 
 ```json
 [
   {
-    "店铺类型": null,
-    "AD/手机编号": null,
-    "国家": null,
-    "店铺名": null,
-    "注册日期": null,
-    "店铺密码": null,
-    "店铺邮箱": "<从 TXT 第一列读取>",
-    "店铺邮箱密码": "<从 TXT 第二列读取>",
-    "2FA": "<从 TXT 第三列读取>",
-    "辅助邮箱": null,
-    "店铺接码电话": null,
-    "邮箱接码电话": null,
-    "IP": null,
-    "IP到期时间": null,
-    "店铺状态": null
+    "shop_type": { "label": "店铺类型", "value": null },
+    "ad_phone_number": { "label": "AD/手机编号", "value": null },
+    "country": { "label": "国家", "value": null },
+    "shop_name": { "label": "店铺名", "value": null },
+    "registration_date": { "label": "注册日期", "value": null },
+    "shop_password": { "label": "店铺密码", "value": null },
+    "shop_email": { "label": "店铺邮箱", "value": "<从 TXT 第一列读取>" },
+    "shop_email_password": { "label": "店铺邮箱密码", "value": "<从 TXT 第二列读取>" },
+    "two_factor_auth": { "label": "2FA", "value": "<从 TXT 第三列读取>" },
+    "recovery_email": { "label": "辅助邮箱", "value": null },
+    "shop_verification_phone": { "label": "店铺接码电话", "value": null },
+    "email_verification_phone": { "label": "邮箱接码电话", "value": null },
+    "ip_address": { "label": "IP", "value": null },
+    "ip_expires_at": { "label": "IP到期时间", "value": null },
+    "shop_status": { "label": "店铺状态", "value": null }
   }
 ]
 ```
 
 ### 桌面端流程管理
+
+邮箱归档页文件下拉框第一项为“全部”，默认选中；它展示所有来源文件中的邮箱。选择具体文件后只展示该文件关联的邮箱记录。每个文件批次及其账号数组独立对应，切换选择只筛选展示，不合并或改写其他文件的数据。数据库在邮箱账号记录中保存完整结构化字段；旧记录迁移时用已存邮箱补齐 `shop_email`，其他缺失值保持 `null`。“查看完整 JSON 映射”按钮只打开说明弹窗，弹窗展示文件名到账号数组的示例结构及字段说明，不展示当前导入数据。
 
 技术选型为 Windows 桌面端 **Electron + TypeScript + React + Vite**。React/Vite 负责界面和开发期 HMR；Electron 主进程通过受限 IPC 接口调用本地流程服务；流程执行放入可单独重启的 worker，避免修改任务逻辑时必须重启整个桌面端。生产构建仍需正常打包，开发期 HMR 不代表打包版可无重启替换主进程。
 

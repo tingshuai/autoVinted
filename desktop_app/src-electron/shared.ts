@@ -21,6 +21,16 @@ export const FIELD_DEFINITIONS = [
 ] as const;
 export const JSON_FIELDS = FIELD_DEFINITIONS.map(field => field.key);
 
+export type StructuredField = { label: string; value: string | null };
+export type StructuredAccount = Record<typeof FIELD_DEFINITIONS[number]['key'], StructuredField>;
+
+export function toStructuredAccount(values: Record<string, string | null>): StructuredAccount {
+  return Object.fromEntries(FIELD_DEFINITIONS.map(field => [field.key, {
+    label: field.label,
+    value: values[field.key] ?? null,
+  }])) as StructuredAccount;
+}
+
 export async function runQueue<T>(items: T[], concurrency: number, execute: (item: T, index: number) => Promise<void>, isStopped: () => boolean = () => false) {
   const limit = Math.max(1, Math.min(8, Math.floor(Number(concurrency) || 1)));
   let next = 0;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseTxt, runQueue } from '../dist-electron/shared.js';
+import { parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
 import { BitBrowserApi, fillBoundVerificationCode, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
 
 test('stage 1: three-column TXT preserves order, trims edges and maps all 15 JSON fields including 2FA', () => {
@@ -14,6 +14,15 @@ test('stage 1: three-column TXT preserves order, trims edges and maps all 15 JSO
 test('stage 1: malformed and empty columns point to the physical source line', () => {
   const parsed = parseTxt('\nvalid@example.test ---- pass ---- totp\nbad@example.test ---- pass\n---- pass ---- totp\nextra ---- pass ---- totp ---- fourth');
   assert.deepEqual(parsed.errors.map(e => e.row), [3,4,5]); assert.equal(parsed.rows[0].row, 2);
+});
+test('structured account data uses stable keys with labels and values', () => {
+  const row = parseTxt('one@example.test ---- MailPass ---- TOTP-X').rows[0];
+  const account = toStructuredAccount(row.fields);
+  assert.equal(Object.keys(account).length, 15);
+  assert.deepEqual(account.shop_email, { label: '店铺邮箱', value: 'one@example.test' });
+  assert.deepEqual(account.shop_email_password, { label: '店铺邮箱密码', value: 'MailPass' });
+  assert.deepEqual(account.two_factor_auth, { label: '2FA', value: 'TOTP-X' });
+  assert.deepEqual(account.shop_name, { label: '店铺名', value: null });
 });
 test('stage 2: refresh links are independent per account and do not change TXT field mapping', () => {
   const rows = parseTxt('one@example.test ---- p1 ---- t1\ntwo@example.test ---- p2 ---- t2').rows;
