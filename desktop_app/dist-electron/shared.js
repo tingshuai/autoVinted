@@ -31,6 +31,21 @@ export function browserBinding(account) {
     const emailKey = email ? (emailHash >>> 0).toString(16).padStart(8, '0') : `row${account.row}`;
     return { name: `Vinted-${emailKey}`, remark: `vinted-account:${emailKey}` };
 }
+export function accountForRegistration(requested, saved) {
+    const input = requested && typeof requested === 'object' ? requested : {};
+    const row = Number(input.row);
+    if (!Number.isSafeInteger(row) || row < 1)
+        throw new Error('邮箱账号行无效');
+    if (!saved || Number(saved.id) !== row)
+        throw new Error('邮箱账号不存在');
+    if (!saved.bitbrowser_window_id || String(input.windowId ?? '') !== String(saved.bitbrowser_window_id))
+        throw new Error('请求窗口与该邮箱账号已保存的阶段一绑定不一致');
+    const fields = Object.fromEntries(Object.entries(saved.fields ?? {}).map(([key, value]) => [key, value?.value ?? null]));
+    if (fields.shop_status === '已注册')
+        throw new Error('该账号已标记为已注册');
+    const windowSeq = Number(saved.bitbrowser_window_seq ?? 0) || undefined;
+    return { row, fields, refreshUrl: saved.ip_refresh_url ?? '', status: '注册处理中', windowId: String(saved.bitbrowser_window_id), windowSeq };
+}
 export async function runQueue(items, concurrency, execute, isStopped = () => false) {
     const limit = Math.max(1, Math.min(8, Math.floor(Number(concurrency) || 1)));
     let next = 0;

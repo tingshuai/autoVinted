@@ -6,7 +6,7 @@ The renderer UI uses Mantine Core with a shared light theme. The account table s
 
 The navigation includes system status and email accounts. Email TXT/CSV imports are parsed in Electron's main process and archived in the local Docker PostgreSQL database (`127.0.0.1:54329`, database `autovinted`). The database container is `autovinted-postgres`; its persistent data directory is `D:\CodexData\CodexDownloads\autovinted-postgres`.
 
-The AutoVinted mark is a custom clothing hanger with a small automation sparkle, drawn in lime and soft white over a deep green field.
+The VT-bit artwork is in `public/VT-bit`. The dark navigation rail uses the transparent logo. The Windows window, taskbar, executable and installer use the multi-size ICO. The tray icon follows queue and worker status. The renderer links to the supplied favicon and web manifest.
 
 ## Run
 
@@ -28,11 +28,13 @@ Before running a queue, import the three-column TXT and enter a separate HTTPS r
 
 ## Scope and integration status
 
-The worker refreshes each entered URL and requires a success response before creating or opening that row's BitBrowser profile. It opens the Vinted public homepage through Playwright `connectOverCDP`, checks the page title and keeps the CDP handle tied to that window ID. It does not submit account credentials or attempt sign-up. If the public page exposes a login entry, the row stops for operator direction. The user-provided login rules and authorized credentials are required before implementing a live account login.
+The worker refreshes each account's configured URL (falling back to the shared system URL) and requires a success response before creating or opening that row's BitBrowser profile. The workbench queue selects enabled accounts whose shop status is not `已注册`, bounded by the selected concurrency. The email account table also offers a single-account `启动` action. Stage 1 ends after opening that account's Vinted public homepage and recording its window binding. It does not submit account credentials or attempt sign-up. If the public page exposes a login entry, the row stops for operator direction. The user-provided login rules and authorized credentials are required before implementing registration.
 
-The documented BitBrowser baseline profile is used only by acceptance tests. Those tests read its details, open it, inspect the public homepage, close it and verify that no live PID remains. They do not change or delete the profile. The app creates new windows with the documented Vinted/Windows 10/Chrome 156 fingerprint fields.
+The account-window workflow reads the BitBrowser baseline profile to identify the target group and to request fingerprint candidates for new windows. New and reused account windows follow the required settings in the [desktop workflow](../docs/desktop/bitbrowser-vinted-workflow.md).
 
 The Xinlan adapter and account/window binding are covered by mocks. No Xinlan endpoint/key was present during acceptance, so real email retrieval and code entry into a login page are not claimed. If a configured run reaches exactly one visible verification input with a supported semantic selector, the worker fetches the exact row mailbox's unique code and fills that field in its bound CDP page without submitting the form.
+
+Each stage-one account launch now writes an independent `BitBrowser account window startup and binding` run to the local Recorder database. Ordered steps record the BitBrowser API check, authorized IP refresh, profile creation/read-back, CDP open, sequence read-back, account-row binding write, and Vinted homepage check. The main process acknowledges the database binding write to the worker; the run cannot report binding success before the account row and window IDs have been persisted. Failures retain the failed step and error summary.
 
 ## Test database
 

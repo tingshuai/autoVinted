@@ -1,13 +1,42 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { fork } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
-import { parseTxt, toStructuredAccount } from './shared.js';
+import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let mainWindow = null;
 let worker = null;
+let tray = null;
+const brandingPath = path.join(app.getAppPath(), app.isPackaged ? 'dist' : 'public', 'VT-bit');
+const trayLabels = { idle: '就绪', running: '运行中', paused: '已停止调度', error: '异常', offline: '离线' };
+let queueHadError = false;
+function setTrayStatus(status) {
+    tray?.setImage(path.join(brandingPath, 'tray', `${status}.ico`));
+    tray?.setToolTip(`AutoVinted · ${trayLabels[status]}`);
+}
+function updateTrayFromWorker(message) {
+    if (message?.type === 'account' && message.account?.status === '失败') {
+        queueHadError = true;
+        setTrayStatus('error');
+    }
+    if (message?.type !== 'queue')
+        return;
+    switch (message.status) {
+        case 'running':
+            queueHadError = false;
+            setTrayStatus('running');
+            break;
+        case 'stopping':
+        case 'stopped':
+            setTrayStatus('paused');
+            break;
+        case 'completed':
+            setTrayStatus(queueHadError ? 'error' : 'idle');
+            break;
+    }
+}
 const database = new pg.Pool({ host: '127.0.0.1', port: 54329, database: 'autovinted', user: 'autovinted' });
 const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
 let systemConfig = { refreshUrl: '', socks5: '' };
@@ -29,16 +58,57 @@ async function ensureDatabase() {
 function launchWorker() {
     if (worker && !worker.killed)
         worker.kill();
-    worker = fork(path.join(__dirname, 'worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-    worker.on('message', message => mainWindow?.webContents.send('worker:event', message));
+    const child = fork(path.join(__dirname, 'worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    worker = child;
+    queueHadError = false;
+    setTrayStatus('idle');
+    child.on('error', () => { if (worker === child)
+        setTrayStatus('error'); });
+    child.on('disconnect', () => { if (worker === child)
+        setTrayStatus('offline'); });
+    child.on('message', rawMessage => {
+        if (worker !== child)
+            return;
+        const message = rawMessage;
+        updateTrayFromWorker(message);
+        if (message?.type !== 'window-binding') {
+            mainWindow?.webContents.send('worker:event', message);
+            return;
+        }
+        void (async () => {
+            try {
+                await ensureDatabase();
+                const number = String(message.adPhoneNumber ?? '').trim();
+                const windowId = String(message.windowId ?? '').trim();
+                if (!number || !windowId)
+                    throw new Error('BitBrowser 窗口绑定信息不完整');
+                const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null]);
+                if (!result.rowCount)
+                    throw new Error('邮箱账号不存在');
+                worker?.send({ type: 'binding-result', requestId: message.requestId, ok: true, binding: result.rows[0] });
+                mainWindow?.webContents.send('worker:event', { type: 'window-binding-complete', row: message.row, adPhoneNumber: number, windowId, windowSeq: message.windowSeq });
+            }
+            catch (error) {
+                worker?.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+            }
+        })();
+    });
 }
+app.setAppUserModelId('com.vinted.bitbrowser.desktop');
 app.whenReady().then(() => {
     try {
         systemConfig = { ...systemConfig, ...JSON.parse(fs.readFileSync(systemConfigPath, 'utf8')) };
     }
     catch { /* first launch */ }
     mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
+        icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
+    tray = new Tray(path.join(brandingPath, 'tray', 'idle.ico'));
+    tray.on('click', () => {
+        mainWindow?.restore();
+        mainWindow?.show();
+        mainWindow?.focus();
+    });
     if (process.env.VITE_DEV_SERVER_URL)
         void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
     else
@@ -59,7 +129,7 @@ ipcMain.handle('system-config:set', (_event, config) => {
 ipcMain.handle('email-accounts:list', async () => {
     await ensureDatabase();
     const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports ORDER BY imported_at DESC, id DESC');
-    const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, e.ip_refresh_url, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
+    const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
     return { imports: result.rows, emails: emails.rows };
 });
 ipcMain.handle('email-accounts:set-enabled', async (_event, id, enabled) => {
@@ -87,16 +157,6 @@ ipcMain.handle('email-accounts:update-refresh-url', async (_event, id, refreshUr
             throw new Error('IP 刷新链接必须使用 HTTPS');
     }
     const result = await database.query('UPDATE email_accounts SET ip_refresh_url=$2 WHERE id=$1 RETURNING id, ip_refresh_url', [id, value || null]);
-    if (!result.rowCount)
-        throw new Error('邮箱账号不存在');
-    return result.rows[0];
-});
-ipcMain.handle('email-accounts:bind-window', async (_event, id, adPhoneNumber, windowId, windowSeq) => {
-    await ensureDatabase();
-    const adNumber = adPhoneNumber.trim();
-    if (!adNumber || !windowId.trim())
-        throw new Error('BitBrowser 窗口绑定信息不完整');
-    const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 RETURNING id, fields, bitbrowser_window_id, bitbrowser_window_seq`, [id, adNumber, windowId, windowSeq || null]);
     if (!result.rowCount)
         throw new Error('邮箱账号不存在');
     return result.rows[0];
@@ -158,8 +218,20 @@ ipcMain.handle('queue:start', (_event, accounts, concurrency) => {
     worker.send({ type: 'start', accounts, concurrency, systemConfig });
     return { accepted: true };
 });
+ipcMain.handle('registration:start', async (_event, requested) => {
+    if (!worker?.connected)
+        throw new Error('Worker is unavailable');
+    await ensureDatabase();
+    const rowId = Number(requested?.row);
+    if (!Number.isSafeInteger(rowId) || rowId < 1)
+        throw new Error('邮箱账号行无效');
+    const result = await database.query('SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq FROM email_accounts WHERE id=$1', [rowId]);
+    const account = accountForRegistration(requested, result.rows[0]);
+    worker.send({ type: 'registration', account });
+    return { accepted: true };
+});
 ipcMain.handle('queue:stop', () => { worker?.send({ type: 'stop' }); return { accepted: true }; });
 ipcMain.handle('bitbrowser:close', (_event, windowId) => new Promise((resolve, reject) => {
     worker?.send({ type: 'close', windowId }, error => error ? reject(error) : resolve({ accepted: true }));
 }));
-app.on('before-quit', () => { worker?.kill(); void database.end(); });
+app.on('before-quit', () => { tray?.destroy(); tray = null; worker?.kill(); void database.end(); });

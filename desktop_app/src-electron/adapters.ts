@@ -13,6 +13,77 @@ export class BitBrowserApi {
   async open(id: string) { return this.post('/browser/open', { id }); }
   async close(id: string) { return this.post('/browser/close', { id }); }
 }
+const requiredFingerprint = {
+  ostype: 'PC', os: 'Win32', osVersion: '10', coreVersion: '156', version: '156',
+  hardwareConcurrency: '12', deviceMemory: '8', webRTC: '0', position: '2',
+  isIpCreatePosition: false, webGLMeta: '0',
+};
+
+function hasAmdGraphics(value: Record<string, unknown>) {
+  return /\bAMD\b/i.test(String(value.webGLManufacturer ?? ''))
+    && /\bAMD\b/i.test(String(value.webGLRender ?? ''));
+}
+
+export async function configureWindowFingerprint(api: BitBrowserApi, browserId: string, current: Record<string, unknown>) {
+  let graphics = current;
+  for (let attempt = 0; !hasAmdGraphics(graphics) && attempt < 24; attempt++) {
+    const result = await api.post('/browser/fingerprint/random', { browserId });
+    graphics = result.data ?? {};
+  }
+  if (!hasAmdGraphics(graphics)) throw new Error('未生成 AMD WebGL 厂商及渲染器');
+  return {
+    ...current, ...requiredFingerprint,
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
+    webGLManufacturer: graphics.webGLManufacturer, webGLRender: graphics.webGLRender,
+  };
+}
+
+export async function createBitBrowserWindow(
+  api: BitBrowserApi,
+  baselineId: string,
+  groupId: string,
+  binding: { name: string; remark: string },
+  proxy: ReturnType<typeof parseSocks5Config>,
+) {
+  const fingerprint = await configureWindowFingerprint(api, baselineId, {
+    isIpCreateTimeZone: true, isIpCreatePosition: false, position: '2', isIpCreateLanguage: true,
+    isIpCreateDisplayLanguage: true, openWidth: 1280, openHeight: 720, resolutionType: '0', fontType: '0',
+    canvas: '0', webGL: '0', audioContext: '0',
+    mediaDevice: '1', speechVoices: '0', clientRectNoiseEnabled: true,
+    doNotTrack: '1', deviceInfoEnabled: true, portScanProtect: '0', disableSslCipherSuitesFlag: false, enablePlugins: false,
+  });
+  // A custom Windows UA lets BitBrowser select either 10 or 11. Its generated UA honors osVersion.
+  const result = await api.post('/browser/update', {
+    ...binding, groupId, platform: 'https://www.vinted.com/', platformIcon: 'vinted', url: '', userName: '', password: '',
+    randomFingerprint: false, browserFingerPrint: { ...fingerprint, userAgent: '' },
+    ...proxy, workbench: 'localServer', syncTabs: true, syncCookies: true,
+  });
+  const id = result.data?.id ?? result.data?.ids?.[0];
+  if (!id) throw new Error('BitBrowser create response omitted window id');
+  const actual = await api.detail(String(id));
+  if (String(actual?.id) !== String(id)) throw new Error('Created window could not be read back');
+  verifyWindowFingerprint(actual.browserFingerPrint);
+  return actual;
+}
+
+export function verifyWindowFingerprint(actual: Record<string, unknown> = {}) {
+  const mismatch = Object.entries(requiredFingerprint).find(([key, expected]) => String(actual[key]) !== String(expected));
+  if (mismatch) throw new Error(`窗口指纹读回不一致：${mismatch[0]}`);
+  if (!hasAmdGraphics(actual)) throw new Error('窗口未保存 AMD WebGL 厂商及渲染器');
+}
+
+export async function reconcileWindowOsVersion(api: BitBrowserApi, id: string, profile: any) {
+  if (String(profile?.id) !== id) throw new Error('无法读回 BitBrowser 窗口');
+  const expected = requiredFingerprint.osVersion;
+  if (String(profile.browserFingerPrint?.osVersion) === expected) return profile;
+
+  // BitBrowser can save a different OS version on creation even when one is supplied.
+  await api.post('/browser/update/partial', { ids: [id], browserFingerPrint: { osVersion: expected } });
+  const updated = await api.detail(id);
+  if (String(updated?.id) !== id) throw new Error('无法读回更新系统版本后的 BitBrowser 窗口');
+  return updated;
+}
+
 export async function refreshIp(url: string, timeout = 15000) {
   const target = new URL(url);
   if (target.protocol !== 'https:' && target.hostname !== '127.0.0.1' && target.hostname !== 'localhost') throw new Error('IP 刷新链接必须使用 HTTPS');
@@ -33,12 +104,12 @@ export function parseRefreshCountdown(body: string) {
   return match ? Number(match[1]) : 0;
 }
 export function parseSocks5Config(raw: string) {
-  const value = raw.trim().replace(/^socks5:\/\//i, '');
+  const value = raw.trim().replace(/^socks5:(?:\/\/)?/i, '');
   const uri = value.match(/^(?:([^:@]+):([^@]+)@)?(\[[^\]]+\]|[^:/]+):(\d{1,5})$/);
   const legacy = value.match(/^(\[[^\]]+\]|[^:]+):(\d{1,5}):([^:]+):(.+)$/);
   const host = uri?.[3] ?? legacy?.[1];
   const port = Number(uri?.[4] ?? legacy?.[2]);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('系统 SOCKS5 格式应为 host:port、user:password@host:port 或 host:port:user:password');
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('系统 SOCKS5 格式应为 socks5:host:port:user:password、host:port、user:password@host:port 或 host:port:user:password');
   return { proxyMethod: 2, proxyType: 'socks5', host: host.replace(/^\[|\]$/g, ''), port,
     proxyUserName: uri?.[1] ?? legacy?.[3] ?? '', proxyPassword: uri?.[2] ?? legacy?.[4] ?? '' };
 }

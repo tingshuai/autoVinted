@@ -1,11 +1,54 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
-import { BitBrowserApi, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
+import { accountForRegistration, browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
+import { BitBrowserApi, createBitBrowserWindow, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, reconcileWindowOsVersion, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
+import { prepareEmailRegistration } from '../dist-electron/registration.js';
+
+test('a new BitBrowser window delegates UA generation and rejects a wrong OS without a second write', async () => {
+  const calls = [];
+  const api = {
+    async post(route, request) {
+      calls.push(route);
+      if (route === '/browser/fingerprint/random') {
+        return { data: { webGLManufacturer: 'AMD', webGLRender: 'AMD Radeon' } };
+      }
+      assert.equal(route, '/browser/update');
+      assert.equal(request.browserFingerPrint.userAgent, '');
+      assert.equal(request.browserFingerPrint.osVersion, '10');
+      return { data: { id: 'new-profile' } };
+    },
+    async detail(id) {
+      calls.push('detail');
+      return { id, browserFingerPrint: { ostype: 'PC', os: 'Win32', osVersion: '11' } };
+    },
+  };
+  await assert.rejects(
+    createBitBrowserWindow(api, 'baseline', 'group', { name: 'test', remark: 'test' }, parseSocks5Config('127.0.0.1:65534')),
+    /osVersion/,
+  );
+  assert.deepEqual(calls, ['/browser/fingerprint/random', '/browser/update', 'detail']);
+});
+
+test('BitBrowser repairs a different saved OS version without rewriting other fingerprint fields', async () => {
+  const calls = [];
+  const saved = { id: 'profile', browserFingerPrint: { osVersion: '11', coreVersion: '156' } };
+  const updated = { ...saved, browserFingerPrint: { ...saved.browserFingerPrint, osVersion: '10' } };
+  const api = {
+    async post(route, data) { calls.push([route, data]); },
+    async detail(id) { calls.push(['detail', id]); return updated; },
+  };
+  assert.equal(await reconcileWindowOsVersion(api, saved.id, saved), updated);
+  assert.equal(await reconcileWindowOsVersion(api, updated.id, updated), updated);
+  assert.deepEqual(calls, [
+    ['/browser/update/partial', { ids: [saved.id], browserFingerPrint: { osVersion: '10' } }],
+    ['detail', saved.id],
+  ]);
+});
 
 test('system config parses SOCKS5 host, port and optional credentials from supported formats', () => {
   assert.deepEqual(parseSocks5Config('socks5://user:pass@proxy.example.test:1080'), {proxyMethod:2,proxyType:'socks5',host:'proxy.example.test',port:1080,proxyUserName:'user',proxyPassword:'pass'});
   assert.deepEqual(parseSocks5Config('proxy.example.test:1080:user:pass'), {proxyMethod:2,proxyType:'socks5',host:'proxy.example.test',port:1080,proxyUserName:'user',proxyPassword:'pass'});
+  assert.deepEqual(parseSocks5Config('socks5:proxy.example.test:8112:user:pass'), {proxyMethod:2,proxyType:'socks5',host:'proxy.example.test',port:8112,proxyUserName:'user',proxyPassword:'pass'});
   assert.equal(parseSocks5Config('proxy.example.test:1080').proxyPassword, '');
   assert.throws(() => parseSocks5Config('proxy.example.test:70000'));
 });
@@ -55,10 +98,49 @@ test('email account produces a unique deterministic BitBrowser profile binding b
   assert.match(binding.remark, /vinted-account:[a-f0-9]{8}/);
   assert.equal(browserBinding({ row: 8, fields: { shop_email: 'test@example.test', ad_phone_number: null } }).name, binding.name);
 });
+test('stage 2: registration request must use the database-bound window and an unregistered account', () => {
+  const saved = { id: 39, fields: { shop_email: { value: 'first@example.test' }, shop_status: { value: '未注册' } }, ip_refresh_url: '', bitbrowser_window_id: 'window-39', bitbrowser_window_seq: '1894' };
+  const account = accountForRegistration({ row: 39, windowId: 'window-39', fields: { shop_email: 'wrong@example.test' } }, saved);
+  assert.equal(account.fields.shop_email, 'first@example.test');
+  assert.equal(account.windowId, 'window-39');
+  assert.equal(account.windowSeq, 1894);
+  assert.throws(() => accountForRegistration({ row: 39, windowId: 'window-other' }, saved), /绑定不一致/);
+  assert.throws(() => accountForRegistration({ row: 39, windowId: 'window-39' }, { ...saved, fields: { shop_status: { value: '已注册' } } }), /已注册/);
+});
 test('stage 2: refresh links are independent per account and do not change TXT field mapping', () => {
   const rows = parseTxt('one@example.test ---- p1 ---- t1\ntwo@example.test ---- p2 ---- t2').rows;
   rows[0].refreshUrl = 'https://refresh.example.test/a'; rows[1].refreshUrl = 'https://refresh.example.test/b';
   assert.notEqual(rows[0].refreshUrl, rows[1].refreshUrl); assert.equal(rows[0].fields.two_factor_auth, 't1'); assert.equal(rows[1].fields.two_factor_auth, 't2');
+});
+test('stage 2: email registration preparation fills only the bound email and reports required user fields', async () => {
+  let email = '';
+  const page = {
+    url: () => 'https://www.vinted.com/member/register/email',
+    locator: selector => selector === 'input[name="email"]'
+      ? { count: async () => 1, isVisible: async () => true, fill: async value => { email = value; }, inputValue: async () => email }
+      : { evaluateAll: async () => ['realName', 'login', 'password', 'zipCode'] },
+  };
+  const result = await prepareEmailRegistration(page, 'first@example.test');
+  assert.equal(email, 'first@example.test');
+  assert.deepEqual(result, { stage: 'waiting-user-input', emailEntered: true, missingFields: ['realName', 'login', 'password', 'zipCode'] });
+});
+test('stage 2: registration preparation records separate field entry and missing-field inspection steps', async () => {
+  let email = '';
+  const names = [];
+  const page = {
+    url: () => 'https://www.vinted.com/member/register/email',
+    locator: selector => selector === 'input[name="email"]'
+      ? { count: async () => 1, isVisible: async () => true, fill: async value => { email = value; }, inputValue: async () => email }
+      : { evaluateAll: async () => ['realName', 'password', 'zipCode'] },
+  };
+  const runStep = async (name, operation) => { names.push(name); return operation(); };
+  const result = await prepareEmailRegistration(page, 'first@example.test', runStep);
+  assert.deepEqual(names, ['Fill and verify the first mailbox email', 'Inspect remaining required registration fields']);
+  assert.deepEqual(result.missingFields, ['realName', 'password', 'zipCode']);
+});
+test('stage 2: registration preparation rejects a non-Vinted window without typing', async () => {
+  const page = { url: () => 'https://example.test/member/register/email' };
+  await assert.rejects(() => prepareEmailRegistration(page, 'first@example.test'), /不是 Vinted 页面/);
 });
 test('stage 3 mock: IP refresher validates success, HTTP errors and rejects non-HTTPS remote links', async t => {
   const original = globalThis.fetch;

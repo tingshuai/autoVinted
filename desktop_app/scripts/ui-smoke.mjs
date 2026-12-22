@@ -12,17 +12,19 @@ try {
   assert.equal(await page.getByRole('button', { name: '停止调度' }).count(), 1);
   assert.equal(await page.getByLabel('工作台').count(), 1);
   assert.equal(await page.getByLabel('邮箱账号').count(), 1);
-  await page.getByLabel('工作台').click();
+  await page.getByRole('button', { name: '系统配置' }).click();
   assert.equal(await page.getByRole('heading', { name: '系统配置' }).count(), 1);
   assert.equal(await page.getByLabel('刷新链接').count(), 1);
   assert.equal(await page.getByLabel('SOCKS5 配置').count(), 1);
   assert.equal(await page.getByRole('button', { name: '保存', exact: true }).count(), 1);
+  await page.keyboard.press('Escape');
   await page.getByLabel('邮箱账号').click();
   await page.getByRole('heading', { name: '邮箱账号' }).waitFor();
   await page.getByText('数据库', { exact: false }).waitFor();
   assert.equal(await page.getByLabel(/店铺状态/).first().innerText(), '未注册');
   assert.equal(await page.getByRole('combobox', { name: /店铺状态/ }).count(), 0);
   assert.equal(await page.getByRole('button', { name: '打开', exact: true }).first().isEnabled(), true);
+  assert.equal(await page.getByRole('button', { name: '启动', exact: true }).count(), await page.getByLabel(/店铺状态/).count());
   assert.equal(await page.getByRole('button', { name: '导入 TXT' }).count(), 1);
   const fileSelector = page.getByRole('combobox', { name: '选择导入文件' });
   await fileSelector.click();
@@ -36,8 +38,5 @@ try {
   assert.match(example, /"shop_email": \{\s+"label": "店铺邮箱",\s+"value": "account-a@example.com"/);
   assert.match(await page.getByText(/切换文件下拉选项会筛选对应文件的邮箱/).innerText(), /选择“全部”会显示所有文件中的邮箱/);
   await page.keyboard.press('Escape');
-  await page.getByLabel('工作台').click();
-  assert.equal(await page.getByRole('columnheader', { name: '邮箱账号' }).count(), 0);
-  assert.equal(await page.getByRole('columnheader', { name: 'IP 刷新链接' }).count(), 1);
   console.log('Electron window, email filtering and JSON help modal verified.');
 } finally { await app.close(); }

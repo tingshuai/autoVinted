@@ -17,7 +17,6 @@
   "dependencies": {
     "@mantine/core": "^9.9.1",
     "@mantine/hooks": "^9.9.1",
-    "electron": "^45.8.2",
     "lucide-react": "^1.94.0",
     "pg": "^8.23.1",
     "playwright": "^1.66.1",
@@ -32,6 +31,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "concurrently": "^10.1.0",
     "cross-env": "^10.1.0",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.1",
     "oxlint": "^1.98.0",
     "typescript": "~7.1.2",
@@ -45,10 +45,19 @@
     "files": [
       "dist/**",
       "dist-electron/**",
+      "scripts/refresh-authorized-chrome-tab.ps1",
       "package.json"
     ],
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "icon": "public/VT-bit/windows/VT-bit.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "installerIcon": "public/VT-bit/windows/VT-bit.ico",
+      "uninstallerIcon": "public/VT-bit/windows/VT-bit.ico",
+      "installerHeader": "public/VT-bit/windows/header.bmp",
+      "installerSidebar": "public/VT-bit/windows/sidebar.bmp"
     }
   }
 }

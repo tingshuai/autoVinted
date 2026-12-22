@@ -2,14 +2,30 @@ import { chromium } from 'playwright';
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { browserBinding, runQueue } from './shared.js';
-import { BitBrowserApi, fillBoundVerificationCode, parseSocks5Config, waitRefreshReady, XinlanMailbox } from './adapters.js';
+import { BitBrowserApi, configureWindowFingerprint, createBitBrowserWindow, fillBoundVerificationCode, parseSocks5Config, reconcileWindowOsVersion, verifyWindowFingerprint, XinlanMailbox } from './adapters.js';
+import { prepareEmailRegistration } from './registration.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const mailbox = process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs) : null;
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map();
 const emit = (event) => process.send?.(event);
+const bindingWaiters = new Map();
+process.on('message', (message) => {
+    if (message?.type !== 'binding-result')
+        return;
+    const waiter = bindingWaiters.get(message.requestId);
+    if (!waiter)
+        return;
+    bindingWaiters.delete(message.requestId);
+    if (message.ok)
+        waiter.resolve();
+    else
+        waiter.reject(new Error(message.error || '邮箱账号窗口绑定失败'));
+});
 let startupTail = Promise.resolve();
 async function reserveStartup() {
     const previous = startupTail;
@@ -51,34 +67,33 @@ async function ensureBitBrowser() {
 async function createWindow(account, systemConfig) {
     const binding = browserBinding(account);
     const items = await bitbrowser.list();
+    const baseline = items.find(item => item.name === 'VintedDesktop-Profile-001');
+    if (!baseline?.id)
+        throw new Error('BitBrowser baseline profile is missing; cannot determine the visible profile group');
+    const baselineDetail = await bitbrowser.detail(String(baseline.id));
+    const groupId = baselineDetail?.groupId;
+    if (!groupId)
+        throw new Error('BitBrowser baseline profile has no group; cannot place account windows in the visible group');
     const existing = items.find(item => item.name === binding.name || item.remark === binding.remark);
     if (existing) {
-        const result = await bitbrowser.post('/browser/update', { id: String(existing.id), ...parseSocks5Config(systemConfig.socks5) });
+        const existingDetail = await bitbrowser.detail(String(existing.id));
+        if (!existingDetail?.browserFingerPrint)
+            throw new Error('BitBrowser existing profile fingerprint is unavailable');
+        const result = await bitbrowser.post('/browser/update/partial', { ids: [String(existing.id)], groupId,
+            randomFingerprint: false,
+            browserFingerPrint: await configureWindowFingerprint(bitbrowser, String(existing.id), existingDetail.browserFingerPrint),
+            ...parseSocks5Config(systemConfig.socks5) });
         if (result.success === false)
             throw new Error('BitBrowser SOCKS5 配置更新失败');
-        const actual = await bitbrowser.detail(String(existing.id));
+        const actual = await reconcileWindowOsVersion(bitbrowser, String(existing.id), await bitbrowser.detail(String(existing.id)));
         const proxy = parseSocks5Config(systemConfig.socks5);
         if (!actual || String(actual.proxyType).toLowerCase() !== 'socks5' || String(actual.host) !== proxy.host || Number(actual.port) !== proxy.port || String(actual.proxyUserName ?? '') !== proxy.proxyUserName)
             throw new Error('BitBrowser 窗口 SOCKS5 配置读回不一致');
+        verifyWindowFingerprint(actual.browserFingerPrint);
         return actual;
     }
-    const result = await bitbrowser.post('/browser/update', { name: binding.name, remark: binding.remark,
-        platform: 'https://www.vinted.com/', platformIcon: 'vinted', url: '', userName: '', password: '',
-        browserFingerPrint: { coreVersion: '156', version: '156', ostype: 'PC', os: 'Win32',
-            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
-            isIpCreateTimeZone: true, isIpCreatePosition: false, position: '2', isIpCreateLanguage: true,
-            isIpCreateDisplayLanguage: true, openWidth: 1280, openHeight: 720, resolutionType: '0', fontType: '0',
-            webRTC: '0', canvas: '0', webGL: '0', webGLMeta: '0', webGLManufacturer: 'AMD', audioContext: '0',
-            mediaDevice: '1', speechVoices: '0', clientRectNoiseEnabled: true, hardwareConcurrency: '12', deviceMemory: '8',
-            doNotTrack: '1', deviceInfoEnabled: true, portScanProtect: '0', disableSslCipherSuitesFlag: false, enablePlugins: false },
-        ...parseSocks5Config(systemConfig.socks5), workbench: 'localServer', syncTabs: true, syncCookies: true });
-    const id = result.data?.id ?? result.data?.ids?.[0];
-    if (!id)
-        throw new Error('BitBrowser create response omitted window id');
-    const actual = await bitbrowser.detail(String(id));
-    if (!actual || String(actual.id) !== String(id))
-        throw new Error('Created window could not be read back');
     const proxy = parseSocks5Config(systemConfig.socks5);
+    const actual = await createBitBrowserWindow(bitbrowser, String(baseline.id), groupId, binding, proxy);
     if (String(actual.proxyType).toLowerCase() !== 'socks5' || String(actual.host) !== proxy.host || Number(actual.port) !== proxy.port || String(actual.proxyUserName ?? '') !== proxy.proxyUserName)
         throw new Error('新建窗口 SOCKS5 配置读回不一致');
     return actual;
@@ -98,41 +113,103 @@ async function openCdp(id) {
     sessions.set(id, { browser, context, page });
     return { page };
 }
+async function checkSocks5(raw) {
+    const proxy = parseSocks5Config(raw);
+    const host = proxy.host.includes(':') ? `[${proxy.host}]` : proxy.host;
+    const options = [`proxy = ${JSON.stringify(`socks5h://${host}:${proxy.port}`)}`];
+    if (proxy.proxyUserName) {
+        options.push(`proxy-user = ${JSON.stringify(`${proxy.proxyUserName}:${proxy.proxyPassword}`)}`);
+    }
+    await new Promise((resolve, reject) => {
+        const check = spawn('curl.exe', ['-q', '--config', '-', '--noproxy', '', '--head',
+            '--silent', '--output', 'NUL', '--max-time', '15', 'https://www.vinted.com/'], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+        check.once('error', () => reject(new Error('无法运行 Windows curl.exe 检查 SOCKS5')));
+        check.once('close', code => {
+            if (code === 0)
+                resolve();
+            else if (code === 97)
+                reject(new Error('SOCKS5 握手或连接请求失败，请检查工作台配置的代理节点及认证信息'));
+            else
+                reject(new Error(`通过 SOCKS5 访问 Vinted 失败（curl ${code}），请检查代理节点和网络`));
+        });
+        check.stdin.on('error', reject);
+        check.stdin.end(options.join('\n') + '\n');
+    });
+}
+function reloadAuthorizedIpTab() {
+    const script = fileURLToPath(new URL('../scripts/refresh-authorized-chrome-tab.ps1', import.meta.url));
+    const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { encoding: 'utf8', timeout: 75000, windowsHide: true }).trim();
+    if (result !== 'reloaded')
+        throw new Error('Authorized Chrome IP refresh tab did not return its completion marker');
+}
 async function runOne(account, systemConfig) {
     const status = (value, detail, extra = {}) => emit({ type: 'account', account: { row: account.row, status: value, detail, ...extra } });
-    let unlock;
+    let unlock, runId = '', seq = 0, terminal = 'passed', resultCode = 'homepage_loaded', summary = 'BitBrowser 窗口已打开并绑定到邮箱账号。';
+    const step = async (action, operation, evidence = {}) => {
+        const id = randomUUID(), started = Date.now();
+        seq++;
+        await recorderRequest('POST', '/steps', { id, run_id: runId, seq, action, status: 'running', started_at: new Date(started).toISOString(), metadata_json: { account_row: account.row, window_id: account.windowId ?? null, ...evidence } });
+        try {
+            const value = await operation();
+            await recorderRequest('PATCH', `/steps/${id}`, { status: 'passed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started });
+            return value;
+        }
+        catch (error) {
+            await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error) });
+            throw error;
+        }
+    };
     try {
+        await ensureRecorder();
+        runId = randomUUID();
+        await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v3', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row } });
         status('BitBrowser 检查中');
-        await ensureBitBrowser();
-        if (!systemConfig.refreshUrl)
-            throw new Error('请先在工作台配置刷新链接');
+        await step('Check BitBrowser Local API', ensureBitBrowser);
+        const refreshUrl = account.refreshUrl || systemConfig.refreshUrl;
+        if (!refreshUrl)
+            throw new Error('请先为该邮箱账号配置 IP 刷新链接，或在工作台系统配置中设置共享链接');
         if (!systemConfig.socks5)
             throw new Error('请先在工作台配置 SOCKS5');
         unlock = await reserveStartup();
         status('等待刷新倒计时');
         status('IP 刷新中');
-        await waitRefreshReady(systemConfig.refreshUrl, timeoutMs, seconds => status('刷新倒计时中', `${seconds} 秒后继续`));
+        if (new URL(refreshUrl).hostname !== 'rotate.changeip.cloud' || new URL(refreshUrl).pathname !== '/backend/api_v1/proxy/change-ip')
+            throw new Error('Configured IP refresh link does not match the authorized host and path');
+        await step('Refresh the authorized IP page once', async () => reloadAuthorizedIpTab(), { host: new URL(refreshUrl).hostname, path: new URL(refreshUrl).pathname });
+        status('SOCKS5 检查中');
+        await step('Verify SOCKS5 access to Vinted before opening the window', () => checkSocks5(systemConfig.socks5));
         status('IP 刷新完成');
         status('窗口创建中');
-        const window = await createWindow(account, systemConfig);
+        const window = await step('Create and read back the account BitBrowser profile', () => createWindow(account, systemConfig));
         account.windowId = String(window.id);
         account.windowSeq = Number(window.seq ?? window.serial ?? 0);
         status('窗口已创建', undefined, { windowId: account.windowId, windowSeq: account.windowSeq });
         status('窗口启动中');
-        const pid = await bitbrowser.pids(account.windowId);
-        const { page } = await openCdp(account.windowId);
-        const detail = await bitbrowser.detail(account.windowId);
+        const pid = await step('Open BitBrowser and connect its CDP session', async () => { const alive = await bitbrowser.pids(account.windowId); await openCdp(account.windowId); return alive; });
+        const { page } = sessions.get(account.windowId);
+        const detail = await step('Read back BitBrowser window sequence', () => bitbrowser.detail(account.windowId));
         const windowSeq = String(window.seq ?? window.serial ?? detail?.seq ?? detail?.serial ?? '');
         const adPhoneNumber = windowSeq || account.windowId;
-        emit({ type: 'window-binding', row: account.row, adPhoneNumber, windowId: account.windowId, windowSeq });
-        status('网页已打开', undefined, { windowId: account.windowId, windowSeq: windowSeq || account.windowSeq, pid });
-        await page.goto('https://www.vinted.com', { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+        await step('Persist AD/phone number and BitBrowser window binding', () => new Promise((resolve, reject) => {
+            const requestId = randomUUID();
+            bindingWaiters.set(requestId, { resolve, reject });
+            process.send?.({ type: 'window-binding', requestId, row: account.row, adPhoneNumber, windowId: account.windowId, windowSeq });
+            setTimeout(() => { const waiter = bindingWaiters.get(requestId); if (waiter) {
+                bindingWaiters.delete(requestId);
+                waiter.reject(new Error('主进程未确认邮箱账号窗口绑定写入'));
+            } }, 10000).unref();
+        }), { ad_phone_number: adPhoneNumber, window_seq: windowSeq });
+        status('网页加载中', undefined, { windowId: account.windowId, windowSeq: windowSeq || account.windowSeq, pid });
+        const { title, loginVisible } = await step('Load and verify the Vinted public homepage', async () => {
+            await page.goto('https://www.vinted.com', { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+            const title = await page.title();
+            const loginVisible = await page.getByRole('link', { name: /log in|sign in/i }).first().isVisible().catch(() => false);
+            if (!/vinted/i.test(title))
+                throw new Error(`Unexpected website title: ${title}`);
+            return { title, loginVisible };
+        }, { expected_origin: 'https://www.vinted.com' });
         unlock();
         unlock = undefined;
-        const title = await page.title();
-        const loginVisible = await page.getByRole('link', { name: /log in|sign in/i }).first().isVisible().catch(() => false);
-        if (!/vinted/i.test(title))
-            throw new Error(`Unexpected website title: ${title}`);
         status('网页已打开', `已绑定独立 CDP 会话；登录入口可见：${loginVisible}`, { windowId: account.windowId, windowSeq: account.windowSeq, url: new URL(page.url()).origin });
         if (loginVisible)
             status('等待人工指示', '仅验证公开首页；真实登录未执行');
@@ -145,10 +222,15 @@ async function runOne(account, systemConfig) {
         }
     }
     catch (error) {
-        status('失败', error instanceof Error ? error.message : String(error));
+        terminal = 'failed';
+        resultCode = 'window_startup_or_binding_failed';
+        summary = error instanceof Error ? error.message : String(error);
+        status('失败', summary);
     }
     finally {
         unlock?.();
+        if (runId)
+            await recorderRequest('PATCH', `/runs/${runId}`, { status: terminal, ended_at: new Date().toISOString(), result_code: resultCode, summary });
     }
 }
 async function closeWindow(id) {
@@ -160,6 +242,95 @@ async function closeWindow(id) {
     await bitbrowser.close(id);
     const pids = await bitbrowser.pids(id);
     emit({ type: 'window-closed', windowId: id, pid: pids });
+}
+async function recorderRequest(method, route, payload) {
+    const base = (process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765').replace(/\/$/, '');
+    const response = await fetch(`${base}${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(5000) });
+    if (!response.ok)
+        throw new Error(`Recorder ${route} returned HTTP ${response.status}`);
+    return response.json();
+}
+async function ensureRecorder() {
+    try {
+        await recorderRequest('GET', '/health');
+        return;
+    }
+    catch { /* start the documented local recorder service */ }
+    const root = path.resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
+    const python = process.env.PYTHON ?? 'python';
+    const databasePath = process.env.VINTED_TEST_DB ?? 'D:\\CodexData\\CodexDownloads\\vinted-test-db\\vinted-tests.sqlite3';
+    const child = spawn(python, [path.join(root, 'db', 'local_service.py')], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, VINTED_TEST_DB: databasePath } });
+    child.unref();
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        try {
+            await recorderRequest('GET', '/health');
+            return;
+        }
+        catch { /* wait for service startup */ }
+    }
+    throw new Error('本机 Recorder 服务不可用');
+}
+async function recordRegistration(account, action) {
+    await ensureRecorder();
+    const runId = randomUUID();
+    await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Vinted email registration', flow_version: 'desktop-v2', status: 'running', app_name: 'BitBrowser Desktop', labels_json: ['bitbrowser', 'registration', 'stage-two'] });
+    let seq = 0;
+    const step = async (name, operation) => {
+        const id = randomUUID(), started = Date.now();
+        seq++;
+        await recorderRequest('POST', '/steps', { id, run_id: runId, seq, action: name, status: 'running', started_at: new Date(started).toISOString(), metadata_json: { account_row: account.row, window_id: account.windowId } });
+        try {
+            const result = await operation();
+            await recorderRequest('PATCH', `/steps/${id}`, { status: 'passed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started });
+            return result;
+        }
+        catch (error) {
+            await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error) });
+            throw error;
+        }
+    };
+    try {
+        const result = await action(step);
+        await recorderRequest('PATCH', `/runs/${runId}`, { status: 'blocked', ended_at: new Date().toISOString(), result_code: 'registration_details_required', summary: `Email field verified; waiting for user input for: ${result.missingFields.join(', ') || 'remaining registration fields'}.` });
+        return result;
+    }
+    catch (error) {
+        await recorderRequest('PATCH', `/runs/${runId}`, { status: 'failed', ended_at: new Date().toISOString(), result_code: 'registration_page_error', summary: error instanceof Error ? error.message : String(error) });
+        throw error;
+    }
+}
+async function startRegistration(account) {
+    const status = (value, detail) => emit({ type: 'account', account: { row: account.row, status: value, detail, windowId: account.windowId, windowSeq: account.windowSeq } });
+    try {
+        if (!account.windowId)
+            throw new Error('阶段二必须接收阶段一已绑定的 BitBrowser 窗口');
+        if (account.fields.shop_status === '已注册')
+            throw new Error('该账号已标记为已注册');
+        status('注册处理中', '复用阶段一已打开的 BitBrowser 窗口；不刷新 IP、不新建窗口');
+        const result = await recordRegistration(account, async (step) => {
+            let session = sessions.get(account.windowId);
+            await step('Connect to the stage-one window CDP session', async () => {
+                if (!session) {
+                    await openCdp(account.windowId);
+                    session = sessions.get(account.windowId);
+                }
+                if (!session)
+                    throw new Error('无法连接阶段一 CDP 页面');
+                if (!new URL(session.page.url()).hostname.toLowerCase().endsWith('vinted.com'))
+                    throw new Error('阶段一窗口当前未停在 Vinted 页面');
+            });
+            if (!session)
+                throw new Error('无法连接阶段一 CDP 页面');
+            return prepareEmailRegistration(session.page, account.fields.shop_email ?? '', step);
+        });
+        const fieldLabels = { realName: '姓名', login: '用户名', password: '店铺密码', zipCode: 'ZIP code' };
+        status('等待人工指示', `已在邮箱栏填入当前账号邮箱；请补充页面要求的注册资料：${result.missingFields.map(field => fieldLabels[field] ?? field).join('、') || '下一步页面输入'}。未提交表单。`);
+    }
+    catch (error) {
+        status('失败', error instanceof Error ? error.message : String(error));
+    }
 }
 process.on('message', async (message, callback) => {
     if (message?.type === 'stop') {
@@ -175,6 +346,11 @@ process.on('message', async (message, callback) => {
         catch (error) {
             callback?.(error);
         }
+        return;
+    }
+    if (message?.type === 'registration') {
+        await startRegistration(message.account);
+        callback?.(null);
         return;
     }
     if (message?.type !== 'start')
