@@ -10,7 +10,7 @@ const [{ RemoteXPCFacade }, { getConnectedDevices, getOSVersion }] = await Promi
   importDriverModule('node_modules/appium-ios-device/build/lib/utilities.js'),
 ]);
 
-const [udid, expectedVersion] = process.argv.slice(2);
+const [udid, expectedVersion, option] = process.argv.slice(2);
 if (!udid || !expectedVersion) throw new Error('Device ID and expected iOS version are required');
 const devices = await getConnectedDevices();
 if (devices.length !== 1 || devices[0].toLowerCase() !== udid.toLowerCase()) {
@@ -67,7 +67,14 @@ const runnerFinished = runner.run().then(
 );
 
 let ready = false;
+let amgForwarder;
 try {
+  let amgPort;
+  if (option === '--forward-amg') {
+    amgForwarder = await facade.createDevicePortForwarder(0, 8080);
+    await amgForwarder.start();
+    amgPort = amgForwarder.server.address().port;
+  }
   const deadline = Date.now() + 60_000;
   let lastHeartbeat = 0;
   while (!stopping && Date.now() < deadline) {
@@ -81,7 +88,7 @@ try {
       const response = await fetch(`http://127.0.0.1:${localPort}/status`, { signal: AbortSignal.timeout(900) });
       if (response.ok) {
         ready = true;
-        process.stdout.write(`READY ${localPort}\n`);
+        process.stdout.write(`READY ${localPort}${amgPort ? ` ${amgPort}` : ''}\n`);
         break;
       }
     } catch {}
@@ -96,5 +103,6 @@ try {
 } finally {
   process.stdin.destroy();
   await runner.close().catch(() => {});
+  await amgForwarder?.stop().catch(() => {});
   await forwarder.stop().catch(() => {});
 }

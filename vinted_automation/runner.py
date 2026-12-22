@@ -120,12 +120,13 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                  metadata={"action_id": label, "strategy_id": strategy_id,
                                            "device_identifiers_redacted": True}):
                 from .wda_bootstrap import ensure_wda
-                lease = ensure_wda(wda_url=wda_url, udid=udid, device_id=device_id)
+                lease = ensure_wda(wda_url=wda_url, udid=udid, device_id=device_id,
+                                   forward_amg=action_id == "environment.refresh")
                 action_run.update_context(
                     device_id=f"iphone11-ios{lease.os_version}",
                     metadata={"environment_fingerprint": lease.environment_fingerprint,
                               "device_model": "iPhone 11", "ios_version": lease.os_version,
-                              "driver": "WDA direct"},
+                              "driver": "Appium XCUITest" if lease.appium_mode else "WDA direct"},
                 )
                 with action_run.step("Record read-only iOS system version baseline",
                                      target="connected iPhone iOS version",
@@ -144,7 +145,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 browser = (environment_refresh.CUARefreshAck() if browser_mode == "cua"
                            else None)
                 result = action_fn(action_run, wda_url=lease.url, udid=lease.udid,
-                                   device_id=lease.device_id, browser=browser)
+                                   device_id=lease.device_id, browser=browser,
+                                   client_factory=lambda _: client,
+                                   amg_api_url=lease.amg_api_url)
                 _verify_ios_version(action_run, lease)
                 action_run.finish("passed", result_code="action_passed",
                                   summary="Proxy enabled, authorized IP tab refreshed, and AMG one-tap action checked.")

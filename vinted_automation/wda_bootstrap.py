@@ -23,12 +23,14 @@ WDA_PROJECT = (Path.home() / "CodexData/CodexDownloads/vinted-ios/appium-home/no
 
 class WDALease:
     def __init__(self, url: str, coredevice_id: str, udid: str, os_version: str, process=None,
-                 appium_mode: bool = False, server_process=None, appium_wda_url: str | None = None):
+                 appium_mode: bool = False, server_process=None, appium_wda_url: str | None = None,
+                 amg_api_url: str | None = None):
         self.url, self.device_id, self.udid = url, coredevice_id, udid
         self.os_version, self.process = os_version, process
         self.appium_mode = appium_mode
         self.server_process = server_process
         self.appium_wda_url = appium_wda_url
+        self.amg_api_url = amg_api_url
         self.device_lock = None
         self.environment_fingerprint = f"iphone11-ios{os_version}-wda-direct"
 
@@ -180,9 +182,10 @@ def _ready(url: str) -> bool:
 
 
 def ensure_wda(*, run=None, wda_url: str | None = None, udid: str | None = None,
-               device_id: str | None = None, timeout: int = 120) -> WDALease:
+               device_id: str | None = None, timeout: int = 120,
+               forward_amg: bool = False) -> WDALease:
     if os.name == "nt":
-        return _ensure_exclusive_wda_windows(udid=udid, timeout=timeout)
+        return _ensure_exclusive_wda_windows(udid=udid, timeout=timeout, forward_amg=forward_amg)
     core_id, device_udid, os_version = discover_device()
     if device_id:
         core_id = device_id
@@ -226,7 +229,8 @@ def _windows_appium_home() -> Path:
     ))
 
 
-def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int) -> WDALease:
+def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int,
+                                  forward_amg: bool = False) -> WDALease:
     import msvcrt
 
     lock_path = codex_data_dir() / "vinted-automation" / "windows-wda.lock"
@@ -238,7 +242,7 @@ def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int) -> WDALease
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             raise WDAError("Another Windows task is already controlling the USB iPhone") from exc
-        lease = _ensure_wda_windows(udid=udid, timeout=timeout)
+        lease = _ensure_wda_windows(udid=udid, timeout=timeout, forward_amg=forward_amg)
     except BaseException:
         lock.close()
         raise
@@ -269,7 +273,8 @@ def _windows_device_inventory() -> list[dict]:
     return rows if isinstance(rows, list) else []
 
 
-def _ensure_wda_windows(*, udid: str | None, timeout: int) -> WDALease:
+def _ensure_wda_windows(*, udid: str | None, timeout: int,
+                        forward_amg: bool = False) -> WDALease:
     rows = _windows_device_inventory()
     if udid:
         rows = [row for row in rows if row.get("udid", "").lower() == udid.lower()]
@@ -331,8 +336,11 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int) -> WDALease:
         raise WDAError("Windows RemoteXPC XCTest host helper is missing from the project")
     env = os.environ.copy()
     env["APPIUM_HOME"] = str(appium_home)
+    command = ["node", str(helper), device_udid, os_version]
+    if forward_amg:
+        command.append("--forward-amg")
     process = subprocess.Popen(
-        ["node", str(helper), device_udid, os_version], stdin=subprocess.PIPE,
+        command, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         errors="replace", env=env,
         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
@@ -344,11 +352,13 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int) -> WDALease:
                 detail = process.stderr.read(500) if process.stderr else ""
                 raise WDAError("Windows XCTest host failed to start WDA" + (f": {detail.strip()}" if detail else ""))
             line = process.stdout.readline() if process.stdout else ""
-            ready = re.fullmatch(r"READY ([0-9]{1,5})", line.strip())
-            if ready and 0 < int(ready[1]) <= 65535:
+            ready = re.fullmatch(r"READY ([0-9]{1,5})(?: ([0-9]{1,5}))?", line.strip())
+            if ready and (ready[2] is not None) == forward_amg and all(
+                    0 < int(port) <= 65535 for port in ready.groups() if port is not None):
                 return WDALease(base_url, "windows-usbmux", device_udid, os_version,
                                 process, appium_mode=True, server_process=owned_process,
-                                appium_wda_url=f"http://127.0.0.1:{ready[1]}")
+                                appium_wda_url=f"http://127.0.0.1:{ready[1]}",
+                                amg_api_url=f"http://127.0.0.1:{ready[2]}" if forward_amg else None)
             if not line:
                 time.sleep(0.1)
         raise WDAError("Windows XCTest host did not report WDA readiness before timeout")

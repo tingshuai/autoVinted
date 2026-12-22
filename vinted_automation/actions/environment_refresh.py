@@ -112,9 +112,9 @@ def _switch_state(client: WDAClient) -> str:
     return value
 
 
-def _current_amg_record_name(wda_url: str) -> str:
+def _current_amg_record_name(wda_url: str, *, api_url: str | None = None) -> str:
     """Read the selected backup identity from AMG's local API, not visible row counts."""
-    api_base = re.sub(r":8100(?=/|$)", ":8080", wda_url.rstrip("/")) + "/cmd"
+    api_base = (api_url or re.sub(r":8100(?=/|$)", ":8080", wda_url)).rstrip("/") + "/cmd"
     query = urlencode({"fun": "getCurrentRecordName"})
     with urlopen(api_base + "?" + query, timeout=10) as response:
         body = response.read().decode("utf-8", "replace")
@@ -371,12 +371,14 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
         browser: ChromeRefresh | None = None,
         client_factory=WDAClient, sleep=time.sleep,
         switch_timeout: float = 12,
-        amg_current_record_reader=_current_amg_record_name) -> dict:
+        amg_current_record_reader=_current_amg_record_name,
+        amg_api_url: str | None = None) -> dict:
     """Run only environment.refresh; no backup rename or other Vinted actions."""
     resources = WorkflowResources()
     browser = browser or ChromeRefresh(resources)
     client = None
     current_record_before = None
+    record_reader_options = {"api_url": amg_api_url} if amg_api_url else {}
     try:
         with run.step("Open Shadowrocket and inspect proxy switch", target=SHADOWROCKET,
                       metadata={"action_id": "environment.refresh", "phase": "proxy"}) as sid:
@@ -457,7 +459,7 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
             client = client_factory(wda_url)
             client.create_session(bundle_id=resources.amg_bundle_id, udid=udid)
             button, button_diagnostic = _unique_visible(client, NEW_DEVICE_XPATH, resources)
-            current_record_before = amg_current_record_reader(wda_url)
+            current_record_before = amg_current_record_reader(wda_url, **record_reader_options)
             # Confirmation dialogs are not guessed or accepted: only the known unique control is tapped.
             run.record_evidence(sid, {"one_tap_control_unique_visible": True,
                                       **button_diagnostic,
@@ -476,7 +478,7 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
             last_read_error = None
             while time.monotonic() < deadline:
                 try:
-                    current_record_after = amg_current_record_reader(wda_url)
+                    current_record_after = amg_current_record_reader(wda_url, **record_reader_options)
                     last_read_error = None
                     if current_record_after != current_record_before:
                         break

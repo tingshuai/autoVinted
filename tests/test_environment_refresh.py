@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vinted_automation.actions.environment_refresh import (
     ChromeRefresh, NEW_DEVICE_XPATH, run,
@@ -70,6 +70,22 @@ class FakeBrowser:
 
 
 class EnvironmentRefreshTests(unittest.TestCase):
+    def test_uses_forwarded_amg_api_for_both_identity_reads(self):
+        reader = Mock(side_effect=["previous", "new"])
+        appium_url = "http://127.0.0.1:4723"
+        amg_api_url = "http://127.0.0.1:54321"
+        client = FakeWDA(appium_url)
+
+        run(FakeRun(), wda_url=appium_url, udid="device", device_id="device",
+            browser=FakeBrowser(), client_factory=lambda _: client,
+            amg_current_record_reader=reader, amg_api_url=amg_api_url)
+
+        self.assertEqual(reader.call_count, 2)
+        for call in reader.call_args_list:
+            self.assertEqual(call.args, (appium_url,))
+            self.assertEqual(call.kwargs, {"api_url": amg_api_url})
+        self.assertEqual(client.taps, 1)
+
     def test_ip_refresh_requires_explicit_ready_state_before_reloading(self):
         class Browser(ChromeRefresh):
             def __init__(self):
