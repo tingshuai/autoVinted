@@ -63,7 +63,6 @@ export default function App() {
     if (event.type === 'code-ready') setNotice(`第 ${event.row} 行收到当前邮箱匹配验证码；已关联窗口 ${event.windowId}。`);
   }), []);
   const totals = useMemo(() => rows.reduce<Record<string, number>>((a, r) => (a[r.status] = (a[r.status] ?? 0) + 1, a), {}), [rows]);
-  function edit(rowNumber: number, value: string) { setRows(items => items.map(row => row.row === rowNumber ? { ...row, refreshUrl: value } : row)); }
   const running = queue === 'running' || queue === 'stopping';
   const selectedEmails = mail.emails.filter(item => !selectedImport || String(item.import_id) === selectedImport);
   const mailPageCount = Math.max(1, Math.ceil(selectedEmails.length / 20));
@@ -84,7 +83,7 @@ export default function App() {
       window.setTimeout(() => setToast(''), 3200);
     }
   }
-  async function saveSystemConfig() { try { const saved=await window.desktop.setSystemConfig(systemConfig); setSystemConfig(saved); setNotice('系统配置已保存到本机。'); } catch(error) { setNotice(error instanceof Error?error.message:'系统配置保存失败'); } }
+  async function saveSystemConfig() { try { const saved=await window.desktop.setSystemConfig(systemConfig); setSystemConfig(saved); setConfigOpen(false); setNotice('系统配置已保存到本机。'); } catch(error) { setNotice(error instanceof Error?error.message:'系统配置保存失败'); } }
   async function openAccountWindow(item: (typeof mail.emails)[number]) {
     const fields = Object.fromEntries(Object.entries(item.fields).map(([key, field]) => [key, field.value]));
     const row: Row = {row:item.id,fields,refreshUrl:item.ip_refresh_url ?? '',status:'待处理'};
@@ -120,7 +119,7 @@ export default function App() {
 
         <Modal opened={configOpen} onClose={() => setConfigOpen(false)} title="系统配置" centered size="lg">
           <Stack>
-            <Text c="dimmed">刷新链接与 SOCKS5 由你手动填写，配置保存在本机应用数据目录。</Text>
+
             <label className="system-config-field">刷新链接<input className="url-input" value={systemConfig.refreshUrl} onChange={e=>setSystemConfig({...systemConfig,refreshUrl:e.target.value})} placeholder="https://…" /></label>
             <label className="system-config-field">SOCKS5 配置<input className="url-input" value={systemConfig.socks5} onChange={e=>setSystemConfig({...systemConfig,socks5:e.target.value})} placeholder="user:password@host:port 或 host:port" /></label>
             <Group justify="flex-end"><Button onClick={()=>void saveSystemConfig()}>保存</Button></Group>
@@ -160,21 +159,19 @@ export default function App() {
 
         <Paper className="panel" withBorder radius="lg">
           <Group className="panel-head" justify="space-between" align="center">
-            <div><Title order={2}>账号任务</Title><Text c="dimmed">IP 刷新链接按账号单独绑定，任务详情持续更新。</Text></div>
+            <div><Title order={2}>账号任务</Title><Text c="dimmed">刷新链接在系统配置中统一手动设置，任务详情持续更新。</Text></div>
             <Text className="count">{rows.length} ACCOUNTS</Text>
           </Group>
           <ScrollArea className="table-scroll" type="auto" scrollbarSize={10}>
             <Table className="accounts-table" verticalSpacing="md" horizontalSpacing="sm" highlightOnHover>
-              <Table.Thead><Table.Tr><Table.Th>行</Table.Th><Table.Th>IP 刷新链接</Table.Th><Table.Th>当前状态</Table.Th><Table.Th>BitBrowser 窗口</Table.Th><Table.Th>执行详情</Table.Th><Table.Th>恢复 / 回收</Table.Th></Table.Tr></Table.Thead>
+              <Table.Thead><Table.Tr><Table.Th>行</Table.Th><Table.Th>当前状态</Table.Th><Table.Th>BitBrowser 窗口</Table.Th><Table.Th>执行详情</Table.Th><Table.Th>恢复 / 回收</Table.Th></Table.Tr></Table.Thead>
               <Table.Tbody>{rows.map(row => <Table.Tr key={row.row}>
                 <Table.Td className="row-num">{row.row}</Table.Td>
-                
-                <Table.Td><input className="url-input" value={row.refreshUrl} onChange={e => edit(row.row, e.target.value)} placeholder="https://…（仅本账号）" /></Table.Td>
                 <Table.Td><Badge variant="light" color={row.status === '失败' ? 'red' : row.status === '等待人工指示' ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
                 <Table.Td>{row.windowId ? <><Text fw={600}>#{row.windowSeq || '—'}</Text><Text size="sm" c="dimmed">{row.windowId}</Text></> : '—'}</Table.Td>
                 <Table.Td className="detail">{row.detail ?? '等待调度'}</Table.Td>
                 <Table.Td>{row.status === '失败' && <Button variant="subtle" size="sm" disabled={running} onClick={() => { setRows(current => current.map(item => item.row === row.row ? { ...item, status: '待处理', detail: undefined } : item)); void window.desktop.start([{ ...row, status: '待处理', detail: undefined }], 1); }}>重试</Button>}{row.windowId && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!)}>关闭</Button>}</Table.Td>
-              </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={6} className="empty">选择 TXT 文件，预览有效行和错误位置。</Table.Td></Table.Tr>}</Table.Tbody>
+              </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={5} className="empty">选择 TXT 文件，预览有效行和错误位置。</Table.Td></Table.Tr>}</Table.Tbody>
             </Table>
           </ScrollArea>
         </Paper>

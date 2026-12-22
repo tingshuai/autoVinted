@@ -64,7 +64,7 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .mail-accounts-table td { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
 .mail-accounts-table .mail-index { position: sticky; left: 0; z-index: 1; width: 52px; min-width: 52px; max-width: 52px; padding-left: 0; padding-right: 0; text-align: center; background: #fff; box-shadow: 8px 0 12px -12px #18231d; }
 .mail-accounts-table thead .mail-index { z-index: 3; background: #f8faf7; }
-.mail-accounts-table .mail-actions { position: sticky; right: 0; z-index: 1; width: 160px; min-width: 160px; max-width: 160px; background: #fff; box-shadow: -8px 0 12px -12px #18231d; }
+.mail-accounts-table .mail-actions { position: sticky; right: 0; z-index: 1; width: 190px; min-width: 190px; max-width: 190px; background: #fff; box-shadow: -8px 0 12px -12px #18231d; }
 .mail-accounts-table thead .mail-actions { z-index: 3; background: #f8faf7; }
 .mail-action-controls { display: flex; align-items: center; justify-content: flex-start; gap: 8px; }
 .mail-accounts-table .mail-primary { font-weight: 700; }
