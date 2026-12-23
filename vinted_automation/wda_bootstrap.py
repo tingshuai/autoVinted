@@ -276,10 +276,17 @@ def _windows_device_inventory() -> list[dict]:
 def _ensure_wda_windows(*, udid: str | None, timeout: int,
                         forward_amg: bool = False) -> WDALease:
     rows = _windows_device_inventory()
+    if not rows:
+        raise WDAError(
+            "Windows detected no USB-paired iPhone. Reconnect the iPhone to this PC, "
+            "unlock it, and accept Trust This Computer if prompted."
+        )
     if udid:
         rows = [row for row in rows if row.get("udid", "").lower() == udid.lower()]
+        if not rows:
+            raise WDAError("The configured iPhone is not in the Windows USB device inventory")
     if len(rows) != 1:
-        raise WDAError("Windows requires one explicitly selected, USB-paired iOS device")
+        raise WDAError("Multiple USB device matches; select exactly one iPhone with --udid")
     row = rows[0]
     device_udid = row.get("udid")
     os_version = row.get("osVersion")
