@@ -15,6 +15,7 @@ export const FIELD_DEFINITIONS = [
     { key: 'ip_address', label: 'IP' },
     { key: 'ip_expires_at', label: 'IP到期时间' },
     { key: 'shop_status', label: '店铺状态' },
+    { key: 'registration_remark', label: '备注' },
 ];
 export const JSON_FIELDS = FIELD_DEFINITIONS.map(field => field.key);
 export function toStructuredAccount(values) {
@@ -23,13 +24,14 @@ export function toStructuredAccount(values) {
             value: field.key === 'shop_status' ? (values[field.key] ?? '未注册') : (values[field.key] ?? null),
         }]));
 }
-export function browserBinding(account) {
+export function browserBinding(account, country = 'GB') {
     const email = (account.fields.shop_email ?? '').trim().toLowerCase();
     let emailHash = 2166136261;
     for (let index = 0; index < email.length; index++)
         emailHash = Math.imul(emailHash ^ email.charCodeAt(index), 16777619);
     const emailKey = email ? (emailHash >>> 0).toString(16).padStart(8, '0') : `row${account.row}`;
-    return { name: `Vinted-${emailKey}`, remark: `vinted-account:${emailKey}` };
+    const key = country === 'GB' ? emailKey : `${country}-${emailKey}`;
+    return { name: `Vinted-${key}`, remark: `vinted-account:${key}` };
 }
 export function accountForRegistration(requested, saved) {
     const input = requested && typeof requested === 'object' ? requested : {};
@@ -41,7 +43,7 @@ export function accountForRegistration(requested, saved) {
     if (!saved.bitbrowser_window_id || String(input.windowId ?? '') !== String(saved.bitbrowser_window_id))
         throw new Error('请求窗口与该邮箱账号已保存的阶段一绑定不一致');
     const fields = Object.fromEntries(Object.entries(saved.fields ?? {}).map(([key, value]) => [key, value?.value ?? null]));
-    if (fields.shop_status === '已注册')
+    if (['已注册', '已封禁', '正常', '已申诉', '未核实'].includes(fields.shop_status ?? ''))
         throw new Error('该账号已标记为已注册');
     const windowSeq = Number(saved.bitbrowser_window_seq ?? 0) || undefined;
     return { row, fields, refreshUrl: saved.ip_refresh_url ?? '', status: '注册处理中', windowId: String(saved.bitbrowser_window_id), windowSeq };

@@ -22,7 +22,7 @@ npm run dev
 
 ## Local configuration
 
-The country selector below the logo sets the scope for configuration, email resources and workflow operations. The business database is shared across countries. See the [country isolation specification](../docs/desktop/country-isolation.md) for migration and acceptance details.
+The country selector below the logo sets the scope for configuration, email resources and workflow operations. Email imports save the country code selected when the upload begins. The account list displays the country name from each account’s saved country, including older imports. The business database is shared across countries. See the [country isolation specification](../docs/desktop/country-isolation.md) for migration and acceptance details.
 
 The Local API defaults to `http://127.0.0.1:54345`; set `BITBROWSER_API_URL` to override it. `BITBROWSER_TIMEOUT_MS` controls API, refresh and browser timeouts. Configure the mail helper with `XINLAN_API_URL` and `XINLAN_API_KEY`. The current adapter sends `{ "email": "account@example" }` with bearer authorization and expects a response containing the same `email` plus a unique 4–8 digit `code` or `body`. The response email must exactly match the row currently bound to the browser window. No secret values belong in source control or Recorder metadata.
 
@@ -30,9 +30,9 @@ Import accounts from the email accounts page. Configure the authorized HTTPS ref
 
 ## Scope and integration status
 
-The worker refreshes each account's configured URL (falling back to the shared system URL) and requires a success response before creating or opening that row's BitBrowser profile. The workbench queue selects enabled accounts whose shop status is not `已注册`, bounded by the selected concurrency. The email account table also offers a single-account `启动` action. Stage 1 ends after opening that account's Vinted public homepage and recording its window binding. It does not submit account credentials or attempt sign-up. If the public page exposes a login entry, the row stops for operator direction. The user-provided login rules and authorized credentials are required before implementing registration.
+The worker refreshes each account's configured URL (falling back to the shared system URL) and requires a success response before creating or opening that row's BitBrowser profile. The workbench queue selects enabled accounts eligible to start registration, bounded by the selected concurrency. The email account table also offers a single-account `启动` action. Stage 1 ends after opening that account's Vinted public homepage and recording its window binding. It does not submit account credentials or attempt sign-up. If the public page exposes a login entry, the row stops for operator direction. Start the 注册 stage with the separate 邮箱注册 action for the bound account. The workflow records its result and writes the shop name, shop status and remarks back to the account.
 
-The account-window workflow reads the BitBrowser baseline profile to identify the target group and to request fingerprint candidates for new windows. New and reused account windows follow the required settings in the [desktop workflow](../docs/desktop/bitbrowser-vinted-workflow.md).
+The account-window workflow uses the BitBrowser baseline profile to request fingerprint candidates for new windows. Importing an email file creates or reuses a BitBrowser group named `[country code] original filename`. New and existing account windows use the group attached to their source file, the country’s Vinted website as a custom platform, and disabled multi-open. See the [desktop workflow](../docs/desktop/bitbrowser-vinted-workflow.md).
 
 The Xinlan adapter and account/window binding are covered by mocks. No Xinlan endpoint/key was present during acceptance, so real email retrieval and code entry into a login page are not claimed. If a configured run reaches exactly one visible verification input with a supported semantic selector, the worker fetches the exact row mailbox's unique code and fills that field in its bound CDP page without submitting the form.
 
@@ -41,3 +41,5 @@ Each stage-one account launch now writes an independent `BitBrowser account wind
 ## Test database
 
 Acceptance uses `db.client.Recorder` and the service in `db/local_service.py`. When the Mac loopback service is not reachable from Windows, point the recorder at a local service with `VINTED_TEST_DB_URL`; acceptance runs and build artifacts stay under `D:\CodexData\CodexDownloads` where applicable.
+
+The GB appeal stage is available for blocked email accounts. It uses the official notice link and stores a matching support receipt as `已申诉`. Registration without a ban and verified reinstatement use `正常`.

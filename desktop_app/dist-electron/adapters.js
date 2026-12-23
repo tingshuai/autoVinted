@@ -1,3 +1,35 @@
+export function browserProfileFields(policy) {
+    return { platform: policy.platformUrl, platformIcon: 'other', isSynOpen: 0 };
+}
+function matchesBrowserProfile(profile, policy) {
+    const expected = browserProfileFields(policy);
+    return profile?.platform === expected.platform && profile.platformIcon === expected.platformIcon
+        && String(profile.isSynOpen) === String(expected.isSynOpen);
+}
+export async function reconcileBrowserProfile(api, id, policy) {
+    const current = await api.detail(id);
+    if (String(current?.id) !== id)
+        throw new Error('无法读回 BitBrowser 窗口');
+    if (matchesBrowserProfile(current, policy))
+        return;
+    await api.post('/browser/update/partial', { ids: [id], ...browserProfileFields(policy) });
+    const updated = await api.detail(id);
+    if (String(updated?.id) !== id || !matchesBrowserProfile(updated, policy)) {
+        throw new Error('BitBrowser 平台、平台 URL 或多开设置读回不一致');
+    }
+}
+export async function reconcileWindowGroup(api, id, groupId, current) {
+    const profile = current ?? await api.detail(id);
+    if (String(profile?.id) !== id)
+        throw new Error('无法读回比特浏览器窗口分组');
+    if (String(profile.groupId) === groupId)
+        return;
+    await api.post('/browser/group/update', { groupId, browserIds: [id] });
+    const updated = await api.detail(id);
+    if (String(updated?.id) !== id || String(updated.groupId) !== groupId) {
+        throw new Error('比特浏览器窗口分组读回不一致');
+    }
+}
 export class BitBrowserApi {
     base;
     timeout;
@@ -43,7 +75,7 @@ export async function configureWindowFingerprint(api, browserId, current) {
         webGLManufacturer: graphics.webGLManufacturer, webGLRender: graphics.webGLRender,
     };
 }
-export async function createBitBrowserWindow(api, baselineId, groupId, binding, proxy) {
+export async function createBitBrowserWindow(api, baselineId, groupId, binding, proxy, policy) {
     const fingerprint = await configureWindowFingerprint(api, baselineId, {
         isIpCreateTimeZone: true, isIpCreatePosition: false, position: '2', isIpCreateLanguage: true,
         isIpCreateDisplayLanguage: true, openWidth: 1280, openHeight: 720, resolutionType: '0', fontType: '0',
@@ -53,7 +85,7 @@ export async function createBitBrowserWindow(api, baselineId, groupId, binding, 
     });
     // A custom Windows UA lets BitBrowser select either 10 or 11. Its generated UA honors osVersion.
     const result = await api.post('/browser/update', {
-        ...binding, groupId, platform: 'https://www.vinted.com/', platformIcon: 'vinted', url: '', userName: '', password: '',
+        ...binding, groupId, ...browserProfileFields(policy), url: '', userName: '', password: '',
         randomFingerprint: false, browserFingerPrint: { ...fingerprint, userAgent: '' },
         ...proxy, workbench: 'localServer', syncTabs: true, syncCookies: true,
     });
@@ -63,7 +95,11 @@ export async function createBitBrowserWindow(api, baselineId, groupId, binding, 
     const actual = await api.detail(String(id));
     if (String(actual?.id) !== String(id))
         throw new Error('Created window could not be read back');
+    if (String(actual.groupId) !== groupId)
+        throw new Error('新建窗口的比特浏览器分组读回不一致');
     verifyWindowFingerprint(actual.browserFingerPrint);
+    if (!matchesBrowserProfile(actual, policy))
+        throw new Error('新建窗口的平台、平台 URL 或多开设置读回不一致');
     return actual;
 }
 export function verifyWindowFingerprint(actual = {}) {

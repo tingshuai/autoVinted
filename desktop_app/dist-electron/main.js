@@ -1,15 +1,18 @@
 import { app, BrowserWindow, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { fork } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
+import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { migrateCountries, workflowStages } from './countries.js';
-import { BitBrowserApi } from './adapters.js';
+import { BitBrowserApi, reconcileBrowserProfile, reconcileWindowGroup } from './adapters.js';
 import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
 import { IpRefresh } from './ip-refresh.js';
+import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const runExecutable = promisify(execFile);
 let mainWindow = null;
 const ipRefresh = new IpRefresh(status => {
     if (activeRun)
@@ -74,7 +77,12 @@ async function initializeDatabase() {
         await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_seq TEXT`);
         await client.query(`UPDATE email_accounts SET fields = jsonb_build_object('shop_email', jsonb_build_object('label','店铺邮箱','value',email)) WHERE fields IS NULL`);
         await client.query(`UPDATE email_accounts SET fields = jsonb_set(fields, '{shop_status}', jsonb_build_object('label','店铺状态','value','未注册'), true) WHERE fields->'shop_status' IS NULL OR fields->'shop_status'->>'value' IS NULL`);
+        await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"正常"') WHERE fields->'shop_status'->>'value'='未核实'`);
         await migrateCountries(client, config);
+        await client.query(`INSERT INTO country_workflows(country_code, version, stages)
+      SELECT country_code, version + 1, stages || $1::jsonb
+      FROM (SELECT DISTINCT ON (country_code) * FROM country_workflows ORDER BY country_code, version DESC) latest
+      WHERE NOT stages @> $1::jsonb OR stages->'appeal' IS DISTINCT FROM $1::jsonb->'appeal'`, [JSON.stringify(workflowStages)]);
         await client.query('COMMIT');
     }
     catch (error) {
@@ -84,6 +92,16 @@ async function initializeDatabase() {
     finally {
         client.release();
     }
+}
+async function getBrowserProfilePolicy(country) {
+    const { rows } = await database.query(`
+    SELECT platform_type AS "platformType", platform_url AS "platformUrl",
+           allow_multiple_open AS "allowMultipleOpen"
+    FROM country_browser_profiles WHERE country_code=$1
+  `, [country]);
+    if (!rows[0])
+        throw new Error('当前国家尚未配置 Vinted 平台地址');
+    return rows[0];
 }
 async function getConfig(country) {
     const result = await database.query('SELECT refresh_url AS "refreshUrl", socks5 FROM country_config WHERE country_code=$1', [country]);
@@ -119,6 +137,7 @@ async function finishRun(status) {
     await database.query('UPDATE country_workflow_runs SET status=$2 WHERE id=$1', [run.id, status]);
 }
 async function dispatch(country, stage, payload) {
+    const browserProfile = await getBrowserProfilePolicy(country);
     const result = await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1', [country]);
     const definition = result.rows[0];
     if (!definition || JSON.stringify(definition.stages[stage]) !== JSON.stringify(workflowStages[stage])) {
@@ -133,7 +152,7 @@ async function dispatch(country, stage, payload) {
         const run = await database.query('INSERT INTO country_workflow_runs(country_code,version,stage) VALUES($1,$2,$3) RETURNING id', [country, definition.version, stage]);
         pendingRun.id = run.rows[0].id;
         publish(country, { type: 'queue', status: 'running' });
-        child.send({ ...payload, workflow: { country, version: definition.version, runId: pendingRun.id } }, error => {
+        child.send({ ...payload, workflow: { country, browserProfile, version: definition.version, runId: pendingRun.id } }, error => {
             if (error && activeRun === pendingRun) {
                 publish(country, { type: 'queue', status: 'completed' });
                 void finishRun('failed').catch(console.error);
@@ -183,10 +202,69 @@ function launchWorker() {
         if (!country)
             return;
         updateTrayFromWorker(message);
-        if (message.type === 'registration-complete' || (message.type === 'queue' && ['completed', 'stopped'].includes(message.status))) {
+        if (message.type === 'registration-complete' || message.type === 'appeal-complete' || (message.type === 'queue' && ['completed', 'stopped'].includes(message.status))) {
             void finishRun(message.status === 'completed' && queueHadError ? 'failed' : message.status).catch(console.error);
-            if (message.type === 'registration-complete')
+            if (message.type === 'registration-complete' || message.type === 'appeal-complete')
                 publish(country, { type: 'queue', status: 'completed' });
+        }
+        if (message.type === 'appeal-write') {
+            void (async () => {
+                try {
+                    const { attempt, confirmed, row, windowId } = message;
+                    if (message.reinstated) {
+                        const restored = await database.query(`UPDATE email_accounts SET fields=(fields - 'appeal_attempt') ||
+              jsonb_build_object('shop_status', jsonb_build_object('label','店铺状态','value','正常'))
+              WHERE id=$1 AND country_code=$2 AND bitbrowser_window_id=$3
+              AND fields->'shop_status'->>'value' IN ('已申诉','已封禁')`, [row, country, windowId]);
+                        if (!restored.rowCount)
+                            throw new Error('解封复核对应的账号状态或窗口已变化');
+                        child.send({ type: 'binding-result', requestId: message.requestId, ok: true });
+                        publish(country, { type: 'appeal-saved', status: '正常' });
+                        return;
+                    }
+                    const update = confirmed
+                        ? { shop_status: { label: '店铺状态', value: '已申诉' } }
+                        : { appeal_attempt: attempt };
+                    const saved = await database.query(`UPDATE email_accounts SET fields=fields || $1::jsonb
+            WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 AND fields->'shop_status'->>'value'='已封禁'
+            AND (CASE WHEN $5 THEN fields->'appeal_attempt'=$6::jsonb ELSE fields->'appeal_attempt' IS NULL END)
+            RETURNING id`, [JSON.stringify(update), row, country, windowId, confirmed, JSON.stringify(attempt)]);
+                    if (!saved.rowCount)
+                        throw new Error('申诉状态或窗口绑定已变化');
+                    child.send({ type: 'binding-result', requestId: message.requestId, ok: true });
+                    if (confirmed)
+                        publish(country, { type: 'appeal-saved', status: '已申诉' });
+                }
+                catch (error) {
+                    child.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+                }
+            })();
+            return;
+        }
+        if (message.type === 'registration-result') {
+            void (async () => {
+                try {
+                    const { status, remark, username, attemptedUsername } = message.result;
+                    if (!['已封禁', '正常', '注册失败', '未知'].includes(status))
+                        throw new Error('注册状态无效');
+                    const fields = {
+                        shop_status: { label: '店铺状态', value: status },
+                        registration_remark: { label: '备注', value: remark || null },
+                        registration_attempt: { value: attemptedUsername || null },
+                        ...(['已封禁', '正常'].includes(status) && username
+                            ? { shop_name: { label: '店铺名', value: username } } : {}),
+                    };
+                    const result = await database.query('UPDATE email_accounts SET fields = fields || $1::jsonb WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 RETURNING id', [JSON.stringify(fields), message.row, country, message.windowId]);
+                    if (!result.rowCount)
+                        throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
+                    child.send({ type: 'binding-result', requestId: message.requestId, ok: true });
+                    publish(country, { type: 'registration-saved', status });
+                }
+                catch (error) {
+                    child.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+                }
+            })();
+            return;
         }
         if (message?.type !== 'window-binding') {
             publish(country, message);
@@ -249,7 +327,7 @@ countryHandler('system-config:set', async (country, config) => {
 countryHandler('email-accounts:list', async (country) => {
     await ensureDatabase();
     const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
-    const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id', [country]);
+    const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
     return { imports: result.rows, emails: emails.rows };
 });
 countryHandler('email-accounts:set-enabled', async (country, id, enabled) => {
@@ -261,7 +339,7 @@ countryHandler('email-accounts:set-enabled', async (country, id, enabled) => {
 });
 countryHandler('email-accounts:set-shop-status', async (country, id, shopStatus) => {
     await ensureDatabase();
-    if (!['已注册', '未注册'].includes(shopStatus))
+    if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知'].includes(shopStatus))
         throw new Error('店铺状态无效');
     const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country]);
     if (!result.rowCount)
@@ -308,22 +386,24 @@ countryHandler('email-accounts:import', async (country, filename, input) => {
     const source = typeof input === 'string' ? Buffer.from(input) : Buffer.from(new Uint8Array(input));
     const contents = source.toString('utf8');
     const parsed = parseTxt(contents);
-    const accounts = parsed.rows.map(row => toStructuredAccount(row.fields));
+    const accounts = parsed.rows.map(row => toStructuredAccount({ ...row.fields, country }));
     if (!accounts.length) {
         const emails = [...new Set((contents.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(value => value.toLowerCase()))];
-        accounts.push(...emails.map(email => toStructuredAccount({ shop_email: email })));
+        accounts.push(...emails.map(email => toStructuredAccount({ shop_email: email, country })));
     }
     if (!accounts.length)
         throw new Error('文件中没有找到有效邮箱地址');
     const client = await database.connect();
     try {
         await client.query('BEGIN');
-        const batch = await client.query('INSERT INTO email_imports(filename,email_count,country_code,source_contents) VALUES($1,$2,$3,$4) RETURNING id', [path.basename(filename), accounts.length, country, source]);
+        const sourceFilename = path.basename(filename);
+        const batch = await client.query('INSERT INTO email_imports(filename,email_count,country_code,source_contents) VALUES($1,$2,$3,$4) RETURNING id', [sourceFilename, accounts.length, country, source]);
         for (const account of accounts) {
             const email = account.shop_email.value;
             if (email)
                 await client.query('INSERT INTO email_accounts(import_id,email,fields,country_code) VALUES($1,$2,$3::jsonb,$4)', [batch.rows[0].id, email, JSON.stringify(account), country]);
         }
+        await ensureImportGroup(client, new BitBrowserApi(), country, sourceFilename, true);
         await client.query('COMMIT');
         return { imported: accounts.length };
     }
@@ -342,16 +422,35 @@ countryHandler('worker:restart', () => {
     return { ok: true };
 });
 countryHandler('queue:start', async (country, accounts, concurrency) => {
-    const rows = await database.query(`SELECT id, fields, ip_refresh_url FROM email_accounts
-    WHERE country_code=$1 AND id=ANY($2::bigint[]) AND enabled`, [country, accounts.map(account => account.row)]);
+    const rows = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, i.filename
+    FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
+    WHERE e.country_code=$1 AND e.id=ANY($2::bigint[]) AND e.enabled
+    AND COALESCE(e.fields->'shop_status'->>'value','未注册') NOT IN ('已注册','已封禁','已申诉','正常','未核实')`, [country, accounts.map(account => account.row)]);
     if (rows.rowCount !== accounts.length || !rows.rowCount)
         throw new Error('邮箱账号不存在或已停用');
+    const groups = new Map();
+    const api = new BitBrowserApi();
+    for (const filename of new Set(rows.rows.map(row => String(row.filename)))) {
+        groups.set(filename, await resolveImportGroup(database, api, country, filename));
+    }
     const scopedAccounts = rows.rows.map(row => ({
+        groupId: groups.get(row.filename),
         row: row.id,
         fields: Object.fromEntries(Object.entries(row.fields).map(([key, field]) => [key, field.value])),
         refreshUrl: row.ip_refresh_url ?? '',
+        windowId: row.bitbrowser_window_id ?? undefined,
     }));
     return dispatch(country, 'prepare', { type: 'start', accounts: scopedAccounts, concurrency, systemConfig: await getConfig(country) });
+});
+countryHandler('appeal:start', async (country, id) => {
+    if (country !== 'GB')
+        throw new Error('该国家尚未配置申诉流程');
+    const result = await database.query(`SELECT id, bitbrowser_window_id, fields->'appeal_attempt' AS pending
+    FROM email_accounts WHERE id=$1 AND country_code=$2 AND fields->'shop_status'->>'value'='已封禁'`, [id, country]);
+    const account = result.rows[0];
+    if (!account?.bitbrowser_window_id)
+        throw new Error('申诉需要已封禁且已绑定窗口的邮箱账号');
+    return dispatch(country, 'appeal', { type: 'appeal', account });
 });
 countryHandler('registration:start', async (country, requested) => {
     if (!worker?.connected)
@@ -360,11 +459,14 @@ countryHandler('registration:start', async (country, requested) => {
     const rowId = Number(requested?.row);
     if (!Number.isSafeInteger(rowId) || rowId < 1)
         throw new Error('邮箱账号行无效');
-    const result = await database.query('SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq FROM email_accounts WHERE id=$1 AND country_code=$2 AND enabled', [rowId, country]);
+    const result = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename
+    FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
+    WHERE e.id=$1 AND e.country_code=$2 AND e.enabled`, [rowId, country]);
     if (!result.rowCount)
         throw new Error('邮箱账号不存在');
     const account = accountForRegistration(requested, result.rows[0]);
-    return dispatch(country, 'registration', { type: 'registration', account });
+    const groupId = await resolveImportGroup(database, new BitBrowserApi(), country, result.rows[0].filename);
+    return dispatch(country, 'registration', { type: 'registration', account: { ...account, groupId } });
 });
 countryHandler('queue:stop', country => {
     if (activeRun?.country !== country)
@@ -377,11 +479,39 @@ countryHandler('email-accounts:open-window', async (country, id) => {
     if (!/^[1-9]\d{0,18}$/.test(rowId))
         throw new Error('邮箱账号行无效');
     await ensureDatabase();
-    const result = await database.query('SELECT bitbrowser_window_id FROM email_accounts WHERE id=$1 AND country_code=$2', [rowId, country]);
+    const result = await database.query(`SELECT e.bitbrowser_window_id, e.fields->'shop_status'->>'value' AS shop_status, i.filename
+    FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
+    WHERE e.id=$1 AND e.country_code=$2`, [rowId, country]);
     const windowId = result.rows[0]?.bitbrowser_window_id?.trim();
     if (!windowId)
         throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
-    await new BitBrowserApi().open(windowId);
+    const api = new BitBrowserApi();
+    const groupId = await resolveImportGroup(database, api, country, result.rows[0].filename);
+    await reconcileWindowGroup(api, windowId, groupId);
+    await reconcileBrowserProfile(api, windowId, await getBrowserProfilePolicy(country));
+    let browserPid = Number(await api.pids(windowId));
+    if (!browserPid) {
+        await api.open(windowId);
+        browserPid = Number(await api.pids(windowId));
+    }
+    if (!Number.isSafeInteger(browserPid) || browserPid <= 0 || browserPid > 0x7fffffff) {
+        throw new Error('已打开绑定窗口，但无法确认比特浏览器进程');
+    }
+    const focusScript = app.isPackaged
+        ? path.join(process.resourcesPath, 'focus-browser-window.ps1')
+        : path.join(app.getAppPath(), 'scripts/focus-browser-window.ps1');
+    try {
+        await runExecutable('powershell.exe', [
+            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+            focusScript, String(browserPid),
+        ], { windowsHide: true, timeout: 12000 });
+    }
+    catch {
+        throw new Error('已打开绑定窗口，但 Windows 未能将它切到前台');
+    }
+    if (country === 'GB' && !activeRun && ['已申诉', '已封禁'].includes(result.rows[0]?.shop_status)) {
+        await dispatch(country, 'appeal', { type: 'appeal', recheck: true, account: { id: rowId, bitbrowser_window_id: windowId } });
+    }
 });
 countryHandler('bitbrowser:close', async (country, windowId) => {
     const result = await database.query('SELECT 1 FROM email_accounts WHERE country_code=$1 AND bitbrowser_window_id=$2', [country, windowId]);

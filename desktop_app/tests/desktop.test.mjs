@@ -4,6 +4,8 @@ import { accountForRegistration, browserBinding, parseTxt, runQueue, toStructure
 import { BitBrowserApi, createBitBrowserWindow, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, reconcileWindowOsVersion, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
 import { prepareEmailRegistration } from '../dist-electron/registration.js';
 
+const gbPolicy = { platformType: 'custom', platformUrl: 'https://www.vinted.co.uk/', allowMultipleOpen: false };
+
 test('a new BitBrowser window delegates UA generation and rejects a wrong OS without a second write', async () => {
   const calls = [];
   const api = {
@@ -13,17 +15,21 @@ test('a new BitBrowser window delegates UA generation and rejects a wrong OS wit
         return { data: { webGLManufacturer: 'AMD', webGLRender: 'AMD Radeon' } };
       }
       assert.equal(route, '/browser/update');
+      assert.equal(request.platform, gbPolicy.platformUrl);
+      assert.equal(request.platformIcon, 'other');
+      assert.equal(request.isSynOpen, 0);
+      assert.equal(request.url, '');
       assert.equal(request.browserFingerPrint.userAgent, '');
       assert.equal(request.browserFingerPrint.osVersion, '10');
       return { data: { id: 'new-profile' } };
     },
     async detail(id) {
       calls.push('detail');
-      return { id, browserFingerPrint: { ostype: 'PC', os: 'Win32', osVersion: '11' } };
+      return { id, groupId: 'group', browserFingerPrint: { ostype: 'PC', os: 'Win32', osVersion: '11' } };
     },
   };
   await assert.rejects(
-    createBitBrowserWindow(api, 'baseline', 'group', { name: 'test', remark: 'test' }, parseSocks5Config('127.0.0.1:65534')),
+    createBitBrowserWindow(api, 'baseline', 'group', { name: 'test', remark: 'test' }, parseSocks5Config('127.0.0.1:65534'), gbPolicy),
     /osVersion/,
   );
   assert.deepEqual(calls, ['/browser/fingerprint/random', '/browser/update', 'detail']);
@@ -58,12 +64,12 @@ test('refresh countdown parser reads JSON and localized response text', () => {
   assert.equal(parseRefreshCountdown('{"success":true}'), 0);
 });
 
-test('stage 1: three-column TXT preserves order, trims edges and maps all 16 JSON fields including 2FA', () => {
+test('stage 1: three-column TXT preserves order, trims edges and maps all 17 JSON fields including 2FA', () => {
   const parsed = parseTxt(' one@example.test ---- Pass A ---- TOTP-X \r\n\r\ntwo@example.test ---- pass-B ---- TOTP-Y');
   assert.equal(parsed.totalLines, 2); assert.equal(parsed.rows.length, 2); assert.equal(parsed.errors.length, 0);
   assert.deepEqual(parsed.rows.map(row => row.fields.shop_email), ['one@example.test', 'two@example.test']);
   assert.equal(parsed.rows[0].fields.shop_email_password, 'Pass A'); assert.equal(parsed.rows[0].fields.two_factor_auth, 'TOTP-X');
-  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 16);
+  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 17);
   for (const key of ['shop_type','ad_phone_number','country','shop_name','registration_date','shop_password','recovery_email','login_credentials','shop_verification_phone','email_verification_phone','ip_address','ip_expires_at','shop_status']) assert.equal(parsed.rows[0].fields[key], null);
 });
 test('stage 1: third TXT column is classified as recovery email, 2FA or full login credential payload', () => {
@@ -84,7 +90,7 @@ test('stage 1: malformed and empty columns point to the physical source line', (
 test('structured account data uses stable keys with labels and values', () => {
   const row = parseTxt('one@example.test ---- MailPass ---- TOTP-X').rows[0];
   const account = toStructuredAccount(row.fields);
-  assert.equal(Object.keys(account).length, 16);
+  assert.equal(Object.keys(account).length, 17);
   assert.deepEqual(account.shop_email, { label: '店铺邮箱', value: 'one@example.test' });
   assert.deepEqual(account.shop_email_password, { label: '店铺邮箱密码', value: 'MailPass' });
   assert.deepEqual(account.two_factor_auth, { label: '2FA', value: 'TOTP-X' });
@@ -115,12 +121,12 @@ test('stage 2: refresh links are independent per account and do not change TXT f
 test('stage 2: email registration preparation fills only the bound email and reports required user fields', async () => {
   let email = '';
   const page = {
-    url: () => 'https://www.vinted.com/member/register/email',
+    url: () => 'https://www.vinted.co.uk/member/register/email',
     locator: selector => selector === 'input[name="email"]'
       ? { count: async () => 1, isVisible: async () => true, fill: async value => { email = value; }, inputValue: async () => email }
       : { evaluateAll: async () => ['realName', 'login', 'password', 'zipCode'] },
   };
-  const result = await prepareEmailRegistration(page, 'first@example.test');
+  const result = await prepareEmailRegistration(page, 'first@example.test', gbPolicy.platformUrl);
   assert.equal(email, 'first@example.test');
   assert.deepEqual(result, { stage: 'waiting-user-input', emailEntered: true, missingFields: ['realName', 'login', 'password', 'zipCode'] });
 });
@@ -128,19 +134,19 @@ test('stage 2: registration preparation records separate field entry and missing
   let email = '';
   const names = [];
   const page = {
-    url: () => 'https://www.vinted.com/member/register/email',
+    url: () => 'https://www.vinted.co.uk/member/register/email',
     locator: selector => selector === 'input[name="email"]'
       ? { count: async () => 1, isVisible: async () => true, fill: async value => { email = value; }, inputValue: async () => email }
       : { evaluateAll: async () => ['realName', 'password', 'zipCode'] },
   };
   const runStep = async (name, operation) => { names.push(name); return operation(); };
-  const result = await prepareEmailRegistration(page, 'first@example.test', runStep);
+  const result = await prepareEmailRegistration(page, 'first@example.test', gbPolicy.platformUrl, runStep);
   assert.deepEqual(names, ['Fill and verify the first mailbox email', 'Inspect remaining required registration fields']);
   assert.deepEqual(result.missingFields, ['realName', 'password', 'zipCode']);
 });
 test('stage 2: registration preparation rejects a non-Vinted window without typing', async () => {
   const page = { url: () => 'https://example.test/member/register/email' };
-  await assert.rejects(() => prepareEmailRegistration(page, 'first@example.test'), /不是 Vinted 页面/);
+  await assert.rejects(() => prepareEmailRegistration(page, 'first@example.test', gbPolicy.platformUrl), /所属国家的 Vinted 页面/);
 });
 test('stage 3 mock: IP refresher validates success, HTTP errors and rejects non-HTTPS remote links', async t => {
   const original = globalThis.fetch;

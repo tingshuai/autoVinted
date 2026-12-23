@@ -1,0 +1,111 @@
+import { randomInt } from 'node:crypto';
+import { verifyVintedPage } from './registration.js';
+const openings = [
+    'I am appealing the permanent restriction on this Vinted account.',
+    'Please review the decision to permanently block my account.',
+    'I would like to challenge the account ban described in your notice.',
+    'Could your moderation team reconsider the permanent suspension of my account?',
+    'I am writing to request a review of the decision in my account ban notice.',
+    'I would appreciate a manual review of the restriction placed on my Vinted account.',
+];
+const requests = [
+    'Please compare the decision with the registration and account activity records and let me know which particular activity prompted the ban.',
+    'Could you check the account history around registration and clarify which action the moderation decision concerns?',
+    'Please review the events around account creation and explain the specific basis for keeping the restriction if it is upheld.',
+    'I would be grateful if a reviewer could check the registration history and identify the activity I should address in response to the notice.',
+    'Please look at the activity recorded when the account was set up. If further information would help you assess the decision, please let me know what you need.',
+];
+export const englishAppeals = openings.flatMap(opening => requests.map(request => `${opening} ${request} If the restriction was applied in error, please restore access. Thank you for reviewing my case.`));
+const locales = {
+    en: {
+        inbox: /^(?:Inbox|Messages)$/i, notice: /^Account banned$/i, appeal: /^appeal$/i,
+        eligibility: /none of the above apply to my case/i, acknowledgement: /I acknowledge and wish to continue/i,
+        continue: /^Continue$/i, form: /^Appeal a decision$/i, submit: /^Submit appeal$/i,
+        support: /^Vinted support$/i, templates: englishAppeals,
+    },
+};
+async function one(locator, error) {
+    const visible = locator.filter({ visible: true });
+    await visible.first().waitFor({ timeout: 10000 }).catch(() => { throw new Error(error); });
+    if (await visible.count() !== 1)
+        throw new Error(error);
+    return visible;
+}
+export async function appealAccount(page, platformUrl, country, step, pending, persist) {
+    const location = () => verifyVintedPage(page.url(), platformUrl);
+    location();
+    const language = (await page.locator('html').getAttribute('lang'))?.toLowerCase().split('-')[0];
+    if (country !== 'GB' || (language && language !== 'en'))
+        throw new Error('该国家或页面语言尚未配置申诉流程');
+    const labels = locales.en;
+    const inbox = () => page.locator('header a[href="/inbox"]').or(page.getByRole('link', { name: labels.inbox }));
+    const receipt = async (body) => {
+        await page.waitForURL(url => /^\/inbox\/[^/]+\/?$/.test(url.pathname), { timeout: 12000 });
+        location();
+        await page.getByText(labels.support).filter({ visible: true }).first().waitFor({ timeout: 12000 });
+        await one(page.getByText(body, { exact: true }), '客服会话内未找到本次申诉正文');
+    };
+    if (pending) {
+        const saved = pending;
+        await step('恢复并核对已尝试提交的申诉', async () => {
+            await receipt(saved.body);
+            await persist(saved, true);
+        });
+        return;
+    }
+    await step('打开收件箱', async () => {
+        await (await one(inbox(), '找不到唯一的收件箱入口')).click();
+        await page.waitForURL(url => /^\/inbox(?:\/|$)/.test(url.pathname), { timeout: 10000 });
+        location();
+    });
+    const decision = await step('定位官方封禁通知', async () => {
+        const notice = await one(page.getByText(labels.notice, { exact: true }), '找不到唯一的封禁通知');
+        await notice.click();
+        await page.waitForURL(url => /^\/inbox\/[^/]+\/?$/.test(url.pathname), { timeout: 10000 });
+        const thread = location().pathname;
+        if (!/^\/inbox\/[^/]+\/?$/.test(thread))
+            throw new Error('无法识别封禁通知会话');
+        const link = await one(page.getByRole('link', { name: labels.appeal }), '找不到唯一的官方申诉链接');
+        const target = new URL(await link.getAttribute('href') ?? '', page.url());
+        verifyVintedPage(target.href, platformUrl);
+        if (!/^\/dsa\/(?:appeal_education|notice_appeal)$/.test(target.pathname) ||
+            target.searchParams.get('conversation_id') !== thread.split('/')[2])
+            throw new Error('申诉入口与封禁通知不匹配');
+        await link.click();
+        return thread;
+    });
+    const acknowledge = async (name) => {
+        location();
+        const checkbox = await one(page.getByRole('checkbox', { name }), '找不到唯一的申诉复选框');
+        await checkbox.check();
+        await (await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮')).click();
+    };
+    await step('确认申诉资格', () => acknowledge(labels.eligibility));
+    await step('确认申诉条件', () => acknowledge(labels.acknowledgement));
+    const template = randomInt(labels.templates.length);
+    const body = labels.templates[template];
+    const attempt = { decision, body, template: template + 1 };
+    await step(`填写申诉模板 ${attempt.template}`, async () => {
+        await one(page.getByRole('heading', { name: labels.form }), '未识别到申诉表单');
+        location();
+        const input = await one(page.getByRole('textbox'), '找不到唯一的申诉输入框');
+        const max = Number(await input.getAttribute('maxlength'));
+        if (body.length < 100 || body.length > (max > 0 ? Math.min(1900, max) : 1900) || /[\[\]{}]/.test(body)) {
+            throw new Error('申诉正文长度或格式无效');
+        }
+        await input.fill(body);
+        if (await input.inputValue() !== body)
+            throw new Error('申诉正文回读不一致');
+    });
+    await step('提交申诉', async () => {
+        const submit = await one(page.getByRole('button', { name: labels.submit }), '找不到唯一的提交按钮');
+        if (!await submit.isEnabled())
+            throw new Error('申诉表单禁止提交');
+        await persist(attempt, false);
+        await submit.click();
+    });
+    await step('核对客服回执', async () => {
+        await receipt(body);
+        await persist(attempt, true);
+    });
+}

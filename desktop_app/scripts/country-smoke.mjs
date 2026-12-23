@@ -15,7 +15,20 @@ const profile = 'D:/CodexData/CodexDownloads/' + name;
 let app;
 let releaseWorker;
 const workerGate = new Promise(resolve => { releaseWorker = resolve; });
+const groups = [];
 const bitBrowser = createServer(async (request, response) => {
+  if (request.url === '/group/list' || request.url === '/group/add') {
+    let input = '';
+    for await (const chunk of request) input += chunk;
+    let data = { totalNum: groups.length, list: groups };
+    if (request.url === '/group/add') {
+      const { groupName } = JSON.parse(input);
+      data = { id: `group-${groups.length + 1}`, groupName };
+      groups.push(data);
+    }
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ success: true, data }));
+    return;
+  }
   if (request.url !== '/browser/list') {
     response.writeHead(404).end();
     return;
@@ -77,10 +90,17 @@ try {
   assert.deepEqual(countries, [{ code: 'GB', name: '英国' }]);
   const legacy = await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
   assert.equal(legacy.emails[0].email, 'legacy@example.invalid');
+  assert.deepEqual(legacy.emails[0].fields.country, { label: '国家', value: 'GB' });
   assert.equal(legacy.imports[0].filename, 'legacy.txt');
   assert.equal((await page.evaluate(() => window.desktop.getSystemConfig('GB'))).refreshUrl, 'https://legacy.invalid');
   assert.equal((await database.query("SELECT source_contents FROM email_imports WHERE filename='legacy.txt'")).rows[0].source_contents, null);
   await database.query("INSERT INTO countries VALUES ('IT','意大利')");
+  await database.query("INSERT INTO country_browser_profiles (country_code, platform_url) VALUES ('IT','https://www.vinted.it/')");
+  assert.deepEqual((await database.query('SELECT * FROM country_browser_profiles ORDER BY country_code')).rows, [
+    { country_code: 'GB', platform_type: 'custom', platform_url: 'https://www.vinted.co.uk/', allow_multiple_open: false },
+    { country_code: 'IT', platform_type: 'custom', platform_url: 'https://www.vinted.it/', allow_multiple_open: false },
+  ]);
+  await assert.rejects(database.query("UPDATE country_browser_profiles SET allow_multiple_open=true WHERE country_code='IT'"), { code: '23514' });
   await database.query("INSERT INTO country_workflows VALUES ('IT',1,$1)", [JSON.stringify(workflowStages)]);
   await page.reload();
   const selector = page.locator('input[aria-label="国家"]');
@@ -92,24 +112,38 @@ try {
   await select('意大利');
   await page.getByLabel('邮箱账号').click();
   assert.equal(await page.getByRole('cell', { name: 'legacy@example.invalid', exact: true }).count(), 0);
-  const contents = Buffer.from('shared@example.invalid\r\n');
+  const contents = Buffer.from('shared@example.invalid----test-password----test-2fa\r\n');
+  const fallbackContents = Buffer.from('shared@example.invalid\r\n');
   await page.locator('input[type=file]').first().setInputFiles({ name: 'shared.txt', mimeType: 'text/plain', buffer: contents });
   await page.getByRole('cell', { name: 'shared@example.invalid', exact: true }).waitFor();
+  await page.getByRole('row').filter({ hasText: 'shared@example.invalid' }).getByRole('cell', { name: '意大利', exact: true }).waitFor();
   await select('英国');
   await page.getByLabel('邮箱账号').click();
   await page.getByRole('cell', { name: 'legacy@example.invalid', exact: true }).waitFor();
   assert.equal(await page.getByRole('cell', { name: 'shared@example.invalid', exact: true }).count(), 0);
-  await page.locator('input[type=file]').first().setInputFiles({ name: 'shared.txt', mimeType: 'text/plain', buffer: contents });
+  await page.locator('input[type=file]').first().setInputFiles({ name: 'shared.txt', mimeType: 'text/plain', buffer: fallbackContents });
   await page.getByRole('cell', { name: 'shared@example.invalid', exact: true }).waitFor();
+  await page.getByRole('row').filter({ hasText: 'shared@example.invalid' }).getByRole('cell', { name: '英国', exact: true }).waitFor();
   await page.evaluate(async () => {
     await window.desktop.setSystemConfig({ refreshUrl: '', socks5: '' }, 'GB');
     await window.desktop.setSystemConfig({ refreshUrl: 'https://italy.invalid', socks5: 'italy.invalid:1080' }, 'IT');
   });
-  const imported = (await database.query(`SELECT a.id, i.id AS import_id, i.country_code, i.source_contents
+  const importGroups = (await database.query("SELECT * FROM email_import_groups WHERE filename='shared.txt' ORDER BY country_code")).rows;
+  assert.deepEqual(importGroups, [
+    { country_code: 'GB', filename: 'shared.txt', group_id: 'group-2' },
+    { country_code: 'IT', filename: 'shared.txt', group_id: 'group-1' },
+  ]);
+  assert.deepEqual(groups.map(group => group.groupName), ['[IT] shared.txt', '[GB] shared.txt']);
+  const imported = (await database.query(`SELECT a.id, i.id AS import_id, i.country_code, i.source_contents, a.fields->'country' AS country_field
     FROM email_accounts a JOIN email_imports i ON i.id=a.import_id
     WHERE i.filename='shared.txt' ORDER BY i.country_code`)).rows;
   assert.deepEqual(imported.map(row => row.country_code), ['GB', 'IT']);
-  assert.ok(imported.every(row => row.source_contents.equals(contents)));
+  assert.ok(imported[0].source_contents.equals(fallbackContents));
+  assert.ok(imported[1].source_contents.equals(contents));
+  assert.deepEqual(imported.map(row => row.country_field), [
+    { label: '国家', value: 'GB' },
+    { label: '国家', value: 'IT' },
+  ]);
   const gb = imported[0];
   await assert.rejects(database.query("INSERT INTO email_accounts(import_id,email,country_code) VALUES($1,'wrong@example.invalid','IT')", [gb.import_id]), { code: '23503' });
   for (const [method, args] of [
@@ -152,7 +186,7 @@ try {
   assert.equal(restarted.emails.emails[0].email, 'shared@example.invalid');
   const workflows = (await database.query('SELECT country_code,version,stages FROM country_workflows ORDER BY country_code')).rows;
   assert.deepEqual(workflows.map(row => row.country_code), ['GB', 'IT']);
-  assert.ok(workflows.every(row => row.version === 1 && row.stages.prepare.length === 8 && row.stages.registration.length === 5));
+  assert.ok(workflows.every(row => row.version === 1 && JSON.stringify(row.stages.prepare) === JSON.stringify(workflowStages.prepare) && JSON.stringify(row.stages.registration) === JSON.stringify(workflowStages.registration)));
   console.log('PASS UK/Italy migration rollback, restart persistence, original bytes, country UI, event filtering, and cross-country rejection');
 } catch (error) {
   console.error(error);

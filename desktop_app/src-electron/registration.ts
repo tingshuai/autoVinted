@@ -6,17 +6,21 @@ export type RegistrationPreparation = {
 
 export type RegistrationStepRunner = <T>(name: string, operation: () => Promise<T>) => Promise<T>;
 
-const registrationHost = (page: any) => {
-  const url = new URL(page.url());
-  const hostname = url.hostname.toLowerCase();
-  if (hostname !== 'vinted.com' && !hostname.endsWith('.vinted.com')) throw new Error('当前窗口不是 Vinted 页面');
+export function verifyVintedPage(value: string, platformUrl: string) {
+  const url = new URL(value);
+  const expected = new URL(platformUrl);
+  if (url.protocol !== expected.protocol || url.port !== expected.port ||
+    url.hostname.replace(/^www\./, '') !== expected.hostname.replace(/^www\./, '')) {
+    throw new Error('当前窗口未停在所属国家的 Vinted 页面');
+  }
   return url;
-};
+}
 
-export async function prepareEmailRegistration(page: any, email: string, recordStep?: RegistrationStepRunner): Promise<RegistrationPreparation> {
+export async function prepareEmailRegistration(page: any, email: string, platformUrl: string, recordStep?: RegistrationStepRunner): Promise<RegistrationPreparation> {
   if (!email.trim()) throw new Error('当前账号缺少店铺邮箱');
   const step = recordStep ?? (async (_name, operation) => operation());
-  let url = registrationHost(page);
+  const registrationHost = () => verifyVintedPage(page.url(), platformUrl);
+  let url = registrationHost();
   if (url.pathname === '/' || url.pathname.startsWith('/catalog')) {
     await step('Open the Vinted sign-up entry', async () => {
       const entry = page.getByRole('link', { name: /^Sign up \| Log in$/i });
@@ -24,7 +28,7 @@ export async function prepareEmailRegistration(page: any, email: string, recordS
       await entry.click();
       await page.waitForURL(/\/member\/(?:register|signup)\/select_type/, { timeout: 10000 });
     });
-    url = registrationHost(page);
+    url = registrationHost();
   }
   if (/\/member\/(?:register|signup)\/select_type/.test(url.pathname)) {
     await step('Choose email registration', async () => {
@@ -33,7 +37,7 @@ export async function prepareEmailRegistration(page: any, email: string, recordS
       await choice.click();
       await page.waitForURL(/\/member\/register\/email/, { timeout: 10000 });
     });
-    url = registrationHost(page);
+    url = registrationHost();
   }
   if (url.pathname !== '/member/register/email') throw new Error(`未知 Vinted 注册页面：${url.pathname}`);
   await step('Fill and verify the first mailbox email', async () => {
@@ -46,4 +50,178 @@ export async function prepareEmailRegistration(page: any, email: string, recordS
   const required: string[] = await step('Inspect remaining required registration fields', () => page.locator('input[name="realName"],input[name="login"],input[name="password"],input[name="zipCode"]')
     .evaluateAll((items: HTMLInputElement[]): string[] => items.filter(item => !item.disabled && !item.value.trim()).map(item => item.name)));
   return { stage: 'waiting-user-input', emailEntered: true, missingFields: [...new Set(required)] };
+}
+
+import { randomBytes } from 'node:crypto';
+import type { Locator, Page } from 'playwright';
+
+export type RegistrationResult = {
+  status: '已封禁' | '正常' | '注册失败' | '未知';
+  remark: string;
+  username?: string;
+  attemptedUsername?: string;
+};
+
+const commonPaths = {
+  choice: /^\/member\/(?:register|signup)\/select_type\/?$/,
+  form: /^\/member\/register\/email\/?$/,
+  blocked: /^\/main\/banned\/?$/,
+  verification: /^\/member\/(?:verify|verification|confirm_email)(?:\/|$)/,
+};
+
+const countryPages = { GB: commonPaths, IT: commonPaths };
+const languages = {
+  en: { consent: /^Accept all$/i, entry: /^Sign up\s*\|\s*Log in$/i, email: /^email$/i, submit: /^Continue$/i, blocked: /^Your account is blocked$/i, verify: /^(?:Verify|Confirm) your (?:email|phone)|^Check your (?:email|inbox)/i },
+  it: { consent: /^Accetta tutt[oi]$/i, entry: /^(?:Iscriviti|Registrati)\s*\|\s*Accedi$/i, email: /^e-?mail$/i, submit: /^Continua$/i, blocked: /^Il tuo account è (?:stato )?bloccato$/i, verify: /^(?:Verifica|Conferma) (?:la tua email|il tuo numero)|^Controlla la tua email/i },
+};
+
+async function uniqueVisible(locator: Locator) {
+  const candidates = locator.filter({ visible: true });
+  return await candidates.count() === 1 ? candidates : null;
+}
+
+export async function registerEmail(
+  page: Page, options: { country: keyof typeof countryPages; platformUrl: string; email: string; password: string; attemptedUsername?: string },
+  step: RegistrationStepRunner,
+  save: (result: RegistrationResult) => Promise<void>,
+): Promise<RegistrationResult> {
+  const paths = countryPages[options.country];
+  const location = () => verifyVintedPage(page.url(), options.platformUrl).pathname;
+  const pause = () => new Promise(resolve => setTimeout(resolve, 150));
+  let attemptedUsername = options.attemptedUsername;
+  const deadlineMs = 22000;
+  const inspect = async (): Promise<RegistrationResult> => {
+    const end = Date.now() + deadlineMs + 8000;
+    let current = '';
+    let signedInSince = 0;
+    let rechecked = false;
+    while (Date.now() < end) {
+      current = location();
+      const language = await labels();
+      if (paths.blocked.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.blocked }))) {
+        return { status: '已封禁', remark: '', username: attemptedUsername };
+      }
+      if (paths.verification.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.verify }))) {
+        return { status: '注册失败', remark: '提交后进入邮箱或手机验证页面', attemptedUsername };
+      }
+      if (await uniqueVisible(page.locator('[data-testid="captcha"], iframe[title*="captcha" i]'))) {
+        return { status: '注册失败', remark: '提交后需要完成安全验证', attemptedUsername };
+      }
+      if (paths.form.test(current) && await page.locator('form [aria-invalid="true"]:visible, form [role="alert"]:visible').count()) {
+        return { status: '注册失败', remark: '注册表单报告错误', attemptedUsername };
+      }
+      const profile = await uniqueVisible(page.locator('header [data-testid="user-menu-button"]'));
+      if (!paths.form.test(current) && profile) {
+        signedInSince ||= Date.now();
+        const elapsed = Date.now() - signedInSince;
+        if (!rechecked && elapsed >= 8000) {
+          // Request the public home page with GET to recheck the session after registration.
+          await page.goto(options.platformUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
+          rechecked = true;
+          signedInSince = 0;
+          continue;
+        }
+        if (rechecked && elapsed >= 3000) {
+          return { status: '正常', remark: '', username: attemptedUsername };
+        }
+      } else {
+        signedInSince = 0;
+      }
+      await pause();
+    }
+    return { status: '未知', remark: `提交后未识别注册结果，页面路径：${current}`, attemptedUsername };
+  };
+  async function labels() {
+    const lang = await page.locator('html').getAttribute('lang');
+    return lang?.toLowerCase().startsWith('it') || (!lang && options.country === 'IT') ? languages.it : languages.en;
+  }
+  async function consent() {
+    const button = await uniqueVisible(page.locator('#onetrust-accept-btn-handler, #didomi-notice-agree-button'))
+      ?? await uniqueVisible(page.getByRole('button', { name: (await labels()).consent }));
+    if (!button) return;
+    await step('接受隐私弹窗', async () => {
+      await button.click({ timeout: 2000 });
+      await button.waitFor({ state: 'hidden', timeout: 3000 });
+    });
+  }
+  async function locate(action: () => Promise<Locator | null>) {
+    const end = Date.now() + deadlineMs;
+    while (Date.now() < end) {
+      location();
+      await consent();
+      const target = await action();
+      if (target && await target.isEnabled() && await target.click({ trial: true, timeout: 450 }).then(() => true, () => false)) return target;
+      await pause();
+    }
+    throw new Error('注册控件不可用或无法唯一识别');
+  }
+
+  if (attemptedUsername) return step('核查上一次提交结果', inspect);
+  if (!options.email.trim() || !options.password) return { status: '注册失败', remark: '缺少店铺邮箱或店铺邮箱密码' };
+  let stage = '识别注册页面';
+  try {
+    if (await uniqueVisible(page.getByTestId('user-menu-button'))) return { status: '未知', remark: '窗口已有登录会话，需核对账号归属' };
+    if (/^\/(?:catalog(?:\/.*)?)?$/.test(location())) {
+      stage = '打开注册入口';
+      await step(stage, async () => {
+        const entry = await locate(async () => await uniqueVisible(page.locator('header [data-testid="header--login-button-fallback"], header a[href*="/select_type"]'))
+          ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).entry })));
+        await entry.click({ timeout: 2000 });
+        await page.waitForURL(url => paths.choice.test(url.pathname) || paths.form.test(url.pathname), { timeout: deadlineMs });
+      });
+    }
+    if (paths.choice.test(location())) {
+      stage = '选择邮箱注册';
+      await step(stage, async () => {
+        const choice = await locate(async () => await uniqueVisible(page.getByTestId('auth-select-type--register-email'))
+          ?? await uniqueVisible(page.locator('main a[href*="/register/email"]'))
+          ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).email })));
+        await choice.click({ timeout: 2000 });
+        await page.waitForURL(url => paths.form.test(url.pathname), { timeout: deadlineMs });
+      });
+    }
+    if (!paths.form.test(location())) return { status: '未知', remark: `无法识别当前注册页面：${location()}` };
+    const form = page.locator('form').filter({ has: page.locator('input[type="email"], input[name="email"]') });
+    const username = `vt${randomBytes(5).toString('hex')}`;
+    stage = '填写邮箱注册表单';
+    await step(stage, async () => {
+      for (const [selector, value] of [
+        ['input[name="login"], input[name="username"], input[autocomplete="username"]', username],
+        ['input[type="email"], input[name="email"]', options.email.trim()],
+        ['input[type="password"]', options.password],
+      ]) {
+        const input = await locate(() => uniqueVisible(form.locator(selector)));
+        await input.fill(value, { timeout: 3000 });
+        if (await input.inputValue() !== value) throw new Error('注册输入回读不一致');
+        if (!await input.evaluate((element: HTMLInputElement) => element.validity.valid)) throw new Error('注册输入未通过页面规则');
+      }
+      const checkboxes = form.getByRole('checkbox').filter({ visible: true });
+      const count = await checkboxes.count();
+      if (!count) throw new Error('未识别注册表单复选框');
+      for (let index = 0; index < count; index++) {
+        const checkbox = checkboxes.nth(index);
+        if (await checkbox.isChecked()) continue;
+        const id = await checkbox.getAttribute('id');
+        const label = id ? form.locator(`label[for=${JSON.stringify(id)}]`) : null;
+        const target = await locate(async () => (label && await uniqueVisible(label)) ?? await uniqueVisible(checkbox));
+        await target.click({ timeout: 3000 });
+        if (!await checkbox.isChecked()) throw new Error('注册复选框未选中');
+      }
+    });
+    stage = '提交注册表单';
+    await step(stage, async () => {
+      const submit = await locate(async () => await uniqueVisible(form.locator('button[type="submit"], input[type="submit"]'))
+        ?? await uniqueVisible(form.getByRole('button', { name: (await labels()).submit })));
+      await save({ status: '未知', remark: '提交前已保存核查记录，等待确认结果', attemptedUsername: username });
+      attemptedUsername = username;
+      await consent();
+      await submit.click({ timeout: 3000 });
+    });
+    return await step('识别提交后的页面状态', inspect);
+  } catch (error) {
+    if (attemptedUsername) return step('核查提交结果', inspect).catch(() => ({
+      status: '未知', remark: `${stage}后无法核查结果`, attemptedUsername,
+    }));
+    return { status: '注册失败', remark: `${stage}失败：${error instanceof Error && error.name === 'TimeoutError' ? '操作超时' : '控件或页面校验未通过'}` };
+  }
 }

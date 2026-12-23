@@ -1,3 +1,4 @@
+import pg from 'pg';
 import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
@@ -77,11 +78,29 @@ try {
   }
   const boundIndex = bindings.findIndex(Boolean);
   if (boundIndex >= 0) {
+    const db = new pg.Pool({ host: '127.0.0.1', port: 54329, user: 'autovinted', database: 'autovinted' });
+    let groupId;
+    try {
+      const { rows } = await db.query(`SELECT g.group_id FROM email_accounts a
+        JOIN email_imports i ON (i.country_code,i.id)=(a.country_code,a.import_id)
+        JOIN email_import_groups g ON (g.country_code,g.filename)=(i.country_code,i.filename)
+        WHERE a.country_code='GB' AND a.bitbrowser_window_id=$1`, [bindings[boundIndex]]);
+      groupId = rows[0]?.group_id;
+      assert.ok(groupId, 'Bound window requires an import group in the smoke fixture');
+    } finally { await db.end(); }
     await app.evaluate(() => {
       const requests = [];
       globalThis.boundWindowRequests = requests;
+      let profile = { platform: 'https://www.vinted.com/', platformIcon: 'vinted', isSynOpen: 1 };
       globalThis.fetch = async (url, options) => {
-        requests.push({ route: new URL(url).pathname, body: JSON.parse(options.body) });
+        const route = new URL(url).pathname, body = JSON.parse(options.body);
+        requests.push({ route, body });
+        if (route === '/browser/detail') return Response.json({ success: true, data: { id: body.id, ...profile } });
+        if (route === '/browser/group/update') profile.groupId = body.groupId;
+        if (route === '/browser/update/partial') {
+          const { ids, ...fields } = body;
+          profile = { ...profile, ...fields };
+        }
         return Response.json({ success: true });
       };
     });
@@ -89,6 +108,14 @@ try {
     await page.getByText('已打开绑定的比特浏览器窗口', { exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: '邮箱账号' }).isVisible(), true);
     assert.deepEqual(await app.evaluate(() => globalThis.boundWindowRequests), [
+      { route: '/browser/detail', body: { id: bindings[boundIndex] } },
+      { route: '/browser/group/update', body: { groupId, browserIds: [bindings[boundIndex]] } },
+      { route: '/browser/detail', body: { id: bindings[boundIndex] } },
+      { route: '/browser/detail', body: { id: bindings[boundIndex] } },
+      { route: '/browser/update/partial', body: {
+        ids: [bindings[boundIndex]], platform: 'https://www.vinted.co.uk/', platformIcon: 'other', isSynOpen: 0,
+      } },
+      { route: '/browser/detail', body: { id: bindings[boundIndex] } },
       { route: '/browser/open', body: { id: bindings[boundIndex] } },
     ]);
   }

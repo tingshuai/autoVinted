@@ -10,4 +10,4 @@
 - [桌面应用说明](../../desktop_app/README.md)：Electron 应用结构、运行方式、配置及当前流程边界。
 - [测试数据库说明](../../docs/test-database.md)：Recorder 数据库和运行记录约定（跨端共用）。
 
-桌面端注册/登录实现边界以桌面应用说明及比特浏览器流程文档为准。当前桌面 worker 只打开 Vinted 公共主页，不提交账号凭据或执行注册。
+窗口准备完成后，可从邮箱账号列表的「邮箱注册」入口显式启动「注册」阶段。详见[比特浏览器 Vinted 桌面流程中的注册阶段](bitbrowser-vinted-workflow.md#注册)。

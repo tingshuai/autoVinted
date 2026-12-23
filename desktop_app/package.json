@@ -48,6 +48,9 @@
       "scripts/refresh-authorized-chrome-tab.ps1",
       "package.json"
     ],
+    "extraResources": [
+      { "from": "scripts/focus-browser-window.ps1", "to": "focus-browser-window.ps1" }
+    ],
     "win": {
       "target": "nsis",
       "icon": "public/VT-bit/windows/VT-bit.ico"

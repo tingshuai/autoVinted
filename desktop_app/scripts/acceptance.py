@@ -40,6 +40,7 @@ if __name__ == "__main__":
     stage("dependency-audit", ["node.exe", "scripts/audit-deps.mjs"])
     stage("production-dependency-audit", ["node.exe", "scripts/audit-deps.mjs", "--omit=dev"])
     stage("electron-ui-smoke", ["node.exe", "scripts/ui-smoke.mjs"])
+    stage("appeal-ui", ["node.exe", "scripts/appeal-smoke.mjs"], "APPEAL PASS")
     stage("vite-hmr-smoke", ["node.exe", "scripts/dev-hmr-smoke.mjs"])
     test("stage 1")
     test("stage 2")
