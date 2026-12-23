@@ -12,17 +12,27 @@ $target = 'D:\Program Files\AutoVinted-RemoteXPC'
 $driver = 'node_modules\appium-xcuitest-driver'
 $node = 'D:\Program Files\nodejs\node.exe'
 $systemDir = [Environment]::SystemDirectory
-if ((Test-Path -LiteralPath $target) -or (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
     throw 'A RemoteXPC installation already exists.'
 }
 if (-not (Test-Path -LiteralPath $node -PathType Leaf)) { throw 'Protected Node.js executable is missing.' }
 
 # Run elevated from Program Files. The development dependency tree is user-writable.
-New-Item -ItemType Directory -Path $target | Out-Null
-& (Join-Path $systemDir 'robocopy.exe') (Join-Path $source $driver) (Join-Path $target $driver) /E /XJ /SL /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-if ($LASTEXITCODE -ge 8) { throw 'Could not copy the Appium driver.' }
+if (-not (Test-Path -LiteralPath $target)) {
+    New-Item -ItemType Directory -Path $target | Out-Null
+}
+if ((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'The installation directory is a filesystem link.'
+}
 if (Get-ChildItem -LiteralPath $target -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) {
-    throw 'The staged driver contains a filesystem link.'
+    throw 'The installation directory contains a filesystem link.'
+}
+# Keep the npm layout intact. The tunnel script imports Appium from a sibling
+# package, and Appium in turn resolves dependencies from the same npm tree.
+& (Join-Path $systemDir 'robocopy.exe') (Join-Path $source 'node_modules') (Join-Path $target 'node_modules') /E /XJ /SL /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+if ($LASTEXITCODE -ge 8) { throw 'Could not copy the Appium dependency tree.' }
+if (Get-ChildItem -LiteralPath $target -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) {
+    throw 'The copied Appium dependency tree contains a filesystem link.'
 }
 
 Remove-Item Env:NODE_OPTIONS,Env:NODE_PATH -ErrorAction SilentlyContinue
