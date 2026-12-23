@@ -125,7 +125,9 @@ function refreshInBackground(url: string) {
     });
   });
 }
-async function runOne(account: Account, systemConfig: {refreshUrl:string;socks5:string}) {
+type WorkflowRun = { country: string; version: number; runId: string };
+
+async function runOne(account: Account, systemConfig: {refreshUrl:string;socks5:string}, workflow: WorkflowRun) {
   const status = (value: string, detail?: string, extra: object = {}) => emit({ type: 'account', account: { row: account.row, status: value, detail, ...extra } });
   let unlock: (() => void) | undefined, runId = '', seq = 0, terminal = 'passed', resultCode = 'homepage_loaded', summary = 'BitBrowser 窗口已打开并绑定到邮箱账号。';
   const step = async <T,>(action: string, operation: () => Promise<T>, evidence: Record<string, unknown> = {}): Promise<T> => {
@@ -143,7 +145,7 @@ async function runOne(account: Account, systemConfig: {refreshUrl:string;socks5:
   try {
     await ensureRecorder();
     runId = randomUUID();
-    await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v3', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row } });
+    await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v3', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row, workflow } });
     status('BitBrowser 检查中'); await step('Check BitBrowser Local API', ensureBitBrowser);
     const refreshUrl = account.refreshUrl || systemConfig.refreshUrl;
     if (!refreshUrl) throw new Error('请先为该邮箱账号配置 IP 刷新链接，或在工作台系统配置中设置共享链接');
@@ -218,10 +220,10 @@ async function ensureRecorder() {
   throw new Error('本机 Recorder 服务不可用');
 }
 
-async function recordRegistration(account: Account, action: (step: <T>(name: string, operation: () => Promise<T>) => Promise<T>) => Promise<{ emailEntered: boolean; missingFields: string[] }>) {
+async function recordRegistration(account: Account, workflow: WorkflowRun, action: (step: <T>(name: string, operation: () => Promise<T>) => Promise<T>) => Promise<{ emailEntered: boolean; missingFields: string[] }>) {
   await ensureRecorder();
   const runId = randomUUID();
-  await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Vinted email registration', flow_version: 'desktop-v2', status: 'running', app_name: 'BitBrowser Desktop', labels_json: ['bitbrowser', 'registration', 'stage-two'] });
+  await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Vinted email registration', flow_version: 'desktop-v2', status: 'running', app_name: 'BitBrowser Desktop', labels_json: ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow } });
   let seq = 0;
   const step = async <T,>(name: string, operation: () => Promise<T>) => {
     const id = randomUUID(), started = Date.now(); seq++;
@@ -245,13 +247,13 @@ async function recordRegistration(account: Account, action: (step: <T>(name: str
   }
 }
 
-async function startRegistration(account: Account) {
+async function startRegistration(account: Account, workflow: WorkflowRun) {
   const status = (value: string, detail?: string) => emit({ type: 'account', account: { row: account.row, status: value, detail, windowId: account.windowId, windowSeq: account.windowSeq } });
   try {
     if (!account.windowId) throw new Error('阶段二必须接收阶段一已绑定的 BitBrowser 窗口');
     if (account.fields.shop_status === '已注册') throw new Error('该账号已标记为已注册');
     status('注册处理中', '复用阶段一已打开的 BitBrowser 窗口；不刷新 IP、不新建窗口');
-    const result = await recordRegistration(account, async step => {
+    const result = await recordRegistration(account, workflow, async step => {
       let session = sessions.get(account.windowId!);
       await step('Connect to the stage-one window CDP session', async () => {
         if (!session) { await openCdp(account.windowId!); session = sessions.get(account.windowId!); }
@@ -263,17 +265,25 @@ async function startRegistration(account: Account) {
     });
     const fieldLabels: Record<string, string> = { realName: '姓名', login: '用户名', password: '店铺密码', zipCode: 'ZIP code' };
     status('等待人工指示', `已在邮箱栏填入当前账号邮箱；请补充页面要求的注册资料：${result.missingFields.map(field => fieldLabels[field] ?? field).join('、') || '下一步页面输入'}。未提交表单。`);
+    return 'blocked';
   } catch (error) {
     status('失败', error instanceof Error ? error.message : String(error));
+    return 'failed';
   }
 }
 process.on('message', async (message: any, callback: (error?: Error | null) => void) => {
   if (message?.type === 'stop') { stopped = true; emit({ type: 'queue', status: 'stopping' }); return; }
-  if (message?.type === 'close') { try { await closeWindow(message.windowId); callback?.(null); } catch (error) { callback?.(error as Error); } return; }
-  if (message?.type === 'registration') { await startRegistration(message.account as Account); callback?.(null); return; }
+  if (message?.type === 'close') {
+    let error: string | undefined;
+    try { await closeWindow(message.windowId); }
+    catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+    emit({ type: 'close-result', requestId: message.requestId, error });
+    return;
+  }
+  if (message?.type === 'registration') { const status = await startRegistration(message.account as Account, message.workflow); emit({ type: 'registration-complete', status }); callback?.(null); return; }
   if (message?.type !== 'start') return;
   stopped = false; const accounts = message.accounts as Account[], systemConfig = message.systemConfig as {refreshUrl:string;socks5:string}, limit = Math.max(1, Math.min(8, Number(message.concurrency) || 1));
   emit({ type: 'queue', status: 'running', total: accounts.length, concurrency: limit });
-  await runQueue(accounts, limit, async account => runOne(account, systemConfig), () => stopped);
+  await runQueue(accounts, limit, async account => runOne(account, systemConfig, message.workflow), () => stopped);
   emit({ type: 'queue', status: stopped ? 'stopped' : 'completed' });
 });

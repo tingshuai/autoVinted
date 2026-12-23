@@ -1,21 +1,19 @@
 import { app, BrowserWindow, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { fork, ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi } from './adapters.js';
 import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
-import { IpRefresh, type RefreshStatus } from './ip-refresh.js';
+import { IpRefresh } from './ip-refresh.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let mainWindow: BrowserWindow | null = null;
-let refreshStatus: RefreshStatus | null = null;
 const ipRefresh = new IpRefresh(status => {
-  refreshStatus = status;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('worker:event', { type: 'ip-refresh', status });
-  }
+  if (activeRun) publish(activeRun.country, { type: 'ip-refresh', status });
 });
 let worker: ChildProcess | null = null;
 let tray: Tray | null = null;
@@ -48,23 +46,109 @@ function updateTrayFromWorker(message: any) {
       break;
   }
 }
-const database = new pg.Pool({ host: '127.0.0.1', port: 54329, database: 'autovinted', user: 'autovinted' });
+const database = new pg.Pool({ host: '127.0.0.1', port: 54329, database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
 const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
-let systemConfig = { refreshUrl: '', socks5: '' };
-let databaseReady = false;
-async function ensureDatabase() {
-  if (databaseReady) return;
-  await database.query(`CREATE TABLE IF NOT EXISTS email_imports (id BIGSERIAL PRIMARY KEY, filename TEXT NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now(), email_count INTEGER NOT NULL DEFAULT 0)`);
-  await database.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
-  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
-  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
-  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS ip_refresh_url TEXT`);
-  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_id TEXT`);
-  await database.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_seq TEXT`);
-  await database.query(`UPDATE email_accounts SET fields = jsonb_build_object('shop_email', jsonb_build_object('label','店铺邮箱','value',email)) WHERE fields IS NULL`);
-  await database.query(`UPDATE email_accounts SET fields = jsonb_set(fields, '{shop_status}', jsonb_build_object('label','店铺状态','value','未注册'), true) WHERE fields->'shop_status' IS NULL OR fields->'shop_status'->>'value' IS NULL`);
-  databaseReady = true;
+const emptyConfig = { refreshUrl: '', socks5: '' };
+let databaseSetup: Promise<void> | undefined;
+function ensureDatabase() {
+  databaseSetup ??= initializeDatabase().catch(error => { databaseSetup = undefined; throw error; });
+  return databaseSetup;
 }
+
+async function initializeDatabase() {
+  const client = await database.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(631292701)');
+    let config = emptyConfig;
+    const former = await client.query("SELECT to_regclass('desktop_migrations') AS table_name");
+    const migrated = former.rows[0].table_name && (await client.query("SELECT 1 FROM desktop_migrations WHERE version='country-v1'")).rowCount;
+    if (!migrated && !process.env.VINTED_DESKTOP_DATABASE && fs.existsSync(systemConfigPath)) {
+      const saved = JSON.parse(fs.readFileSync(systemConfigPath, 'utf8'));
+      config = { refreshUrl: saved.refreshUrl ?? '', socks5: saved.socks5 ?? '' };
+    }
+  await client.query(`CREATE TABLE IF NOT EXISTS email_imports (id BIGSERIAL PRIMARY KEY, filename TEXT NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now(), email_count INTEGER NOT NULL DEFAULT 0)`);
+  await client.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
+  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
+  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
+  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS ip_refresh_url TEXT`);
+  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_id TEXT`);
+  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_seq TEXT`);
+  await client.query(`UPDATE email_accounts SET fields = jsonb_build_object('shop_email', jsonb_build_object('label','店铺邮箱','value',email)) WHERE fields IS NULL`);
+  await client.query(`UPDATE email_accounts SET fields = jsonb_set(fields, '{shop_status}', jsonb_build_object('label','店铺状态','value','未注册'), true) WHERE fields->'shop_status' IS NULL OR fields->'shop_status'->>'value' IS NULL`);
+    await migrateCountries(client, config);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function getConfig(country: string) {
+  const result = await database.query('SELECT refresh_url AS "refreshUrl", socks5 FROM country_config WHERE country_code=$1', [country]);
+  return result.rows[0] ?? emptyConfig;
+}
+
+function countryHandler<T extends unknown[]>(channel: string, handler: (country: string, ...args: T) => unknown) {
+  ipcMain.handle(channel, async (_event, country: string, ...args: T) => {
+    await ensureDatabase();
+    if (typeof country !== 'string' || !(await database.query('SELECT 1 FROM countries WHERE code=$1', [country])).rowCount) {
+      throw new Error('国家无效');
+    }
+    return handler(country, ...args);
+  });
+}
+
+let activeRun: {country: string; id: string} | undefined;
+const eventsByCountry = new Map<string, Map<string, any>>();
+
+function publish(country: string, message: any) {
+  if (message.type === 'queue' && message.status === 'running') {
+    const previous = eventsByCountry.get(country)?.get('queue');
+    if (previous?.status !== 'running') eventsByCountry.delete(country);
+  }
+  const events = eventsByCountry.get(country) ?? new Map();
+  events.set(message.type === 'account' ? 'account:' + message.account.row : message.type, message);
+  eventsByCountry.set(country, events);
+  mainWindow?.webContents.send('worker:event', { ...message, country });
+}
+
+async function finishRun(status: string) {
+  const run = activeRun;
+  if (!run) return;
+  activeRun = undefined;
+  await database.query('UPDATE country_workflow_runs SET status=$2 WHERE id=$1', [run.id, status]);
+}
+
+async function dispatch(country: string, stage: keyof typeof workflowStages, payload: object) {
+  const result = await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1', [country]);
+  const definition = result.rows[0];
+  if (!definition || JSON.stringify(definition.stages[stage]) !== JSON.stringify(workflowStages[stage])) {
+    throw new Error('当前国家没有兼容的流程版本');
+  }
+  if (activeRun || !worker?.connected) throw new Error('Worker 不可用或正在执行任务');
+  const child = worker;
+  const pendingRun = { country, id: '' };
+  activeRun = pendingRun;
+  try {
+    const run = await database.query('INSERT INTO country_workflow_runs(country_code,version,stage) VALUES($1,$2,$3) RETURNING id', [country, definition.version, stage]);
+    pendingRun.id = run.rows[0].id;
+    publish(country, { type: 'queue', status: 'running' });
+    child.send({ ...payload, workflow: { country, version: definition.version, runId: pendingRun.id } }, error => {
+      if (error && activeRun === pendingRun) {
+        publish(country, { type: 'queue', status: 'completed' });
+        void finishRun('failed').catch(console.error);
+      }
+    });
+  } catch (error) {
+    if (activeRun === pendingRun) activeRun = undefined;
+    throw error;
+  }
+  return { accepted: true };
+}
+
 function launchWorker() {
   if (worker && !worker.killed) worker.kill();
   const child = fork(path.join(__dirname, 'worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
@@ -72,10 +156,18 @@ function launchWorker() {
   queueHadError = false;
   setTrayStatus('idle');
   child.on('error', () => { if (worker === child) setTrayStatus('error'); });
-  child.on('disconnect', () => { if (worker === child) setTrayStatus('offline'); });
+  child.on('disconnect', () => {
+    if (worker !== child) return;
+    setTrayStatus('offline');
+    if (activeRun) {
+      publish(activeRun.country, { type: 'queue', status: 'completed' });
+      void finishRun('failed').catch(console.error);
+    }
+  });
   child.on('message', rawMessage => {
     if (worker !== child) return;
     const message = rawMessage as any;
+    if (message?.type === 'close-result' || message?.type === 'window-closed') return;
     if (message?.type === 'ip-refresh-request') {
       const respond = (error?: string) => {
         if (child.connected) child.send({ type: 'ip-refresh-result', requestId: message.requestId, error }, () => {});
@@ -83,27 +175,32 @@ function launchWorker() {
       void ipRefresh.run(message.url).then(() => respond(), (error: Error) => respond(error.message));
       return;
     }
+    const country = activeRun?.country;
+    if (!country) return;
     updateTrayFromWorker(message);
-    if (message?.type !== 'window-binding') { mainWindow?.webContents.send('worker:event', message); return; }
+    if (message.type === 'registration-complete' || (message.type === 'queue' && ['completed', 'stopped'].includes(message.status))) {
+      void finishRun(message.status === 'completed' && queueHadError ? 'failed' : message.status).catch(console.error);
+      if (message.type === 'registration-complete') publish(country, { type: 'queue', status: 'completed' });
+    }
+    if (message?.type !== 'window-binding') { publish(country, message); return; }
     void (async () => {
       try {
         await ensureDatabase();
         const number = String(message.adPhoneNumber ?? '').trim();
         const windowId = String(message.windowId ?? '').trim();
         if (!number || !windowId) throw new Error('BitBrowser 窗口绑定信息不完整');
-        const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null]);
+        const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 AND country_code=$5 RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null, country]);
         if (!result.rowCount) throw new Error('邮箱账号不存在');
-        worker?.send({ type: 'binding-result', requestId: message.requestId, ok: true, binding: result.rows[0] });
-        mainWindow?.webContents.send('worker:event', { type: 'window-binding-complete', row: message.row, adPhoneNumber: number, windowId, windowSeq: message.windowSeq });
+        child.send({ type: 'binding-result', requestId: message.requestId, ok: true, binding: result.rows[0] });
+        publish(country, { type: 'window-binding-complete', row: message.row, adPhoneNumber: number, windowId, windowSeq: message.windowSeq });
       } catch (error) {
-        worker?.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+        child.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
       }
     })();
   });
 }
 app.setAppUserModelId('com.vinted.bitbrowser.desktop');
 app.whenReady().then(() => {
-  try { systemConfig = { ...systemConfig, ...JSON.parse(fs.readFileSync(systemConfigPath, 'utf8')) }; } catch { /* first launch */ }
   mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
     icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
     webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
@@ -119,61 +216,70 @@ app.whenReady().then(() => {
   launchWorker();
 });
 ipcMain.handle('accounts:parse', (_event, text: string) => parseTxt(text));
-ipcMain.handle('ip-refresh:get', () => refreshStatus);
-ipcMain.handle('system-config:get', () => systemConfig);
-ipcMain.handle('system-config:set', (_event, config: {refreshUrl:string;socks5:string}) => {
+ipcMain.handle('countries:list', async () => {
+  await ensureDatabase();
+  return (await database.query('SELECT code, name FROM countries ORDER BY code')).rows;
+});
+countryHandler('country:events', country => [...(eventsByCountry.get(country)?.values() ?? [])]);
+countryHandler('ip-refresh:get', country => eventsByCountry.get(country)?.get('ip-refresh')?.status ?? null);
+countryHandler('system-config:get', getConfig);
+countryHandler('system-config:set', async (country, config: {refreshUrl:string;socks5:string}) => {
   const refreshUrl = config.refreshUrl.trim();
   if (refreshUrl && new URL(refreshUrl).protocol !== 'https:') throw new Error('刷新链接必须使用 HTTPS');
-  systemConfig = { refreshUrl, socks5: config.socks5.trim() };
-  fs.mkdirSync(path.dirname(systemConfigPath), { recursive: true });
-  fs.writeFileSync(systemConfigPath, JSON.stringify(systemConfig, null, 2), { mode: 0o600 });
-  return systemConfig;
+  const socks5 = config.socks5.trim();
+  await database.query(`INSERT INTO country_config VALUES ($1,$2,$3)
+    ON CONFLICT(country_code) DO UPDATE SET refresh_url=excluded.refresh_url,socks5=excluded.socks5`, [country, refreshUrl, socks5]);
+  return { refreshUrl, socks5 };
 });
-ipcMain.handle('email-accounts:list', async () => {
+countryHandler('email-accounts:list', async country => {
   await ensureDatabase();
-  const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports ORDER BY imported_at DESC, id DESC');
-  const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id ORDER BY i.imported_at DESC, e.id');
+  const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
+  const emails = await database.query('SELECT e.id, e.email, e.import_id, e.fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id', [country]);
   return { imports: result.rows, emails: emails.rows };
 });
-ipcMain.handle('email-accounts:set-enabled', async (_event, id: number, enabled: boolean) => {
+countryHandler('email-accounts:set-enabled', async (country, id: number, enabled: boolean) => {
   await ensureDatabase();
-  const result = await database.query('UPDATE email_accounts SET enabled=$2 WHERE id=$1 RETURNING id, enabled', [id, enabled]);
+  const result = await database.query('UPDATE email_accounts SET enabled=$2 WHERE id=$1 AND country_code=$3 RETURNING id, enabled', [id, enabled, country]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   return result.rows[0];
 });
-ipcMain.handle('email-accounts:set-shop-status', async (_event, id: number, shopStatus: string) => {
+countryHandler('email-accounts:set-shop-status', async (country, id: number, shopStatus: string) => {
   await ensureDatabase();
   if (!['已注册', '未注册'].includes(shopStatus)) throw new Error('店铺状态无效');
-  const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) WHERE id=$1 RETURNING id, fields`, [id, shopStatus]);
+  const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   return result.rows[0];
 });
-ipcMain.handle('email-accounts:update-refresh-url', async (_event, id: number, refreshUrl: string) => {
+countryHandler('email-accounts:update-refresh-url', async (country, id: number, refreshUrl: string) => {
   await ensureDatabase();
   const value = refreshUrl.trim();
   if (value) {
     const url = new URL(value);
     if (url.protocol !== 'https:') throw new Error('IP 刷新链接必须使用 HTTPS');
   }
-  const result = await database.query('UPDATE email_accounts SET ip_refresh_url=$2 WHERE id=$1 RETURNING id, ip_refresh_url', [id, value || null]);
+  const result = await database.query('UPDATE email_accounts SET ip_refresh_url=$2 WHERE id=$1 AND country_code=$3 RETURNING id, ip_refresh_url', [id, value || null, country]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   return result.rows[0];
 });
-ipcMain.handle('email-accounts:delete', async (_event, id: number) => {
+countryHandler('email-accounts:delete', async (country, id: number) => {
   await ensureDatabase();
   const client = await database.connect();
   try {
     await client.query('BEGIN');
-    const deleted = await client.query('DELETE FROM email_accounts WHERE id=$1 RETURNING import_id', [id]);
+    await client.query(`SELECT i.id FROM email_imports i JOIN email_accounts a ON a.import_id=i.id
+      WHERE a.id=$1 AND i.country_code=$2 FOR UPDATE OF i`, [id, country]);
+    const deleted = await client.query('DELETE FROM email_accounts WHERE id=$1 AND country_code=$2 RETURNING import_id', [id, country]);
     if (!deleted.rowCount) throw new Error('邮箱账号不存在');
-    await client.query('UPDATE email_imports SET email_count=(SELECT count(*)::int FROM email_accounts WHERE import_id=$1) WHERE id=$1', [deleted.rows[0].import_id]);
+    await client.query('UPDATE email_imports SET email_count=(SELECT count(*)::int FROM email_accounts WHERE import_id=$1 AND country_code=$2) WHERE id=$1 AND country_code=$2', [deleted.rows[0].import_id, country]);
     await client.query('COMMIT');
     return { ok: true };
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
 });
-ipcMain.handle('email-accounts:import', async (_event, filename: string, contents: string) => {
+countryHandler('email-accounts:import', async (country, filename: string, input: string | ArrayBuffer) => {
   await ensureDatabase();
+  const source = typeof input === 'string' ? Buffer.from(input) : Buffer.from(new Uint8Array(input));
+  const contents = source.toString('utf8');
   const parsed = parseTxt(contents);
   const accounts = parsed.rows.map(row => toStructuredAccount(row.fields));
   if (!accounts.length) {
@@ -184,41 +290,76 @@ ipcMain.handle('email-accounts:import', async (_event, filename: string, content
   const client = await database.connect();
   try {
     await client.query('BEGIN');
-    const batch = await client.query('INSERT INTO email_imports(filename,email_count) VALUES($1,$2) RETURNING id', [path.basename(filename), accounts.length]);
+    const batch = await client.query('INSERT INTO email_imports(filename,email_count,country_code,source_contents) VALUES($1,$2,$3,$4) RETURNING id', [path.basename(filename), accounts.length, country, source]);
     for (const account of accounts) {
       const email = account.shop_email.value;
-      if (email) await client.query('INSERT INTO email_accounts(import_id,email,fields) VALUES($1,$2,$3::jsonb)', [batch.rows[0].id, email, JSON.stringify(account)]);
+      if (email) await client.query('INSERT INTO email_accounts(import_id,email,fields,country_code) VALUES($1,$2,$3::jsonb,$4)', [batch.rows[0].id, email, JSON.stringify(account), country]);
     }
     await client.query('COMMIT');
     return { imported: accounts.length };
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
 });
-ipcMain.handle('worker:restart', () => { launchWorker(); return { ok: true }; });
-ipcMain.handle('queue:start', (_event, accounts, concurrency) => {
-  if (!worker?.connected) throw new Error('Worker is unavailable');
-  worker.send({ type: 'start', accounts, concurrency, systemConfig }); return { accepted: true };
+countryHandler('worker:restart', () => {
+  if (activeRun) throw new Error('Worker 正在执行任务');
+  launchWorker();
+  return { ok: true };
 });
-ipcMain.handle('registration:start', async (_event, requested) => {
+countryHandler('queue:start', async (country, accounts: {row: number}[], concurrency: number) => {
+  const rows = await database.query(`SELECT id, fields, ip_refresh_url FROM email_accounts
+    WHERE country_code=$1 AND id=ANY($2::bigint[]) AND enabled`, [country, accounts.map(account => account.row)]);
+  if (rows.rowCount !== accounts.length || !rows.rowCount) throw new Error('邮箱账号不存在或已停用');
+  const scopedAccounts = rows.rows.map(row => ({
+    row: row.id,
+    fields: Object.fromEntries(Object.entries(row.fields as Record<string, {value: unknown}>).map(([key, field]) => [key, field.value])),
+    refreshUrl: row.ip_refresh_url ?? '',
+  }));
+  return dispatch(country, 'prepare', { type: 'start', accounts: scopedAccounts, concurrency, systemConfig: await getConfig(country) });
+});
+countryHandler('registration:start', async (country, requested: {row?: unknown}) => {
   if (!worker?.connected) throw new Error('Worker is unavailable');
   await ensureDatabase();
   const rowId = Number(requested?.row);
   if (!Number.isSafeInteger(rowId) || rowId < 1) throw new Error('邮箱账号行无效');
-  const result = await database.query('SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq FROM email_accounts WHERE id=$1', [rowId]);
+  const result = await database.query('SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq FROM email_accounts WHERE id=$1 AND country_code=$2 AND enabled', [rowId, country]);
+  if (!result.rowCount) throw new Error('邮箱账号不存在');
   const account = accountForRegistration(requested, result.rows[0]);
-  worker.send({ type: 'registration', account }); return { accepted: true };
+  return dispatch(country, 'registration', { type: 'registration', account });
 });
-ipcMain.handle('queue:stop', () => { worker?.send({ type: 'stop' }); return { accepted: true }; });
-ipcMain.handle('email-accounts:open-window', async (_event, id: number | string) => {
+countryHandler('queue:stop', country => {
+  if (activeRun?.country !== country) throw new Error('当前国家没有运行中的任务');
+  worker?.send({ type: 'stop' });
+  return { accepted: true };
+});
+countryHandler('email-accounts:open-window', async (country, id: number | string) => {
   const rowId = String(id);
   if (!/^[1-9]\d{0,18}$/.test(rowId)) throw new Error('邮箱账号行无效');
   await ensureDatabase();
-  const result = await database.query('SELECT bitbrowser_window_id FROM email_accounts WHERE id=$1', [rowId]);
+  const result = await database.query('SELECT bitbrowser_window_id FROM email_accounts WHERE id=$1 AND country_code=$2', [rowId, country]);
   const windowId = result.rows[0]?.bitbrowser_window_id?.trim();
   if (!windowId) throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
   await new BitBrowserApi().open(windowId);
 });
-ipcMain.handle('bitbrowser:close', (_event, windowId: string) => new Promise((resolve, reject) => {
-  worker?.send({ type: 'close', windowId }, error => error ? reject(error) : resolve({ accepted: true }));
-}));
+countryHandler('bitbrowser:close', async (country, windowId: string) => {
+  const result = await database.query('SELECT 1 FROM email_accounts WHERE country_code=$1 AND bitbrowser_window_id=$2', [country, windowId]);
+  if (!result.rowCount || !worker?.connected) throw new Error('窗口不存在或 Worker 不可用');
+  const child = worker;
+  const requestId = randomUUID();
+  return new Promise((resolve, reject) => {
+    const complete = (error?: Error) => {
+      clearTimeout(timer);
+      child.off('message', receive);
+      if (error) reject(error);
+      else { publish(country, { type: 'window-closed', windowId }); resolve({ accepted: true }); }
+    };
+    const receive = (message: any) => {
+      if (message.type === 'close-result' && message.requestId === requestId) {
+        complete(message.error ? new Error(message.error) : undefined);
+      }
+    };
+    const timer = setTimeout(() => complete(new Error('关闭窗口超时')), 15000);
+    child.on('message', receive);
+    child.send({ type: 'close', windowId, requestId }, error => { if (error) complete(error); });
+  });
+});
 app.on('before-quit', () => { tray?.destroy(); tray = null; worker?.kill(); void database.end(); });

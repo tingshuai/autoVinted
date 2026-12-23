@@ -12,21 +12,23 @@ type Row = { row: number; fields: Record<string, string | null>; refreshUrl: str
 declare global {
   interface Window {
     desktop: {
-      getRefreshStatus: () => Promise<RefreshStatus | null>;
-      getSystemConfig: () => Promise<{refreshUrl:string;socks5:string}>;
-      setSystemConfig: (config:{refreshUrl:string;socks5:string}) => Promise<{refreshUrl:string;socks5:string}>;
-      setEmailEnabled: (id:number,enabled:boolean) => Promise<{id:number;enabled:boolean}>;
-      setShopStatus: (id:number,shopStatus:string) => Promise<{id:number;fields:Record<string,{label:string;value:string|null}>}>;
-      updateRefreshUrl: (id:number,refreshUrl:string) => Promise<{id:number;ip_refresh_url:string|null}>;
-      deleteEmailAccount: (id:number) => Promise<{ok:boolean}>;
-      listEmailAccounts: () => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
-      importEmailFile: (filename:string, contents:string) => Promise<{imported:number}>;
-      start: (rows: Row[], concurrency: number) => Promise<unknown>;
-      startRegistration: (account: Row) => Promise<unknown>;
-      stop: () => Promise<unknown>;
-      restartWorker: () => Promise<unknown>;
-      closeWindow: (id: string) => Promise<unknown>;
-      openBoundWindow: (id: number) => Promise<void>;
+      listCountries: () => Promise<{code:string;name:string}[]>;
+      getCountryEvents: (country:string) => Promise<any[]>;
+      getRefreshStatus: (country?:string) => Promise<RefreshStatus | null>;
+      getSystemConfig: (country?:string) => Promise<{refreshUrl:string;socks5:string}>;
+      setSystemConfig: (config:{refreshUrl:string;socks5:string},country?:string) => Promise<{refreshUrl:string;socks5:string}>;
+      setEmailEnabled: (id:number,enabled:boolean,country?:string) => Promise<{id:number;enabled:boolean}>;
+      setShopStatus: (id:number,shopStatus:string,country?:string) => Promise<{id:number;fields:Record<string,{label:string;value:string|null}>}>;
+      updateRefreshUrl: (id:number,refreshUrl:string,country?:string) => Promise<{id:number;ip_refresh_url:string|null}>;
+      deleteEmailAccount: (id:number,country?:string) => Promise<{ok:boolean}>;
+      listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
+      importEmailFile: (filename:string, contents:string | ArrayBuffer,country?:string) => Promise<{imported:number}>;
+      start: (rows: Row[], concurrency: number,country?:string) => Promise<unknown>;
+      startRegistration: (account: Row,country?:string) => Promise<unknown>;
+      stop: (country?:string) => Promise<unknown>;
+      restartWorker: (country?:string) => Promise<unknown>;
+      closeWindow: (id: string,country?:string) => Promise<unknown>;
+      openBoundWindow: (id: number,country?:string) => Promise<void>;
       onEvent: (fn: (e: any) => void) => () => void;
     };
   }
@@ -35,6 +37,19 @@ declare global {
 const fields = FIELD_DEFINITIONS;
 
 export default function App() {
+  const [country, setCountry] = useState('GB');
+  const [countries, setCountries] = useState([{ code: 'GB', name: '英国' }]);
+  useEffect(() => {
+    void window.desktop.listCountries().then(setCountries).catch(() => {});
+  }, []);
+  return <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry} />;
+}
+
+function CountryWorkspace({ country, countries, setCountry }: {
+  country: string;
+  countries: { code: string; name: string }[];
+  setCountry: (country: string) => void;
+}) {
   const [rows, setRows] = useState<Row[]>([]);
   const [ipRefresh, setIpRefresh] = useState<RefreshStatus | null>(null);
   const [queue, setQueue] = useState('idle');
@@ -55,29 +70,48 @@ export default function App() {
     const timer = window.setTimeout(() => setNotice(''), 4500);
     return () => window.clearTimeout(timer);
   }, [notice]);
-  useEffect(() => { void window.desktop.listEmailAccounts().then(value => {setMail(value);setSelectedImport('');setDbStatus('已连接');}).catch(() => setDbStatus('连接失败')); }, []);
-  useEffect(() => { void window.desktop.getSystemConfig().then(setSystemConfig).catch(()=>{}); }, []);
+  useEffect(() => { void window.desktop.listEmailAccounts(country).then(value => {setMail(value);setSelectedImport('');setDbStatus('已连接');}).catch(() => setDbStatus('连接失败')); }, []);
+  useEffect(() => { void window.desktop.getSystemConfig(country).then(setSystemConfig).catch(()=>{}); }, []);
   useEffect(() => {
     let received = false;
     let active = true;
     const unsubscribe = window.desktop.onEvent(event => {
+      if (event.country !== country) return;
       if (event.type === 'ip-refresh') {
         received = true;
         setIpRefresh(event.status);
       }
     });
-    void window.desktop.getRefreshStatus().then(status => {
+    void window.desktop.getRefreshStatus(country).then(status => {
       if (active && !received) setIpRefresh(status);
     }).catch(() => {});
     return () => { active = false; unsubscribe(); };
   }, []);
-  useEffect(() => window.desktop.onEvent(event => {
-    if (event.type === 'account') setRows(current => current.map(row => row.row === event.account.row ? { ...row, ...event.account } : row));
-    if (event.type === 'window-binding-complete') void window.desktop.listEmailAccounts().then(setMail).then(()=>setNotice(`BitBrowser 窗口 ${event.windowId} 已打开；AD/手机编号已绑定为 ${event.adPhoneNumber}。`)).catch(error=>setNotice(error instanceof Error?error.message:'窗口绑定完成，但邮箱列表刷新失败'));
-    if (event.type === 'queue') setQueue(event.status);
-    if (event.type === 'window-closed') setNotice(`窗口 ${event.windowId} 已关闭；PID 状态已复核。`);
-    if (event.type === 'code-ready') setNotice(`第 ${event.row} 行收到当前邮箱匹配验证码；已关联窗口 ${event.windowId}。`);
-  }), []);
+  useEffect(() => {
+    let received = false;
+    let active = true;
+    const applyEvent = (event: any) => {
+      if (event.type === 'account') setRows(current => {
+        const row = current.find(item => String(item.row) === String(event.account.row));
+        return row ? current.map(item => item === row ? { ...item, ...event.account } : item)
+          : [...current, { fields: {}, refreshUrl: '', ...event.account }];
+      });
+      if (event.type === 'window-binding-complete') void window.desktop.listEmailAccounts(country).then(setMail)
+        .catch(() => setNotice('窗口绑定完成，但邮箱列表刷新失败'));
+      if (event.type === 'queue') setQueue(event.status);
+      if (event.type === 'window-closed') setNotice(`窗口 ${event.windowId} 已关闭；PID 状态已复核。`);
+      if (event.type === 'code-ready') setNotice(`第 ${event.row} 行收到当前邮箱匹配验证码；已关联窗口 ${event.windowId}。`);
+    };
+    const unsubscribe = window.desktop.onEvent(event => {
+      if (event.country !== country) return;
+      received = true;
+      applyEvent(event);
+    });
+    void window.desktop.getCountryEvents(country).then(events => {
+      if (active && !received) events.forEach(applyEvent);
+    }).catch(() => {});
+    return () => { active = false; unsubscribe(); };
+  }, [country]);
   const totals = useMemo(() => rows.reduce<Record<string, number>>((a, r) => (a[r.status] = (a[r.status] ?? 0) + 1, a), {}), [rows]);
   const running = queue === 'running' || queue === 'stopping';
   const selectedEmails = mail.emails.filter(item => !selectedImport || String(item.import_id) === selectedImport);
@@ -85,7 +119,7 @@ export default function App() {
   const visibleEmails = selectedEmails.slice((mailPage - 1) * 20, mailPage * 20);
   async function updateRefreshUrl(itemId:number, value:string) {
     try {
-      const result = await window.desktop.updateRefreshUrl(itemId, value);
+      const result = await window.desktop.updateRefreshUrl(itemId, value, country);
       setMail(current => ({...current, emails: current.emails.map(email => email.id === itemId ? {...email, ip_refresh_url: result.ip_refresh_url} : email)}));
     } catch (error) { setNotice(error instanceof Error ? error.message : 'IP 刷新链接保存失败'); }
   }
@@ -102,7 +136,7 @@ export default function App() {
   async function refreshEmailAccounts() {
     setRefreshingMail(true);
     try {
-      const fresh = await window.desktop.listEmailAccounts();
+      const fresh = await window.desktop.listEmailAccounts(country);
       setMail(fresh);
       const filteredCount = fresh.emails.filter(item => !selectedImport || String(item.import_id) === selectedImport).length;
       setMailPage(current => Math.min(current, Math.max(1, Math.ceil(filteredCount / 20))));
@@ -115,10 +149,10 @@ export default function App() {
       setRefreshingMail(false);
     }
   }
-  async function saveSystemConfig() { try { const saved=await window.desktop.setSystemConfig(systemConfig); setSystemConfig(saved); setConfigOpen(false); setNotice('系统配置已保存到本机。'); } catch(error) { setNotice(error instanceof Error?error.message:'系统配置保存失败'); } }
+  async function saveSystemConfig() { try { const saved=await window.desktop.setSystemConfig(systemConfig, country); setSystemConfig(saved); setConfigOpen(false); setNotice('系统配置已保存到数据库。'); } catch(error) { setNotice(error instanceof Error?error.message:'系统配置保存失败'); } }
   async function openAccountWindow(item: (typeof mail.emails)[number]) {
     try {
-      await window.desktop.openBoundWindow(item.id);
+      await window.desktop.openBoundWindow(item.id,country);
       setToast('已打开绑定的比特浏览器窗口');
     } catch (error) {
       setToast(error instanceof Error ? error.message : '打开绑定窗口失败');
@@ -130,7 +164,7 @@ export default function App() {
     const row: Row = {row:item.id,fields,refreshUrl:item.ip_refresh_url ?? '',status:'待处理'};
     setRows(current => current.some(existing => existing.row === row.row) ? current.map(existing => existing.row === row.row ? row : existing) : [...current, row]);
     setPage('status'); setNotice('已单独启动该账号的阶段一流程。');
-    await window.desktop.start([row], 1);
+    try { await window.desktop.start([row], 1, country); } catch (error) { setNotice(String(error)); }
   }
   async function startRegistration(item: (typeof mail.emails)[number]) {
     if (!item.bitbrowser_window_id) { setNotice('阶段二只接收阶段一已绑定的窗口；请先完成阶段一。'); return; }
@@ -138,12 +172,15 @@ export default function App() {
     const row: Row = {row:item.id,fields,refreshUrl:item.ip_refresh_url ?? '',status:'注册处理中',windowId:item.bitbrowser_window_id,windowSeq:Number(item.bitbrowser_window_seq ?? 0)};
     setRows(current => current.some(existing => existing.row === row.row) ? current.map(existing => existing.row === row.row ? row : existing) : [...current, row]);
     setPage('status'); setNotice('阶段二只接入该账号阶段一已绑定的 BitBrowser 窗口。');
-    await window.desktop.startRegistration(row);
+    try { await window.desktop.startRegistration(row,country); } catch (error) { setNotice(String(error)); }
   }
 
   return <AppShell className="app-shell" navbar={{ width: 216, breakpoint: 0 }} padding={0}>
     <AppShell.Navbar className="rail">
       <div className="rail-brand"><img className="brand-mark" src="./VT-bit/ui/on-dark.svg" alt="" /><Text className="brand-name">AutoVinted</Text></div>
+      <Select aria-label="国家" mx="sm" mb="sm" value={country}
+        data={countries.map(item => ({ value: item.code, label: item.name }))}
+        allowDeselect={false} onChange={value => { if (value) setCountry(value); }} />
       <NavLink className="rail-link" active={page === 'status'} aria-label="工作台" label="工作台" leftSection={<Activity size={19} strokeWidth={1.9} />} onClick={() => setPage('status')} />
       <NavLink className="rail-link" active={page === 'mail'} aria-label="邮箱账号" label="邮箱账号" leftSection={<Mail size={19} strokeWidth={1.9} />} onClick={() => setPage('mail')} />
       <div className="rail-spacer" />
@@ -163,15 +200,16 @@ export default function App() {
         {page !== 'mail' && notice && <Notification className="notice-notification" color="green" withCloseButton onClose={() => setNotice('')} aria-live="polite">{notice}</Notification>}
         {toast && <div className="copy-toast" role="status">{toast}</div>}
 
+        {page === 'status' && <Text size="sm" c="dimmed">全部国家统计 · 待接入</Text>}
         {page === 'mail' ? <>
-          <Group className="toolbar mail-toolbar" justify="space-between" align="end"><div><Title order={2}>邮箱账号</Title><Text c="dimmed">TXT、CSV 文件中的账号会按来源分别保存。</Text></div><Group gap="md" align="end"><Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group><Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button><FileButton accept=".txt,.csv,.log,text/plain,text/csv" onChange={async file => { if (!file) return; try { const result=await window.desktop.importEmailFile(file.name, await file.text()); const fresh=await window.desktop.listEmailAccounts(); setMail(fresh); setSelectedImport('');setMailPage(1); setDbStatus('已连接'); setNotice(`成功存档 ${result.imported} 个邮箱。`); } catch(error) {setNotice(error instanceof Error ? error.message : '导入失败');setDbStatus('连接失败');} }}>{props=><Button variant="default" {...props}>导入 TXT</Button>}</FileButton></Group></Group>
+          <Group className="toolbar mail-toolbar" justify="space-between" align="end"><div><Title order={2}>邮箱账号</Title><Text c="dimmed">TXT、CSV 文件中的账号会按来源分别保存。</Text></div><Group gap="md" align="end"><Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group><Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button><FileButton accept=".txt,.csv,.log,text/plain,text/csv" onChange={async file => { if (!file) return; try { const result=await window.desktop.importEmailFile(file.name, await file.arrayBuffer(), country); const fresh=await window.desktop.listEmailAccounts(country); setMail(fresh); setSelectedImport('');setMailPage(1); setDbStatus('已连接'); setNotice(`成功存档 ${result.imported} 个邮箱。`); } catch(error) {setNotice(error instanceof Error ? error.message : '导入失败');setDbStatus('连接失败');} }}>{props=><Button variant="default" {...props}>导入 TXT</Button>}</FileButton></Group></Group>
           <Modal opened={schemaHelpOpen} onClose={() => setSchemaHelpOpen(false)} title="结构化 JSON 格式说明" size="xl" centered>
             <Text mb="sm">最外层对象以来源文件名为键，每个文件对应一个账号数组。每个账号包含以下固定字段；字段值统一使用 label 和 value。导入文件未提供的值为 null。</Text>
             <ScrollArea className="json-scroll" h="55vh" type="auto" scrollbarSize={10}><pre className="json">{JSON.stringify({ 'accounts-a.txt': [Object.fromEntries(fields.map(field => [field.key, { label: field.label, value: field.key === 'shop_email' ? 'account-a@example.com' : field.key === 'shop_email_password' ? 'example-password' : field.key === 'two_factor_auth' ? 'example-2fa' : null }]))] }, null, 2)}</pre></ScrollArea>
             <Text mt="sm">切换文件下拉选项会筛选对应文件的邮箱；选择“全部”会显示所有文件中的邮箱。示例邮箱、密码和 2FA 均为占位内容。</Text>
           </Modal>
           <Group className="file-picker-row" justify="space-between" align="end"><div><Title order={3}>已导入文件</Title><Text c="dimmed">选择“全部”查看所有文件中的邮箱；选择具体文件只显示该文件记录。</Text></div><Group gap="xs" align="end"><Select aria-label="选择导入文件" value={selectedImport} onChange={value => {setSelectedImport(value ?? '');setMailPage(1);}} data={[{value:'',label:'全部'}, ...mail.imports.map(item=>({value:String(item.id),label:`${item.filename} · ${item.email_count} 个账号`}))]} w={420} /><Button variant="default" leftSection={<RefreshCw size={16} />} loading={refreshingMail} disabled={refreshingMail} onClick={() => void refreshEmailAccounts()}>刷新</Button></Group></Group>
-          <Paper className="panel" withBorder radius="lg"><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th className="mail-index">序号</Table.Th>{fields.map(field=><Table.Th key={field.key}>{field.label}</Table.Th>)}<Table.Th>IP 刷新链接</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th className="mail-actions">操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map((item,index)=><Table.Tr key={item.id}><Table.Td className="mail-index">{(mailPage-1)*20+index+1}</Table.Td>{fields.map(field=><Table.Td key={field.key} className={field.key==='shop_email'?'mail-primary':''}>{field.key === 'shop_status' ? <Badge aria-label={`${item.email} 店铺状态`} color={(item.fields?.shop_status?.value ?? '未注册') === '已注册' ? 'green' : 'gray'} variant="light">{item.fields?.shop_status?.value ?? '未注册'}</Badge> : (field.key === 'ad_phone_number' ? item.fields?.[field.key]?.value || undefined : item.fields?.[field.key]?.value) ?? '—'}</Table.Td> )}<Table.Td>{item.ip_refresh_url ? <button className="refresh-link" title="点击复制 IP 刷新链接" aria-label={`${item.email} IP 刷新链接，点击复制`} onClick={()=>void copyRefreshUrl(item.ip_refresh_url!)}>{item.ip_refresh_url}</button> : <input className="url-input" aria-label={`${item.email} IP 刷新链接`} defaultValue="" placeholder="HTTPS 刷新链接" onBlur={event=>{const value=event.currentTarget.value.trim();if(value)void updateRefreshUrl(item.id,value);}} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls"><Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startAccount(item)}>启动</Button><Button variant="default" size="sm" disabled={running || !item.bitbrowser_window_id?.trim()} onClick={()=>void openAccountWindow(item)}>打开</Button>{item.bitbrowser_window_id&&<Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startRegistration(item)}>邮箱注册</Button>}<Switch aria-label={`${item.email} 启用`} checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id);const fresh=await window.desktop.listEmailAccounts();setMail(fresh);setMailPage(page=>Math.min(page,Math.max(1,Math.ceil(fresh.emails.filter(email=>!selectedImport||String(email.import_id)===selectedImport).length/20))));setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+4} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">邮箱总数 {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
+          <Paper className="panel" withBorder radius="lg"><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th className="mail-index">序号</Table.Th>{fields.map(field=><Table.Th key={field.key}>{field.label}</Table.Th>)}<Table.Th>IP 刷新链接</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th className="mail-actions">操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map((item,index)=><Table.Tr key={item.id}><Table.Td className="mail-index">{(mailPage-1)*20+index+1}</Table.Td>{fields.map(field=><Table.Td key={field.key} className={field.key==='shop_email'?'mail-primary':''}>{field.key === 'shop_status' ? <Badge aria-label={`${item.email} 店铺状态`} color={(item.fields?.shop_status?.value ?? '未注册') === '已注册' ? 'green' : 'gray'} variant="light">{item.fields?.shop_status?.value ?? '未注册'}</Badge> : (field.key === 'ad_phone_number' ? item.fields?.[field.key]?.value || undefined : item.fields?.[field.key]?.value) ?? '—'}</Table.Td> )}<Table.Td>{item.ip_refresh_url ? <button className="refresh-link" title="点击复制 IP 刷新链接" aria-label={`${item.email} IP 刷新链接，点击复制`} onClick={()=>void copyRefreshUrl(item.ip_refresh_url!)}>{item.ip_refresh_url}</button> : <input className="url-input" aria-label={`${item.email} IP 刷新链接`} defaultValue="" placeholder="HTTPS 刷新链接" onBlur={event=>{const value=event.currentTarget.value.trim();if(value)void updateRefreshUrl(item.id,value);}} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls"><Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startAccount(item)}>启动</Button><Button variant="default" size="sm" disabled={running || !item.bitbrowser_window_id?.trim()} onClick={()=>void openAccountWindow(item)}>打开</Button>{item.bitbrowser_window_id&&<Button variant="default" size="sm" disabled={running || item.fields?.shop_status?.value === '已注册'} onClick={()=>void startRegistration(item)}>邮箱注册</Button>}<Switch aria-label={`${item.email} 启用`} checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled,country);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id,country);const fresh=await window.desktop.listEmailAccounts(country);setMail(fresh);setMailPage(page=>Math.min(page,Math.max(1,Math.ceil(fresh.emails.filter(email=>!selectedImport||String(email.import_id)===selectedImport).length/20))));setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+4} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">邮箱总数 {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
         </> : <>
 
         <div className="workbench-header">
@@ -179,13 +217,13 @@ export default function App() {
           <div className="workbench-controls">
             <div className="workbench-actions" role="group" aria-label="系统与 Worker">
               <div className="worker-pill"><span className={`worker-dot ${queue === 'running' ? 'pulse' : ''}`} /><Text fw={600}>Worker {queue === 'running' ? '运行中' : '就绪'}</Text></div>
-              <Button variant="default" disabled={running} onClick={async () => { await window.desktop.restartWorker(); setNotice('独立 Worker 已重启。'); }}>重启 Worker</Button>
+              <Button variant="default" disabled={running} onClick={async () => { await window.desktop.restartWorker(country); setNotice('独立 Worker 已重启。'); }}>重启 Worker</Button>
               <Button variant="default" leftSection={<Settings size={16} />} onClick={() => setConfigOpen(true)}>系统配置</Button>
             </div>
             <div className="workbench-actions" role="group" aria-label="队列调度">
               <Select className="concurrency-control" label="并发上限" value={concurrency} onChange={value => value && setConcurrency(value)} data={[1,2,3,4,5,6,7,8].map(n => String(n))} allowDeselect={false} />
-              <Button variant="filled" color="green" disabled={running || !mail.emails.some(item => item.enabled && item.fields?.shop_status?.value !== '已注册')} onClick={() => { const pending = mail.emails.filter(item => item.enabled && item.fields?.shop_status?.value !== '已注册').map(item => ({ row:item.id, fields:Object.fromEntries(Object.entries(item.fields).map(([key,field])=>[key,field.value])), refreshUrl:item.ip_refresh_url ?? '', status:'待处理' })); setRows(pending); void window.desktop.start(pending, Number(concurrency)); }}>启动队列</Button>
-              <Button color="red" variant="light" disabled={queue !== 'running'} onClick={() => void window.desktop.stop()}>停止调度</Button>
+              <Button variant="filled" color="green" disabled={running || !mail.emails.some(item => item.enabled && item.fields?.shop_status?.value !== '已注册')} onClick={() => { const pending = mail.emails.filter(item => item.enabled && item.fields?.shop_status?.value !== '已注册').map(item => ({ row:item.id, fields:Object.fromEntries(Object.entries(item.fields).map(([key,field])=>[key,field.value])), refreshUrl:item.ip_refresh_url ?? '', status:'待处理' })); setRows(pending); void window.desktop.start(pending, Number(concurrency), country).catch(error => setNotice(String(error))); }}>启动队列</Button>
+              <Button color="red" variant="light" disabled={queue !== 'running'} onClick={() => void window.desktop.stop(country)}>停止调度</Button>
             </div>
           </div>
         </div>
@@ -211,7 +249,7 @@ export default function App() {
                 <Table.Td><Badge variant="light" color={row.status === '失败' ? 'red' : row.status === '等待人工指示' ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
                 <Table.Td>{row.windowId ? <><Text fw={600}>#{row.windowSeq || '—'}</Text><Text size="sm" c="dimmed">{row.windowId}</Text></> : '—'}</Table.Td>
                 <Table.Td className="detail">{row.detail ?? '等待调度'}</Table.Td>
-                <Table.Td>{row.status === '失败' && <Button variant="subtle" size="sm" disabled={running} onClick={() => { setRows(current => current.map(item => item.row === row.row ? { ...item, status: '待处理', detail: undefined } : item)); void window.desktop.start([{ ...row, status: '待处理', detail: undefined }], 1); }}>重试</Button>}{row.windowId && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!)}>关闭</Button>}</Table.Td>
+                <Table.Td>{row.status === '失败' && <Button variant="subtle" size="sm" disabled={running} onClick={() => { setRows(current => current.map(item => item.row === row.row ? { ...item, status: '待处理', detail: undefined } : item)); void window.desktop.start([{ ...row, status: '待处理', detail: undefined }], 1,country); }}>重试</Button>}{row.windowId && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!,country)}>关闭</Button>}</Table.Td>
               </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={5} className="empty">启动队列或从邮箱账号启动单个任务。</Table.Td></Table.Tr>}</Table.Tbody>
             </Table>
           </ScrollArea>

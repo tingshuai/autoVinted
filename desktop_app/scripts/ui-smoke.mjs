@@ -14,7 +14,7 @@ try {
   assert.equal(await page.getByText('BITBROWSER DESKTOP / ACCOUNT OPERATIONS').count(), 0);
   await app.evaluate(({ BrowserWindow }) => {
     BrowserWindow.getAllWindows()[0].webContents.send('worker:event', {
-      type: 'ip-refresh', status: { phase: 'running', valid: true, before: '2001:db8::1' },
+      country: 'GB', type: 'ip-refresh', status: { phase: 'running', valid: true, before: '2001:db8::1' },
     });
   });
   const refresh = page.getByLabel('IP 刷新状态');
@@ -22,7 +22,7 @@ try {
   await refresh.getByText('2001:db8::1').waitFor();
   await app.evaluate(({ BrowserWindow }) => {
     BrowserWindow.getAllWindows()[0].webContents.send('worker:event', {
-      type: 'ip-refresh',
+      country: 'GB', type: 'ip-refresh',
       status: { phase: 'changed', valid: true, before: '2001:db8::1', after: '2001:db8::2', elapsed: 16, readyAt: Date.now() + 285000 },
     });
   });

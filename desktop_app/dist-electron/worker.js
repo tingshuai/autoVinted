@@ -157,7 +157,7 @@ function refreshInBackground(url) {
         });
     });
 }
-async function runOne(account, systemConfig) {
+async function runOne(account, systemConfig, workflow) {
     const status = (value, detail, extra = {}) => emit({ type: 'account', account: { row: account.row, status: value, detail, ...extra } });
     let unlock, runId = '', seq = 0, terminal = 'passed', resultCode = 'homepage_loaded', summary = 'BitBrowser 窗口已打开并绑定到邮箱账号。';
     const step = async (action, operation, evidence = {}) => {
@@ -177,7 +177,7 @@ async function runOne(account, systemConfig) {
     try {
         await ensureRecorder();
         runId = randomUUID();
-        await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v3', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row } });
+        await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v3', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row, workflow } });
         status('BitBrowser 检查中');
         await step('Check BitBrowser Local API', ensureBitBrowser);
         const refreshUrl = account.refreshUrl || systemConfig.refreshUrl;
@@ -284,10 +284,10 @@ async function ensureRecorder() {
     }
     throw new Error('本机 Recorder 服务不可用');
 }
-async function recordRegistration(account, action) {
+async function recordRegistration(account, workflow, action) {
     await ensureRecorder();
     const runId = randomUUID();
-    await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Vinted email registration', flow_version: 'desktop-v2', status: 'running', app_name: 'BitBrowser Desktop', labels_json: ['bitbrowser', 'registration', 'stage-two'] });
+    await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Vinted email registration', flow_version: 'desktop-v2', status: 'running', app_name: 'BitBrowser Desktop', labels_json: ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow } });
     let seq = 0;
     const step = async (name, operation) => {
         const id = randomUUID(), started = Date.now();
@@ -313,7 +313,7 @@ async function recordRegistration(account, action) {
         throw error;
     }
 }
-async function startRegistration(account) {
+async function startRegistration(account, workflow) {
     const status = (value, detail) => emit({ type: 'account', account: { row: account.row, status: value, detail, windowId: account.windowId, windowSeq: account.windowSeq } });
     try {
         if (!account.windowId)
@@ -321,7 +321,7 @@ async function startRegistration(account) {
         if (account.fields.shop_status === '已注册')
             throw new Error('该账号已标记为已注册');
         status('注册处理中', '复用阶段一已打开的 BitBrowser 窗口；不刷新 IP、不新建窗口');
-        const result = await recordRegistration(account, async (step) => {
+        const result = await recordRegistration(account, workflow, async (step) => {
             let session = sessions.get(account.windowId);
             await step('Connect to the stage-one window CDP session', async () => {
                 if (!session) {
@@ -339,9 +339,11 @@ async function startRegistration(account) {
         });
         const fieldLabels = { realName: '姓名', login: '用户名', password: '店铺密码', zipCode: 'ZIP code' };
         status('等待人工指示', `已在邮箱栏填入当前账号邮箱；请补充页面要求的注册资料：${result.missingFields.map(field => fieldLabels[field] ?? field).join('、') || '下一步页面输入'}。未提交表单。`);
+        return 'blocked';
     }
     catch (error) {
         status('失败', error instanceof Error ? error.message : String(error));
+        return 'failed';
     }
 }
 process.on('message', async (message, callback) => {
@@ -351,17 +353,19 @@ process.on('message', async (message, callback) => {
         return;
     }
     if (message?.type === 'close') {
+        let error;
         try {
             await closeWindow(message.windowId);
-            callback?.(null);
         }
-        catch (error) {
-            callback?.(error);
+        catch (failure) {
+            error = failure instanceof Error ? failure.message : String(failure);
         }
+        emit({ type: 'close-result', requestId: message.requestId, error });
         return;
     }
     if (message?.type === 'registration') {
-        await startRegistration(message.account);
+        const status = await startRegistration(message.account, message.workflow);
+        emit({ type: 'registration-complete', status });
         callback?.(null);
         return;
     }
@@ -370,6 +374,6 @@ process.on('message', async (message, callback) => {
     stopped = false;
     const accounts = message.accounts, systemConfig = message.systemConfig, limit = Math.max(1, Math.min(8, Number(message.concurrency) || 1));
     emit({ type: 'queue', status: 'running', total: accounts.length, concurrency: limit });
-    await runQueue(accounts, limit, async (account) => runOne(account, systemConfig), () => stopped);
+    await runQueue(accounts, limit, async (account) => runOne(account, systemConfig, message.workflow), () => stopped);
     emit({ type: 'queue', status: stopped ? 'stopped' : 'completed' });
 });
