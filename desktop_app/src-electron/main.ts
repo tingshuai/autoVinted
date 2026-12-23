@@ -88,6 +88,7 @@ async function initializeDatabase() {
     await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"待验证手机号"') WHERE fields->'shop_status'->>'value'='待验手机'`);
     await migrateCountries(client, config);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
+    await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('ban_interval', jsonb_build_object('label','封禁间隔','value',NULL::text)) WHERE NOT fields ? 'ban_interval'`);
     await client.query(`INSERT INTO country_workflows(country_code, version, stages)
       SELECT country_code, version + 1, stages || $1::jsonb
       FROM (SELECT DISTINCT ON (country_code) * FROM country_workflows ORDER BY country_code, version DESC) latest

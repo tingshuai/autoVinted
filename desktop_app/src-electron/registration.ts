@@ -66,6 +66,11 @@ export type RegistrationResult = {
   passwordCandidate?: string;
   shopPassword?: string;
   paymentMethod?: string;
+  registrationSubmittedAt?: string;
+  bannedAt?: string;
+  banDetectedAt?: string;
+  banTimeSource?: string;
+  banInterval?: string;
 };
 
 const commonPaths = {
@@ -87,7 +92,7 @@ async function uniqueVisible(locator: Locator) {
 }
 
 export async function registerEmail(
-  page: Page, options: { country: keyof typeof countryPages; platformUrl: string; email: string; password?: string; registrationPassword?: string; attemptedUsername?: string; verifyEmail?: () => Promise<void> },
+  page: Page, options: { country: keyof typeof countryPages; platformUrl: string; email: string; password?: string; registrationPassword?: string; attemptedUsername?: string; registrationSubmittedAt?: string; verifyEmail?: () => Promise<void> },
   step: RegistrationStepRunner,
   save: (result: RegistrationResult) => Promise<void>,
 ): Promise<RegistrationResult> {
@@ -97,8 +102,9 @@ export async function registerEmail(
   let attemptedUsername = options.attemptedUsername;
   let registrationPassword = options.registrationPassword;
   let verificationTried = false;
+  let registrationSubmittedAt = options.registrationSubmittedAt;
   const accepted = (result: RegistrationResult): RegistrationResult => ({
-    ...result, submitted: true,
+    ...result, submitted: true, registrationSubmittedAt,
     attemptedUsername, username: attemptedUsername,
     ...(registrationPassword ? { shopPassword: registrationPassword } : {}),
   });
@@ -269,9 +275,10 @@ export async function registerEmail(
     await step(stage, async () => {
       const submit = await locate(async () => await uniqueVisible(form.locator('button[type="submit"], input[type="submit"]'))
         ?? await uniqueVisible(form.getByRole('button', { name: (await labels()).submit })));
-      await save({ status: '未知', remark: '提交前已保存核查记录，等待确认结果', attemptedUsername: username, passwordCandidate: registrationPassword });
-      attemptedUsername = username;
       await consent();
+      registrationSubmittedAt = new Date().toISOString();
+      await save({ status: '未知', remark: '提交前已保存核查记录，等待确认结果', attemptedUsername: username, passwordCandidate: registrationPassword, registrationSubmittedAt });
+      attemptedUsername = username;
       await submit.click({ timeout: 3000 });
     });
     return await step('识别提交后的页面状态', inspect);

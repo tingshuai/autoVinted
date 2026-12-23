@@ -15,5 +15,12 @@ export function registrationFieldPatch(result: RegistrationResult) {
   }
   if (['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result.status) && result.username) fields.shop_name = { label: '店铺名', value: result.username };
   if (result.paymentMethod) fields.payment_method = { label: '支付方式', value: result.paymentMethod };
+  if (result.registrationSubmittedAt) fields.registration_submitted_at = { value: result.registrationSubmittedAt };
+  if (result.status === '已封禁') {
+    if (result.banInterval) fields.ban_interval = { label: '封禁间隔', value: result.banInterval };
+    if (result.bannedAt) fields.banned_at = { value: result.bannedAt };
+    if (result.banDetectedAt) fields.ban_detected_at = { value: result.banDetectedAt };
+    if (result.banTimeSource) fields.ban_time_source = { value: result.banTimeSource };
+  }
   return fields;
 }

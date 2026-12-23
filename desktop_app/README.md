@@ -42,6 +42,8 @@ Each stage-one account launch now writes an independent `BitBrowser account wind
 
 ## Test database
 
+The email account table includes 封禁间隔 (`ban_interval`). A new submission persists `registration_submitted_at` before its single submit click. Confirmed bans are saved first, then the original moderation message timestamp is collected from its message body in the bound country session. The interval excludes appeal receipts and conversation-list updates. If the notice is unavailable, the first detection is explicitly labelled as an estimate; missing historical submission times remain unknown. Recovery reuses the saved submission time, and later status changes retain this timing history. This does not introduce ongoing background monitoring. See [ban detection and timing](../docs/desktop/ban-timing.md).
+
 Acceptance uses `db.client.Recorder` and the service in `db/local_service.py`. When the Mac loopback service is not reachable from Windows, point the recorder at a local service with `VINTED_TEST_DB_URL`; acceptance runs and build artifacts stay under `D:\CodexData\CodexDownloads` where applicable.
 
 The GB appeal stage is available for blocked email accounts. It uses the official notice link and stores a matching support receipt as `已申诉`. Registration without a ban and verified reinstatement use `正常`.

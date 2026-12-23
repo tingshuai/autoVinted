@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { browserBinding, runQueue } from './shared.js';
 import { reconcileWindowGroup, reconcileBrowserProfile, BitBrowserApi, configureWindowFingerprint, createBitBrowserWindow, fillBoundVerificationCode, parseSocks5Config, reconcileWindowOsVersion, verifyWindowFingerprint, XinlanMailbox } from './adapters.js';
 import { verifyVintedPage, registerEmail } from './registration.js';
+import { banInterval, collectBanTiming } from './ban-timing.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const mailbox = process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs) : null;
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
@@ -384,16 +385,20 @@ async function startRegistration(account, workflow) {
                     verifyVintedPage(session.page.url(), workflow.browserProfile.platformUrl);
                 });
             }
-            const save = (result) => new Promise((resolve, reject) => {
-                const requestId = randomUUID();
-                bindingWaiters.set(requestId, { resolve, reject });
-                emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId, result });
-                setTimeout(() => {
-                    if (bindingWaiters.delete(requestId))
-                        reject(new Error('未收到注册结果写入确认，可重新进入核查'));
-                }, 10000).unref();
-            });
-            const result = await registerEmail(session.page, {
+            const save = async (result) => {
+                await new Promise((resolve, reject) => {
+                    const requestId = randomUUID();
+                    bindingWaiters.set(requestId, { resolve, reject });
+                    emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId, result });
+                    setTimeout(() => {
+                        if (bindingWaiters.delete(requestId))
+                            reject(new Error('未收到注册结果写入确认，可重新进入核查'));
+                    }, 10000).unref();
+                });
+                if (result.registrationSubmittedAt)
+                    account.fields.registration_submitted_at = result.registrationSubmittedAt;
+            };
+            let result = await registerEmail(session.page, {
                 country: workflow.country, platformUrl: workflow.browserProfile.platformUrl,
                 email: account.fields.shop_email ?? '',
                 registrationPassword: account.fields.registration_attempt
@@ -403,7 +408,16 @@ async function startRegistration(account, workflow) {
                     twoFactorAuth: account.fields.two_factor_auth ?? undefined, platformUrl: workflow.browserProfile.platformUrl,
                 }, step),
                 attemptedUsername: account.fields.registration_attempt ?? undefined,
+                registrationSubmittedAt: account.fields.registration_submitted_at ?? undefined,
             }, step, save);
+            if (result.status === '已封禁') {
+                result.banDetectedAt = account.fields.ban_detected_at ?? new Date().toISOString();
+                result.bannedAt = account.fields.banned_at ?? result.banDetectedAt;
+                result.banTimeSource = account.fields.ban_time_source ?? 'first-detected';
+                result.banInterval = banInterval(result.registrationSubmittedAt, result.bannedAt, result.banTimeSource !== 'official-message');
+                await step('先保存已确认的封禁状态', () => save(result));
+                result = await step('采集原始封禁通知并统计封禁间隔', () => collectBanTiming(session.page, workflow.browserProfile.platformUrl, account.fields, result));
+            }
             if (result.status === '待验证手机号') {
                 await step('记录待验证手机号状态', () => save(result));
                 try {
@@ -501,13 +515,15 @@ process.on('message', async (message) => {
         try {
             await recordRegistration({ row: account.row, windowId: account.windowId }, workflow, async (step) => {
                 const page = await step('连接账号绑定窗口', async () => (await openCdp(account.windowId)).page);
-                const result = await loginBoundAccount(page, {
+                let result = await loginBoundAccount(page, {
                     platformUrl: workflow.browserProfile.platformUrl, email: account.fields.shop_email ?? '',
                     password: account.fields.shop_password ?? undefined, previousStatus: account.fields.shop_status,
                 }, step);
                 // Preserve an appeal receipt unless a new confirmed result supersedes it.
                 if (result.status === '已封禁' && account.fields.shop_status === '已申诉')
                     return { status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
+                if (result.status === '已封禁')
+                    result = await step('复核封禁通知时间及注册间隔', () => collectBanTiming(page, workflow.browserProfile.platformUrl, account.fields, result));
                 await step('保存核实后的登录状态', () => new Promise((resolve, reject) => {
                     const requestId = randomUUID();
                     bindingWaiters.set(requestId, { resolve, reject });

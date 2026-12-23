@@ -4,6 +4,8 @@
 
 ## 文档
 
+- [封禁间隔与识别等待报告](ban-timing.md)：统计规则、等待与提前结束分支、历史账号回填及验收。
+
 - [国家隔离](country-isolation.md) — 国家归属、数据迁移、任务上下文和验收标准。
 - [单账号启动实测](launch-live-acceptance.md)：真实启动入口、故障修复和验收记录。
 - [注册验证与支付方式验收](registration-verification-wallet.md)：邮箱自动验证、待验证手机号、支付方式采集与随机店铺密码的当前规则及验收结果。

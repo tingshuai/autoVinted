@@ -19,6 +19,7 @@ export const FIELD_DEFINITIONS = [
   { key: 'ip_address', label: 'IP' },
   { key: 'ip_expires_at', label: 'IP到期时间' },
   { key: 'shop_status', label: '店铺状态' },
+  { key: 'ban_interval', label: '封禁间隔' },
   { key: 'payment_method', label: '支付方式' },
   { key: 'registration_remark', label: '备注' },
 ] as const;
