@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+test('IP refresh retries after service cooldown and bounds excessive waits', async () => {
+  const source = await readFile(new URL('../dist-electron/ip-refresh.js', import.meta.url), 'utf8');
+  const state = { loads: 0, waits: [], excessive: false, destroyed: false };
+  class Window {
+    constructor() {
+      this.webContents = {
+        setWindowOpenHandler() {}, on() {},
+        executeJavaScript: async () => state.excessive ? '链接有效 20分0秒后可再次更换'
+          : state.loads === 1 ? '链接有效 2秒后可再次更换'
+            : '链接有效 IP 已更换 1.2.3.4 5.6.7.8 用时 2 秒',
+      };
+    }
+    async loadURL() { state.loads++; }
+    isDestroyed() { return state.destroyed; }
+    destroy() { state.destroyed = true; }
+  }
+  globalThis.__refreshTest = {
+    BrowserWindow: Window,
+    session: { fromPartition: () => ({ setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, on() {}, webRequest: { onBeforeRequest() {} } }) },
+    delay: async milliseconds => state.waits.push(milliseconds),
+  };
+  try {
+    const mocked = source.replace(/import \{ BrowserWindow, session \} from 'electron';/, 'const { BrowserWindow, session } = globalThis.__refreshTest;')
+      .replace(/import \{ setTimeout as delay \} from 'node:timers\/promises';/, 'const { delay } = globalThis.__refreshTest;');
+    const { IpRefresh } = await import('data:text/javascript;base64,' + Buffer.from(mocked).toString('base64'));
+    const statuses = [];
+    await new IpRefresh(status => statuses.push(status)).run('https://rotate.changeip.cloud/backend/api_v1/proxy/change-ip?license=fictional-test');
+    assert.equal(state.loads, 2);
+    assert.ok(state.waits.some(wait => wait >= 2900 && wait <= 3000));
+    assert.ok(statuses.some(status => status.phase === 'cooldown'));
+    assert.equal(statuses.at(-1).phase, 'changed');
+    assert.equal(state.destroyed, true);
+    state.excessive = true;
+    state.destroyed = false;
+    await assert.rejects(new IpRefresh(() => {}).run('https://rotate.changeip.cloud/backend/api_v1/proxy/change-ip?license=fictional-test'));
+    assert.equal(state.destroyed, true);
+  } finally { delete globalThis.__refreshTest; }
+});

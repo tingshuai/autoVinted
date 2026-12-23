@@ -85,8 +85,9 @@ export class IpRefresh {
       contents.setWindowOpenHandler(() => ({ action: 'deny' }));
       contents.on('will-navigate', event => event.preventDefault());
       contents.on('will-redirect', event => event.preventDefault());
-      const deadline = Date.now() + 120000;
-      const timer = setTimeout(() => { if (view && !view.isDestroyed()) view.destroy(); }, 120000);
+      const maximumDeadline = Date.now() + 600000;
+      let deadline = Date.now() + 120000;
+      const timer = setTimeout(() => { if (view && !view.isDestroyed()) view.destroy(); }, 600000);
       try {
         await view.loadURL(url.href);
         while (Date.now() < deadline) {
@@ -98,6 +99,17 @@ export class IpRefresh {
             if (status.readyAt) this.cooldowns.set(key, status.readyAt);
             if (status.phase === 'changed') return;
             if (status.phase === 'failed') throw new Error(status.detail);
+            if (status.phase === 'cooldown' && status.readyAt) {
+              // The service does not start a rotation for a request during cooldown.
+              // Wait for eligibility, then make a fresh request instead of timing out
+              // while polling the original cooldown response.
+              const wait = Math.max(0, status.readyAt - Date.now()) + 1000;
+              if (Date.now() + wait + 120000 > maximumDeadline) throw new Error('刷新服务冷却时间超出本次等待上限');
+              await delay(wait);
+              await view.loadURL(url.href);
+              deadline = Date.now() + 120000;
+              continue;
+            }
           }
           await delay(500);
         }

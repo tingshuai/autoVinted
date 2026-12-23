@@ -81,10 +81,20 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
     location();
   });
   const decision = await step('定位官方封禁通知', async () => {
-    // A retry may start on the already selected notice.
-    if (!isThread(location()) || !await appealLink().filter({ visible: true }).count()) {
-      const notice = await one(page.getByText(labels.notice, { exact: true }), '找不到唯一的封禁通知');
-      await notice.click({ timeout: 10000 });
+    // Inbox can auto-select the notice before its message and appeal link finish
+    // rendering. The sidebar and conversation title then contain the same text.
+    const deadline = Date.now() + 15000;
+    let selected = false;
+    while (Date.now() < deadline) {
+      if (isThread(location()) && await appealLink().filter({ visible: true }).count() === 1) break;
+      if (!isThread(location()) && !selected) {
+        const notices = page.getByText(labels.notice, { exact: true }).filter({ visible: true });
+        if (await notices.count() === 1) {
+          await notices.click({ timeout: 10000 });
+          selected = true;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
     }
     await page.waitForURL(isThread, { waitUntil: 'commit', timeout: 10000 });
     const link = await one(appealLink(), '找不到唯一的官方申诉链接');

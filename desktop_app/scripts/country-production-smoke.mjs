@@ -79,6 +79,9 @@ try {
   assert.equal(scoped.accounts, before[0].count);
   assert.equal(scoped.imports, before[1].count);
   assert.equal(scoped.steps, 13);
+  const { rows: [workflow] } = await database.query(`
+    SELECT stages->'launch' AS launch FROM country_workflows WHERE country_code='GB' ORDER BY version DESC LIMIT 1`);
+  assert.deepEqual(workflow?.launch, ['prepare', 'registration', 'appeal_if_banned']);
   console.log('PASS production restart and migration', JSON.stringify(scoped));
 } finally {
   await database.end();

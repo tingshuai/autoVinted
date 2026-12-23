@@ -53,20 +53,25 @@ export async function prepareEmailRegistration(page: any, email: string, platfor
 }
 
 import { randomBytes } from 'node:crypto';
+import { generateRegistrationPassword } from './registration-credentials.js';
 import type { Locator, Page } from 'playwright';
 
 export type RegistrationResult = {
-  status: '已封禁' | '正常' | '注册失败' | '未知';
+  status: '已封禁' | '正常' | '待验手机' | '注册失败' | '未知';
   remark: string;
   username?: string;
   attemptedUsername?: string;
+  submitted?: boolean;
+  passwordCandidate?: string;
+  shopPassword?: string;
+  paymentMethod?: string;
 };
 
 const commonPaths = {
   choice: /^\/member\/(?:register|signup)\/select_type\/?$/,
   form: /^\/member\/register\/email\/?$/,
   blocked: /^\/main\/banned\/?$/,
-  verification: /^\/member\/(?:verify|verification|confirm_email)(?:\/|$)/,
+  verification: /^\/(?:member\/(?:verify|verification|confirm_email)|users\/verification)(?:\/|$)/,
 };
 
 const countryPages = { GB: commonPaths, IT: commonPaths };
@@ -81,7 +86,7 @@ async function uniqueVisible(locator: Locator) {
 }
 
 export async function registerEmail(
-  page: Page, options: { country: keyof typeof countryPages; platformUrl: string; email: string; password: string; attemptedUsername?: string },
+  page: Page, options: { country: keyof typeof countryPages; platformUrl: string; email: string; password?: string; registrationPassword?: string; attemptedUsername?: string; verifyEmail?: () => Promise<void> },
   step: RegistrationStepRunner,
   save: (result: RegistrationResult) => Promise<void>,
 ): Promise<RegistrationResult> {
@@ -89,9 +94,16 @@ export async function registerEmail(
   const location = () => verifyVintedPage(page.url(), options.platformUrl).pathname;
   const pause = () => new Promise(resolve => setTimeout(resolve, 150));
   let attemptedUsername = options.attemptedUsername;
+  let registrationPassword = options.registrationPassword;
+  let verificationTried = false;
+  const accepted = (result: RegistrationResult): RegistrationResult => ({
+    ...result, submitted: true,
+    attemptedUsername, username: attemptedUsername,
+    ...(registrationPassword ? { shopPassword: registrationPassword } : {}),
+  });
   const deadlineMs = 22000;
   const inspect = async (): Promise<RegistrationResult> => {
-    const end = Date.now() + deadlineMs + 8000;
+    let end = Date.now() + deadlineMs + 8000;
     let current = '';
     let signedInSince = 0;
     let rechecked = false;
@@ -99,10 +111,26 @@ export async function registerEmail(
       current = location();
       const language = await labels();
       if (paths.blocked.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.blocked }))) {
-        return { status: '已封禁', remark: '', username: attemptedUsername };
+        return accepted({ status: '已封禁', remark: '' });
       }
       if (paths.verification.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.verify }))) {
-        return { status: '注册失败', remark: '提交后进入邮箱或手机验证页面', attemptedUsername };
+        if (current.startsWith('/users/verification/phone')) {
+          return accepted({ status: '待验手机', remark: '邮箱注册已提交，等待手机验证' });
+        }
+        if (current.startsWith('/users/verification/email') && options.verifyEmail && !verificationTried) {
+          verificationTried = true;
+          // Persist the accepted registration password before mailbox login can
+          // block or fail. The form submission itself must never be repeated.
+          await save(accepted({ status: '未知', remark: '注册提交已接受，正在自动验证邮箱' }));
+          try { await options.verifyEmail(); }
+          catch {
+            return accepted({ status: '注册失败', remark: '注册提交已接受，自动邮箱验证未完成，详情见执行记录' });
+          }
+          end = Date.now() + deadlineMs + 8000;
+          continue;
+        }
+        const remark = current.startsWith('/users/verification/email') ? '提交后进入邮箱验证页面' : '提交后进入邮箱或手机验证页面';
+        return accepted({ status: '注册失败', remark });
       }
       if (await uniqueVisible(page.locator('[data-testid="captcha"], iframe[title*="captcha" i]'))) {
         return { status: '注册失败', remark: '提交后需要完成安全验证', attemptedUsername };
@@ -122,7 +150,7 @@ export async function registerEmail(
           continue;
         }
         if (rechecked && elapsed >= 3000) {
-          return { status: '正常', remark: '', username: attemptedUsername };
+          return accepted({ status: '正常', remark: '' });
         }
       } else {
         signedInSince = 0;
@@ -144,20 +172,38 @@ export async function registerEmail(
       await button.waitFor({ state: 'hidden', timeout: 3000 });
     });
   }
-  async function locate(action: () => Promise<Locator | null>) {
+  async function locate(action: () => Promise<Locator | null>, pointerAction = true) {
     const end = Date.now() + deadlineMs;
     while (Date.now() < end) {
       location();
       await consent();
       const target = await action();
-      if (target && await target.isEnabled() && await target.click({ trial: true, timeout: 450 }).then(() => true, () => false)) return target;
+      if (target && await target.isEnabled() && (!pointerAction || await target.click({ trial: true, timeout: 450 }).then(() => true, () => false))) return target;
       await pause();
     }
     throw new Error('注册控件不可用或无法唯一识别');
   }
+  async function navigate(target: Locator, reached: () => boolean) {
+    const end = Date.now() + deadlineMs;
+    while (Date.now() < end) {
+      if (reached()) return;
+      await consent();
+      try {
+        await target.click({ timeout: 2000 });
+        return;
+      } catch (error) {
+        if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
+        // Consent can appear between the actionability trial and real click.
+        // Retry navigation only; registration submission is never repeated here.
+        if (reached()) return;
+        await pause();
+      }
+    }
+    throw new Error('注册页面导航超时');
+  }
 
   if (attemptedUsername) return step('核查上一次提交结果', inspect);
-  if (!options.email.trim() || !options.password) return { status: '注册失败', remark: '缺少店铺邮箱或店铺邮箱密码' };
+  if (!options.email.trim()) return { status: '注册失败', remark: '缺少店铺邮箱' };
   let stage = '识别注册页面';
   try {
     if (await uniqueVisible(page.getByTestId('user-menu-button'))) return { status: '未知', remark: '窗口已有登录会话，需核对账号归属' };
@@ -166,7 +212,7 @@ export async function registerEmail(
       await step(stage, async () => {
         const entry = await locate(async () => await uniqueVisible(page.locator('header [data-testid="header--login-button-fallback"], header a[href*="/select_type"]'))
           ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).entry })));
-        await entry.click({ timeout: 2000 });
+        await navigate(entry, () => paths.choice.test(location()) || paths.form.test(location()));
         await page.waitForURL(url => paths.choice.test(url.pathname) || paths.form.test(url.pathname), { timeout: deadlineMs });
       });
     }
@@ -176,7 +222,7 @@ export async function registerEmail(
         const choice = await locate(async () => await uniqueVisible(page.getByTestId('auth-select-type--register-email'))
           ?? await uniqueVisible(page.locator('main a[href*="/register/email"]'))
           ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).email })));
-        await choice.click({ timeout: 2000 });
+        await navigate(choice, () => paths.form.test(location()));
         await page.waitForURL(url => paths.form.test(url.pathname), { timeout: deadlineMs });
       });
     }
@@ -185,12 +231,15 @@ export async function registerEmail(
     const username = `vt${randomBytes(5).toString('hex')}`;
     stage = '填写邮箱注册表单';
     await step(stage, async () => {
+      const passwordInput = await locate(() => uniqueVisible(form.locator('input[type="password"]')), false);
+      const rules = await passwordInput.evaluate((input: HTMLInputElement) => ({ minLength: input.minLength, maxLength: input.maxLength, pattern: input.getAttribute('pattern') }));
+      registrationPassword ??= generateRegistrationPassword(rules);
       for (const [selector, value] of [
         ['input[name="login"], input[name="username"], input[autocomplete="username"]', username],
         ['input[type="email"], input[name="email"]', options.email.trim()],
-        ['input[type="password"]', options.password],
+        ['input[type="password"]', registrationPassword!],
       ]) {
-        const input = await locate(() => uniqueVisible(form.locator(selector)));
+        const input = await locate(() => uniqueVisible(form.locator(selector)), false);
         await input.fill(value, { timeout: 3000 });
         if (await input.inputValue() !== value) throw new Error('注册输入回读不一致');
         if (!await input.evaluate((element: HTMLInputElement) => element.validity.valid)) throw new Error('注册输入未通过页面规则');
@@ -201,10 +250,8 @@ export async function registerEmail(
       for (let index = 0; index < count; index++) {
         const checkbox = checkboxes.nth(index);
         if (await checkbox.isChecked()) continue;
-        const id = await checkbox.getAttribute('id');
-        const label = id ? form.locator(`label[for=${JSON.stringify(id)}]`) : null;
-        const target = await locate(async () => (label && await uniqueVisible(label)) ?? await uniqueVisible(checkbox));
-        await target.click({ timeout: 3000 });
+        if (!await checkbox.isEnabled()) throw new Error('注册复选框不可用');
+        await checkbox.press('Space', { timeout: 3000 });
         if (!await checkbox.isChecked()) throw new Error('注册复选框未选中');
       }
     });
@@ -212,7 +259,7 @@ export async function registerEmail(
     await step(stage, async () => {
       const submit = await locate(async () => await uniqueVisible(form.locator('button[type="submit"], input[type="submit"]'))
         ?? await uniqueVisible(form.getByRole('button', { name: (await labels()).submit })));
-      await save({ status: '未知', remark: '提交前已保存核查记录，等待确认结果', attemptedUsername: username });
+      await save({ status: '未知', remark: '提交前已保存核查记录，等待确认结果', attemptedUsername: username, passwordCandidate: registrationPassword });
       attemptedUsername = username;
       await consent();
       await submit.click({ timeout: 3000 });

@@ -1,4 +1,5 @@
 export const workflowStages = {
+    launch: ['prepare', 'registration', 'appeal_if_banned'],
     prepare: [
         'Check BitBrowser Local API',
         'Refresh IP in the background and verify the new address',
@@ -18,6 +19,8 @@ export const workflowStages = {
         '填写邮箱注册表单',
         '提交注册表单',
         '识别提交后的页面状态',
+        '自动获取并提交邮箱验证码',
+        '记录待验手机并采集钱包支付方式',
         '回写并确认邮箱账号注册结果',
     ],
 };

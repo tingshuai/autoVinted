@@ -45,7 +45,7 @@ try {
     const fixtures = {
       '/main/banned': '<header><a href="/inbox">Inbox</a></header>',
       '/inbox': '<a href="/inbox/ban">Account banned</a>',
-      '/inbox/ban': '<img src="/slow-notice-image"><a href="/dsa/appeal_education?conversation_id=ban">appeal</a>',
+      '/inbox/ban': '<aside>Account banned</aside><h2>Account banned</h2><img src="/slow-notice-image"><a id="appeal" style="display:none" href="/dsa/appeal_education?conversation_id=ban">appeal</a><script>setTimeout(() => document.querySelector("#appeal").style.display="block", 700)</script>',
       '/inbox/retry': '<a href="/dsa/appeal_education?conversation_id=retry">appeal</a>',
       '/dsa/appeal_education': url.searchParams.has('view')
         ? '<form action="/dsa/notice_appeal"><label><input type="checkbox" required>I acknowledge and wish to continue.</label><button>Continue</button></form>'

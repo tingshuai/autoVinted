@@ -1,3 +1,6 @@
+import { launchAccount } from './account-launch.js';
+import { verifyRegistrationEmail } from './email-verification.js';
+import { collectWalletPaymentProvider } from './wallet-provider.js';
 import { appealAccount } from './appeal.js';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
 import { spawn, execFileSync } from 'node:child_process';
@@ -13,7 +16,7 @@ const mailbox = process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY ? new X
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map<string, { browser: Browser; context: BrowserContext; page: import('playwright').Page }>();
-const emit = (event: unknown) => process.send?.(event);
+const emit = (event: unknown) => { if (process.connected) process.send?.(event, () => {}); };
 const bindingWaiters = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
 process.on('message', (message: any) => {
   if (message?.type !== 'binding-result') return;
@@ -81,13 +84,29 @@ async function createWindow(account: WindowAccount, systemConfig: {refreshUrl:st
   return actual;
 }
 async function openCdp(id: string) {
-  const opened = await bitbrowser.open(id);
-  const ws = opened.data?.ws ?? opened.data?.wsEndpoint ?? opened.data?.http;
+  let ws: string | undefined;
+  try {
+    const opened = await bitbrowser.open(id);
+    ws = opened.data?.ws ?? opened.data?.wsEndpoint ?? opened.data?.http;
+  } catch (error) {
+    // An already-open profile can reject another open request. Its exact browser
+    // WebSocket UUID from DevToolsActivePort lets us reconnect without opening a
+    // duplicate window or guessing another account's debugging port.
+    try {
+      if (!/^[a-zA-Z0-9-]+$/.test(id)) throw error;
+      const cache = process.env.BITBROWSER_CACHE_DIR ?? 'D:\\bitbrowser-cache';
+      const [port, socket] = fs.readFileSync(path.join(cache, id, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
+      if (!/^\d+$/.test(port) || !/^\/devtools\/browser\/[a-zA-Z0-9-]+$/.test(socket)) throw error;
+      ws = `ws://127.0.0.1:${port}${socket}`;
+    } catch { throw error; }
+  }
   if (!ws) throw new Error('BitBrowser open response omitted CDP endpoint');
   const browser = await chromium.connectOverCDP(ws, { timeout: timeoutMs });
   const contexts = browser.contexts();
   if (contexts.length !== 1) { await browser.close(); throw new Error(`Expected one context for window ${id}, got ${contexts.length}`); }
-  const context = contexts[0], page = context.pages()[0] ?? await context.newPage();
+  const context = contexts[0], page = context.pages().find(page => {
+    try { return /^(?:www\.)?vinted\.(?:co\.uk|it)$/.test(new URL(page.url()).hostname); } catch { return false; }
+  }) ?? context.pages().find(page => page.url() === 'about:blank') ?? await context.newPage();
   sessions.set(id, { browser, context, page }); return { page };
 }
 async function checkSocks5(raw: string, platformUrl: string) {
@@ -131,7 +150,7 @@ function refreshInBackground(url: string) {
 }
 type WorkflowRun = { country: string; browserProfile: BrowserProfilePolicy; version: number; runId: string };
 
-async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;socks5:string}, workflow: WorkflowRun) {
+async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;socks5:string}, workflow: WorkflowRun, prepareOnly: boolean) {
   const status = (value: string, detail?: string, extra: object = {}) => emit({ type: 'account', account: { row: account.row, status: value, detail, ...extra } });
   let unlock: (() => void) | undefined, runId = '', seq = 0, terminal = 'passed', resultCode = 'homepage_loaded', summary = 'BitBrowser 窗口已打开并绑定到邮箱账号。';
   const step = async <T,>(action: string, operation: () => Promise<T>, evidence: Record<string, unknown> = {}): Promise<T> => {
@@ -149,7 +168,7 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
   try {
     await ensureRecorder();
     runId = randomUUID();
-    await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v3', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row, workflow } });
+    await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v4', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row, workflow } });
     status('BitBrowser 检查中'); await step('Check BitBrowser Local API', ensureBitBrowser);
     const refreshUrl = account.refreshUrl || systemConfig.refreshUrl;
     if (!refreshUrl) throw new Error('请先为该邮箱账号配置 IP 刷新链接，或在工作台系统配置中设置共享链接');
@@ -184,8 +203,8 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
     }, { expected_origin: new URL(workflow.browserProfile.platformUrl).origin });
     unlock(); unlock = undefined;
     status('网页已打开', `已绑定独立 CDP 会话；登录入口可见：${loginVisible}`, { windowId: account.windowId, windowSeq: account.windowSeq, url: new URL(page.url()).origin });
-    if (loginVisible) status('等待人工指示', '仅验证公开首页；真实登录未执行');
-    if (mailbox) {
+    if (prepareOnly && loginVisible) status('等待人工指示', '仅验证公开首页；真实登录未执行');
+    if (prepareOnly && mailbox) {
       const result = await fillBoundVerificationCode(page, mailbox, account.fields['shop_email'] ?? '');
       if (result.filled) { status('等待人工指示', '验证码已填入当前账号绑定的唯一验证码输入框；未提交登录表单'); emit({ type: 'code-ready', row: account.row, windowId: account.windowId }); }
     }
@@ -196,6 +215,7 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
     unlock?.();
     if (runId) await recorderRequest('PATCH', `/runs/${runId}`, { status: terminal, ended_at: new Date().toISOString(), result_code: resultCode, summary });
   }
+  return terminal === 'passed';
 }
 async function closeWindow(id: string) {
   const session = sessions.get(id); if (session) { await session.browser.close(); sessions.delete(id); }
@@ -225,10 +245,15 @@ async function ensureRecorder() {
   throw new Error('本机 Recorder 服务不可用');
 }
 
-async function recordRegistration(account: Account, workflow: WorkflowRun, action: (step: <T>(name: string, operation: () => Promise<T>) => Promise<T>) => Promise<RegistrationResult | { status: '已申诉'; remark: string }>, appeal = false) {
+async function recordRegistration<Result extends RegistrationResult | { status: '已申诉'; remark: string }>(
+  account: Pick<Account, 'row' | 'windowId'>,
+  workflow: WorkflowRun,
+  action: (step: <T>(name: string, operation: () => Promise<T>) => Promise<T>) => Promise<Result>,
+  appeal = false,
+) {
   await ensureRecorder();
   const runId = randomUUID();
-  await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: appeal ? '申述' : 'Vinted email registration', flow_version: 'desktop-v3', status: 'running', app_name: 'BitBrowser Desktop', labels_json: appeal ? ['bitbrowser', 'appeal'] : ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow } });
+  await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: appeal ? '申述' : 'Vinted email registration', flow_version: 'desktop-v4', status: 'running', app_name: 'BitBrowser Desktop', labels_json: appeal ? ['bitbrowser', 'appeal'] : ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow } });
   let seq = 0;
   const step = async <T,>(name: string, operation: () => Promise<T>) => {
     const id = randomUUID(), started = Date.now(); seq++;
@@ -244,7 +269,7 @@ async function recordRegistration(account: Account, workflow: WorkflowRun, actio
   };
   try {
     const result = await action(step);
-    await recorderRequest('PATCH', `/runs/${runId}`, { status: ['已封禁', '正常', '已申诉'].includes(result.status) ? 'passed' : 'failed', ended_at: new Date().toISOString(), result_code: result.status, summary: result.remark || result.status });
+    await recorderRequest('PATCH', `/runs/${runId}`, { status: (['已封禁', '正常', '已申诉'].includes(result.status) || result.status === '待验手机' && !!('paymentMethod' in result && result.paymentMethod)) ? 'passed' : 'failed', ended_at: new Date().toISOString(), result_code: result.status, summary: result.remark || result.status });
     return result;
   } catch (error) {
     await recorderRequest('PATCH', `/runs/${runId}`, { status: 'failed', ended_at: new Date().toISOString(), result_code: appeal ? 'appeal_page_error' : 'registration_page_error', summary: error instanceof Error ? error.message : String(error) });
@@ -268,6 +293,12 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         verifyVintedPage(session.page.url(), workflow.browserProfile.platformUrl);
       });
       if (!session) throw new Error('无法连接阶段一 CDP 页面');
+      if (account.fields.registration_attempt && verifyVintedPage(session.page.url(), workflow.browserProfile.platformUrl).pathname === '/wallet/setup') {
+        await step('复核钱包页对应账号的注册状态', async () => {
+          await session!.page.goto(workflow.browserProfile.platformUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
+          verifyVintedPage(session!.page.url(), workflow.browserProfile.platformUrl);
+        });
+      }
       const save = (result: RegistrationResult) => new Promise<void>((resolve, reject) => {
         const requestId = randomUUID();
         bindingWaiters.set(requestId, { resolve, reject });
@@ -278,20 +309,74 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
       });
       const result = await registerEmail(session.page, {
         country: workflow.country as 'GB' | 'IT', platformUrl: workflow.browserProfile.platformUrl,
-        email: account.fields.shop_email ?? '', password: account.fields.shop_email_password ?? '',
+        email: account.fields.shop_email ?? '',
+        registrationPassword: account.fields.registration_attempt
+          ? account.fields.registration_password_attempt ?? account.fields.shop_password ?? undefined : undefined,
+        verifyEmail: () => verifyRegistrationEmail(session!.page, {
+          email: account.fields.shop_email ?? '', mailPassword: account.fields.shop_email_password ?? '',
+          twoFactorAuth: account.fields.two_factor_auth ?? undefined, platformUrl: workflow.browserProfile.platformUrl,
+        }, step),
         attemptedUsername: account.fields.registration_attempt ?? undefined,
       }, step, save);
+      if (result.status === '待验手机') {
+        await step('记录待验手机状态', () => save(result));
+        try {
+          result.paymentMethod = await step('采集钱包设置页支付方式', () => collectWalletPaymentProvider(session!.page, workflow.browserProfile.platformUrl));
+        } catch (error) {
+          result.remark = '待验手机；钱包支付方式采集失败，详情见执行记录';
+          await save(result);
+          throw error;
+        }
+      }
       await step('回写并确认邮箱账号注册结果', () => save(result));
       return result;
     });
     status(result.status === '正常' ? '注册成功，未封禁' : result.status, result.remark);
-    return ['已封禁', '正常'].includes(result.status) ? 'completed' : 'failed';
+    return result.status;
   } catch (error) {
     status('失败', error instanceof Error ? error.message : String(error));
-    return 'failed';
+    return undefined;
   }
 }
-process.on('message', async (message: any, callback: (error?: Error | null) => void) => {
+
+async function startAppeal(row: number, windowId: string, workflow: WorkflowRun, pending?: Parameters<typeof appealAccount>[4], recheck = false) {
+  await recordRegistration({ row, windowId }, workflow, async step => {
+    const page = await step('连接账号绑定窗口', async () => sessions.get(windowId)?.page ?? (await openCdp(windowId)).page);
+    const save = (attempt?: unknown, confirmed = false, reinstated = false) =>
+      new Promise<void>((resolve, reject) => {
+        const requestId = randomUUID();
+        bindingWaiters.set(requestId, { resolve, reject });
+        emit({ type: 'appeal-write', requestId, row, windowId, attempt, confirmed, reinstated });
+        setTimeout(() => {
+          if (bindingWaiters.delete(requestId)) reject(new Error('申诉写入确认超时'));
+        }, 10000).unref();
+      });
+    if (recheck) {
+      const platformUrl = workflow.browserProfile.platformUrl;
+      const restored = await step('复核账号是否已解封', async () => {
+        const probe = await page.context().newPage();
+        try {
+          await probe.goto(platformUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
+          const isHome = () => verifyVintedPage(probe.url(), platformUrl).pathname === '/';
+          if (!isHome()) return false;
+          const menu = probe.locator('header [data-testid="user-menu-button"]:visible');
+          await menu.waitFor({ timeout: 8000 }).catch(() => {});
+          return isHome() && await menu.count() === 1 &&
+            !await probe.getByRole('heading', { name: /^Your account is blocked$/i }).isVisible();
+        } finally {
+          await probe.close();
+          await page.bringToFront();
+        }
+      });
+      if (restored) await step('回写正常状态', () => save(undefined, false, true));
+      return { status: restored ? '正常' : '已申诉', remark: restored ? '' : '未核实解封，保留账号状态' };
+    }
+    await appealAccount(page, workflow.browserProfile.platformUrl, workflow.country, step, pending, save);
+    return { status: '已申诉', remark: '' };
+  }, true);
+}
+
+process.on('message', async (message: any) => {
   if (message?.type === 'stop') { stopped = true; emit({ type: 'queue', status: 'stopping' }); return; }
   if (message?.type === 'close') {
     let error: string | undefined;
@@ -301,55 +386,47 @@ process.on('message', async (message: any, callback: (error?: Error | null) => v
     return;
   }
   if (message?.type === 'appeal') {
-    const { account, workflow } = message;
-    const row = account.id, windowId = account.bitbrowser_window_id;
-    let status = 'failed';
+    const { account, workflow, recheck } = message;
+    let status = 'completed';
     try {
-      await recordRegistration({ row, windowId } as Account, workflow, async step => {
-        const page = await step('连接账号绑定窗口', async () => sessions.get(windowId)?.page ?? (await openCdp(windowId)).page);
-        const save = (attempt?: unknown, confirmed = false, reinstated = false) =>
-          new Promise<void>((resolve, reject) => {
-            const requestId = randomUUID();
-            bindingWaiters.set(requestId, { resolve, reject });
-            emit({ type: 'appeal-write', requestId, row, windowId, attempt, confirmed, reinstated });
-            setTimeout(() => {
-              if (bindingWaiters.delete(requestId)) reject(new Error('申诉写入确认超时'));
-            }, 10000).unref();
-          });
-        if (message.recheck) {
-          const platformUrl = workflow.browserProfile.platformUrl;
-          const restored = await step('复核账号是否已解封', async () => {
-            const probe = await page.context().newPage();
-            try {
-              await probe.goto(platformUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
-              const isHome = () => verifyVintedPage(probe.url(), platformUrl).pathname === '/';
-              if (!isHome()) return false;
-              const menu = probe.locator('header [data-testid="user-menu-button"]:visible');
-              await menu.waitFor({ timeout: 8000 }).catch(() => {});
-              return isHome() && await menu.count() === 1 &&
-                !await probe.getByRole('heading', { name: /^Your account is blocked$/i }).isVisible();
-            } finally {
-              await probe.close();
-              await page.bringToFront();
-            }
-          });
-          if (restored) await step('回写正常状态', () => save(undefined, false, true));
-          return { status: restored ? '正常' : '已申诉', remark: restored ? '' : '未核实解封，保留账号状态' };
-        }
-        await appealAccount(page, workflow.browserProfile.platformUrl, workflow.country, step, account.pending, save);
-        return { status: '已申诉', remark: '' };
-      }, true);
-      status = 'completed';
+      await startAppeal(account.id, account.bitbrowser_window_id, workflow, account.pending, recheck);
     } catch (error) {
+      status = 'failed';
       emit({ type: 'appeal-error', detail: error instanceof Error ? error.message : String(error) });
     }
     emit({ type: 'appeal-complete', status });
     return;
   }
-  if (message?.type === 'registration') { const status = await startRegistration(message.account as WindowAccount, message.workflow); emit({ type: 'registration-complete', status }); callback?.(null); return; }
+  if (message?.type === 'registration') {
+    const result = await startRegistration(message.account, message.workflow);
+    emit({ type: 'registration-complete', status: result === '正常' || result === '已封禁' || result === '待验手机' ? 'completed' : 'failed' });
+    return;
+  }
   if (message?.type !== 'start') return;
   stopped = false; const accounts = message.accounts as WindowAccount[], systemConfig = message.systemConfig as {refreshUrl:string;socks5:string}, limit = Math.max(1, Math.min(8, Number(message.concurrency) || 1));
   emit({ type: 'queue', status: 'running', total: accounts.length, concurrency: limit });
-  await runQueue(accounts, limit, async account => runOne(account, systemConfig, message.workflow), () => stopped);
+  const workflow = message.workflow as WorkflowRun;
+  await runQueue(accounts, limit, async account => {
+    const status = (value: string, detail?: string) => emit({ type: 'account', account: { row: account.row, status: value, detail } });
+    try {
+      if (!message.launchAccount) {
+        await runOne(account, systemConfig, workflow, true);
+        return;
+      }
+      await launchAccount({
+        prepare: () => runOne(account, systemConfig, workflow, false),
+        register: () => startRegistration(account, workflow),
+        appeal: async () => {
+          if (workflow.country !== 'GB') throw new Error('已封禁，当前国家尚未配置申诉流程');
+          status('申诉处理中');
+          await startAppeal(account.row, account.windowId!, workflow);
+          status('已申诉', '已核对 Vinted 客服回执');
+        },
+        registrationFailed: result => status('失败', `注册结果为「${result}」，详情见邮箱账号备注。`),
+      });
+    } catch (error) {
+      status('失败', error instanceof Error ? error.message : String(error));
+    }
+  }, () => stopped);
   emit({ type: 'queue', status: stopped ? 'stopped' : 'completed' });
 });

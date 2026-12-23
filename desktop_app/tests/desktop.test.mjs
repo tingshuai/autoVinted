@@ -64,12 +64,12 @@ test('refresh countdown parser reads JSON and localized response text', () => {
   assert.equal(parseRefreshCountdown('{"success":true}'), 0);
 });
 
-test('stage 1: three-column TXT preserves order, trims edges and maps all 17 JSON fields including 2FA', () => {
+test('stage 1: three-column TXT preserves order, trims edges and maps all 18 JSON fields including 2FA and payment', () => {
   const parsed = parseTxt(' one@example.test ---- Pass A ---- TOTP-X \r\n\r\ntwo@example.test ---- pass-B ---- TOTP-Y');
   assert.equal(parsed.totalLines, 2); assert.equal(parsed.rows.length, 2); assert.equal(parsed.errors.length, 0);
   assert.deepEqual(parsed.rows.map(row => row.fields.shop_email), ['one@example.test', 'two@example.test']);
   assert.equal(parsed.rows[0].fields.shop_email_password, 'Pass A'); assert.equal(parsed.rows[0].fields.two_factor_auth, 'TOTP-X');
-  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 17);
+  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 18);
   for (const key of ['shop_type','ad_phone_number','country','shop_name','registration_date','shop_password','recovery_email','login_credentials','shop_verification_phone','email_verification_phone','ip_address','ip_expires_at','shop_status']) assert.equal(parsed.rows[0].fields[key], null);
 });
 test('stage 1: third TXT column is classified as recovery email, 2FA or full login credential payload', () => {
@@ -90,7 +90,7 @@ test('stage 1: malformed and empty columns point to the physical source line', (
 test('structured account data uses stable keys with labels and values', () => {
   const row = parseTxt('one@example.test ---- MailPass ---- TOTP-X').rows[0];
   const account = toStructuredAccount(row.fields);
-  assert.equal(Object.keys(account).length, 17);
+  assert.equal(Object.keys(account).length, 18);
   assert.deepEqual(account.shop_email, { label: '店铺邮箱', value: 'one@example.test' });
   assert.deepEqual(account.shop_email_password, { label: '店铺邮箱密码', value: 'MailPass' });
   assert.deepEqual(account.two_factor_auth, { label: '2FA', value: 'TOTP-X' });
@@ -183,4 +183,25 @@ test('stage 7 mock: queue concurrency is bounded and stop leaves unstarted items
   let active = 0, max = 0, stopped = false; const done = [];
   await runQueue([0,1,2,3,4,5], 2, async item => { active++; max = Math.max(max, active); if (active === 2) stopped = true; await new Promise(resolve => setTimeout(resolve, 8)); done.push(item); active--; }, () => stopped);
   assert.equal(max, 2); assert.equal(done.length, 2); assert.ok(done.every(item => item < 2));
+});
+
+test('single-account launch continues in order and appeals only a confirmed ban', async () => {
+  const { launchAccount } = await import('../dist-electron/account-launch.js');
+  for (const [prepared, result, expected] of [
+    [false, undefined, ['prepare']],
+    [true, '正常', ['prepare', 'register']],
+    [true, '已封禁', ['prepare', 'register', 'appeal']],
+    [true, '未知', ['prepare', 'register', '未知']],
+    [true, '注册失败', ['prepare', 'register', '注册失败']],
+    [true, undefined, ['prepare', 'register']],
+  ]) {
+    const calls = [];
+    await launchAccount({
+      prepare: async () => { calls.push('prepare'); return prepared; },
+      register: async () => { calls.push('register'); return result; },
+      appeal: async () => { calls.push('appeal'); },
+      registrationFailed: status => calls.push(status),
+    });
+    assert.deepEqual(calls, expected);
+  }
 });

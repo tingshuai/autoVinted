@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import electronPath from 'electron';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+
+const restart = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`
+  $ErrorActionPreference='Stop'
+  # Only this workspace's Electron runtime; no other desktop applications.
+  $owned=Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object ExecutablePath -eq $env:VINTED_RESTART_EXE
+  $roots=$owned | Where-Object {$_.CommandLine -notmatch '--type=|dist-electron\\worker\.js'}
+  foreach($root in $roots){
+    $old=Get-Process -Id $root.ProcessId -ErrorAction SilentlyContinue
+    if($old){[void]$old.CloseMainWindow();if(!$old.WaitForExit(4000)){Stop-Process -Id $old.Id -Force}}
+  }
+  $remaining=Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object ExecutablePath -eq $env:VINTED_RESTART_EXE
+  foreach($item in $remaining){Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue}
+  Remove-Item Env:VITE_DEV_SERVER_URL -ErrorAction SilentlyContinue
+  Remove-Item Env:VINTED_DESKTOP_DATABASE -ErrorAction SilentlyContinue
+  $app=Start-Process -FilePath $env:VINTED_RESTART_EXE -ArgumentList '--force-renderer-accessibility','.' -WorkingDirectory $env:VINTED_RESTART_CWD -WindowStyle Normal -PassThru
+  for($i=0;$i -lt 60;$i++){
+    $app.Refresh()
+    $worker=Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object CommandLine -Match 'dist-electron\\worker\.js$'
+    if($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -eq 'AutoVinted' -and $worker){Write-Output $app.Id;exit 0}
+    Start-Sleep -Milliseconds 250
+  }
+  throw 'AutoVinted main window or worker did not become ready'
+`], { encoding: 'utf8', timeout: 45000, env: { ...process.env, VINTED_RESTART_EXE: electronPath, VINTED_RESTART_CWD: process.cwd() } });
+assert.equal(restart.status, 0, restart.stderr);
+const hashes = {};
+for (const file of ['main.js', 'worker.js', 'registration.js', 'email-verification.js', 'wallet-provider.js', 'runtime-safety.js']) {
+  hashes[file] = createHash('sha256').update(await readFile(`dist-electron/${file}`)).digest('hex');
+}
+const evidence = { pid: Number(restart.stdout.trim()), restartedAt: new Date().toISOString(), hashes };
+await writeFile('D:/CodexData/CodexDownloads/vinted-test-evidence/production-restart.json', JSON.stringify(evidence, null, 2));
+console.log('PASS production restarted with compiled registration v4, window and worker', evidence.pid);

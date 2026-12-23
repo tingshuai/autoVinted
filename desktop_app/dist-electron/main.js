@@ -11,9 +11,13 @@ import { BitBrowserApi, reconcileBrowserProfile, reconcileWindowGroup } from './
 import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
 import { IpRefresh } from './ip-refresh.js';
 import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
+import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
+import { registrationFieldPatch } from './registration-result.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
 let mainWindow = null;
+let shuttingDown = false;
+let shutdownComplete = false;
 const ipRefresh = new IpRefresh(status => {
     if (activeRun)
         publish(activeRun.country, { type: 'ip-refresh', status });
@@ -24,8 +28,10 @@ const brandingPath = path.join(app.getAppPath(), app.isPackaged ? 'dist' : 'publ
 const trayLabels = { idle: '就绪', running: '运行中', paused: '已停止调度', error: '异常', offline: '离线' };
 let queueHadError = false;
 function setTrayStatus(status) {
-    tray?.setImage(path.join(brandingPath, 'tray', `${status}.ico`));
-    tray?.setToolTip(`AutoVinted · ${trayLabels[status]}`);
+    if (shuttingDown || !tray || tray.isDestroyed())
+        return;
+    tray.setImage(path.join(brandingPath, 'tray', `${status}.ico`));
+    tray.setToolTip(`AutoVinted · ${trayLabels[status]}`);
 }
 function updateTrayFromWorker(message) {
     if (message?.type === 'account' && message.account?.status === '失败') {
@@ -79,6 +85,7 @@ async function initializeDatabase() {
         await client.query(`UPDATE email_accounts SET fields = jsonb_set(fields, '{shop_status}', jsonb_build_object('label','店铺状态','value','未注册'), true) WHERE fields->'shop_status' IS NULL OR fields->'shop_status'->>'value' IS NULL`);
         await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"正常"') WHERE fields->'shop_status'->>'value'='未核实'`);
         await migrateCountries(client, config);
+        await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
         await client.query(`INSERT INTO country_workflows(country_code, version, stages)
       SELECT country_code, version + 1, stages || $1::jsonb
       FROM (SELECT DISTINCT ON (country_code) * FROM country_workflows ORDER BY country_code, version DESC) latest
@@ -127,7 +134,8 @@ function publish(country, message) {
     const events = eventsByCountry.get(country) ?? new Map();
     events.set(message.type === 'account' ? 'account:' + message.account.row : message.type, message);
     eventsByCountry.set(country, events);
-    mainWindow?.webContents.send('worker:event', { ...message, country });
+    if (!shuttingDown)
+        sendRendererEvent(mainWindow, { ...message, country });
 }
 async function finishRun(status) {
     const run = activeRun;
@@ -140,7 +148,8 @@ async function dispatch(country, stage, payload) {
     const browserProfile = await getBrowserProfilePolicy(country);
     const result = await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1', [country]);
     const definition = result.rows[0];
-    if (!definition || JSON.stringify(definition.stages[stage]) !== JSON.stringify(workflowStages[stage])) {
+    const stages = stage === 'launch' ? [stage, 'prepare', 'registration', 'appeal'] : [stage];
+    if (!definition || stages.some(key => JSON.stringify(definition.stages[key]) !== JSON.stringify(workflowStages[key]))) {
         throw new Error('当前国家没有兼容的流程版本');
     }
     if (activeRun || !worker?.connected)
@@ -218,7 +227,7 @@ function launchWorker() {
               AND fields->'shop_status'->>'value' IN ('已申诉','已封禁')`, [row, country, windowId]);
                         if (!restored.rowCount)
                             throw new Error('解封复核对应的账号状态或窗口已变化');
-                        child.send({ type: 'binding-result', requestId: message.requestId, ok: true });
+                        sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
                         publish(country, { type: 'appeal-saved', status: '正常' });
                         return;
                     }
@@ -231,12 +240,12 @@ function launchWorker() {
             RETURNING id`, [JSON.stringify(update), row, country, windowId, confirmed, JSON.stringify(attempt)]);
                     if (!saved.rowCount)
                         throw new Error('申诉状态或窗口绑定已变化');
-                    child.send({ type: 'binding-result', requestId: message.requestId, ok: true });
+                    sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
                     if (confirmed)
                         publish(country, { type: 'appeal-saved', status: '已申诉' });
                 }
                 catch (error) {
-                    child.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+                    sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
                 }
             })();
             return;
@@ -244,24 +253,16 @@ function launchWorker() {
         if (message.type === 'registration-result') {
             void (async () => {
                 try {
-                    const { status, remark, username, attemptedUsername } = message.result;
-                    if (!['已封禁', '正常', '注册失败', '未知'].includes(status))
-                        throw new Error('注册状态无效');
-                    const fields = {
-                        shop_status: { label: '店铺状态', value: status },
-                        registration_remark: { label: '备注', value: remark || null },
-                        registration_attempt: { value: attemptedUsername || null },
-                        ...(['已封禁', '正常'].includes(status) && username
-                            ? { shop_name: { label: '店铺名', value: username } } : {}),
-                    };
+                    const { status } = message.result;
+                    const fields = registrationFieldPatch(message.result);
                     const result = await database.query('UPDATE email_accounts SET fields = fields || $1::jsonb WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 RETURNING id', [JSON.stringify(fields), message.row, country, message.windowId]);
                     if (!result.rowCount)
                         throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
-                    child.send({ type: 'binding-result', requestId: message.requestId, ok: true });
+                    sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
                     publish(country, { type: 'registration-saved', status });
                 }
                 catch (error) {
-                    child.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+                    sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
                 }
             })();
             return;
@@ -280,11 +281,11 @@ function launchWorker() {
                 const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 AND country_code=$5 RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null, country]);
                 if (!result.rowCount)
                     throw new Error('邮箱账号不存在');
-                child.send({ type: 'binding-result', requestId: message.requestId, ok: true, binding: result.rows[0] });
+                sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true, binding: result.rows[0] });
                 publish(country, { type: 'window-binding-complete', row: message.row, adPhoneNumber: number, windowId, windowSeq: message.windowSeq });
             }
             catch (error) {
-                child.send({ type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
+                sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
             }
         })();
     });
@@ -294,6 +295,8 @@ app.whenReady().then(() => {
     mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
         icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
+    mainWindow.on('closed', () => { mainWindow = null; if (!shuttingDown)
+        app.quit(); });
     mainWindow.removeMenu();
     tray = new Tray(path.join(brandingPath, 'tray', 'idle.ico'));
     tray.on('click', () => {
@@ -339,7 +342,7 @@ countryHandler('email-accounts:set-enabled', async (country, id, enabled) => {
 });
 countryHandler('email-accounts:set-shop-status', async (country, id, shopStatus) => {
     await ensureDatabase();
-    if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知'].includes(shopStatus))
+    if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知', '待验手机'].includes(shopStatus))
         throw new Error('店铺状态无效');
     const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country]);
     if (!result.rowCount)
@@ -421,11 +424,13 @@ countryHandler('worker:restart', () => {
     launchWorker();
     return { ok: true };
 });
-countryHandler('queue:start', async (country, accounts, concurrency) => {
+countryHandler('queue:start', async (country, accounts, concurrency, launchAccount = false) => {
+    if (launchAccount && accounts.length !== 1)
+        throw new Error('单账号启动仅接受一个邮箱账号');
     const rows = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.country_code=$1 AND e.id=ANY($2::bigint[]) AND e.enabled
-    AND COALESCE(e.fields->'shop_status'->>'value','未注册') NOT IN ('已注册','已封禁','已申诉','正常','未核实')`, [country, accounts.map(account => account.row)]);
+    AND COALESCE(e.fields->'shop_status'->>'value','未注册') NOT IN ('已注册','已封禁','已申诉','正常','未核实','待验手机')`, [country, accounts.map(account => account.row)]);
     if (rows.rowCount !== accounts.length || !rows.rowCount)
         throw new Error('邮箱账号不存在或已停用');
     const groups = new Map();
@@ -440,7 +445,7 @@ countryHandler('queue:start', async (country, accounts, concurrency) => {
         refreshUrl: row.ip_refresh_url ?? '',
         windowId: row.bitbrowser_window_id ?? undefined,
     }));
-    return dispatch(country, 'prepare', { type: 'start', accounts: scopedAccounts, concurrency, systemConfig: await getConfig(country) });
+    return dispatch(country, launchAccount ? 'launch' : 'prepare', { type: 'start', launchAccount, accounts: scopedAccounts, concurrency, systemConfig: await getConfig(country) });
 });
 countryHandler('appeal:start', async (country, id) => {
     if (country !== 'GB')
@@ -541,4 +546,25 @@ countryHandler('bitbrowser:close', async (country, windowId) => {
             complete(error); });
     });
 });
-app.on('before-quit', () => { tray?.destroy(); tray = null; worker?.kill(); void database.end(); });
+app.on('before-quit', event => {
+    if (shutdownComplete)
+        return;
+    event.preventDefault();
+    if (shuttingDown)
+        return;
+    shuttingDown = true;
+    const child = worker;
+    worker = null; // Ignore disconnect/message callbacks from this retiring child.
+    child?.kill();
+    if (tray && !tray.isDestroyed())
+        tray.destroy();
+    tray = null;
+    void (async () => {
+        try {
+            await finishRun('cancelled');
+        }
+        finally {
+            await database.end();
+        }
+    })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });
+});
