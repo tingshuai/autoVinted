@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import tempfile
 import time
@@ -273,6 +274,32 @@ def _windows_device_inventory() -> list[dict]:
     return rows if isinstance(rows, list) else []
 
 
+def _restart_windows_tunnel_task() -> bool:
+    task_name = "AutoVinted-RemoteXPC"
+    scheduler = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "schtasks.exe"
+    options = {"capture_output": True, "timeout": 15}
+    if subprocess.run([str(scheduler), "/Query", "/TN", task_name], **options).returncode:
+        return False
+
+    def listening():
+        try:
+            with socket.create_connection(("127.0.0.1", 43000), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    if listening():
+        subprocess.run([str(scheduler), "/End", "/TN", task_name], **options)
+        deadline = time.monotonic() + 10
+        while listening():
+            if time.monotonic() >= deadline:
+                raise WDAError("Port 43000 is still occupied after stopping the RemoteXPC task")
+            time.sleep(0.25)
+    if subprocess.run([str(scheduler), "/Run", "/TN", task_name], **options).returncode:
+        raise WDAError("Windows could not start the registered AutoVinted-RemoteXPC task")
+    return True
+
+
 def _ensure_wda_windows(*, udid: str | None, timeout: int,
                         forward_amg: bool = False) -> WDALease:
     rows = _windows_device_inventory()
@@ -293,19 +320,24 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     if not device_udid or not os_version:
         raise WDAError("Windows USB inventory did not report the device identity and iOS version")
 
-    # The tunnel is intentionally provisioned by an elevated host process. The task
-    # runner only attaches to its loopback registry and never attempts UAC elevation.
+    # The device lease is already held. Task Scheduler owns elevation and receives
+    # only the installed task name. Older installations can still attach directly.
+    restarted = _restart_windows_tunnel_task()
     tunnel_registry = "http://127.0.0.1:43000/remotexpc/tunnels"
-    try:
-        with urlopen(f"{tunnel_registry}/{device_udid}?waitMs=1000", timeout=3) as response:
-            tunnel = json.loads(response.read())
-    except Exception as exc:
-        raise WDAError(
-            "Windows RemoteXPC tunnel is unavailable; start the Appium tunnel-creation "
-            "script from an elevated PowerShell and keep it running"
-        ) from exc
-    if not isinstance(tunnel, dict) or not tunnel.get("address"):
-        raise WDAError("Windows RemoteXPC registry has no connected iPhone tunnel")
+    deadline = time.monotonic() + (min(timeout, 45) if restarted else 0)
+    while True:
+        try:
+            with urlopen(f"{tunnel_registry}/{device_udid}?waitMs=1000", timeout=3) as response:
+                tunnel = json.loads(response.read())
+            if isinstance(tunnel, dict) and tunnel.get("address"):
+                break
+        except (OSError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            detail = ("The scheduled RemoteXPC task did not register the selected iPhone" if restarted
+                      else "RemoteXPC did not register the selected iPhone; the automatic tunnel task is not installed")
+            raise WDAError(detail)
+        time.sleep(0.5)
 
     appium_home = _windows_appium_home()
     appium_entry = appium_home.parent / "node_modules" / "appium" / "index.js"

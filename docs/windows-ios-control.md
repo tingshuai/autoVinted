@@ -13,6 +13,12 @@
 
 ## RemoteXPC 隧道生命周期
 
+### Windows 任务计划程序
+
+首次部署时，在该 Windows 用户的管理员 PowerShell 运行 `scripts/install-windows-remotexpc-task.ps1`。脚本绑定当前唯一配对的 USB iPhone，将 Appium 隧道运行文件复制到标准用户只读的 `D:\Program Files\AutoVinted-RemoteXPC`，注册固定任务 `AutoVinted-RemoteXPC`，接管旧隧道并等待设备注册。受保护的运行副本用于避免高权限任务从可写的下载目录加载代码。控制台从普通权限启动。
+
+部署后，各独立任务从 Windows WDA 设备锁内重启该计划任务，并等待当前 iPhone 在 43000 注册。同一台电脑上的其他进程占用端口时，运行器保留该进程并报告冲突。计划任务以注册时的 Windows 用户运行，要求该用户保持登录。
+
 - 每次启动 Windows iOS 真机任务前，只读核验 iPhone/iOS、RemoteXPC 注册表和隧道进程。若此前启动过隧道且没有 Recorder 真机任务正在运行，先关闭旧隧道窗口及其子进程，再通过提升权限的 PowerShell 重新运行 `D:\CodexData\CodexDownloads\vinted-windows\start-ios-tunnel.ps1`；从未启动过才直接启动。任务运行期间保持隧道，禁止重启。
 - 这是用户在 2026-12-21 明确授权的常规恢复步骤。复用可用的提升权限入口自动完成；只有必须由持有人通过 UAC 确认且没有可用授权入口时才请求该确认，不再让用户重复运行一个已成功执行的脚本。
 - 隧道故障由 Codex 自主处理。遇到端口占用或设备注册失败时，先确认占用进程归属并检查 Recorder 是否有进行中的真机任务，再在授权范围内恢复隧道。恢复后核验目标 iPhone 已在 RemoteXPC 注册表中重新注册，保持隧道运行，再继续原任务。
