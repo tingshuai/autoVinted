@@ -28,7 +28,7 @@ const restart = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-
 `], { encoding: 'utf8', timeout: 45000, env: { ...process.env, VINTED_RESTART_EXE: electronPath, VINTED_RESTART_CWD: process.cwd() } });
 assert.equal(restart.status, 0, restart.stderr);
 const hashes = {};
-for (const file of ['main.js', 'worker.js', 'registration.js', 'email-verification.js', 'wallet-provider.js', 'runtime-safety.js']) {
+for (const file of ['main.js', 'worker.js', 'registration.js', 'login.js', 'appeal.js', 'browser-tabs.js', 'email-verification.js', 'wallet-provider.js', 'runtime-safety.js']) {
   hashes[file] = createHash('sha256').update(await readFile(`dist-electron/${file}`)).digest('hex');
 }
 const evidence = { pid: Number(restart.stdout.trim()), restartedAt: new Date().toISOString(), hashes };

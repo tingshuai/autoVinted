@@ -1,7 +1,7 @@
 import type { RegistrationResult } from './registration.js';
 
 export function registrationFieldPatch(result: RegistrationResult) {
-  if (!['已封禁', '正常', '待验手机', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
+  if (!['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
   const fields: Record<string, { label?: string; value: string | null }> = {
     shop_status: { label: '店铺状态', value: result.status },
     registration_remark: { label: '备注', value: result.remark || null },
@@ -13,7 +13,7 @@ export function registrationFieldPatch(result: RegistrationResult) {
     if (!result.submitted) throw new Error('未确认提交成功，不得写入店铺密码');
     fields.shop_password = { label: '店铺密码', value: result.shopPassword };
   }
-  if (['已封禁', '正常', '待验手机'].includes(result.status) && result.username) fields.shop_name = { label: '店铺名', value: result.username };
+  if (['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result.status) && result.username) fields.shop_name = { label: '店铺名', value: result.username };
   if (result.paymentMethod) fields.payment_method = { label: '支付方式', value: result.paymentMethod };
   return fields;
 }

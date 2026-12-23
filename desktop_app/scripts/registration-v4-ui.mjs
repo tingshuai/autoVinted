@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
 const app = await electron.launch({ executablePath: electronPath, args: ['.'] });
-const expectedStatus = process.env.VINTED_EXPECT_SHOP_STATUS ?? '待验手机';
+const expectedStatus = process.env.VINTED_EXPECT_SHOP_STATUS ?? '待验证手机号';
 let diagnostics = '';
 app.process().stderr?.on('data', chunk => { diagnostics += chunk.toString(); });
 try {
@@ -15,7 +15,7 @@ try {
   assert.equal(await row.getByText(expectedStatus, { exact: true }).count(), 1);
   assert.equal(await row.getByText('VintedPay', { exact: true }).count(), 1);
   assert.equal(await row.getByRole('button', { name: '启动', exact: true }).isEnabled(), false);
-  assert.equal(await row.getByRole('button', { name: '邮箱注册', exact: true }).isEnabled(), expectedStatus === '待验手机');
+  assert.equal(await row.getByRole('button', { name: '邮箱注册', exact: true }).isEnabled(), expectedStatus === '待验证手机号');
   for (const width of [1100, 1460]) {
     await page.setViewportSize({ width, height: 740 });
     assert.equal(await row.getByText(expectedStatus, { exact: true }).evaluate(element => getComputedStyle(element).fontSize), '15px');

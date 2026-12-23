@@ -1,5 +1,5 @@
 export function registrationFieldPatch(result) {
-    if (!['已封禁', '正常', '待验手机', '注册失败', '未知'].includes(result.status))
+    if (!['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status))
         throw new Error('注册状态无效');
     const fields = {
         shop_status: { label: '店铺状态', value: result.status },
@@ -15,7 +15,7 @@ export function registrationFieldPatch(result) {
             throw new Error('未确认提交成功，不得写入店铺密码');
         fields.shop_password = { label: '店铺密码', value: result.shopPassword };
     }
-    if (['已封禁', '正常', '待验手机'].includes(result.status) && result.username)
+    if (['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result.status) && result.username)
         fields.shop_name = { label: '店铺名', value: result.username };
     if (result.paymentMethod)
         fields.payment_method = { label: '支付方式', value: result.paymentMethod };

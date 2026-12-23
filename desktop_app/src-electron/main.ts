@@ -85,6 +85,7 @@ async function initializeDatabase() {
   await client.query(`UPDATE email_accounts SET fields = jsonb_build_object('shop_email', jsonb_build_object('label','店铺邮箱','value',email)) WHERE fields IS NULL`);
   await client.query(`UPDATE email_accounts SET fields = jsonb_set(fields, '{shop_status}', jsonb_build_object('label','店铺状态','value','未注册'), true) WHERE fields->'shop_status' IS NULL OR fields->'shop_status'->>'value' IS NULL`);
     await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"正常"') WHERE fields->'shop_status'->>'value'='未核实'`);
+    await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"待验证手机号"') WHERE fields->'shop_status'->>'value'='待验手机'`);
     await migrateCountries(client, config);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
     await client.query(`INSERT INTO country_workflows(country_code, version, stages)
@@ -320,7 +321,7 @@ countryHandler('email-accounts:set-enabled', async (country, id: number, enabled
 });
 countryHandler('email-accounts:set-shop-status', async (country, id: number, shopStatus: string) => {
   await ensureDatabase();
-  if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知', '待验手机'].includes(shopStatus)) throw new Error('店铺状态无效');
+  if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(shopStatus)) throw new Error('店铺状态无效');
   const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   return result.rows[0];
@@ -387,7 +388,7 @@ countryHandler('queue:start', async (country, accounts: {row: number}[], concurr
   const rows = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.country_code=$1 AND e.id=ANY($2::bigint[]) AND e.enabled
-    AND COALESCE(e.fields->'shop_status'->>'value','未注册') NOT IN ('已注册','已封禁','已申诉','正常','未核实','待验手机')`, [country, accounts.map(account => account.row)]);
+    AND COALESCE(e.fields->'shop_status'->>'value','未注册') NOT IN ('已注册','已封禁','已申诉','正常','未核实','待验证邮箱', '待验证手机号', '待验证身份ID')`, [country, accounts.map(account => account.row)]);
   if (rows.rowCount !== accounts.length || !rows.rowCount) throw new Error('邮箱账号不存在或已停用');
   const groups = new Map<string, string>();
   const api = new BitBrowserApi();
@@ -430,10 +431,11 @@ countryHandler('queue:stop', country => {
   return { accepted: true };
 });
 countryHandler('email-accounts:open-window', async (country, id: number | string) => {
+  if (activeRun || !worker?.connected) throw new Error('Worker 不可用或正在执行任务');
   const rowId = String(id);
   if (!/^[1-9]\d{0,18}$/.test(rowId)) throw new Error('邮箱账号行无效');
   await ensureDatabase();
-  const result = await database.query(`SELECT e.bitbrowser_window_id, e.fields->'shop_status'->>'value' AS shop_status, i.filename
+  const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.fields->'shop_status'->>'value' AS shop_status, i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.id=$1 AND e.country_code=$2`, [rowId, country]);
   const windowId = result.rows[0]?.bitbrowser_window_id?.trim();
@@ -458,12 +460,30 @@ countryHandler('email-accounts:open-window', async (country, id: number | string
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
       focusScript, String(browserPid),
     ], { windowsHide: true, timeout: 12000 });
-  } catch {
-    throw new Error('已打开绑定窗口，但 Windows 未能将它切到前台');
+  } catch (error) {
+    const detail = error && typeof error === 'object' && 'stderr' in error ? String(error.stderr).trim().slice(-1000) : '';
+    throw new Error(`已打开绑定窗口，但 Windows 未能将它切到前台${detail ? `：${detail}` : ''}`);
   }
-  if (country === 'GB' && !activeRun && ['已申诉','已封禁'].includes(result.rows[0]?.shop_status)) {
-    await dispatch(country, 'appeal', { type: 'appeal', recheck: true, account: { id: rowId, bitbrowser_window_id: windowId } });
-  }
+  const child = worker!;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => complete(new Error('登录核查超时，详见执行记录')), 180000);
+    const complete = (error?: Error) => {
+      clearTimeout(timer);
+      child.off('message', receive);
+      child.off('disconnect', disconnected);
+      error ? reject(error) : resolve();
+    };
+    const disconnected = () => complete(new Error('Worker 已中断登录核查'));
+    const receive = (message: any) => {
+      if (message.type === 'registration-complete') complete(message.status === 'failed' ? new Error('登录核查失败，详见执行记录') : undefined);
+    };
+    child.on('message', receive);
+    child.once('disconnect', disconnected);
+    void dispatch(country, 'registration', { type: 'login', account: {
+      row: Number(rowId), windowId,
+      fields: Object.fromEntries(Object.entries(result.rows[0].fields ?? {}).map(([key, value]) => [key, (value as { value?: string })?.value ?? null])),
+    } }).catch(complete);
+  });
 });
 countryHandler('bitbrowser:close', async (country, windowId: string) => {
   const result = await database.query('SELECT 1 FROM email_accounts WHERE country_code=$1 AND bitbrowser_window_id=$2', [country, windowId]);

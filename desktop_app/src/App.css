@@ -80,7 +80,7 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .mail-action-controls { display: flex; width: max-content; align-items: center; gap: 8px; }
 .mail-action-controls > * { flex-shrink: 0; }
 .mail-action-controls button { padding-inline: 10px; font-size: 13px; }
-.mail-accounts-table .shop-status-column { min-width: 108px; }
+.mail-accounts-table .shop-status-column { min-width: 150px; }
 .mail-accounts-table .shop-status-badge { width: max-content; max-width: none; height: 28px; padding-inline: 10px; font-size: 15px; font-weight: 700; letter-spacing: normal; }
 .mail-accounts-table .mail-primary { font-weight: 700; }
 .accounts-table thead { background: #f8faf7; }
@@ -113,4 +113,11 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
   --switch-width: 56px;
   --switch-height: 24px;
   --switch-label-font-size: 13px;
+}
+.mail-remark {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: help;
 }

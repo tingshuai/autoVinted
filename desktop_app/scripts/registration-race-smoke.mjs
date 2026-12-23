@@ -44,7 +44,7 @@ try {
   assert.equal(verification.remark, '提交后进入邮箱验证页面');
   await page.goto('https://www.vinted.co.uk/users/verification/phone');
   const phone = await registerEmail(page, { country: 'GB', platformUrl: 'https://www.vinted.co.uk/', email: 'fixture@example.invalid', password: 'Fixture-only-123!', attemptedUsername: 'fixture' }, async (_name, operation) => operation(), async () => {});
-  assert.equal(phone.status, '待验手机');
+  assert.equal(phone.status, '待验证手机号');
   assert.match(phone.remark, /等待手机验证/);
   assert.equal(submissions, 0, 'Resuming a submitted registration must not submit again');
   console.log('PASS delayed consent during navigation, no registration submitted');

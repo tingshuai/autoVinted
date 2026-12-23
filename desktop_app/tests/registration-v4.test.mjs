@@ -21,12 +21,12 @@ test('candidate persistence is separate from accepted store-password persistence
   const pending = registrationFieldPatch({ status: '未知', remark: '提交前', attemptedUsername: 'fixture', passwordCandidate: candidate });
   assert.equal(pending.registration_password_attempt.value, candidate);
   assert.ok(!('shop_password' in pending));
-  for (const status of ['已封禁', '待验手机', '注册失败', '正常']) {
+  for (const status of ['已封禁', '待验证手机号', '注册失败', '正常']) {
     const accepted = registrationFieldPatch({ status, remark: '', submitted: true, shopPassword: candidate, username: 'fixture' });
     assert.equal(accepted.shop_password.value, candidate);
   }
   assert.throws(() => registrationFieldPatch({ status: '未知', remark: '', shopPassword: candidate }));
-  assert.ok(!('shop_password' in registrationFieldPatch({ status: '待验手机', remark: '' })), 'Do not invent historical passwords');
+  assert.ok(!('shop_password' in registrationFieldPatch({ status: '待验证手机号', remark: '' })), 'Do not invent historical passwords');
 });
 
 test('payment provider comes only from an unambiguous rendered legal disclosure', () => {

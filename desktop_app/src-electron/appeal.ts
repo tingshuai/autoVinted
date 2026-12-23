@@ -52,16 +52,27 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
   const isThread = (url: URL) => /^\/inbox\/[^/]+\/?$/.test(url.pathname);
   const appealLink = () => page.getByRole('link', { name: labels.appeal });
   const inbox = () => page.locator('header a[href="/inbox"]').or(page.getByRole('link', { name: labels.inbox }));
-  const receipt = async (body: string) => {
+  const receipt = async (attempt: Pending) => {
     await page.waitForURL(isThread, { waitUntil: 'commit', timeout: 12000 });
     location();
-    await page.getByText(labels.support).filter({ visible: true }).first().waitFor({ timeout: 12000 });
-    await one(page.getByText(body, { exact: true }), '客服会话内未找到本次申诉正文');
+    // Vinted now acknowledges appeals in the original moderation conversation.
+    // Match the saved decision and exact outgoing body before accepting a receipt.
+    const sameDecision = location().pathname === attempt.decision;
+    if (!sameDecision) await page.getByText(labels.support).filter({ visible: true }).first().waitFor({ timeout: 12000 });
+    const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
+    await page.waitForFunction(body => [...document.querySelectorAll('p, div, span')].some(element =>
+      element.getClientRects().length && element.textContent?.replace(/\s+/g, ' ').trim() === body), normalize(attempt.body), { timeout: 12000 });
+    await page.getByText(/(?:our team has received your appeal|we (?:have|['’]ve) received your appeal)/i)
+      .filter({ visible: true }).first().waitFor({ timeout: 12000 });
   };
   if (pending) {
     const saved = pending;
     await step('恢复并核对已尝试提交的申诉', async () => {
-      await receipt(saved.body);
+      if (!isThread(location())) {
+        if (!/^\/inbox\/[a-z0-9-]+\/?$/i.test(saved.decision)) throw new Error('保存的申诉通知无效');
+        await page.goto(new URL(saved.decision, platformUrl).href, { waitUntil: 'commit', timeout: 15000 });
+      }
+      await receipt(saved);
       await persist(saved, true);
     });
     return;
@@ -140,7 +151,7 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
     await submit.click();
   });
   await step('核对客服回执', async () => {
-    await receipt(body);
+    await receipt(attempt);
     await persist(attempt, true);
   });
 }

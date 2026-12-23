@@ -18,7 +18,7 @@ try {
   assert.equal(new Set(rows.map(row => row.bitbrowser_window_id)).size, rows.length);
   for (const row of rows) {
     const status = row.fields.shop_status.value;
-    assert.ok(['已申诉', '待验手机'].includes(status));
+    assert.ok(['已申诉', '待验证手机号'].includes(status));
     assert.ok(row.fields.shop_name.value || row.fields.registration_attempt?.value);
     assert.equal(row.fields.ad_phone_number.value, row.bitbrowser_window_seq);
     const detail = await api.detail(row.bitbrowser_window_id);
@@ -34,7 +34,7 @@ try {
     }
     const browser = await chromium.connectOverCDP(endpoint);
     try {
-      if (status === '待验手机') {
+      if (status === '待验证手机号') {
         assert.match(row.fields.registration_remark.value, /等待手机验证/);
         assert.ok(!row.fields.shop_verification_phone.value);
         const page = browser.contexts()[0].pages().find(page => page.url().startsWith('https://www.vinted.co.uk/wallet/setup'));

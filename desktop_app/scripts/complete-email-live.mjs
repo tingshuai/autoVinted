@@ -35,9 +35,9 @@ try {
   }
   const step = async (name, operation) => { console.log(name); return operation(); };
   const result = await registerEmail(page, { country: 'GB', platformUrl: 'https://www.vinted.co.uk/', email: account.fields.shop_email.value, password: account.fields.shop_email_password.value, attemptedUsername: account.fields.registration_attempt.value }, step, async () => { throw new Error('Existing registration must not submit again'); });
-  assert.ok(['正常', '已封禁', '待验手机'].includes(result.status), result.remark);
+  assert.ok(['正常', '已封禁', '待验证手机号'].includes(result.status), result.remark);
   const update = { shop_status: { label: '店铺状态', value: result.status }, shop_name: { label: '店铺名', value: account.fields.registration_attempt.value }, registration_remark: { label: '备注', value: result.remark } };
-  if (result.status === '待验手机') update.payment_method = { label: '支付方式', value: await collectWalletPaymentProvider(page, 'https://www.vinted.co.uk/') };
+  if (result.status === '待验证手机号') update.payment_method = { label: '支付方式', value: await collectWalletPaymentProvider(page, 'https://www.vinted.co.uk/') };
   const write = await database.query("UPDATE email_accounts SET fields=fields || $1::jsonb WHERE country_code='GB' AND id=$2 AND bitbrowser_window_id=$3 AND fields->'registration_attempt'->>'value'=$4", [JSON.stringify(update), row, account.bitbrowser_window_id, account.fields.registration_attempt.value]);
   assert.equal(write.rowCount, 1);
   if (result.status === '已封禁') {

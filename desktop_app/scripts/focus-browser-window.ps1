@@ -23,6 +23,15 @@ public static class BrowserWindowFocus {
 
     [DllImport("user32.dll")]
     public static extern void SwitchToThisWindow(IntPtr window, bool fromAltTab);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    public static extern bool AttachThreadInput(uint source, uint target, bool attach);
+
+    [DllImport("user32.dll")]
+    public static extern bool BringWindowToTop(IntPtr window);
 }
 '@
 
@@ -47,6 +56,20 @@ do {
             if ([BrowserWindowFocus]::GetForegroundWindow() -ne $window) {
                 [BrowserWindowFocus]::SwitchToThisWindow($window, $true)
             }
+        }
+        $foreground = [BrowserWindowFocus]::GetForegroundWindow()
+        $foregroundOwner = 0
+        $foregroundThread = [BrowserWindowFocus]::GetWindowThreadProcessId($foreground, [ref]$foregroundOwner)
+        $currentThread = [BrowserWindowFocus]::GetCurrentThreadId()
+        $attached = $false
+        try {
+            if ($foregroundThread -ne 0 -and $foregroundThread -ne $currentThread) {
+                $attached = [BrowserWindowFocus]::AttachThreadInput($currentThread, $foregroundThread, $true)
+            }
+            [void][BrowserWindowFocus]::BringWindowToTop($window)
+            [void][BrowserWindowFocus]::SetForegroundWindow($window)
+        } finally {
+            if ($attached) { [void][BrowserWindowFocus]::AttachThreadInput($currentThread, $foregroundThread, $false) }
         }
     }
     Start-Sleep -Milliseconds 100

@@ -51,7 +51,7 @@ try {
         ? '<form action="/dsa/notice_appeal"><label><input type="checkbox" required>I acknowledge and wish to continue.</label><button>Continue</button></form>'
         : '<form action="/dsa/appeal_education"><input type="hidden" name="view" value="agreement"><label><input type="checkbox" required style="pointer-events:none">I understand and confirm that none of the above apply to my case.</label><button>Continue</button></form>',
       '/dsa/notice_appeal': '<header><input aria-label="Search for items"></header><h1>Appeal a decision</h1><form id="appeal" method="POST" action="/inbox/support"><textarea name="message" maxlength="2000"></textarea></form><button type="submit" form="appeal">Submit appeal</button>',
-      '/inbox/support': '<h1>Vinted support</h1>',
+      '/inbox/support': '<h1>Vinted support</h1><p>Our team has received your appeal and is currently reviewing the details.</p>',
     };
     if (url.pathname === '/slow-notice-image') return;
     if (route.request().method() === 'POST') {
@@ -76,6 +76,15 @@ try {
   await appealAccount(page, site, 'GB', step, undefined, persist);
   assert.equal(writes.at(-1).attempt.decision, '/inbox/retry');
   assert.equal(submissions, 2);
+  // Regression: current UI keeps receipt and outgoing appeal in the ban thread,
+  // with a Vinted title and line breaks instead of the legacy support heading.
+  const attempt = { decision: '/inbox/original', body: englishAppeals[0], template: 1 };
+  await page.route(`${site}/inbox/original`, route => route.fulfill({ contentType: 'text/html', body:
+    `<html lang="en"><h1>Vinted</h1><div>Our team has received your appeal and is currently reviewing the details.</div><p>${attempt.body.replaceAll('. ', '.\n')}</p><footer>This decision can’t be appealed.</footer></html>` }));
+  await page.goto(`${site}/inbox/original`);
+  await appealAccount(page, site, 'GB', step, attempt, persist);
+  assert.equal(writes.at(-1).confirmed, true);
+  assert.equal(submissions, 2, 'Recovery must never submit again');
   console.log('APPEAL PASS');
 } finally {
   await app.close();

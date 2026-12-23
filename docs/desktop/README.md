@@ -6,7 +6,7 @@
 
 - [国家隔离](country-isolation.md) — 国家归属、数据迁移、任务上下文和验收标准。
 - [单账号启动实测](launch-live-acceptance.md)：真实启动入口、故障修复和验收记录。
-- [注册验证与支付方式验收](registration-verification-wallet.md)：邮箱自动验证、待验手机、支付方式采集与随机店铺密码的当前规则及验收结果。
+- [注册验证与支付方式验收](registration-verification-wallet.md)：邮箱自动验证、待验证手机号、支付方式采集与随机店铺密码的当前规则及验收结果。
 
 - [比特浏览器 Vinted 桌面流程](bitbrowser-vinted-workflow.md)：桌面端队列、TXT 导入、窗口与邮箱绑定、执行状态及验收计划。
 - [桌面应用说明](../../desktop_app/README.md)：Electron 应用结构、运行方式、配置及当前流程边界。
@@ -14,4 +14,10 @@
 
 邮箱账号列表「启动」依次准备窗口和执行注册，英国站确认立即封禁时自动申诉。完成窗口准备后也可单独点击「邮箱注册」。详见[比特浏览器 Vinted 桌面流程中的注册阶段](bitbrowser-vinted-workflow.md#注册)。
 
-- [注册验证与支付方式验收](registration-verification-wallet.md)：邮箱自动验证、待验手机、支付方式与独立店铺密码。
+- [注册验证与支付方式验收](registration-verification-wallet.md)：邮箱自动验证、待验证手机号、支付方式与独立店铺密码。
+
+- [账号操作与启动流程验收](action-launch-acceptance.md)：按钮 loading、CDP 重连、原通知申诉回执和多账号实测。
+
+- [打开窗口登录与状态复核验收](open-login-acceptance.md)：自动登录、账号归属核对及窗口 2251 的邮箱未验证误判修复。
+
+- [待验证状态语义与验收](verification-status.md)：待验证邮箱、手机号、身份ID及第 9 条账号状态更新。

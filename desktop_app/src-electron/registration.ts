@@ -1,3 +1,4 @@
+import { inspectAccountSession } from './login.js';
 export type RegistrationPreparation = {
   stage: 'email-form' | 'waiting-user-input';
   emailEntered: boolean;
@@ -57,7 +58,7 @@ import { generateRegistrationPassword } from './registration-credentials.js';
 import type { Locator, Page } from 'playwright';
 
 export type RegistrationResult = {
-  status: '已封禁' | '正常' | '待验手机' | '注册失败' | '未知';
+  status: '已封禁' | '正常' | '待验证邮箱' | '待验证手机号' | '待验证身份ID' | '注册失败' | '未知';
   remark: string;
   username?: string;
   attemptedUsername?: string;
@@ -113,24 +114,31 @@ export async function registerEmail(
       if (paths.blocked.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.blocked }))) {
         return accepted({ status: '已封禁', remark: '' });
       }
+      if (/^\/users\/verification\/(?:identity|id|kyc)(?:\/|$)/.test(current)) return accepted({ status: '待验证身份ID', remark: '账号要求身份ID验证' });
       if (paths.verification.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.verify }))) {
         if (current.startsWith('/users/verification/phone')) {
-          return accepted({ status: '待验手机', remark: '邮箱注册已提交，等待手机验证' });
+          return accepted({ status: '待验证手机号', remark: '邮箱注册已提交，等待手机验证' });
         }
         if (current.startsWith('/users/verification/email') && options.verifyEmail && !verificationTried) {
           verificationTried = true;
           // Persist the accepted registration password before mailbox login can
           // block or fail. The form submission itself must never be repeated.
           await save(accepted({ status: '未知', remark: '注册提交已接受，正在自动验证邮箱' }));
-          try { await options.verifyEmail(); }
+          try { await step('执行当前账号邮箱验证', () => options.verifyEmail!()); }
           catch {
-            return accepted({ status: '注册失败', remark: '注册提交已接受，自动邮箱验证未完成，详情见执行记录' });
+            // The service can ban or finish verification between detection and
+            // mailbox setup. Reclassify the live page before declaring failure.
+            if (!location().startsWith('/users/verification/email')) {
+              end = Date.now() + deadlineMs + 8000;
+              continue;
+            }
+            return accepted({ status: '待验证邮箱', remark: '注册提交已接受，邮箱验证尚未完成，详情见执行记录' });
           }
           end = Date.now() + deadlineMs + 8000;
           continue;
         }
         const remark = current.startsWith('/users/verification/email') ? '提交后进入邮箱验证页面' : '提交后进入邮箱或手机验证页面';
-        return accepted({ status: '注册失败', remark });
+        return accepted({ status: current.startsWith('/users/verification/email') ? '待验证邮箱' : '未知', remark });
       }
       if (await uniqueVisible(page.locator('[data-testid="captcha"], iframe[title*="captcha" i]'))) {
         return { status: '注册失败', remark: '提交后需要完成安全验证', attemptedUsername };
@@ -144,13 +152,15 @@ export async function registerEmail(
         const elapsed = Date.now() - signedInSince;
         if (!rechecked && elapsed >= 8000) {
           // Request the public home page with GET to recheck the session after registration.
-          await page.goto(options.platformUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
+          await page.goto(options.platformUrl, { waitUntil: 'commit', timeout: 20000 });
+          end = Math.max(end, Date.now() + 15000);
           rechecked = true;
           signedInSince = 0;
           continue;
         }
         if (rechecked && elapsed >= 3000) {
-          return accepted({ status: '正常', remark: '' });
+          const verified = await inspectAccountSession(page, options.platformUrl, options.email);
+          return verified ? accepted(verified) : { status: '未知', remark: '首页出现头像，但未核实登录账号', attemptedUsername };
         }
       } else {
         signedInSince = 0;

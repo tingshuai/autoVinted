@@ -11,39 +11,47 @@ try {
   const opened = app.waitForEvent('window');
   await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: true }); win.focus(); void win.loadURL('about:blank'); });
   const page = await opened;
+  page.context().newPage = async () => {
+    const opened = app.waitForEvent('window');
+    await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: false }); void win.loadURL('about:blank'); });
+    return opened;
+  };
   let scenario = 'ban', submittedPassword, posts = 0, activations = 0;
   const style = '<style>input,button,label{display:block;margin:8px}input[type=checkbox]{display:inline-block}body{font:16px sans-serif}</style>';
-  await page.route('https://www.vinted.co.uk/**', async route => {
+  await page.context().route('https://www.vinted.co.uk/**', async route => {
     const url = new URL(route.request().url());
     if (route.request().method() === 'POST') {
       posts++;
       submittedPassword = new URLSearchParams(route.request().postData()).get('password');
       if (url.pathname === '/activate') activations++;
       const result = url.searchParams.get('scenario');
-      const target = result === 'ban' ? '/main/banned' : result === 'reject' ? '/member/register/email?invalid=1' : '/users/verification/email';
+      const target = result === 'home' ? '/' : result === 'ban' ? '/main/banned' : result === 'reject' ? '/member/register/email?invalid=1' : '/users/verification/email';
       await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body><script>location.replace(${JSON.stringify(target)})</script></body></html>` });
       return;
     }
+    if (url.pathname === '/slow-page-script') return;
     let html;
-    if (url.pathname === '/member/register/email') html = url.searchParams.has('invalid') ? '<form><p role="alert">Password rejected</p></form>' : `<form method="POST" action="/submit?scenario=${scenario}">
+    if (url.pathname === '/settings/account') html = `<p>fixture@outlook.com</p><p>Account settings</p>${scenario === 'unverified' ? "<p>You haven't confirmed your email address. Confirm email.</p>" : ''}`;
+    else if (url.pathname === '/member/register/email') html = url.searchParams.has('invalid') ? '<form><p role="alert">Password rejected</p></form>' : `<form method="POST" action="/submit?scenario=${scenario}">
       <label for="login">Username</label><input id="login" name="login" autocomplete="username" required>
       <label for="email">Email</label><input id="email" name="email" type="email" required>
       <label for="password">Password</label><input id="password" name="password" type="password" minlength="8" maxlength="64" pattern=".{8,64}" required>
       <input id="terms" type="checkbox" required><label for="terms">I accept the terms</label><button type="submit">Continue</button></form>`;
+    else if (url.pathname === '/') html = '<header><button data-testid="user-menu-button">Profile</button></header><script src="/slow-page-script"></script>';
     else if (url.pathname === '/users/verification/email') html = '<h1>Email verification</h1><p>fixture@outlook.com</p><input><button>Verify</button>';
     else if (url.pathname === '/users/verification/phone') html = '<h1>Add a phone number to secure your account</h1>';
     else if (url.pathname === '/wallet/setup') html = '<form method="POST" action="/activate"><input name="first_name"><p>Your Vinted Balance is managed by VintedPay, a licensed payment service provider (PSP).</p><button>Activate Balance</button></form>';
     else html = '<h1>Your account is blocked</h1>';
     await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body>${style}${html}</body></html>` });
   });
-  for (scenario of ['ban', 'email-phone', 'reject']) {
+  for (scenario of ['ban', 'email-phone', 'email-ban-race', 'home', 'reject']) {
     const writes = [];
     let verifyCalls = 0;
     await page.goto('https://www.vinted.co.uk/member/register/email');
     await page.bringToFront();
     const result = await registerEmail(page, {
       country: 'GB', platformUrl: 'https://www.vinted.co.uk/', email: 'fixture@outlook.com', password: 'MAILBOX-PASSWORD-MUST-NOT-BE-USED',
-      verifyEmail: async () => { verifyCalls++; assert.ok(writes.some(write => write.shop_password), 'Accepted password must persist before email login'); await page.goto('https://www.vinted.co.uk/users/verification/phone'); },
+      verifyEmail: async () => { verifyCalls++; assert.ok(writes.some(write => write.shop_password), 'Accepted password must persist before email login'); if (scenario === 'email-ban-race') { await page.goto('https://www.vinted.co.uk/main/banned'); throw new Error('Verification page changed before mailbox setup'); } await page.goto('https://www.vinted.co.uk/users/verification/phone'); },
     }, async (name, operation) => {
       try { return await operation(); }
       catch (error) { console.error(name, error); throw error; }
@@ -60,7 +68,7 @@ try {
     } else {
       assert.equal(result.shopPassword, submittedPassword);
       assert.equal(writes.at(-1).shop_password.value, submittedPassword);
-      assert.equal(result.status, scenario === 'ban' ? '已封禁' : '待验手机');
+      assert.equal(result.status, ['ban','email-ban-race'].includes(scenario) ? '已封禁' : scenario === 'home' ? '正常' : '待验证手机号');
     }
     if (scenario === 'email-phone') {
       assert.equal(verifyCalls, 1);
@@ -68,7 +76,15 @@ try {
       assert.equal(new URL(page.url()).pathname, '/wallet/setup');
     }
   }
-  assert.equal(posts, 3, 'One registration submission per explicit run');
+  assert.equal(posts, 5, 'One registration submission per explicit run');
+  scenario = 'unverified';
+  await page.goto('https://www.vinted.co.uk/', { waitUntil: 'commit' });
+  const unverified = await registerEmail(page, {
+    country: 'GB', platformUrl: 'https://www.vinted.co.uk/', email: 'fixture@outlook.com', attemptedUsername: 'fixture',
+  }, async (_name, operation) => operation(), async () => {});
+  assert.equal(unverified.status, '待验证邮箱', 'An avatar must not mark an unverified account normal');
+  assert.match(unverified.remark, /邮箱验证/);
+  assert.equal(posts, 5, 'Recovery must not resubmit registration');
   assert.equal(activations, 0, 'Provider collection never activates balance');
   console.log('PASS random-password acceptance persistence, email callback, phone state and wallet collection');
 } finally { await app.close(); }
