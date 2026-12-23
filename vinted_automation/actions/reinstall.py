@@ -25,6 +25,8 @@ SHADOWROCKET_BUNDLE_ID = "com.liguangming.Shadowrocket"
 APPLE_CREDENTIAL_SERVICE = "com.vinted.xcode.apple-account"
 SHEET_RECOGNIZER = Path(__file__).resolve().parents[1] / "native" / "app_store_sheet.swift"
 OCR_STORE_AUTH_SETTLE_SECONDS = 30
+APP_INSTALL_WAIT_SECONDS = 30 * 60
+INSTALL_WAIT_REPORT_SECONDS = 30
 
 
 def _detect_install_sheet(client: WDAClient, *, allow_fallback: bool = False,
@@ -351,7 +353,7 @@ def _should_reissue_get_after_auth(*, authentication_dismissed: bool,
             not final_install_auth_submitted)
 
 
-def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
+def run(run, client: WDAClient, device_id: str, *, app_wait: int = APP_INSTALL_WAIT_SECONDS,
         strategy_id: str | None = None) -> dict:
     strategy_id = strategy_id or (
         "appium-appstore-windows-v1" if client.appium_mode else "devicectl-appstore-v10"
@@ -385,7 +387,8 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                                            "download_action_handle_available": get_button is not None})
 
     with run.step("Download Vinted from its official listing", target="App Store Get button",
-                  metadata={"action_id": "vinted.reinstall", "source": "official-app-store"}) as step_id:
+                  metadata={"action_id": "vinted.reinstall", "source": "official-app-store",
+                            "install_wait_seconds": app_wait}) as step_id:
         action_deadline = time.monotonic() + 45
         while get_button is None and not app_is_installed(device_id, VINTED_BUNDLE_ID, client=client):
             try:
@@ -407,7 +410,9 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
             if get_button is None:
                 raise WDAError("Official Vinted App Store download action did not become available")
             client.click(get_button)
-            deadline = time.monotonic() + app_wait
+            download_started = time.monotonic()
+            deadline = download_started + app_wait
+            next_wait_report = download_started + INSTALL_WAIT_REPORT_SECONDS
             last_state = None
             password_submitted = False
             ocr_password_submitted = False
@@ -424,7 +429,16 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                 if app_is_installed(device_id, VINTED_BUNDLE_ID, client=client):
                     break
                 if time.monotonic() >= deadline:
-                    raise WDAError("Vinted did not appear in the full app inventory before timeout")
+                    run.record_evidence(step_id, {
+                        "installed_in_full_inventory": False,
+                        "elapsed_seconds": round(time.monotonic() - download_started),
+                        "install_wait_seconds": app_wait,
+                        "last_state": last_state,
+                        "store_download_cancelled": False,
+                    })
+                    raise WDAError(
+                        f"Vinted installation was not confirmed in the full app inventory after {app_wait} seconds; "
+                        "the App Store download may still be in progress and was left untouched")
                 try:
                     source = client.source()
                 except WDAError:
@@ -629,11 +643,17 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = 240,
                         state = "waiting_for_installation"
                 else:
                     state = "waiting_for_installation"
-                if state != last_state:
+                if state != last_state or time.monotonic() >= next_wait_report:
                     with run.step("Observe App Store installation state", target="App Store",
-                                  metadata={"action_id": "vinted.reinstall", "state": state}):
-                        pass
+                                  metadata={"action_id": "vinted.reinstall", "state": state}) as wait_step:
+                        run.record_evidence(wait_step, {
+                            "installed_in_full_inventory": False,
+                            "elapsed_seconds": round(time.monotonic() - download_started),
+                            "remaining_seconds": max(0, round(deadline - time.monotonic())),
+                            "install_wait_seconds": app_wait,
+                        })
                     last_state = state
+                    next_wait_report = time.monotonic() + INSTALL_WAIT_REPORT_SECONDS
                 time.sleep(1.5)
         run.record_evidence(step_id, {"installed_in_full_inventory": True})
 
