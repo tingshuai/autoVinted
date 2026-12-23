@@ -278,7 +278,7 @@ def _note_slider_source(client: WDAClient) -> dict:
     evidence = codex_data_dir() / "vinted-automation/evidence"
     evidence.mkdir(parents=True, exist_ok=True)
     path = evidence / "slider-source.xml"
-    path.write_text(source)
+    path.write_text(source, encoding="utf-8")
     path.chmod(0o600)
     hosts = sorted(set(re.findall(r"https?://([^/\"'\s<>]+)", source)))
     return {"source_saved": True, "source_length": len(source),
@@ -295,6 +295,13 @@ def solve_slider(client: WDAClient, *, attempts: int = 2) -> dict:
         image, rect = _screenshot(client)
         geometry = locate_slider(image, screen_width=float(rect.get("width", 0)),
                                  screen_height=float(rect.get("height", 0)))
+        # A refreshed WebView can expose its container before the handles render.
+        deadline = time.monotonic() + 8
+        while geometry is None and time.monotonic() < deadline:
+            time.sleep(.5)
+            image, rect = _screenshot(client)
+            geometry = locate_slider(image, screen_width=float(rect.get("width", 0)),
+                                     screen_height=float(rect.get("height", 0)))
         if geometry is None:
             if attempt == 1:
                 return {**last, "cleared": False, "reason": "slider_not_visible"}

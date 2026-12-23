@@ -63,6 +63,17 @@ def _save_task3_username_checkpoint(*, account_row: int | None, account_email: s
     path = _task3_checkpoint_path(account_row)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
+    if os.name == "nt":
+        # chmod on Windows only toggles read-only. Restrict the checkpoint
+        # directory's NTFS ACL before creating any account-bound file.
+        identity = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
+                                  capture_output=True, text=True, check=True, timeout=10)
+        sid = next(csv.reader(io.StringIO(identity.stdout)))[1]
+        if not re.fullmatch(r"S-1-(?:\d+-)+\d+", sid):
+            raise WDAError("Cannot identify the Windows checkpoint owner")
+        subprocess.run(["icacls", str(path.parent), "/inheritance:r", "/grant:r",
+                        f"*{sid}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"],
+                       capture_output=True, check=True, timeout=10)
     payload = {
         "version": 1,
         "row": account_row,
@@ -72,8 +83,9 @@ def _save_task3_username_checkpoint(*, account_row: int | None, account_email: s
     }
     fd, temporary = tempfile.mkstemp(prefix=".task3-username-", dir=path.parent)
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            # Windows does not expose fchmod; chmod by path also works on POSIX.
+            os.chmod(temporary, 0o600)
             json.dump(payload, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
@@ -92,7 +104,7 @@ def _load_task3_username_checkpoint(*, account_row: int | None,
         return None
     path = _task3_checkpoint_path(account_row)
     try:
-        if path.stat().st_mode & 0o777 != 0o600:
+        if os.name != "nt" and path.stat().st_mode & 0o777 != 0o600:
             return None
         payload = json.loads(path.read_text(encoding="utf-8"))
         created = datetime.fromisoformat(payload["created_at"])
@@ -1453,8 +1465,11 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
                                       "all_visible_checkboxes_checked": True})
     if account.sheet_row is None:
         raise WDAError("Task 3 email registration cannot bind its username to a workbook row")
-    _save_task3_username_checkpoint(account_row=account.sheet_row,
-                                    account_email=account.email, username=username)
+    with run.step("Save row-bound Vinted username checkpoint",
+                  target="local registration checkpoint",
+                  metadata={"action_id": action_id, "account_row": account.sheet_row}):
+        _save_task3_username_checkpoint(account_row=account.sheet_row,
+                                        account_email=account.email, username=username)
     with run.step("Submit Vinted email registration", target="Vinted Continue button",
                   metadata={"action_id": action_id, "route": "email_password",
                             "google_oauth_selected": False, "username_value_recorded": False}):

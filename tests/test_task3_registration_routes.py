@@ -1,13 +1,50 @@
 import unittest
+import os
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from vinted_automation.actions.google_signup import (
     _find_vinted_form_control,
     _google_mailbox,
     _vinted_email_signup_form,
+    _save_task3_username_checkpoint,
+    _load_task3_username_checkpoint,
 )
 
 
 class Task3RegistrationRouteTests(unittest.TestCase):
+    def test_unexpected_failure_creates_diagnostic_step_and_is_reraised(self):
+        from vinted_automation.runner import execute_action
+
+        run = MagicMock()
+        run.__enter__.return_value = run
+        with patch("vinted_automation.runner.Recorder", return_value=run), patch(
+                "vinted_automation.wda_bootstrap.ensure_wda",
+                side_effect=AttributeError("checkpoint compatibility failure")):
+            with self.assertRaisesRegex(AttributeError, "checkpoint compatibility failure"):
+                execute_action("vinted.google_register")
+        self.assertEqual(run.step.call_args.args[0], "Record unexpected automation failure")
+
+    def test_checkpoint_roundtrip_without_fchmod_and_rejects_wrong_binding(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"VINTED_TASK3_CHECKPOINT_DIR": directory}), patch.object(
+                os, "fchmod", side_effect=AssertionError("Unix-only API"), create=True):
+            _save_task3_username_checkpoint(account_row=6, account_email="test@example.org",
+                                           username="savedusername")
+            self.assertEqual(_load_task3_username_checkpoint(
+                account_row=6, account_email="test@example.org"), "savedusername")
+            self.assertIsNone(_load_task3_username_checkpoint(
+                account_row=6, account_email="other@example.org"))
+            path = Path(directory) / "suggested-username-row-6.json"
+            payload = json.loads(path.read_text())
+            payload["created_at"] = "2000-01-01T00:00:00+00:00"
+            path.write_text(json.dumps(payload))
+            self.assertIsNone(_load_task3_username_checkpoint(
+                account_row=6, account_email="test@example.org"))
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+
     def test_google_consumer_mailboxes_keep_google_oauth_route(self):
         self.assertTrue(_google_mailbox("person@gmail.com"))
         self.assertTrue(_google_mailbox("person@googlemail.com"))

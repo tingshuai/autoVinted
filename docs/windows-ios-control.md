@@ -1,5 +1,9 @@
 # Windows iOS 控制改造
 
+## 2026-12-23 Task 3 状态更新
+
+用户明确要求执行已有滑块逻辑后，Windows 已复用该逻辑，真机一次拖动通过；此前本文关于 Windows 一律手动完成滑块的描述由此更新替代。音频工具尚未完成 Windows 迁移。已修复检查点文件 API、POSIX 权限判断和诊断树编码问题。用户随后确认本次邮箱已注册并要求停止，未宣称完整注册及写回成功。具体流程、运行 ID、验证和停止状态见 [Task 3 排障记录](task3-windows-recovery-2026-12-23.md)。
+
 ## 目标与边界
 
 在 `codex/windows-ios-automation` 分支将各具名 iPhone 任务改为可在 Windows 独立运行；任务之间仍互不串联。控制通道计划使用 Windows Appium/XCUITest、RemoteXPC 与设备上已由 Xcode 签名安装的 WDA。Windows 不使用 Xcode。所有真机步骤都必须在开始与结束时只读核对 iOS 版本；不能打开或触发 iOS“软件更新”。

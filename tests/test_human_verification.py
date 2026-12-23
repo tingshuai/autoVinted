@@ -44,15 +44,28 @@ class HumanVerificationHelpersTests(unittest.TestCase):
         self.assertTrue(email_verification_visible(_FakeClient(email_page)))
         self.assertFalse(email_verification_visible(_FakeClient(slider_page)))
 
-    def test_windows_requires_human_to_complete_vinted_challenge(self):
+    def test_windows_runs_existing_slider_before_pausing(self):
         with patch("vinted_automation.actions.human_verification.challenge_visible", return_value=True), \
              patch("vinted_automation.actions.human_verification.os.name", "nt"), \
-             patch("vinted_automation.actions.human_verification.solve_slider") as slider, \
+             patch("vinted_automation.actions.human_verification.solve_slider",
+                   return_value={"cleared": False, "attempts": 2,
+                                 "reason": "slider_still_visible"}) as slider, \
              patch("vinted_automation.actions.human_verification.solve_audio") as audio:
             result = resolve_human_verification(_FakeClient("<App/>"))
-        self.assertEqual(result, {"cleared": False, "mode": "manual",
-                                  "reason": "human_action_required"})
-        slider.assert_not_called()
+        self.assertEqual(result["mode"], "slider")
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(result["slider_reason"], "slider_still_visible")
+        slider.assert_called_once()
+        audio.assert_not_called()
+
+    def test_windows_continues_when_existing_slider_clears(self):
+        with patch("vinted_automation.actions.human_verification.challenge_visible", return_value=True), \
+             patch("vinted_automation.actions.human_verification.os.name", "nt"), \
+             patch("vinted_automation.actions.human_verification.solve_slider",
+                   return_value={"cleared": True, "attempts": 1}), \
+             patch("vinted_automation.actions.human_verification.solve_audio") as audio:
+            result = resolve_human_verification(_FakeClient("<App/>"))
+        self.assertTrue(result["cleared"])
         audio.assert_not_called()
 
     def test_windows_google_ocr_classifies_cues_without_inventing_coordinates(self):

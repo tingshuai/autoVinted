@@ -259,14 +259,15 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 action_run.record_evidence(step_id, {'ui_language_guess': language,
                                                     'screen_content_recorded': False})
                 raise exc
-        except Exception:
+        except Exception as exc:
             if lease:
                 _verify_ios_version(action_run, lease)
             try:
                 _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
             except Exception:
                 pass
-            raise
+            with action_run.step("Record unexpected automation failure", target=label):
+                raise exc
         finally:
             if client and not preserve:
                 try:

@@ -1,8 +1,11 @@
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from vinted_automation.actions.slider_challenge import locate_slider
+from vinted_automation.actions.slider_challenge import locate_slider, _note_slider_source
 
 
 def _card_with_handles():
@@ -17,6 +20,18 @@ def _card_with_handles():
 
 
 class SliderChallengeTests(unittest.TestCase):
+    def test_diagnostic_tree_supports_unicode_on_windows(self):
+        class Client:
+            def source(self):
+                return '<App label="\u2022 \u6ce8\u518c \U0001f512"/>'
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "vinted_automation.paths.codex_data_dir", return_value=Path(directory)):
+            result = _note_slider_source(Client())
+            path = Path(directory) / "vinted-automation/evidence/slider-source.xml"
+            self.assertEqual(path.read_text(encoding="utf-8"), Client().source())
+            self.assertTrue(result["source_saved"])
+
     def test_blank_slider_releases_on_the_right_target(self):
         image, _draw = _card_with_handles()
         geometry = locate_slider(image, screen_width=414, screen_height=450)

@@ -23,13 +23,10 @@ def challenge_visible(client: WDAClient, source: str | None = None) -> bool:
 
 
 def resolve_human_verification(client: WDAClient) -> dict:
-    """Keep human-only verification under direct human control on Windows."""
+    """Run the existing device slider on both hosts; audio requires Mac tooling."""
     if not challenge_visible(client):
         return {"cleared": True, "mode": "absent"}
-    if os.name == "nt":
-        return {"cleared": False, "mode": "manual", "reason": "human_action_required"}
-
-    if audio_challenge_visible(client) and not slider_visible(client):
+    if os.name != "nt" and audio_challenge_visible(client) and not slider_visible(client):
         result = solve_audio(client)
         return {**result, "mode": "audio"}
 
@@ -38,6 +35,10 @@ def resolve_human_verification(client: WDAClient) -> dict:
         return {**slider, "mode": "slider"}
     if slider.get("reason") == "session_blocked":
         return {**slider, "mode": "slider"}
+
+    if os.name == "nt":
+        return {**slider, "mode": "slider", "reason": "human_action_required",
+                "slider_reason": slider.get("reason"), "audio_available": False}
 
     # Slider still visible: fall back to audio per docs/Vinted验证.md.
     try:
