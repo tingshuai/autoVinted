@@ -16,6 +16,7 @@ const requests = [
     'Please look at the activity recorded when the account was set up. If further information would help you assess the decision, please let me know what you need.',
 ];
 export const englishAppeals = openings.flatMap(opening => requests.map(request => `${opening} ${request} If the restriction was applied in error, please restore access. Thank you for reviewing my case.`));
+const appealPath = /^\/dsa\/(?:appeal_education|notice_appeal)$/;
 const locales = {
     en: {
         inbox: /^(?:Inbox|Messages)$/i, notice: /^Account banned$/i, appeal: /^appeal$/i,
@@ -38,9 +39,11 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
     if (country !== 'GB' || (language && language !== 'en'))
         throw new Error('该国家或页面语言尚未配置申诉流程');
     const labels = locales.en;
+    const isThread = (url) => /^\/inbox\/[^/]+\/?$/.test(url.pathname);
+    const appealLink = () => page.getByRole('link', { name: labels.appeal });
     const inbox = () => page.locator('header a[href="/inbox"]').or(page.getByRole('link', { name: labels.inbox }));
     const receipt = async (body) => {
-        await page.waitForURL(url => /^\/inbox\/[^/]+\/?$/.test(url.pathname), { timeout: 12000 });
+        await page.waitForURL(isThread, { waitUntil: 'commit', timeout: 12000 });
         location();
         await page.getByText(labels.support).filter({ visible: true }).first().waitFor({ timeout: 12000 });
         await one(page.getByText(body, { exact: true }), '客服会话内未找到本次申诉正文');
@@ -54,31 +57,50 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         return;
     }
     await step('打开收件箱', async () => {
-        await (await one(inbox(), '找不到唯一的收件箱入口')).click();
-        await page.waitForURL(url => /^\/inbox(?:\/|$)/.test(url.pathname), { timeout: 10000 });
+        const current = location();
+        if (appealPath.test(current.pathname)) {
+            const conversation = current.searchParams.get('conversation_id');
+            if (!conversation || !/^[a-z0-9-]+$/i.test(conversation))
+                throw new Error('无法识别当前申诉对应的封禁通知');
+            await page.goto(new URL(`/inbox/${conversation}`, current).href, { waitUntil: 'commit', timeout: 10000 });
+            location();
+            return;
+        }
+        if (/^\/inbox(?:\/|$)/.test(current.pathname))
+            return;
+        await (await one(inbox(), '找不到唯一的收件箱入口')).click({ timeout: 10000 });
+        await page.waitForURL(url => /^\/inbox(?:\/|$)/.test(url.pathname), { waitUntil: 'commit', timeout: 10000 });
         location();
     });
     const decision = await step('定位官方封禁通知', async () => {
-        const notice = await one(page.getByText(labels.notice, { exact: true }), '找不到唯一的封禁通知');
-        await notice.click();
-        await page.waitForURL(url => /^\/inbox\/[^/]+\/?$/.test(url.pathname), { timeout: 10000 });
+        // A retry may start on the already selected notice.
+        if (!isThread(location()) || !await appealLink().filter({ visible: true }).count()) {
+            const notice = await one(page.getByText(labels.notice, { exact: true }), '找不到唯一的封禁通知');
+            await notice.click({ timeout: 10000 });
+        }
+        await page.waitForURL(isThread, { waitUntil: 'commit', timeout: 10000 });
+        const link = await one(appealLink(), '找不到唯一的官方申诉链接');
         const thread = location().pathname;
-        if (!/^\/inbox\/[^/]+\/?$/.test(thread))
-            throw new Error('无法识别封禁通知会话');
-        const link = await one(page.getByRole('link', { name: labels.appeal }), '找不到唯一的官方申诉链接');
         const target = new URL(await link.getAttribute('href') ?? '', page.url());
         verifyVintedPage(target.href, platformUrl);
-        if (!/^\/dsa\/(?:appeal_education|notice_appeal)$/.test(target.pathname) ||
+        if (!appealPath.test(target.pathname) ||
             target.searchParams.get('conversation_id') !== thread.split('/')[2])
             throw new Error('申诉入口与封禁通知不匹配');
-        await link.click();
+        await link.click({ timeout: 10000 });
+        await page.waitForURL(url => url.pathname === target.pathname, { waitUntil: 'commit', timeout: 10000 });
+        location();
         return thread;
     });
     const acknowledge = async (name) => {
         location();
         const checkbox = await one(page.getByRole('checkbox', { name }), '找不到唯一的申诉复选框');
-        await checkbox.check();
-        await (await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮')).click();
+        if (!await checkbox.isEnabled())
+            throw new Error('申诉复选框不可用');
+        if (!await checkbox.isChecked())
+            await checkbox.press('Space', { timeout: 10000 });
+        if (!await checkbox.isChecked())
+            throw new Error('申诉复选框未勾选成功');
+        await (await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮')).click({ timeout: 10000 });
     };
     await step('确认申诉资格', () => acknowledge(labels.eligibility));
     await step('确认申诉条件', () => acknowledge(labels.acknowledgement));
@@ -88,7 +110,9 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
     await step(`填写申诉模板 ${attempt.template}`, async () => {
         await one(page.getByRole('heading', { name: labels.form }), '未识别到申诉表单');
         location();
-        const input = await one(page.getByRole('textbox'), '找不到唯一的申诉输入框');
+        if (location().pathname !== '/dsa/notice_appeal')
+            throw new Error('当前页面不是官方申诉表单');
+        const input = await one(page.locator('textarea[name="message"]'), '找不到唯一的申诉正文输入框');
         const max = Number(await input.getAttribute('maxlength'));
         if (body.length < 100 || body.length > (max > 0 ? Math.min(1900, max) : 1900) || /[\[\]{}]/.test(body)) {
             throw new Error('申诉正文长度或格式无效');

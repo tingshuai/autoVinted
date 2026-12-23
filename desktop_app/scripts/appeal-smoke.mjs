@@ -17,6 +17,13 @@ try {
     for (const row of await rows.all()) {
       const action = row.getByRole('button', { name: '申诉', exact: true });
       assert.equal(await action.isEnabled(), await row.getByText('已封禁', { exact: true }).count() === 1);
+      const badge = row.locator('.shop-status-badge');
+      assert.equal(await badge.evaluate(el => getComputedStyle(el).fontSize), '15px');
+      assert.ok(await badge.evaluate(el => {
+        const label = el.querySelector('.mantine-Badge-label');
+        return label.scrollWidth <= label.clientWidth &&
+          el.getBoundingClientRect().right <= el.closest('td').getBoundingClientRect().right;
+      }), 'shop status should fit without truncation');
       assert.ok(await action.evaluate(button => {
         const label = button.querySelector('.mantine-Button-label');
         return label.scrollWidth <= label.clientWidth && button.getBoundingClientRect().right <= innerWidth;
@@ -38,16 +45,18 @@ try {
     const fixtures = {
       '/main/banned': '<header><a href="/inbox">Inbox</a></header>',
       '/inbox': '<a href="/inbox/ban">Account banned</a>',
-      '/inbox/ban': '<a href="/dsa/appeal_education?conversation_id=ban">appeal</a>',
+      '/inbox/ban': '<img src="/slow-notice-image"><a href="/dsa/appeal_education?conversation_id=ban">appeal</a>',
+      '/inbox/retry': '<a href="/dsa/appeal_education?conversation_id=retry">appeal</a>',
       '/dsa/appeal_education': url.searchParams.has('view')
         ? '<form action="/dsa/notice_appeal"><label><input type="checkbox" required>I acknowledge and wish to continue.</label><button>Continue</button></form>'
-        : '<form action="/dsa/appeal_education"><input type="hidden" name="view" value="agreement"><label><input type="checkbox" required>I understand and confirm that none of the above apply to my case.</label><button>Continue</button></form>',
-      '/dsa/notice_appeal': '<h1>Appeal a decision</h1><form method="POST" action="/inbox/support"><textarea name="appeal" maxlength="2000"></textarea><button>Submit appeal</button></form>',
+        : '<form action="/dsa/appeal_education"><input type="hidden" name="view" value="agreement"><label><input type="checkbox" required style="pointer-events:none">I understand and confirm that none of the above apply to my case.</label><button>Continue</button></form>',
+      '/dsa/notice_appeal': '<header><input aria-label="Search for items"></header><h1>Appeal a decision</h1><form id="appeal" method="POST" action="/inbox/support"><textarea name="message" maxlength="2000"></textarea></form><button type="submit" form="appeal">Submit appeal</button>',
       '/inbox/support': '<h1>Vinted support</h1>',
     };
+    if (url.pathname === '/slow-notice-image') return;
     if (route.request().method() === 'POST') {
       submissions++;
-      body = new URLSearchParams(route.request().postData()).get('appeal');
+      body = new URLSearchParams(route.request().postData()).get('message');
     }
     await route.fulfill({ contentType: 'text/html', body: `<html lang="en-GB">${fixtures[url.pathname]}${url.pathname === '/inbox/support' ? `<p>${body}</p>` : ''}</html>` });
   });
@@ -63,6 +72,10 @@ try {
   await appealAccount(page, site, 'GB', step, writes[0].attempt, persist);
   assert.equal(submissions, 1);
   assert.equal(writes.at(-1).confirmed, true);
+  await page.goto(`${site}/dsa/notice_appeal?conversation_id=retry`);
+  await appealAccount(page, site, 'GB', step, undefined, persist);
+  assert.equal(writes.at(-1).attempt.decision, '/inbox/retry');
+  assert.equal(submissions, 2);
   console.log('APPEAL PASS');
 } finally {
   await app.close();
