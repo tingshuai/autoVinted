@@ -22,6 +22,8 @@ npm run dev
 
 ## Local configuration
 
+The country selector below the logo sets the scope for configuration, email resources and workflow operations. The business database is shared across countries. See the [country isolation specification](../docs/desktop/country-isolation.md) for migration and acceptance details.
+
 The Local API defaults to `http://127.0.0.1:54345`; set `BITBROWSER_API_URL` to override it. `BITBROWSER_TIMEOUT_MS` controls API, refresh and browser timeouts. Configure the mail helper with `XINLAN_API_URL` and `XINLAN_API_KEY`. The current adapter sends `{ "email": "account@example" }` with bearer authorization and expects a response containing the same `email` plus a unique 4–8 digit `code` or `body`. The response email must exactly match the row currently bound to the browser window. No secret values belong in source control or Recorder metadata.
 
 Import accounts from the email accounts page. Configure the authorized HTTPS refresh link in System Configuration as a shared default, or set an account-specific override. The app loads the refresh page in a hidden Electron window when a task requests a rotation. The workbench displays the verified status, previous and new addresses, elapsed time and cooldown when the service supplies them. A failed row can be retried independently. Stopping the queue prevents new work from starting; it does not cancel an in-progress refresh or browser launch. Browser close is a separate recorded action.
