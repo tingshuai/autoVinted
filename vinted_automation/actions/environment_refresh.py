@@ -303,6 +303,50 @@ return "not_found"'''
         raise WDAError("Chrome refresh returned an unrecognized status token")
 
 
+class WindowsChromeRefresh:
+    """Operate on an existing Chrome tab via Windows UI Automation."""
+
+    def __init__(self, resources: WorkflowResources | None = None):
+        self.resources = resources or WorkflowResources()
+        self.last_result = {}
+        self.last_wait_seconds = 0
+
+    def reload_existing(self) -> bool:
+        return self._run()
+
+    def inspect_existing_result(self) -> bool:
+        return self._run(inspect_only=True)
+
+    def _run(self, *, inspect_only: bool = False) -> bool:
+        helper = Path(__file__).resolve().parents[1] / "native" / "chrome_ip_page_status.ps1"
+        # Windows PowerShell 5.1 expects a BOM on UTF-8 scripts.
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(helper),
+                   "-TargetHost", self.resources.ip_refresh_host,
+                   "-TargetPath", self.resources.ip_refresh_path]
+        if inspect_only:
+            command.append("-InspectOnly")
+        self.last_result = {"refresh_request_sent": None if not inspect_only else False}
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=2100,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode:
+                raise WDAError("Windows Chrome accessibility helper failed to start")
+            state = json.loads(result.stdout)
+            outcome = state.pop("outcome")
+            self.last_wait_seconds = state.pop("cooldown_wait_seconds")
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            raise WDAError(f"Windows Chrome accessibility helper failed ({type(exc).__name__})") from None
+        self.last_result = state
+        if outcome == "not_found":
+            raise AuthorizedTabNotFound("No accessible Chrome tab matched the authorized IP refresh page")
+        if outcome in {"not_ready", "cooldown_too_long", "result_timeout"}:
+            raise IPRefreshTimeout(f"Windows Chrome IP refresh timed out ({outcome})")
+        if outcome not in {"inspected", "verified"}:
+            raise WDAError(f"Windows Chrome IP refresh stopped ({outcome})")
+        return outcome == "verified" or (
+            state["link_valid"] and state["ip_changed"] and state["old_new_ipv6_distinct"])
+
+
 class ChromeAutomationPermissionError(WDAError):
     pass
 
@@ -430,7 +474,8 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                              "cooldown_seconds_remaining", "can_refresh_now_present",
                              "service_error_notice_present", "verification_mode")
                 run.record_evidence(sid, {key: state[key] for key in safe_keys if key in state}
-                                    | {"refresh_request_sent": False,
+                                    | {"refresh_request_sent": state.get("refresh_request_sent"),
+                                       "cooldown_wait_seconds": getattr(browser, "last_wait_seconds", 0),
                                        "chrome_ax_diagnostic": getattr(
                                            browser, "last_accessibility_diagnostic", "")[:300],
                                        "full_url_recorded": False,

@@ -41,9 +41,8 @@ def _parser():
                         help="Mailbox verification code for Task 3.1 email verification resume")
     action.add_argument("--use-existing-google-account", action="store_true",
                         help="Use a uniquely available signed-in Google account without entering credentials")
-    action.add_argument("--browser-mode", choices=("apple-script", "cua"),
-                        default=("cua" if os.name == "nt" else "apple-script"),
-                        help="Use local Chrome Apple Events or wait for a verified Computer Use refresh")
+    action.add_argument("--browser-mode", choices=("apple-script", "windows-uia", "cua"),
+                        help="Override the platform browser automation mode")
     return parser
 
 

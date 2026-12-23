@@ -61,7 +61,6 @@ Windows 分支的运行器固定检查回环隧道注册表 `127.0.0.1:43000`。
 - WDA runner 启动问题已修复并通过 Windows XCTest 会话、Appium 接入和 WDA 交互 smoke；需在后续真机任务运行中持续监测 runner 生命周期。
 - 处理仅存在于 Mac 的 Apple Keychain 凭据依赖，不能把 Mac 凭据复制进 Windows。
 - 取得可用的 BHMailer HTTP API 插件并配置授权 ID / API Key 后，验证自动取码；完成任务二和任务四的 Chrome/AMG 真机回归。
-- Task 2 的 IP 页面目前使用 token 绑定的 CUA 人工核验 ACK；尚未接入 Windows Chrome DOM/AX 的自动 IP 前后值验证。不会复用完整授权 URL或记录其 query。
 - 分别执行各任务的 Windows 真机验收；WDA 只读会话现已在 Windows 通过，尚未逐项执行 Vinted 任务。
 - 对每项任务分别核验 Recorder 运行和步骤记录；不以单个 WDA 会话通过宣称全部任务已移植。
 
@@ -113,3 +112,7 @@ Windows 分支的运行器固定检查回环隧道注册表 `127.0.0.1:43000`。
 - Console run `883d0394-d15c-46d1-9873-fbb0e381a8eb` verified the official App Store install. A concurrent session restarted RemoteXPC during Wi-Fi shutdown, causing WDA's connection to close before the final inventory check. iOS 18.5 was verified before and after the run.
 - After password entry, the Windows OCR route checks fresh screenshots for Sign In as the transaction sheet settles. After final Install authentication it waits for the same transaction to finish instead of reopening Get and triggering another password prompt.
 - Console run `173f9c48-afb7-4f86-8a78-85b965689dc5` passed all 33 Recorder steps on the USB iPhone 11. It verified Vinted was installed at the start, uninstalled it, downloaded it from Vinted Limited's App Store listing, turned Wi-Fi off, and confirmed Vinted remained installed in the full inventory. The USB version reads both reported iOS 18.5. All 77 unit tests passed, as did a host-side check with port 8100 already occupied.
+
+## Task 2 的 Windows IP 自动核验
+
+Windows 控制台和命令行默认使用 Chrome 的 Windows UI Automation。运行器匹配现有授权标签页，等待明确显示可刷新后只重载一次，再核验“链接有效”“IP 已更换”、两个不同的 IPv6，以及刷新前后地址结果有变化。页面缺失、服务报错或结果不明确时停止。授权查询值与 IP 地址只在本机浏览器辅助进程内读取，Recorder 仅保存核验状态、计数及等待时间。

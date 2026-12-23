@@ -99,7 +99,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
         raise ValueError("vinted.password_number requires a valid explicit --account-row")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     if browser_mode is None:
-        browser_mode = "cua" if os.name == "nt" else "apple-script"
+        browser_mode = "windows-uia" if os.name == "nt" else "apple-script"
     if strategy_id is None:
         strategy_id = default_strategy
         if os.name == "nt" and action_id == "vinted.reinstall":
@@ -142,8 +142,11 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 client.udid = lease.udid
 
             if action_id == "environment.refresh":
-                browser = (environment_refresh.CUARefreshAck() if browser_mode == "cua"
-                           else None)
+                browser = None
+                if browser_mode == "cua":
+                    browser = environment_refresh.CUARefreshAck()
+                elif browser_mode == "windows-uia":
+                    browser = environment_refresh.WindowsChromeRefresh()
                 result = action_fn(action_run, wda_url=lease.url, udid=lease.udid,
                                    device_id=lease.device_id, browser=browser,
                                    client_factory=lambda _: client,

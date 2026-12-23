@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent
 ACTION_FILES = {
     'wlan.toggle': ('actions/wlan.py', 'localization.py', 'locales/eu_candidates.json'),
     'environment.refresh': ('actions/environment_refresh.py', 'workflow_config.py',
-                            'native/chrome_ip_page_status.swift'),
+                            'native/chrome_ip_page_status.swift', 'native/chrome_ip_page_status.ps1'),
     'vinted.reinstall': ('actions/reinstall.py', 'actions/wlan.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
     'vinted.google_signup': ('actions/google_signup.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
     'vinted.google_register': ('actions/google_signup.py', 'actions/slider_challenge.py',

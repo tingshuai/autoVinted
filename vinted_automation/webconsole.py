@@ -130,7 +130,7 @@ def _run_action(ws, action_id, account_index=1, account_row=None):
                 return
             command.extend(["--account-row", str(account_row)])
         child_env = os.environ.copy()
-        if action_id == "environment.refresh":
+        if action_id == "environment.refresh" and os.name != "nt":
             ack_dir = Path.home() / "CodexData" / "vinted-automation" / "cua-acks"
             ack_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             ack_dir.chmod(0o700)
