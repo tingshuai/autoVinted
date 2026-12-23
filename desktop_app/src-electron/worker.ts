@@ -2,7 +2,7 @@ import { loginBoundAccount } from './login.js';
 import { closeEmptyStartupTabs } from './browser-tabs.js';
 import { launchAccount } from './account-launch.js';
 import { verifyRegistrationEmail } from './email-verification.js';
-import { collectWalletPaymentProvider } from './wallet-provider.js';
+import { enrichWalletProvider } from './wallet-enrichment.js';
 import { appealAccount } from './appeal.js';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
 import { spawn, execFileSync } from 'node:child_process';
@@ -333,6 +333,7 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         attemptedUsername: account.fields.registration_attempt ?? undefined,
         registrationSubmittedAt: account.fields.registration_submitted_at ?? undefined,
       }, step, save);
+      result = await enrichWalletProvider(session.page, workflow.browserProfile.platformUrl, result, step, save);
       if (result.status === '已封禁') {
         result.banDetectedAt = account.fields.ban_detected_at ?? new Date().toISOString();
         result.bannedAt = account.fields.banned_at ?? result.banDetectedAt;
@@ -340,16 +341,6 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         result.banInterval = banInterval(result.registrationSubmittedAt, result.bannedAt, result.banTimeSource !== 'official-message');
         await step('先保存已确认的封禁状态', () => save(result));
         result = await step('采集原始封禁通知并统计封禁间隔', () => collectBanTiming(session!.page, workflow.browserProfile.platformUrl, account.fields, result));
-      }
-      if (result.status === '待验证手机号') {
-        await step('记录待验证手机号状态', () => save(result));
-        try {
-          result.paymentMethod = await step('采集钱包设置页支付方式', () => collectWalletPaymentProvider(session!.page, workflow.browserProfile.platformUrl));
-        } catch (error) {
-          result.remark = '待验证手机号；钱包支付方式采集失败，详情见执行记录';
-          await save(result);
-          throw error;
-        }
       }
       await step('回写并确认邮箱账号注册结果', () => save(result));
       return result;
@@ -430,15 +421,17 @@ process.on('message', async (message: any) => {
           platformUrl: workflow.browserProfile.platformUrl, email: account.fields.shop_email ?? '',
           password: account.fields.shop_password ?? undefined, previousStatus: account.fields.shop_status,
         }, step);
-        // Preserve an appeal receipt unless a new confirmed result supersedes it.
-        if (result.status === '已封禁' && account.fields.shop_status === '已申诉') return { status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
-        if (result.status === '已封禁') result = await step('复核封禁通知时间及注册间隔', () => collectBanTiming(page, workflow.browserProfile.platformUrl, account.fields, result));
-        await step('保存核实后的登录状态', () => new Promise<void>((resolve, reject) => {
+        const save = (result: RegistrationResult) => new Promise<void>((resolve, reject) => {
           const requestId = randomUUID();
           bindingWaiters.set(requestId, { resolve, reject });
           emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId, result });
           setTimeout(() => { if (bindingWaiters.delete(requestId)) reject(new Error('登录结果保存超时')); }, 10000).unref();
-        }));
+        });
+        result = await enrichWalletProvider(page, workflow.browserProfile.platformUrl, result, step, save);
+        // Preserve an appeal receipt unless a new confirmed result supersedes it.
+        if (result.status === '已封禁' && account.fields.shop_status === '已申诉') return { status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
+        if (result.status === '已封禁') result = await step('复核封禁通知时间及注册间隔', () => collectBanTiming(page, workflow.browserProfile.platformUrl, account.fields, result));
+        await step('保存核实后的登录状态', () => save(result));
         return result;
       }, false, true);
     } catch (error) {

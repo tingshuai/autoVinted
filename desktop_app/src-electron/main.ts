@@ -13,6 +13,8 @@ import { IpRefresh } from './ip-refresh.js';
 import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
 import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
+import { assertRegistrationEligible, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
+import { initializeBanReviews, scheduleBanReviews, cancelBanReviews, claimBanReview, saveReviewBan, finishBanReview } from './ban-review.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
@@ -23,6 +25,10 @@ const ipRefresh = new IpRefresh(status => {
   if (activeRun) publish(activeRun.country, { type: 'ip-refresh', status });
 });
 let worker: ChildProcess | null = null;
+let reviewWorker: ChildProcess | null = null;
+let backgroundReview: Promise<void> | undefined;
+let reviewBusy = false;
+let interactiveRequests = 0;
 let tray: Tray | null = null;
 const brandingPath = path.join(app.getAppPath(), app.isPackaged ? 'dist' : 'public', 'VT-bit');
 const trayLabels = { idle: '就绪', running: '运行中', paused: '已停止调度', error: '异常', offline: '离线' };
@@ -87,6 +93,8 @@ async function initializeDatabase() {
     await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"正常"') WHERE fields->'shop_status'->>'value'='未核实'`);
     await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"待验证手机号"') WHERE fields->'shop_status'->>'value'='待验手机'`);
     await migrateCountries(client, config);
+    await migrateRegistrationFacts(client);
+    await initializeBanReviews(client);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('ban_interval', jsonb_build_object('label','封禁间隔','value',NULL::text)) WHERE NOT fields ? 'ban_interval'`);
     await client.query(`INSERT INTO country_workflows(country_code, version, stages)
@@ -123,7 +131,9 @@ function countryHandler<T extends unknown[]>(channel: string, handler: (country:
     if (typeof country !== 'string' || !(await database.query('SELECT 1 FROM countries WHERE code=$1', [country])).rowCount) {
       throw new Error('国家无效');
     }
-    return handler(country, ...args);
+    interactiveRequests++;
+    try { return await handler(country, ...args); }
+    finally { interactiveRequests--; }
   });
 }
 
@@ -156,6 +166,7 @@ async function dispatch(country: string, stage: keyof typeof workflowStages, pay
   if (!definition || stages.some(key => JSON.stringify(definition.stages[key]) !== JSON.stringify(workflowStages[key]))) {
     throw new Error('当前国家没有兼容的流程版本');
   }
+  if (reviewBusy) throw new Error('正在进行注册后定时复查，请稍后重试');
   if (activeRun || !worker?.connected) throw new Error('Worker 不可用或正在执行任务');
   const child = worker;
   const pendingRun = { country, id: '' };
@@ -175,6 +186,52 @@ async function dispatch(country: string, stage: keyof typeof workflowStages, pay
     throw error;
   }
   return { accepted: true };
+}
+
+async function runDueBanReview() {
+  if (shuttingDown || reviewBusy || activeRun || interactiveRequests || !worker?.connected) return;
+  reviewBusy = true;
+  try {
+    await ensureDatabase();
+    if (shuttingDown || activeRun || interactiveRequests) return;
+    const job = await claimBanReview(database);
+    if (!job) return;
+    let failure: string | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = fork(path.join(__dirname, 'ban-review-worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+        reviewWorker = child;
+        let finished = false;
+        const complete = (error?: Error) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          child.kill();
+          if (reviewWorker === child) reviewWorker = null;
+          error ? reject(error) : resolve();
+        };
+        const timer = setTimeout(() => complete(new Error('定时复查超时，稍后自动重试')), 150000);
+        child.once('error', complete);
+        child.once('exit', () => complete(new Error('定时复查进程中断，稍后自动重试')));
+        child.on('message', (message: any) => {
+          if (message.type === 'ban-review-complete') { complete(message.error ? new Error(message.error) : undefined); return; }
+          if (message.type !== 'ban-review-save') return;
+          void saveReviewBan(database, job, message.result).then(status => {
+            if (!shuttingDown) publish(job.country_code, { type: 'registration-saved', status, row: job.account_id, source: 'scheduled-ban-review' });
+            sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId });
+          }).catch(error => sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId, error: error instanceof Error ? error.message : '复查保存失败' }));
+        });
+        child.send({ type: 'ban-review', job }, error => { if (error) complete(error); });
+      });
+    } catch (error) { failure = error instanceof Error ? error.message : '定时复查失败'; }
+    await finishBanReview(database, job, failure);
+  } finally { reviewBusy = false; }
+}
+
+function tickBanReviews() {
+  if (backgroundReview || shuttingDown) return;
+  backgroundReview = runDueBanReview().catch(error => console.error('定时封禁复查调度失败', error instanceof Error ? error.message : 'unknown'))
+    .finally(() => { backgroundReview = undefined; });
 }
 
 function launchWorker() {
@@ -242,19 +299,30 @@ function launchWorker() {
     }
     if (message.type === 'registration-result') {
       void (async () => {
+        const client = await database.connect();
         try {
+          await client.query('BEGIN');
           const { status } = message.result;
           const fields = registrationFieldPatch(message.result);
-          const result = await database.query(
+          const result = await client.query(
             'UPDATE email_accounts SET fields = fields || $1::jsonb WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 RETURNING id',
             [JSON.stringify(fields), message.row, country, message.windowId],
           );
           if (!result.rowCount) throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
+          if (message.result.passwordCandidate && message.result.registrationSubmittedAt) {
+            const definition = await client.query('SELECT version FROM country_workflow_runs WHERE id=$1 AND country_code=$2', [activeRun?.id, country]);
+            if (!definition.rows[0]) throw new Error('注册运行版本不存在');
+            await scheduleBanReviews(client, country, message.row, message.windowId, message.result.registrationSubmittedAt,
+              definition.rows[0].version, (await getBrowserProfilePolicy(country)).platformUrl);
+          }
+          if (status === '已封禁') await cancelBanReviews(client, country, message.row);
+          await client.query('COMMIT');
           sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
           publish(country, { type: 'registration-saved', status });
         } catch (error) {
+          await client.query('ROLLBACK');
           sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
-        }
+        } finally { client.release(); }
       })();
       return;
     }
@@ -291,6 +359,8 @@ app.whenReady().then(() => {
   if (process.env.VITE_DEV_SERVER_URL) void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   else void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   launchWorker();
+  tickBanReviews();
+  setInterval(tickBanReviews, 5000).unref();
 });
 ipcMain.handle('accounts:parse', (_event, text: string) => parseTxt(text));
 ipcMain.handle('countries:list', async () => {
@@ -323,7 +393,8 @@ countryHandler('email-accounts:set-enabled', async (country, id: number, enabled
 countryHandler('email-accounts:set-shop-status', async (country, id: number, shopStatus: string) => {
   await ensureDatabase();
   if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(shopStatus)) throw new Error('店铺状态无效');
-  const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country]);
+  const fact = registrationEligibility({ shop_status: shopStatus }) === 'registered' ? { registration_confirmed: { value: 'true' } } : {};
+  const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) || $4::jsonb WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country, JSON.stringify(fact)]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   return result.rows[0];
 });
@@ -388,9 +459,9 @@ countryHandler('queue:start', async (country, accounts: {row: number}[], concurr
   if (launchAccount && accounts.length !== 1) throw new Error('单账号启动仅接受一个邮箱账号');
   const rows = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
-    WHERE e.country_code=$1 AND e.id=ANY($2::bigint[]) AND e.enabled
-    AND COALESCE(e.fields->'shop_status'->>'value','未注册') NOT IN ('已注册','已封禁','已申诉','正常','未核实','待验证邮箱', '待验证手机号', '待验证身份ID')`, [country, accounts.map(account => account.row)]);
+    WHERE e.country_code=$1 AND e.id=ANY($2::bigint[]) AND e.enabled`, [country, accounts.map(account => account.row)]);
   if (rows.rowCount !== accounts.length || !rows.rowCount) throw new Error('邮箱账号不存在或已停用');
+  for (const row of rows.rows) assertRegistrationEligible(row.fields ?? {});
   const groups = new Map<string, string>();
   const api = new BitBrowserApi();
   for (const filename of new Set(rows.rows.map(row => String(row.filename)))) {
@@ -432,6 +503,7 @@ countryHandler('queue:stop', country => {
   return { accepted: true };
 });
 countryHandler('email-accounts:open-window', async (country, id: number | string) => {
+  if (reviewBusy) throw new Error('正在进行注册后定时复查，请稍后重试');
   if (activeRun || !worker?.connected) throw new Error('Worker 不可用或正在执行任务');
   const rowId = String(id);
   if (!/^[1-9]\d{0,18}$/.test(rowId)) throw new Error('邮箱账号行无效');
@@ -516,10 +588,11 @@ app.on('before-quit', event => {
   const child = worker;
   worker = null; // Ignore disconnect/message callbacks from this retiring child.
   child?.kill();
+  reviewWorker?.kill();
   if (tray && !tray.isDestroyed()) tray.destroy();
   tray = null;
   void (async () => {
-    try { await finishRun('cancelled'); }
+    try { await backgroundReview; await finishRun('cancelled'); }
     finally { await database.end(); }
   })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });
 });

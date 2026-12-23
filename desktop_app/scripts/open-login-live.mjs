@@ -19,10 +19,11 @@ try {
   assert.equal(saved.fields.shop_status.value, '待验证邮箱');
   assert.match(saved.fields.registration_remark.value, /邮箱验证/);
   assert.equal(saved.fields.shop_name.value, 'vt076c148c73');
+  assert.ok(saved.fields.payment_method?.value, 'Open must backfill the rendered wallet provider');
   const actualRow = page.locator('.mail-accounts-table tbody tr').nth(8);
   await actualRow.getByText('待验证邮箱', { exact: true }).waitFor();
   assert.equal(await actualRow.getByRole('button', { name: '启动', exact: true }).isDisabled(), true);
-  console.log(JSON.stringify({ row, window: saved.bitbrowser_window_seq, status: saved.fields.shop_status.value, username: saved.fields.shop_name.value, remark: saved.fields.registration_remark.value }));
+  console.log(JSON.stringify({ row, window: saved.bitbrowser_window_seq, status: saved.fields.shop_status.value, paymentMethod: saved.fields.payment_method.value, username: saved.fields.shop_name.value, remark: saved.fields.registration_remark.value }));
   await app.evaluate(({ ipcMain }) => {
     ipcMain.removeHandler('email-accounts:list');
     ipcMain.handle('email-accounts:list', () => ({

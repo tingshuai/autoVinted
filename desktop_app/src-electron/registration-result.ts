@@ -1,4 +1,5 @@
 import type { RegistrationResult } from './registration.js';
+import { registrationEligibility } from './registration-eligibility.js';
 
 export function registrationFieldPatch(result: RegistrationResult) {
   if (!['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
@@ -7,6 +8,9 @@ export function registrationFieldPatch(result: RegistrationResult) {
     registration_remark: { label: '备注', value: result.remark || null },
   };
   const attempted = result.attemptedUsername || result.username;
+  if (result.submitted || registrationEligibility({ shop_status: result.status }) === 'registered') {
+    fields.registration_confirmed = { value: 'true' };
+  }
   if (attempted) fields.registration_attempt = { value: attempted };
   if (result.passwordCandidate) fields.registration_password_attempt = { value: result.passwordCandidate };
   if (result.shopPassword) {

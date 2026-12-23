@@ -1,3 +1,5 @@
+import { assertRegistrationEligible } from './registration-eligibility.js';
+
 export type Account = {
   row: number; fields: Record<string, string | null>; refreshUrl: string;
   status: string; windowId?: string; windowSeq?: number; detail?: string;
@@ -57,7 +59,7 @@ export function accountForRegistration(requested: unknown, saved?: {
   if (!saved || Number(saved.id) !== row) throw new Error('邮箱账号不存在');
   if (!saved.bitbrowser_window_id || String(input.windowId ?? '') !== String(saved.bitbrowser_window_id)) throw new Error('请求窗口与该邮箱账号已保存的阶段一绑定不一致');
   const fields = Object.fromEntries(Object.entries(saved.fields ?? {}).map(([key, value]) => [key, value?.value ?? null]));
-  if (['已注册', '已封禁', '正常', '已申诉', '未核实'].includes(fields.shop_status ?? '')) throw new Error('该账号已标记为已注册');
+  assertRegistrationEligible(fields);
   const windowSeq = Number(saved.bitbrowser_window_seq ?? 0) || undefined;
   return { row, fields, refreshUrl: saved.ip_refresh_url ?? '', status: '注册处理中', windowId: String(saved.bitbrowser_window_id), windowSeq };
 }

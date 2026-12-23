@@ -1,3 +1,4 @@
+import { assertRegistrationEligible } from './registration-eligibility.js';
 export const FIELD_DEFINITIONS = [
     { key: 'shop_type', label: '店铺类型' },
     { key: 'ad_phone_number', label: 'AD/手机编号' },
@@ -45,8 +46,7 @@ export function accountForRegistration(requested, saved) {
     if (!saved.bitbrowser_window_id || String(input.windowId ?? '') !== String(saved.bitbrowser_window_id))
         throw new Error('请求窗口与该邮箱账号已保存的阶段一绑定不一致');
     const fields = Object.fromEntries(Object.entries(saved.fields ?? {}).map(([key, value]) => [key, value?.value ?? null]));
-    if (['已注册', '已封禁', '正常', '已申诉', '未核实'].includes(fields.shop_status ?? ''))
-        throw new Error('该账号已标记为已注册');
+    assertRegistrationEligible(fields);
     const windowSeq = Number(saved.bitbrowser_window_seq ?? 0) || undefined;
     return { row, fields, refreshUrl: saved.ip_refresh_url ?? '', status: '注册处理中', windowId: String(saved.bitbrowser_window_id), windowSeq };
 }

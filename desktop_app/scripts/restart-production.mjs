@@ -17,7 +17,9 @@ const restart = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-
   foreach($item in $remaining){Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue}
   Remove-Item Env:VITE_DEV_SERVER_URL -ErrorAction SilentlyContinue
   Remove-Item Env:VINTED_DESKTOP_DATABASE -ErrorAction SilentlyContinue
-  $app=Start-Process -FilePath $env:VINTED_RESTART_EXE -ArgumentList '--force-renderer-accessibility','.' -WorkingDirectory $env:VINTED_RESTART_CWD -WindowStyle Normal -PassThru
+  $arguments=@('--force-renderer-accessibility','.')
+  if($env:VINTED_RESTART_DEBUG_PORT){$arguments=@('--remote-debugging-address=127.0.0.1',"--remote-debugging-port=$($env:VINTED_RESTART_DEBUG_PORT)")+$arguments}
+  $app=Start-Process -FilePath $env:VINTED_RESTART_EXE -ArgumentList $arguments -WorkingDirectory $env:VINTED_RESTART_CWD -WindowStyle Normal -PassThru
   for($i=0;$i -lt 60;$i++){
     $app.Refresh()
     $worker=Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object CommandLine -Match 'dist-electron\\worker\.js$'
@@ -28,7 +30,7 @@ const restart = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-
 `], { encoding: 'utf8', timeout: 45000, env: { ...process.env, VINTED_RESTART_EXE: electronPath, VINTED_RESTART_CWD: process.cwd() } });
 assert.equal(restart.status, 0, restart.stderr);
 const hashes = {};
-for (const file of ['main.js', 'worker.js', 'registration.js', 'login.js', 'appeal.js', 'browser-tabs.js', 'email-verification.js', 'wallet-provider.js', 'runtime-safety.js']) {
+for (const file of ['main.js', 'worker.js', 'registration.js', 'login.js', 'appeal.js', 'browser-tabs.js', 'email-verification.js', 'wallet-provider.js', 'wallet-enrichment.js', 'runtime-safety.js', 'registration-eligibility.js', 'registration-result.js', 'shared.js']) {
   hashes[file] = createHash('sha256').update(await readFile(`dist-electron/${file}`)).digest('hex');
 }
 const evidence = { pid: Number(restart.stdout.trim()), restartedAt: new Date().toISOString(), hashes };

@@ -29,7 +29,7 @@ export function messageTimestamp(title: string, timeZone: string) {
   return new Date(utc).toISOString();
 }
 
-export async function collectBanTiming(page: Page, platformUrl: string, fields: Record<string, string | null>, result: RegistrationResult): Promise<RegistrationResult> {
+export async function collectBanTiming(page: Page, platformUrl: string, fields: Record<string, string | null>, result: RegistrationResult, restoreFocus = true): Promise<RegistrationResult> {
   if (result.status !== '已封禁') return result;
   const submittedAt = result.registrationSubmittedAt ?? fields.registration_submitted_at ?? undefined;
   const detectedAt = fields.ban_detected_at ?? result.banDetectedAt ?? new Date().toISOString();
@@ -56,7 +56,7 @@ export async function collectBanTiming(page: Page, platformUrl: string, fields: 
         bannedAt = timestamp; source = 'official-message';
       }
     } catch { /* A missing inbox must not discard confirmed ban evidence. */ }
-    finally { await probe?.close().catch(() => {}); await page.bringToFront().catch(() => {}); }
+    finally { await probe?.close().catch(() => {}); if (restoreFocus) await page.bringToFront().catch(() => {}); }
   }
   bannedAt ??= detectedAt;
   return { ...result, registrationSubmittedAt: submittedAt, bannedAt, banDetectedAt: detectedAt,

@@ -27,7 +27,7 @@ export function messageTimestamp(title, timeZone) {
     }
     return new Date(utc).toISOString();
 }
-export async function collectBanTiming(page, platformUrl, fields, result) {
+export async function collectBanTiming(page, platformUrl, fields, result, restoreFocus = true) {
     if (result.status !== '已封禁')
         return result;
     const submittedAt = result.registrationSubmittedAt ?? fields.registration_submitted_at ?? undefined;
@@ -59,7 +59,8 @@ export async function collectBanTiming(page, platformUrl, fields, result) {
         catch { /* A missing inbox must not discard confirmed ban evidence. */ }
         finally {
             await probe?.close().catch(() => { });
-            await page.bringToFront().catch(() => { });
+            if (restoreFocus)
+                await page.bringToFront().catch(() => { });
         }
     }
     bannedAt ??= detectedAt;
