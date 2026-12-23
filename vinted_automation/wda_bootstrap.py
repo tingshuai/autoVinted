@@ -295,6 +295,17 @@ def _restart_windows_tunnel_task() -> bool:
             if time.monotonic() >= deadline:
                 raise WDAError("Port 43000 is still occupied after stopping the RemoteXPC task")
             time.sleep(0.25)
+        # The listener can close before Task Scheduler marks the old instance
+        # stopped. IgnoreNew would silently discard /Run during that interval.
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        wait_stopped = (
+            "$ErrorActionPreference='Stop'; $deadline=[DateTime]::UtcNow.AddSeconds(10); "
+            "do { if ((Get-ScheduledTask -TaskName 'AutoVinted-RemoteXPC').State -ne 'Running') "
+            "{ exit 0 }; Start-Sleep -Milliseconds 200 } "
+            "while ([DateTime]::UtcNow -lt $deadline); exit 1"
+        )
+        if subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", wait_stopped], **options).returncode:
+            raise WDAError("The previous RemoteXPC scheduled task did not stop")
     if subprocess.run([str(scheduler), "/Run", "/TN", task_name], **options).returncode:
         raise WDAError("Windows could not start the registered AutoVinted-RemoteXPC task")
     return True

@@ -67,6 +67,25 @@ class LocalizationTests(unittest.TestCase):
         connected = '<App><XCUIElementTypeButton label="WLAN, test network"/><XCUIElementTypeButton label="Bluetooth, Not Connected"/></App>'
         self.assertTrue(wlan._network_connected(connected))
         self.assertFalse(wlan._network_connected('<App><XCUIElementTypeButton label="WLAN, Not Connected"/></App>'))
+    def test_wifi_connection_on_current_wlan_page_ignores_stale_summary(self):
+        switch = '<XCUIElementTypeSwitch label="WLAN" value="1" visible="true"/>'
+        selected = ('<XCUIElementTypeCell traits="Selected, Button" visible="true">'
+                    '<XCUIElementTypeImage name="checkmark" visible="true"/>'
+                    '</XCUIElementTypeCell>')
+        stale = '<XCUIElementTypeButton label="WLAN, Not Connected" visible="false"/>'
+        self.assertTrue(wlan._network_connected('<App>'+switch+selected+stale+'</App>'))
+        self.assertFalse(wlan._network_connected('<App>'+switch+stale+'</App>'))
+        self.assertFalse(wlan._network_connected('<App>'+switch+selected*2+'</App>'))
+        self.assertFalse(wlan._network_connected('<App>'+switch.replace('value="1"','value="0"')+selected+'</App>'))
+        self.assertFalse(wlan._network_connected('<App>'+switch+selected.replace('visible="true"','visible="false"')+'</App>'))
+    def test_wifi_overview_ignores_hidden_disconnected_rows(self):
+        from vinted_automation.actions.reinstall import _wifi_overview_state
+        source = ('<App><XCUIElementTypeButton label="WLAN, Off" visible="false"/>'
+                  '<XCUIElementTypeCell><XCUIElementTypeButton label="WLAN, test network" visible="true">'
+                  '<XCUIElementTypeStaticText label="test network"/>'
+                  '</XCUIElementTypeButton></XCUIElementTypeCell></App>')
+        self.assertTrue(wlan._network_connected(source))
+        self.assertEqual(_wifi_overview_state(source), 'enabled')
     def test_wifi_switch_uses_live_ax_frame_without_stale_element_lookup(self):
         class SwitchClient:
             def __init__(self):
@@ -103,6 +122,22 @@ class LocalizationTests(unittest.TestCase):
                 return next(self.snapshots)
 
         wlan._wait_switch(SwitchClient(), '1', timeout=2)
+
+    def test_wifi_navigation_ignores_hidden_switch_from_previous_page(self):
+        class Client:
+            opened = False
+            def source(self):
+                visibility = 'true' if self.opened else 'false'
+                return ('<App><XCUIElementTypeSwitch label="WLAN" value="0" '
+                        f'visible="{visibility}" x="1" y="1" width="50" height="30"/></App>')
+            def find(self, using, selector, **kwargs):
+                if selector != wlan.ROW_XPATH:
+                    raise AssertionError('Hidden switch must not be used as a navigation control')
+                return 'row'
+            def click(self, element):
+                self.opened = True
+        with patch('vinted_automation.actions.wlan.time.sleep'):
+            self.assertEqual(wlan._open_wlan(Client()), 'opened_from_settings')
 
     def test_wifi_restores_after_interrupted_off_step(self):
         class FakeRun:

@@ -179,6 +179,8 @@ def _wifi_overview_state(source: str) -> str:
     parents = {child: node for node in root.iter() for child in list(node)}
     rows = []
     for button in root.iter("XCUIElementTypeButton"):
+        if button.get("visible", "true").casefold() in {"false", "0"}:
+            continue
         title = button.get("label", "") or button.get("name", "")
         if not re.match(r"^(?:wlan|wi[- ]?fi|无线局域网)(?:[,，:]|$)", title, re.I):
             continue
@@ -216,13 +218,13 @@ def _ensure_wifi_enabled(run, client: WDAClient):
                 pass
             if not already_on_wifi_page:
                 raise WDAError("Wi-Fi state could not be uniquely verified from Settings")
-            connected_before = False
+            connected_before = wlan._network_connected(source)
         else:
             connected_before = wlan._network_connected(source)
         if before not in {"enabled", "off"}:
             if not already_on_wifi_page:
                 raise WDAError("Wi-Fi state could not be uniquely verified from Settings")
-        if before == "enabled" and connected_before:
+        if connected_before and (before == "enabled" or switch_before == "1"):
             run.record_evidence(step_id, {"wifi_enabled_after": True,
                                           "network_connected_after": True,
                                           "state_change_needed": False,
@@ -238,7 +240,8 @@ def _ensure_wifi_enabled(run, client: WDAClient):
         if wlan._switch(client) != "1":
             wlan._tap_switch(client)
             wlan._wait_switch(client, "1")
-        client.click(client.find('xpath', wlan.BACK_XPATH, timeout=5))
+        # Verify the selected network on this page. Back navigation may leave
+        # a stale WLAN tree, which used to be mistaken for a failed reconnect.
         deadline = time.monotonic() + 20
         connected_after = False
         while time.monotonic() < deadline:
@@ -248,7 +251,7 @@ def _ensure_wifi_enabled(run, client: WDAClient):
             time.sleep(0.5)
         run.record_evidence(step_id, {"navigation": navigation,
                                       "wifi_enabled_before": switch_before == "1",
-                                      "wifi_enabled_after": _wifi_overview_state(client.source()) == "enabled",
+                                      "wifi_enabled_after": wlan._switch(client) == "1",
                                       "network_connected_after": connected_after,
                                       "network_name_recorded": False})
         if not connected_after:

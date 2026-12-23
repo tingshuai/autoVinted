@@ -26,7 +26,7 @@ def _switch_element(client: WDAClient, timeout: float = 4):
     return client.find('xpath', SWITCH_XPATH, timeout=timeout)
 
 
-def _switch_snapshot(client: WDAClient) -> tuple[str, dict[str, float]]:
+def _switch_snapshot_once(client: WDAClient) -> tuple[str, dict[str, float]]:
     """Read the uniquely labelled WLAN switch from the current AX tree.
 
     Some iOS Settings transitions leave Appium element IDs stale even though
@@ -53,6 +53,17 @@ def _switch_snapshot(client: WDAClient) -> tuple[str, dict[str, float]]:
     if len(matches) != 1:
         raise WLANUnavailable('WLAN switch value and frame were not uniquely available')
     return matches[0]
+
+
+def _switch_snapshot(client: WDAClient, timeout: float = 4) -> tuple[str, dict[str, float]]:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return _switch_snapshot_once(client)
+        except WLANUnavailable:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.5)
 
 
 def _switch(client: WDAClient) -> str:
@@ -92,7 +103,7 @@ def _open_wlan(client: WDAClient) -> str:
     # an accessibility match called WLAN until its element type is known.
     for attempt in range(5):
         try:
-            _switch_element(client, timeout=1)
+            _switch_snapshot(client, timeout=1)
             return 'already_open' if attempt == 0 else 'opened_from_settings'
         except WDAError:
             pass
@@ -103,7 +114,7 @@ def _open_wlan(client: WDAClient) -> str:
             client.click(back)
             continue
         client.click(row)
-        _switch_element(client, timeout=8)
+        _switch_snapshot(client, timeout=8)
         return 'opened_from_settings'
     raise WDAError('Could not navigate safely to the WLAN page')
 
@@ -113,10 +124,24 @@ def _network_connected(source: str) -> bool:
         root = ET.fromstring(source)
     except ET.ParseError as exc:
         raise WDAError('Invalid Settings source') from exc
+    visible = lambda n: n.get('visible', 'true').casefold() not in {'false', '0'}
+    # Settings can retain hidden pages during navigation. On the WLAN page,
+    # require its enabled switch and exactly one selected network cell.
+    switches = [n for n in root.iter('XCUIElementTypeSwitch')
+                if visible(n) and (n.get('label') or n.get('name') or '').casefold()
+                in {'wlan', 'wi-fi', 'wifi', '无线局域网'}]
+    if switches:
+        if len(switches) != 1 or switches[0].get('value') != '1':
+            return False
+        selected = [n for n in root.iter('XCUIElementTypeCell') if visible(n)
+                    and 'Selected' in n.get('traits', '').split(', ')
+                    and any(visible(c) and c.get('name') == 'checkmark'
+                            for c in n.iter('XCUIElementTypeImage'))]
+        return len(selected) == 1
     rows = []
     for n in root.iter('XCUIElementTypeButton'):
         label = n.get('label', '')
-        if re.match(r'^(?:WLAN|Wi-Fi|无线局域网)[,，:]\s*', label, re.I):
+        if visible(n) and re.match(r'^(?:WLAN|Wi-Fi|无线局域网)[,，:]\s*', label, re.I):
             rows.append(label)
     if len(rows) != 1:
         return False
