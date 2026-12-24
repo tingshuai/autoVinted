@@ -54,6 +54,10 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .file-picker-row { flex: 0 0 auto; padding: 0 2px; }
 .file-picker-row h3 { font-size: 16px; }
 .file-picker-row p { margin-top: 3px; font-size: 13px; }
+.import-file-option { font-size: 13px; }
+.import-file-option[data-checked] { color: #23723e; background-color: #eaf5ed; font-weight: 700; }
+.import-file-option[data-checked]:hover,
+.import-file-option[data-checked][data-combobox-selected] { color: #23723e; background-color: #dcefe2; }
 .pagination { flex: 0 0 auto; padding: 10px 18px; border-top: 1px solid #edf0ec; }
 .pagination p { font-size: 13px; }
 .toolbar .mantine-Select-input { height: 38px; min-height: 38px; }

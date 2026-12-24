@@ -2,7 +2,7 @@
 
 Windows desktop app built with Electron, TypeScript, React and Vite. The renderer uses Vite HMR; queue work runs in a separate Node worker process. The preload exposes only TXT parsing, queue start/stop, worker restart, window close and event subscription.
 
-The renderer UI uses Mantine Core with a shared light theme. The account table scrolls inside the dashboard while the surrounding controls stay fixed to the window.
+The renderer UI uses Mantine Core with a shared light theme. The account table scrolls inside the dashboard while the surrounding controls stay fixed to the window. The imported-file dropdown marks the current selection with bold dark-green text and a light-green full-row background, without a leading checkmark. Selection remains visible when another option is hovered or keyboard-focused; option text is at least 13px.
 
 The navigation includes system status and email accounts. Email TXT/CSV imports are parsed in Electron's main process and archived in the local Docker PostgreSQL database (`127.0.0.1:54329`, database `autovinted`). The database container is `autovinted-postgres`; its persistent data directory is `D:\CodexData\CodexDownloads\autovinted-postgres`.
 
