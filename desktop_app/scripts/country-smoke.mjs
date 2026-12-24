@@ -8,7 +8,7 @@ import pg from 'pg';
 import { workflowStages, migrateCountries } from '../dist-electron/countries.js';
 
 const name = 'autovinted_country_acceptance_' + process.pid;
-const connection = { host: '127.0.0.1', port: 54329, user: 'autovinted' };
+const connection = { host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 54329), user: 'autovinted' };
 const admin = new pg.Pool({ ...connection, database: 'autovinted' });
 const database = new pg.Pool({ ...connection, database: name });
 const profile = 'D:/CodexData/CodexDownloads/' + name;
@@ -91,6 +91,7 @@ try {
   const legacy = await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
   assert.equal(legacy.emails[0].email, 'legacy@example.invalid');
   assert.deepEqual(legacy.emails[0].fields.country, { label: '国家', value: 'GB' });
+  assert.equal(legacy.emails[0].xinlan_imported, false);
   assert.equal(legacy.imports[0].filename, 'legacy.txt');
   assert.equal((await page.evaluate(() => window.desktop.getSystemConfig('GB'))).refreshUrl, 'https://legacy.invalid');
   assert.equal((await database.query("SELECT source_contents FROM email_imports WHERE filename='legacy.txt'")).rows[0].source_contents, null);
@@ -117,6 +118,10 @@ try {
   await page.locator('input[type=file]').first().setInputFiles({ name: 'shared.txt', mimeType: 'text/plain', buffer: contents });
   await page.getByRole('cell', { name: 'shared@example.invalid', exact: true }).waitFor();
   await page.getByRole('row').filter({ hasText: 'shared@example.invalid' }).getByRole('cell', { name: '意大利', exact: true }).waitFor();
+  const recorded = page.getByLabel('shared@example.invalid 记录心蓝导入状态');
+  assert.equal(await recorded.isChecked(), false);
+  await recorded.check();
+  await page.getByText('已导入', { exact: true }).waitFor();
   await select('英国');
   await page.getByLabel('邮箱账号').click();
   await page.getByRole('cell', { name: 'legacy@example.invalid', exact: true }).waitFor();
@@ -145,8 +150,10 @@ try {
     { label: '国家', value: 'IT' },
   ]);
   const gb = imported[0];
+  assert.equal(await page.getByLabel('shared@example.invalid 记录心蓝导入状态').isChecked(), false);
   await assert.rejects(database.query("INSERT INTO email_accounts(import_id,email,country_code) VALUES($1,'wrong@example.invalid','IT')", [gb.import_id]), { code: '23503' });
   for (const [method, args] of [
+    ['recordXinlanImport', [gb.id, true]],
     ['setEmailEnabled', [gb.id, false]], ['setShopStatus', [gb.id, '已注册']],
     ['updateRefreshUrl', [gb.id, 'https://invalid.example']], ['deleteEmailAccount', [gb.id]], ['openBoundWindow', [gb.id]],
     ['start', [[{ row: gb.id }], 1]], ['startRegistration', [{ row: gb.id }]], ['stop', []],
@@ -184,6 +191,7 @@ try {
   assert.equal(restarted.gb.refreshUrl, '');
   assert.equal(restarted.it.refreshUrl, 'https://italy.invalid');
   assert.equal(restarted.emails.emails[0].email, 'shared@example.invalid');
+  assert.equal(restarted.emails.emails[0].xinlan_imported, true);
   const workflows = (await database.query('SELECT country_code,version,stages FROM country_workflows ORDER BY country_code')).rows;
   assert.deepEqual(workflows.map(row => row.country_code), ['GB', 'IT']);
   assert.ok(workflows.every(row => row.version === 1 && JSON.stringify(row.stages.prepare) === JSON.stringify(workflowStages.prepare) && JSON.stringify(row.stages.registration) === JSON.stringify(workflowStages.registration)));

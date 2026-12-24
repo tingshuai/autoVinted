@@ -6,6 +6,10 @@ The renderer UI uses Mantine Core with a shared light theme. The account table s
 
 The navigation includes system status and email accounts. Email TXT/CSV imports are parsed in Electron's main process and archived in the local Docker PostgreSQL database (`127.0.0.1:54329`, database `autovinted`). The database container is `autovinted-postgres`; its persistent data directory is `D:\CodexData\CodexDownloads\autovinted-postgres`.
 
+The email list includes 导入心蓝. Record 已导入 after confirming the mailbox in Xinlan. Each country and account row retains its own result across restarts. The default 未导入 means the row has no recorded confirmation.
+
+The PostgreSQL port defaults to 54329. Set VINTED_DESKTOP_DB_PORT to use another loopback port. On this workstation Windows reserved 54329, so the project uses 45432 through the autovinted-postgres-loopback container to reach the existing database.
+
 The VT-bit artwork is in `public/VT-bit`. The dark navigation rail uses the transparent logo. The Windows window, taskbar, executable and installer use the multi-size ICO. The tray icon follows queue and worker status. The renderer links to the supplied favicon and web manifest.
 
 ## Run

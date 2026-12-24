@@ -60,7 +60,7 @@ function updateTrayFromWorker(message) {
             break;
     }
 }
-const database = new pg.Pool({ host: '127.0.0.1', port: 54329, database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
+const database = new pg.Pool({ host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 54329), database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
 const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
 const emptyConfig = { refreshUrl: '', socks5: '' };
 let databaseSetup;
@@ -84,6 +84,7 @@ async function initializeDatabase() {
         await client.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
         await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
         await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
+        await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS xinlan_imported BOOLEAN NOT NULL DEFAULT FALSE`);
         await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS ip_refresh_url TEXT`);
         await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_id TEXT`);
         await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_seq TEXT`);
@@ -427,8 +428,16 @@ countryHandler('system-config:set', async (country, config) => {
 countryHandler('email-accounts:list', async (country) => {
     await ensureDatabase();
     const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
-    const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
+    const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, e.xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
     return { imports: result.rows, emails: emails.rows };
+});
+countryHandler('email-accounts:record-xinlan-import', async (country, id, imported) => {
+    if (typeof imported !== 'boolean')
+        throw new Error('心蓝导入状态无效');
+    const result = await database.query('UPDATE email_accounts SET xinlan_imported=$3 WHERE country_code=$1 AND id=$2 RETURNING xinlan_imported', [country, id, imported]);
+    if (!result.rowCount)
+        throw new Error('邮箱账号不存在');
+    return result.rows[0].xinlan_imported;
 });
 countryHandler('email-accounts:set-enabled', async (country, id, enabled) => {
     await ensureDatabase();
