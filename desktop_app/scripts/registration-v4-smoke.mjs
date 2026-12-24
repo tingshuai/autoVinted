@@ -17,6 +17,11 @@ try {
     return opened;
   };
   let scenario = 'ban', submittedPassword, posts = 0, activations = 0;
+  let externalRequests = 0;
+  await page.context().route(/^https?:\/\//, route => {
+    externalRequests++;
+    return route.abort();
+  });
   const style = '<style>input,button,label{display:block;margin:8px}input[type=checkbox]{display:inline-block}body{font:16px sans-serif}</style>';
   await page.context().route('https://www.vinted.co.uk/**', async route => {
     const url = new URL(route.request().url());
@@ -25,7 +30,7 @@ try {
       submittedPassword = new URLSearchParams(route.request().postData()).get('password');
       if (url.pathname === '/activate') activations++;
       const result = url.searchParams.get('scenario');
-      const target = result === 'home' ? '/' : result === 'ban' ? '/main/banned' : result === 'reject' ? '/member/register/email?invalid=1' : '/users/verification/email';
+      const target = result === 'home' ? '/' : result === 'ban' ? '/main/banned' : result === 'reject' ? '/member/register/email?invalid=1' : result === 'phone' ? '/users/verification/phone' : '/users/verification/email';
       await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body><script>location.replace(${JSON.stringify(target)})</script></body></html>` });
       return;
     }
@@ -44,20 +49,19 @@ try {
     else html = '<h1>Your account is blocked</h1>';
     await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body>${style}${html}</body></html>` });
   });
-  for (scenario of ['ban', 'email-phone', 'email-ban-race', 'home', 'reject']) {
+  for (scenario of ['ban', 'phone', 'email-pending', 'home', 'reject']) {
     const writes = [];
-    let verifyCalls = 0;
+    const initialPages = page.context().pages().length;
     await page.goto('https://www.vinted.co.uk/member/register/email');
     await page.bringToFront();
     const result = await registerEmail(page, {
       country: 'GB', platformUrl: 'https://www.vinted.co.uk/', email: 'fixture@outlook.com', password: 'MAILBOX-PASSWORD-MUST-NOT-BE-USED',
-      verifyEmail: async () => { verifyCalls++; assert.ok(writes.some(write => write.shop_password), 'Accepted password must persist before email login'); if (scenario === 'email-ban-race') { await page.goto('https://www.vinted.co.uk/main/banned'); throw new Error('Verification page changed before mailbox setup'); } await page.goto('https://www.vinted.co.uk/users/verification/phone'); },
     }, async (name, operation) => {
       try { return await operation(); }
       catch (error) { console.error(name, error); throw error; }
     }, async result => writes.push(registrationFieldPatch(result)));
     writes.push(registrationFieldPatch(result));
-    console.log(JSON.stringify({ scenario, status: result.status, path: new URL(page.url()).pathname, verifyCalls, posts }));
+    console.log(JSON.stringify({ scenario, status: result.status, path: new URL(page.url()).pathname, posts }));
     assert.ok(submittedPassword && submittedPassword !== 'MAILBOX-PASSWORD-MUST-NOT-BE-USED', JSON.stringify({ scenario, result }));
     assert.match(submittedPassword, /[A-Z]/); assert.match(submittedPassword, /[a-z]/); assert.match(submittedPassword, /\d/);
     assert.equal(writes[0].registration_password_attempt.value, submittedPassword);
@@ -68,10 +72,13 @@ try {
     } else {
       assert.equal(result.shopPassword, submittedPassword);
       assert.equal(writes.at(-1).shop_password.value, submittedPassword);
-      assert.equal(result.status, ['ban','email-ban-race'].includes(scenario) ? '已封禁' : scenario === 'home' ? '正常' : '待验证手机号');
+      assert.equal(result.status, scenario === 'ban' ? '已封禁' : scenario === 'home' ? '正常' : scenario === 'phone' ? '待验证手机号' : '待验证邮箱');
     }
-    if (scenario === 'email-phone') {
-      assert.equal(verifyCalls, 1);
+    if (scenario === 'email-pending') {
+      assert.equal(new URL(page.url()).pathname, '/users/verification/email');
+      assert.equal(page.context().pages().length, initialPages);
+    }
+    if (scenario === 'phone') {
       assert.equal(await collectWalletPaymentProvider(page, 'https://www.vinted.co.uk/'), 'VintedPay');
       assert.equal(new URL(page.url()).pathname, '/wallet/setup');
     }
@@ -86,5 +93,6 @@ try {
   assert.match(unverified.remark, /邮箱验证/);
   assert.equal(posts, 5, 'Recovery must not resubmit registration');
   assert.equal(activations, 0, 'Provider collection never activates balance');
-  console.log('PASS random-password acceptance persistence, email callback, phone state and wallet collection');
+  assert.equal(externalRequests, 0, 'No external mailbox or other service was contacted');
+  console.log('PASS random-password acceptance persistence, pending email without Outlook, phone state and wallet collection');
 } finally { await app.close(); }

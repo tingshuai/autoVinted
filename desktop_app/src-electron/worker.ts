@@ -1,7 +1,6 @@
 import { loginBoundAccount } from './login.js';
 import { closeEmptyStartupTabs } from './browser-tabs.js';
 import { launchAccount } from './account-launch.js';
-import { verifyRegistrationEmail } from './email-verification.js';
 import { enrichWalletProvider } from './wallet-enrichment.js';
 import { appealAccount } from './appeal.js';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
@@ -326,10 +325,6 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         email: account.fields.shop_email ?? '',
         registrationPassword: account.fields.registration_attempt
           ? account.fields.registration_password_attempt ?? account.fields.shop_password ?? undefined : undefined,
-        verifyEmail: () => verifyRegistrationEmail(session!.page, {
-          email: account.fields.shop_email ?? '', mailPassword: account.fields.shop_email_password ?? '',
-          twoFactorAuth: account.fields.two_factor_auth ?? undefined, platformUrl: workflow.browserProfile.platformUrl,
-        }, step),
         attemptedUsername: account.fields.registration_attempt ?? undefined,
         registrationSubmittedAt: account.fields.registration_submitted_at ?? undefined,
       }, step, save);

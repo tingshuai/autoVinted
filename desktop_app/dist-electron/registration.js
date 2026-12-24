@@ -71,7 +71,6 @@ export async function registerEmail(page, options, step, save) {
     const pause = () => new Promise(resolve => setTimeout(resolve, 150));
     let attemptedUsername = options.attemptedUsername;
     let registrationPassword = options.registrationPassword;
-    let verificationTried = false;
     let registrationSubmittedAt = options.registrationSubmittedAt;
     const accepted = (result) => ({
         ...result, submitted: true, registrationSubmittedAt,
@@ -95,26 +94,6 @@ export async function registerEmail(page, options, step, save) {
             if (paths.verification.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.verify }))) {
                 if (current.startsWith('/users/verification/phone')) {
                     return accepted({ status: '待验证手机号', remark: '邮箱注册已提交，等待手机验证' });
-                }
-                if (current.startsWith('/users/verification/email') && options.verifyEmail && !verificationTried) {
-                    verificationTried = true;
-                    // Persist the accepted registration password before mailbox login can
-                    // block or fail. The form submission itself must never be repeated.
-                    await save(accepted({ status: '未知', remark: '注册提交已接受，正在自动验证邮箱' }));
-                    try {
-                        await step('执行当前账号邮箱验证', () => options.verifyEmail());
-                    }
-                    catch {
-                        // The service can ban or finish verification between detection and
-                        // mailbox setup. Reclassify the live page before declaring failure.
-                        if (!location().startsWith('/users/verification/email')) {
-                            end = Date.now() + deadlineMs + 8000;
-                            continue;
-                        }
-                        return accepted({ status: '待验证邮箱', remark: '注册提交已接受，邮箱验证尚未完成，详情见执行记录' });
-                    }
-                    end = Date.now() + deadlineMs + 8000;
-                    continue;
                 }
                 const remark = current.startsWith('/users/verification/email') ? '提交后进入邮箱验证页面' : '提交后进入邮箱或手机验证页面';
                 return accepted({ status: current.startsWith('/users/verification/email') ? '待验证邮箱' : '未知', remark });
