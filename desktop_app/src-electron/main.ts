@@ -1,3 +1,4 @@
+import { readXinlanGroup } from './xinlan-inventory.js';
 import { app, BrowserWindow, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -85,7 +86,7 @@ async function initializeDatabase() {
   await client.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
-  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS xinlan_imported BOOLEAN NOT NULL DEFAULT FALSE`);
+  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS xinlan_verified_group TEXT`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS ip_refresh_url TEXT`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_id TEXT`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_seq TEXT`);
@@ -382,17 +383,8 @@ countryHandler('system-config:set', async (country, config: {refreshUrl:string;s
 countryHandler('email-accounts:list', async country => {
   await ensureDatabase();
   const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
-  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, e.xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
+  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
   return { imports: result.rows, emails: emails.rows };
-});
-countryHandler('email-accounts:record-xinlan-import', async (country, id: number, imported: boolean) => {
-  if (typeof imported !== 'boolean') throw new Error('心蓝导入状态无效');
-  const result = await database.query(
-    'UPDATE email_accounts SET xinlan_imported=$3 WHERE country_code=$1 AND id=$2 RETURNING xinlan_imported',
-    [country, id, imported],
-  );
-  if (!result.rowCount) throw new Error('邮箱账号不存在');
-  return result.rows[0].xinlan_imported;
 });
 countryHandler('email-accounts:set-enabled', async (country, id: number, enabled: boolean) => {
   await ensureDatabase();
@@ -439,16 +431,23 @@ countryHandler('email-accounts:import', async (country, filename: string, input:
   const source = typeof input === 'string' ? Buffer.from(input) : Buffer.from(new Uint8Array(input));
   const contents = source.toString('utf8');
   const parsed = parseTxt(contents);
-  const accounts = parsed.rows.map(row => toStructuredAccount({ ...row.fields, country }));
-  if (!accounts.length) {
+  const parsedAccounts = parsed.rows.map(row => toStructuredAccount({ ...row.fields, country }));
+  if (!parsedAccounts.length) {
     const emails = [...new Set((contents.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(value => value.toLowerCase()))];
-    accounts.push(...emails.map(email => toStructuredAccount({ shop_email: email, country })));
+    parsedAccounts.push(...emails.map(email => toStructuredAccount({ shop_email: email, country })));
   }
+  const seen = new Set<string>();
+  const accounts = parsedAccounts.filter(account => {
+    const address = account.shop_email.value?.trim().toLowerCase();
+    if (!address || seen.has(address)) return false;
+    seen.add(address);
+    return true;
+  });
   if (!accounts.length) throw new Error('文件中没有找到有效邮箱地址');
+  const sourceFilename = path.basename(filename);
   const client = await database.connect();
   try {
     await client.query('BEGIN');
-    const sourceFilename = path.basename(filename);
     const batch = await client.query('INSERT INTO email_imports(filename,email_count,country_code,source_contents) VALUES($1,$2,$3,$4) RETURNING id', [sourceFilename, accounts.length, country, source]);
     for (const account of accounts) {
       const email = account.shop_email.value;
@@ -456,9 +455,31 @@ countryHandler('email-accounts:import', async (country, filename: string, input:
     }
     await ensureImportGroup(client, new BitBrowserApi(), country, sourceFilename, true);
     await client.query('COMMIT');
-    return { imported: accounts.length };
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
+
+  const emails = accounts.map(account => account.shop_email.value!).filter(Boolean);
+  const directory = app.isPackaged ? path.join(process.resourcesPath, 'xinlan') : path.join(app.getAppPath(), 'scripts');
+  const verifier = await database.connect();
+  try {
+    // BHMailer has one active desktop selection across all import batches.
+    await verifier.query('SELECT pg_advisory_lock(631292702)');
+    const collision = await verifier.query(
+      'SELECT 1 FROM email_imports WHERE country_code<>$1 AND filename=$2 LIMIT 1', [country,sourceFilename]);
+    if (collision.rowCount) return { imported: accounts.length, verified: 0,
+      inventoryError: '另一国家使用了相同文件名，无法在当前心蓝客户端隔离分组' };
+    const receipt = await readXinlanGroup(directory, sourceFilename, emails);
+    if ('error' in receipt) return { imported: accounts.length, verified: 0, inventoryError: receipt.error };
+    await verifier.query(`UPDATE email_accounts a
+      SET xinlan_verified_group=CASE WHEN lower(a.email)=ANY($4::text[]) THEN i.filename ELSE NULL END
+      FROM email_imports i WHERE (a.country_code,a.import_id)=(i.country_code,i.id)
+      AND a.country_code=$1 AND i.filename=$2 AND lower(a.email)=ANY($3::text[])`,
+      [country,sourceFilename,emails.map(email => email.toLowerCase()),receipt.members]);
+    return { imported: accounts.length, verified: receipt.members.length };
+  } finally {
+    try { await verifier.query('SELECT pg_advisory_unlock(631292702)'); }
+    finally { verifier.release(); }
+  }
 });
 countryHandler('worker:restart', () => {
   if (activeRun) throw new Error('Worker 正在执行任务');

@@ -6,7 +6,7 @@ The renderer UI uses Mantine Core with a shared light theme. The account table s
 
 The navigation includes system status and email accounts. Email TXT/CSV imports are parsed in Electron's main process and archived in the local Docker PostgreSQL database (`127.0.0.1:54329`, database `autovinted`). The database container is `autovinted-postgres`; its persistent data directory is `D:\CodexData\CodexDownloads\autovinted-postgres`.
 
-The email list includes 导入心蓝. Record 已导入 after confirming the mailbox in Xinlan. Each country and account row retains its own result across restarts. The default 未导入 means the row has no recorded confirmation.
+On file import, the app creates or reuses the original filename as a BHMailer group. It assigns mailboxes already present in BHMailer, reads the destination membership back, and records the confirmed filename in PostgreSQL. The 导入心蓝 column is read-only. A mailbox absent from BHMailer stays 未导入; this build does not transfer mailbox login settings. The Windows helper uses the local pywinauto environment in D:/CodexData/CodexDownloads/desktop-automation/venv. AUTOVINTED_XINLAN_PYTHON and AUTOVINTED_XINLAN_EXE can select a different interpreter or installed client. When the client is closed, the helper uses the configured executable, then the last verified client, then the workstation installation. The native UI requires an interactive Windows session and access to the client window.
 
 The PostgreSQL port defaults to 54329. Set VINTED_DESKTOP_DB_PORT to use another loopback port. On this workstation Windows reserved 54329, so the project uses 45432 through the autovinted-postgres-loopback container to reach the existing database.
 

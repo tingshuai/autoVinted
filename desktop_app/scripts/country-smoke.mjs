@@ -82,6 +82,7 @@ try {
     args: ['--user-data-dir=' + profile, '.'],
     cwd: process.cwd(),
     env: { ...process.env, VINTED_DESKTOP_DATABASE: name, VITE_DEV_SERVER_URL: '',
+      AUTOVINTED_XINLAN_PYTHON: profile + '/no-client-in-isolated-test.exe',
       BITBROWSER_API_URL: 'http://127.0.0.1:' + bitBrowser.address().port },
   });
   app = await launch();
@@ -118,10 +119,14 @@ try {
   await page.locator('input[type=file]').first().setInputFiles({ name: 'shared.txt', mimeType: 'text/plain', buffer: contents });
   await page.getByRole('cell', { name: 'shared@example.invalid', exact: true }).waitFor();
   await page.getByRole('row').filter({ hasText: 'shared@example.invalid' }).getByRole('cell', { name: '意大利', exact: true }).waitFor();
-  const recorded = page.getByLabel('shared@example.invalid 记录心蓝导入状态');
-  assert.equal(await recorded.isChecked(), false);
-  await recorded.check();
-  await page.getByText('已导入', { exact: true }).waitFor();
+  const inventoryStatus = page.getByLabel('shared@example.invalid 心蓝导入状态');
+  assert.equal(await inventoryStatus.innerText(), '未导入');
+  assert.equal(await page.getByLabel('shared@example.invalid 记录心蓝导入状态').count(), 0);
+  assert.equal(await page.evaluate(() => typeof window.desktop.recordXinlanImport), 'undefined');
+  // Seed distinct read-back results in the isolated database to exercise rendering and persistence.
+  await database.query("UPDATE email_accounts SET xinlan_verified_group='shared.txt' WHERE country_code='IT' AND email='shared@example.invalid'");
+  await page.getByRole('button', {name:'刷新',exact:true}).click();
+  await page.getByText('已导入', {exact:true}).waitFor();
   await select('英国');
   await page.getByLabel('邮箱账号').click();
   await page.getByRole('cell', { name: 'legacy@example.invalid', exact: true }).waitFor();
@@ -150,10 +155,12 @@ try {
     { label: '国家', value: 'IT' },
   ]);
   const gb = imported[0];
-  assert.equal(await page.getByLabel('shared@example.invalid 记录心蓝导入状态').isChecked(), false);
+  await database.query("UPDATE email_accounts SET xinlan_verified_group='different.txt' WHERE country_code='GB' AND id=$1", [gb.id]);
+  await page.getByRole('button', {name:'刷新',exact:true}).click();
+  assert.equal(await page.getByLabel('shared@example.invalid 心蓝导入状态').innerText(), '未导入');
+  assert.equal((await page.evaluate(() => window.desktop.listEmailAccounts('GB'))).emails.find(row => row.email === 'shared@example.invalid').xinlan_imported,false);
   await assert.rejects(database.query("INSERT INTO email_accounts(import_id,email,country_code) VALUES($1,'wrong@example.invalid','IT')", [gb.import_id]), { code: '23503' });
   for (const [method, args] of [
-    ['recordXinlanImport', [gb.id, true]],
     ['setEmailEnabled', [gb.id, false]], ['setShopStatus', [gb.id, '已注册']],
     ['updateRefreshUrl', [gb.id, 'https://invalid.example']], ['deleteEmailAccount', [gb.id]], ['openBoundWindow', [gb.id]],
     ['start', [[{ row: gb.id }], 1]], ['startRegistration', [{ row: gb.id }]], ['stop', []],

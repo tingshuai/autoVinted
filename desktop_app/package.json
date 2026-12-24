@@ -49,6 +49,7 @@
       "package.json"
     ],
     "extraResources": [
+      { "from": "scripts", "to": "xinlan", "filter": ["xinlan_inventory.py", "automation_status.py", "automation_session.py"] },
       { "from": "scripts/focus-browser-window.ps1", "to": "focus-browser-window.ps1" }
     ],
     "win": {

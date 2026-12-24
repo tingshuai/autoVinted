@@ -32,13 +32,12 @@ declare global {
       getRefreshStatus: (country?:string) => Promise<RefreshStatus | null>;
       getSystemConfig: (country?:string) => Promise<{refreshUrl:string;socks5:string}>;
       setSystemConfig: (config:{refreshUrl:string;socks5:string},country?:string) => Promise<{refreshUrl:string;socks5:string}>;
-      recordXinlanImport: (id:number, imported:boolean, country:string) => Promise<boolean>;
       setEmailEnabled: (id:number,enabled:boolean,country?:string) => Promise<{id:number;enabled:boolean}>;
       setShopStatus: (id:number,shopStatus:string,country?:string) => Promise<{id:number;fields:Record<string,{label:string;value:string|null}>}>;
       updateRefreshUrl: (id:number,refreshUrl:string,country?:string) => Promise<{id:number;ip_refresh_url:string|null}>;
       deleteEmailAccount: (id:number,country?:string) => Promise<{ok:boolean}>;
       listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;xinlan_imported:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
-      importEmailFile: (filename:string, contents:string | ArrayBuffer,country?:string) => Promise<{imported:number}>;
+      importEmailFile: (filename:string, contents:string | ArrayBuffer,country?:string) => Promise<{imported:number;verified:number;inventoryError?:string}>;
       start: (rows: Row[], concurrency: number,country?:string,launchAccount?:boolean) => Promise<unknown>;
       startAppeal: (id: number, country?: string) => Promise<unknown>;
       startRegistration: (account: Row,country?:string) => Promise<unknown>;
@@ -181,14 +180,6 @@ function CountryWorkspace({ country, countries, setCountry }: {
       setToast({ message: '复制失败，请检查剪贴板权限', success: false });
     }
   }
-  async function recordXinlanImport(id: number, imported: boolean) {
-    const saved = await window.desktop.recordXinlanImport(id, imported, country);
-    setMail(current => ({
-      ...current,
-      emails: current.emails.map(item => item.id === id ? { ...item, xinlan_imported: saved } : item),
-    }));
-  }
-
   async function refreshEmailAccounts() {
     setRefreshingMail(true);
     try {
@@ -264,7 +255,7 @@ function CountryWorkspace({ country, countries, setCountry }: {
 
         {page === 'status' && <Text size="sm" c="dimmed">全部国家统计 · 待接入</Text>}
         {page === 'mail' ? <>
-          <Group className="toolbar mail-toolbar" justify="space-between" align="end"><div><Title order={2}>邮箱账号</Title><Text c="dimmed">TXT、CSV 文件中的账号会按来源分别保存。</Text></div><Group gap="md" align="end"><Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group><Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button><FileButton accept=".txt,.csv,.log,text/plain,text/csv" onChange={async file => { if (!file) return; try { const result=await window.desktop.importEmailFile(file.name, await file.arrayBuffer(), country); const fresh=await window.desktop.listEmailAccounts(country); setMail(fresh); setSelectedImport('');setMailPage(1); setDbStatus('已连接'); setNotice(`成功存档 ${result.imported} 个邮箱。`); } catch(error) {setNotice(error instanceof Error ? error.message : '导入失败');setDbStatus('连接失败');} }}>{props=><Button variant="default" {...props}>导入 TXT</Button>}</FileButton></Group></Group>
+          <Group className="toolbar mail-toolbar" justify="space-between" align="end"><div><Title order={2}>邮箱账号</Title><Text c="dimmed">TXT、CSV 文件中的账号会按来源分别保存。</Text></div><Group gap="md" align="end"><Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group><Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button><FileButton accept=".txt,.csv,.log,text/plain,text/csv" onChange={async file => { if (!file) return; try { const result=await window.desktop.importEmailFile(file.name, await file.arrayBuffer(), country); const fresh=await window.desktop.listEmailAccounts(country); setMail(fresh); setSelectedImport('');setMailPage(1); setDbStatus('已连接'); setNotice(result.inventoryError ? `已存档 ${result.imported} 个邮箱。心蓝核验失败：${result.inventoryError}` : `已存档 ${result.imported} 个邮箱；心蓝目标组核实 ${result.verified} 个。${result.verified < result.imported ? " 其余邮箱未核实，尚未导入心蓝收信配置。" : ""}`); } catch(error) {setNotice(error instanceof Error ? error.message : '导入失败');setDbStatus('连接失败');} }}>{props=><Button variant="default" {...props}>导入 TXT</Button>}</FileButton></Group></Group>
           <Modal opened={schemaHelpOpen} onClose={() => setSchemaHelpOpen(false)} title="结构化 JSON 格式说明" size="xl" centered>
             <Text mb="sm">最外层对象以来源文件名为键，每个文件对应一个账号数组。每个账号包含以下固定字段；字段值统一使用 label 和 value。导入文件未提供的值为 null。</Text>
             <ScrollArea className="json-scroll" h="55vh" type="auto" scrollbarSize={10}><pre className="json">{JSON.stringify({ 'accounts-a.txt': [Object.fromEntries(fields.map(field => [field.key, { label: field.label, value: field.key === 'country' ? country : field.key === 'shop_email' ? 'account-a@example.com' : field.key === 'shop_email_password' ? 'example-password' : field.key === 'two_factor_auth' ? 'example-2fa' : null }]))] }, null, 2)}</pre></ScrollArea>
@@ -273,13 +264,7 @@ function CountryWorkspace({ country, countries, setCountry }: {
           <Group className="file-picker-row" justify="space-between" align="end"><div><Title order={3}>已导入文件</Title><Text c="dimmed">选择“全部”查看所有文件中的邮箱；选择具体文件只显示该文件记录。</Text></div><Group gap="xs" align="end"><Select aria-label="选择导入文件" value={selectedImport} onChange={value => {setSelectedImport(value ?? '');setMailPage(1);}} data={[{value:'',label:'全部'}, ...mail.imports.map(item=>({value:String(item.id),label:`${item.filename} · ${item.email_count} 个账号`}))]} w={420} /><Button variant="default" leftSection={<RefreshCw size={16} />} loading={refreshingMail} disabled={refreshingMail} onClick={() => void refreshEmailAccounts()}>刷新</Button></Group></Group>
           <Paper className="panel" withBorder radius="lg"><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th className="mail-index">序号</Table.Th><Table.Th>导入心蓝</Table.Th>{fields.map(field=><Table.Th key={field.key} className={field.key === 'shop_status' ? 'shop-status-column' : undefined}>{field.label}</Table.Th>)}<Table.Th>IP 刷新链接</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th className="mail-actions">操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map((item,index)=><Table.Tr key={item.id}><Table.Td className="mail-index">{(mailPage-1)*20+index+1}</Table.Td>
             <Table.Td>
-              <Switch aria-label={`${item.email} 记录心蓝导入状态`} title="根据心蓝中核实的结果记录"
-                label={item.xinlan_imported ? '已导入' : '未导入'} checked={item.xinlan_imported}
-                disabled={!!rowActions[item.id]}
-                onChange={event => {
-                  const imported = event.currentTarget.checked;
-                  void runRowAction(item.id, 'xinlan', () => recordXinlanImport(item.id, imported));
-                }} />
+              <span aria-label={`${item.email} 心蓝导入状态`}>{item.xinlan_imported ? '已导入' : '未导入'}</span>
             </Table.Td>{fields.map(field => {
             const storedValue = item.fields?.[field.key]?.value;
             const displayValue = field.key === 'country'

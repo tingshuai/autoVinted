@@ -7,7 +7,6 @@ contextBridge.exposeInMainWorld('desktop', {
   setSystemConfig: (config: {refreshUrl:string;socks5:string}, country = 'GB') => ipcRenderer.invoke('system-config:set', country, config),
   importTxt: (text: string) => ipcRenderer.invoke('accounts:parse', text),
   listEmailAccounts: (country = 'GB') => ipcRenderer.invoke('email-accounts:list', country),
-  recordXinlanImport: (id: number, imported: boolean, country = 'GB') => ipcRenderer.invoke('email-accounts:record-xinlan-import', country, id, imported),
   openBoundWindow: (id: number, country = 'GB') => ipcRenderer.invoke('email-accounts:open-window', country, id),
   setEmailEnabled: (id: number, enabled: boolean, country = 'GB') => ipcRenderer.invoke('email-accounts:set-enabled', country, id, enabled),
   setShopStatus: (id: number, shopStatus: string, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
