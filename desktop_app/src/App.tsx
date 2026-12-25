@@ -50,6 +50,7 @@ declare global {
       listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;xinlan_imported:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
       importEmailFile: (filename:string, contents:string | ArrayBuffer,country?:string) => Promise<{imported:number;verified:number;inventoryError?:string;groupVerified:number;groupError?:string}>;
       addToWorkbenchQueue: (ids: string[],country:string) => Promise<{added:number;skipped:number}>;
+      clearWorkbenchQueue: (country:string) => Promise<{cleared:boolean}>;
       startWorkbenchQueue: (concurrency:number,country:string) => Promise<unknown>;
       start: (rows: Row[], concurrency: number,country?:string,launchAccount?:boolean,source?:'account-row') => Promise<unknown>;
       startAppeal: (id: number, country?: string) => Promise<unknown>;
@@ -97,6 +98,7 @@ function CountryWorkspace({ country, countries, setCountry }: {
   const [checkedAccounts, setCheckedAccounts] = useState<string[]>([]);
   const [addingToQueue,setAddingToQueue] = useState(false);
   const [queueCommand,setQueueCommand] = useState<'start'|'stop'|null>(null);
+  const [clearingQueue,setClearingQueue] = useState(false);
   const [pendingActions, setPendingActions] = useState<Record<number,string>>({});
   const [accountTasks,setAccountTasks] = useState<Record<string,{runId:string;action:string}>>({});
   const rowActions:Record<string,string>={...pendingActions,...Object.fromEntries(Object.entries(accountTasks).map(([row,task])=>[row,task.action]))};
@@ -256,6 +258,16 @@ function CountryWorkspace({ country, countries, setCountry }: {
       else await window.desktop.stop(country);
     } catch(error) { setNotice(String(error)); }
     finally { setQueueCommand(null); }
+  }
+
+  async function clearWorkbenchQueue() {
+    setClearingQueue(true);
+    try {
+      await window.desktop.clearWorkbenchQueue(country);
+      setCheckedAccounts([]);
+      setNotice('待执行队列已清空；已开始的账号任务继续运行。');
+    } catch(error) { setNotice(String(error)); }
+    finally { setClearingQueue(false); }
   }
 
   async function updateRefreshUrl(itemId:number, value:string) {
@@ -430,6 +442,8 @@ function CountryWorkspace({ country, countries, setCountry }: {
                 onClick={()=>void runQueueCommand('start')}>启动队列</Button>
               <Button color="red" variant="light" disabled={workbench.status!=='running' || queueCommand!==null}
                 onClick={()=>void runQueueCommand('stop')}>停止调度</Button>
+              <Button color="red" variant="light" disabled={!workbench.pending.length || workbench.status==='stopping' || queueCommand!==null || clearingQueue}
+                loading={clearingQueue} onClick={()=>void clearWorkbenchQueue()}>清空队列</Button>
             </div>
           </div>
         </div>

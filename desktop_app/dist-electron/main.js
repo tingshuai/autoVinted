@@ -956,6 +956,14 @@ countryHandler('workbench:add', async (country, ids) => {
     publishWorkbench(country);
     return { added, skipped: requested.size - accepted.length };
 });
+countryHandler('workbench:clear', country => {
+    workbenchPending.set(country, []);
+    const batch = workbenchBatches.get(country);
+    if (batch?.waiting && !batch.waiting.child)
+        batch.waiting.stopped = true;
+    publishWorkbench(country);
+    return { cleared: true };
+});
 async function runWorkbenchBatch(country, batch, ids, limit) {
     const inFlight = new Set();
     const removePending = (id) => {
@@ -968,6 +976,9 @@ async function runWorkbenchBatch(country, batch, ids, limit) {
                 await Promise.race(inFlight);
             if (batch.stopped || shuttingDown)
                 break;
+            // Clearing the queue removes every task that has not started yet.
+            if (!(workbenchPending.get(country) ?? []).includes(id))
+                continue;
             try {
                 await withTask(country, [{ row: id }], 'queued', async (task) => {
                     batch.waiting = task;
@@ -980,7 +991,7 @@ async function runWorkbenchBatch(country, batch, ids, limit) {
                 });
             }
             catch (error) {
-                if (!batch.stopped || !batch.waiting?.stopped) {
+                if ((workbenchPending.get(country) ?? []).includes(id) && (!batch.stopped || !batch.waiting?.stopped)) {
                     publish(country, { type: 'account', account: { row: id, status: '失败', detail: error instanceof Error ? error.message : String(error) } });
                     removePending(id);
                 }

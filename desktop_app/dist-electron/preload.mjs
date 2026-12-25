@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('desktop', {
     importEmailFile: (filename, contents, country = 'GB') => ipcRenderer.invoke('email-accounts:import', country, filename, contents),
     start: (accounts, concurrency, country = 'GB', launchAccount = false, source) => ipcRenderer.invoke('queue:start', country, accounts, concurrency, launchAccount, source),
     addToWorkbenchQueue: (ids, country = 'GB') => ipcRenderer.invoke('workbench:add', country, ids),
+    clearWorkbenchQueue: (country = 'GB') => ipcRenderer.invoke('workbench:clear', country),
     startWorkbenchQueue: (concurrency, country = 'GB') => ipcRenderer.invoke('workbench:start', country, concurrency),
     startAppeal: (id, country = 'GB') => ipcRenderer.invoke('appeal:start', country, id),
     startRegistration: (account, country = 'GB') => ipcRenderer.invoke('registration:start', country, account),
