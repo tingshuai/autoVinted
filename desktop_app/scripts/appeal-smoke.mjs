@@ -7,11 +7,12 @@ assert.equal(new Set(englishAppeals).size, 30);
 assert.ok(englishAppeals.every(text => text.length >= 100 && text.length <= 1900 && !/[\[\]{}]/.test(text)));
 const app = await electron.launch({ executablePath: electronPath, args: ['.'] });
 try {
-  const renderer = await app.firstWindow();
-  await renderer.getByLabel('邮箱账号').click();
-  await renderer.getByRole('heading', { name: '邮箱账号' }).waitFor();
-  const rows = renderer.locator('.mail-accounts-table tbody tr').filter({ has: renderer.getByRole('button', { name: '申诉', exact: true }) });
-  for (const width of [1100, 1460]) {
+  if (!process.argv.includes('--flow-only')) {
+    const renderer = await app.firstWindow();
+    await renderer.getByLabel('邮箱账号').click();
+    await renderer.getByRole('heading', { name: '邮箱账号' }).waitFor();
+    const rows = renderer.locator('.mail-accounts-table tbody tr').filter({ has: renderer.getByRole('button', { name: '申诉', exact: true }) });
+    for (const width of [1100, 1460]) {
     await renderer.setViewportSize({ width, height: 740 });
     assert.ok(await rows.count(), 'expected existing accounts for layout check');
     for (const row of await rows.all()) {
@@ -28,6 +29,7 @@ try {
         const label = button.querySelector('.mantine-Button-label');
         return label.scrollWidth <= label.clientWidth && button.getBoundingClientRect().right <= innerWidth;
       }));
+    }
     }
   }
 
@@ -68,7 +70,7 @@ try {
   await appealAccount(page, site, 'GB', step, undefined, persist);
   assert.deepEqual(writes.map(write => write.confirmed), [false, true]);
   assert.equal(writes[0].attempt.body, body);
-  assert.equal(steps.length, 7);
+  assert.equal(steps.length, 11);
   await appealAccount(page, site, 'GB', step, writes[0].attempt, persist);
   assert.equal(submissions, 1);
   assert.equal(writes.at(-1).confirmed, true);

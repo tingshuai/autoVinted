@@ -1,6 +1,7 @@
 import { randomInt } from 'node:crypto';
 import { verifyVintedPage } from './registration.js';
 import { scenarioScreenshot } from './registration-evidence.js';
+import { clickAppealControl, enterAppealText, pressAppealCheckbox } from './human-input.js';
 const openings = [
     'I am appealing the permanent restriction on this Vinted account.',
     'Please review the decision to permanently block my account.',
@@ -96,7 +97,7 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         }
         if (/^\/inbox(?:\/|$)/.test(current.pathname))
             return;
-        await (await one(inbox(), '找不到唯一的收件箱入口')).click({ timeout: 10000 });
+        await clickAppealControl(await one(inbox(), '找不到唯一的收件箱入口'), { timeout: 10000 });
         await page.waitForURL(url => /^\/inbox(?:\/|$)/.test(url.pathname), { waitUntil: 'commit', timeout: 10000 });
         location();
     });
@@ -111,7 +112,7 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
             if (!isThread(location()) && !selected) {
                 const notices = page.getByText(labels.notice, { exact: true }).filter({ visible: true });
                 if (await notices.count() === 1) {
-                    await notices.click({ timeout: 10000 });
+                    await clickAppealControl(notices, { timeout: 10000 });
                     selected = true;
                 }
             }
@@ -125,7 +126,7 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         if (!appealPath.test(target.pathname) ||
             target.searchParams.get('conversation_id') !== thread.split('/')[2])
             throw new Error('申诉入口与封禁通知不匹配');
-        await link.click({ timeout: 10000 });
+        await clickAppealControl(link, { timeout: 10000 });
         await page.waitForURL(url => url.pathname === target.pathname, { waitUntil: 'commit', timeout: 10000 });
         location();
         return thread;
@@ -136,10 +137,10 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         if (!await checkbox.isEnabled())
             throw new Error('申诉复选框不可用');
         if (!await checkbox.isChecked())
-            await checkbox.press('Space', { timeout: 10000 });
+            await pressAppealCheckbox(checkbox);
         if (!await checkbox.isChecked())
             throw new Error('申诉复选框未勾选成功');
-        await (await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮')).click({ timeout: 10000 });
+        await clickAppealControl(await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮'), { timeout: 10000 });
     };
     await one(page.getByRole('checkbox', { name: labels.eligibility }), '找不到唯一的申诉复选框');
     await capture('appeal-eligibility');
@@ -160,7 +161,7 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         if (body.length < 100 || body.length > (max > 0 ? Math.min(1900, max) : 1900) || /[\[\]{}]/.test(body)) {
             throw new Error('申诉正文长度或格式无效');
         }
-        await input.fill(body);
+        await enterAppealText(input, body);
         if (await input.inputValue() !== body)
             throw new Error('申诉正文回读不一致');
     });
@@ -170,7 +171,7 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
             throw new Error('申诉表单禁止提交');
         await capture('appeal-form');
         await persist(attempt, false);
-        await submit.click();
+        await clickAppealControl(submit);
     });
     await step('核对客服回执', async () => {
         await receipt(attempt);

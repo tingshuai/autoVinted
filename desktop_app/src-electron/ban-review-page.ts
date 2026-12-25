@@ -12,6 +12,17 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
   const probe = await page.context().newPage();
   try {
     const outcome = await step('读取账号收件箱及受保护待验证状态', async () => {
+      // The bound tab can reach the ban page after registration's short
+      // observation window. Its route or visible heading is direct evidence;
+      // check it before navigating the separate inbox probe.
+      const boundUrl = new URL(page.url());
+      const boundOnSite = boundUrl.origin === new URL(platformUrl).origin;
+      if (boundOnSite && (/^\/main\/banned\/?$/.test(verifyVintedPage(page.url(), platformUrl).pathname) || await page.getByRole('heading', {
+        name: /^(Your account is blocked|Il tuo account è (?:stato )?bloccato)$/i,
+      }).filter({ visible: true }).count())) {
+        await step('记录绑定窗口延迟出现的封禁页', async () => {}, await scenarioScreenshot(page, { action: 'late-bound-window-ban' }, 'banned'));
+        return { banned: true };
+      }
       await probe.goto(new URL('/inbox', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 20000 });
       const deadline = Date.now() + 12000;
       while (Date.now() < deadline) {

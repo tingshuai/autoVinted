@@ -17,7 +17,6 @@ export function paymentProviderFromDisclosure(text) {
     return providers[0];
 }
 export async function collectWalletPaymentProvider(page, platformUrl) {
-    verifyVintedPage(page.url(), platformUrl);
     const target = new URL('/wallet/setup', platformUrl).href;
     await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
     const location = verifyVintedPage(page.url(), platformUrl);

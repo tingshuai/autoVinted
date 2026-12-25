@@ -51,6 +51,8 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .system-config-field input { width: 100%; min-width: 0; }
 .system-config-icon { padding-inline: 9px; }
 .mail-toolbar { align-items: end; }
+.mail-toolbar > div:first-child { flex: 1 1 0; min-width: 0; }
+.mail-toolbar > div:first-child p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mail-stats { min-height: 38px; color: #18231d; white-space: nowrap; }
 .mail-stats p { font-size: 14px; }
 .mail-stats span { color: #718078; }

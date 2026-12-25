@@ -1,11 +1,12 @@
 import { loginBoundAccount } from './login.js';
 import { closeEmptyStartupTabs } from './browser-tabs.js';
 import { launchAccount } from './account-launch.js';
-import { recoverAcceptedRegistration } from './registration-result.js';
+import { recoverAcceptedRegistration, preserveAppealUntilReinstated } from './registration-result.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import {runAccountTask,closeAccountWindow} from './window-cleanup.js';
 import { verifyRegistrationEmail } from './email-verification.js';
 import { enrichWalletProvider } from './wallet-enrichment.js';
+import { collectWalletPaymentProvider } from './wallet-provider.js';
 import { appealAccount } from './appeal.js';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
 import { spawn, execFile, execFileSync } from 'node:child_process';
@@ -453,6 +454,7 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         if (result.registrationSubmittedAt) account.fields.registration_submitted_at = result.registrationSubmittedAt;
         if (result.username && result.submitted) account.fields.shop_name = result.username;
       };
+      let walletProbe: Promise<string | undefined> | undefined;
       let result = await registerEmail(session.page, {
         country: workflow.country as 'GB' | 'IT', platformUrl: workflow.browserProfile.platformUrl,
         email: account.fields.shop_email ?? '',
@@ -471,8 +473,21 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         }, step) : undefined,
         attemptedUsername: account.fields.registration_attempt ?? undefined,
         registrationSubmittedAt: account.fields.registration_submitted_at ?? undefined,
+        onSubmissionResponse: response => {
+          walletProbe = step('收到注册提交响应后打开钱包设置页采集支付方式', async () => {
+            const probe = await session!.page.context().newPage();
+            try { return await collectWalletPaymentProvider(probe, workflow.browserProfile.platformUrl); }
+            finally { await probe.close().catch(() => {}); }
+          }, { responseStatus: response.status, responsePath: new URL(response.url).pathname }).catch(() => undefined);
+        },
       }, step, save);
-      result = await enrichWalletProvider(session.page, workflow.browserProfile.platformUrl, result, step, save);
+      if (result.status !== '已封禁') {
+        const paymentMethod = await walletProbe;
+        if (result.submitted && paymentMethod) result.paymentMethod = paymentMethod;
+      }
+      if (!result.paymentMethod && result.status !== '已封禁') {
+        result = await enrichWalletProvider(session.page, workflow.browserProfile.platformUrl, result, step, save);
+      }
       if (result.status === '已封禁') {
         result.banDetectedAt = account.fields.ban_detected_at ?? new Date().toISOString();
         result.bannedAt = account.fields.banned_at ?? result.banDetectedAt;
@@ -480,6 +495,9 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         result.banInterval = banInterval(result.registrationSubmittedAt, result.bannedAt, result.banTimeSource !== 'official-message');
         await step('先保存已确认的封禁状态', () => save(result));
         result = await step('采集原始封禁通知并统计封禁间隔', () => collectBanTiming(session!.page, workflow.browserProfile.platformUrl, account.fields, result));
+        const paymentMethod = await walletProbe;
+        if (result.submitted && paymentMethod) result.paymentMethod = paymentMethod;
+        if (!result.paymentMethod) result = await enrichWalletProvider(session.page, workflow.browserProfile.platformUrl, result, step, save);
       }
       await step('回写并确认邮箱账号注册结果', () => save(result));
       return result;
@@ -568,6 +586,7 @@ process.on('message', async (message: any) => {
         }, step);
         if (result.status === '未知') return result;
         result = recoverAcceptedRegistration(result, account.fields);
+        result = preserveAppealUntilReinstated(result, account.fields.shop_status);
         const save = (result: RegistrationResult) => new Promise<void>((resolve, reject) => {
           const requestId = randomUUID();
           bindingWaiters.set(requestId, { resolve, reject });
@@ -583,9 +602,7 @@ process.on('message', async (message: any) => {
           ));
           result = { ...timing, status: observedStatus };
         }
-        if (result.status === '已封禁' && account.fields.shop_status === '已申诉') {
-          result = { ...result, status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
-        }
+        result = preserveAppealUntilReinstated(result, account.fields.shop_status);
         await step('保存核实后的登录状态', () => save(result));
         return result;
       }, false, true);
@@ -625,7 +642,11 @@ process.on('message', async (message: any) => {
         prepare: () => runOne(account, systemConfig, workflow, false, message.reusedOpenWindow === true),
         register: async () => {
           const result = await startRegistration(account, workflow);
-          registered = ['正常','待验证邮箱','待验证手机号','待验证身份ID'].includes(result ?? '');
+          // A submitted registration can remain on a challenge or loading page
+          // until the initial observation ends. Keep reviewing its bound window
+          // during the existing refresh retention period without submitting again.
+          registered = ['正常','待验证邮箱','待验证手机号','待验证身份ID'].includes(result ?? '')
+            || (result === '未知' && !!account.fields.registration_submitted_at);
           return result;
         },
         appeal: async () => {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateRegistrationPassword } from '../dist-electron/registration-credentials.js';
-import { registrationFieldPatch, recoverAcceptedRegistration, registrationFormRejection, formatRemarkEntry } from '../dist-electron/registration-result.js';
+import { registrationFieldPatch, recoverAcceptedRegistration, preserveAppealUntilReinstated, registrationFormRejection, formatRemarkEntry } from '../dist-electron/registration-result.js';
 import { paymentProviderFromDisclosure } from '../dist-electron/wallet-provider.js';
 import { sendRendererEvent, sendWorkerReply } from '../dist-electron/runtime-safety.js';
 
@@ -38,6 +38,15 @@ test('new remarks have a UTC timestamp prefix and empty remarks create no entry'
   assert.equal(formatRemarkEntry('复查未完成', new Date('2026-12-24T13:51:19.291Z')), '[2026-12-24 13:51:19 UTC] 复查未完成');
   assert.equal(registrationFieldPatch({ status: '未知', remark: '' }).registration_remark, undefined);
   assert.match(registrationFieldPatch({ status: '未知', remark: '复核中' }).registration_remark.value, /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\] 复核中$/);
+});
+
+test('opening an appealed account keeps its appeal status until reinstatement is confirmed', () => {
+  for (const status of ['已封禁', '待验证邮箱', '待验证手机号', '正常']) {
+    const result = preserveAppealUntilReinstated({ status, remark: '' }, '已申诉');
+    assert.equal(result.status, '已申诉');
+    assert.match(result.remark, /未确认解封/);
+  }
+  assert.equal(preserveAppealUntilReinstated({ status: '待验证邮箱', remark: '' }, '正常').status, '待验证邮箱');
 });
 
 test('payment provider comes only from an unambiguous rendered legal disclosure', () => {

@@ -101,6 +101,7 @@ export async function registerEmail(
     country: keyof typeof countryPages; platformUrl: string; email: string; password?: string;
     registrationPassword?: string; attemptedUsername?: string; registrationSubmittedAt?: string;
     verifyEmail?: (openFromConfirmedSettings?: boolean) => Promise<void>;
+    onSubmissionResponse?: (response: { status: number; url: string }) => void;
   },
   step: RegistrationStepRunner,
   save: (result: RegistrationResult, beforeSubmit?: boolean) => Promise<void>,
@@ -112,6 +113,8 @@ export async function registerEmail(
   let registrationPassword = options.registrationPassword;
   let verificationTried = false;
   let registrationSubmittedAt = options.registrationSubmittedAt;
+  let submissionRequest: Request | undefined;
+  let responseWait: Promise<void> | undefined;
   const accepted = (result: RegistrationResult): RegistrationResult => ({
     ...result, submitted: true, registrationSubmittedAt,
     attemptedUsername, username: attemptedUsername,
@@ -213,7 +216,23 @@ export async function registerEmail(
       }
       await pause();
     }
-    return { status: '未知', remark: await securityChallenge() ? '提交后仍显示安全验证，结果待复核；不重复提交注册' : `提交后未识别注册结果，页面路径：${current}`, attemptedUsername };
+    const finalPath = location();
+    if (paths.blocked.test(finalPath) || await uniqueVisible(page.getByRole('heading', { name: (await labels()).blocked }))) {
+      return accepted({ status: '已封禁', remark: '观察期结束时确认封禁' });
+    }
+    await observeScenario('记录未识别的注册提交后页面', 'post-submit-unknown');
+    let verificationError = '';
+    try {
+      // An unfamiliar route can still belong to the accepted account. Verify
+      // ownership through protected settings instead of treating route names
+      // as an exhaustive list of successful outcomes.
+      const verified = await inspectAccountSession(page, options.platformUrl, options.email, step);
+      if (verified) return accepted(verified);
+    } catch (error) {
+      verificationError = error instanceof Error ? error.message : String(error);
+    }
+    const reason = await securityChallenge() ? '提交后仍显示安全验证，结果待复核；不重复提交注册' : `提交后未识别注册结果，页面路径：${finalPath}`;
+    return { status: '未知', remark: [reason, verificationError].filter(Boolean).join('；'), attemptedUsername };
   };
   async function labels() {
     const lang = await page.locator('html').getAttribute('lang');
@@ -276,7 +295,7 @@ export async function registerEmail(
         const entry = await locate(async () => await uniqueVisible(page.locator('header [data-testid="header--login-button-fallback"], header a[href*="/select_type"]'))
           ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).entry })));
         await navigate(entry, () => paths.choice.test(location()) || paths.form.test(location()));
-        await page.waitForURL(url => paths.choice.test(url.pathname) || paths.form.test(url.pathname), { timeout: deadlineMs });
+        await page.waitForURL(url => paths.choice.test(url.pathname) || paths.form.test(url.pathname), { timeout: deadlineMs, waitUntil: 'commit' });
       });
     }
     if (paths.choice.test(location())) {
@@ -286,7 +305,7 @@ export async function registerEmail(
           ?? await uniqueVisible(page.locator('main a[href*="/register/email"]'))
           ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).email })));
         await navigate(choice, () => paths.form.test(location()));
-        await page.waitForURL(url => paths.form.test(url.pathname), { timeout: deadlineMs });
+        await page.waitForURL(url => paths.form.test(url.pathname), { timeout: deadlineMs, waitUntil: 'commit' });
       });
     }
     if (!paths.form.test(location())) return { status: '未知', remark: `无法识别当前注册页面：${location()}` };
@@ -327,7 +346,18 @@ export async function registerEmail(
         await consent();
         if (await checkbox.isChecked()) continue;
         if (!await checkbox.isEnabled()) throw new Error('注册复选框不可用');
-        await clickRegistrationControl(checkbox, { timeout: 3000 });
+        // Vinted paints the checkbox square in a span inside its label. The
+        // input remains visible in the accessibility tree, but the span takes
+        // pointer events at the input's coordinates. Click the associated
+        // label's square instead of the covered input.
+        const checkboxId = await checkbox.getAttribute('id');
+        if (!checkboxId) throw new Error('注册复选框缺少标签关联');
+        const wrapped = checkbox.locator('xpath=ancestor::label[1]');
+        const label = await wrapped.count() === 1 ? wrapped : checkbox.locator('xpath=following::label[1]');
+        if (await label.count() !== 1 || !await label.evaluate((element: HTMLLabelElement, id) => element.control?.id === id, checkboxId)) {
+          throw new Error('注册复选框标签关联不一致');
+        }
+        await clickRegistrationControl(label, { position: { x: 12, y: 12 }, timeout: 3000 });
         if (!await checkbox.isChecked()) throw new Error('注册复选框未选中');
       }
     });
@@ -351,16 +381,24 @@ export async function registerEmail(
         element.addEventListener('click',()=>state.click++,{capture:true});
       });
       let posts=0;
-      const onRequest=(request:Request)=>{if(request.method()==='POST'&&new URL(request.url()).origin===new URL(options.platformUrl).origin)posts++;};
+      let clickingSubmit=false;
+      const onRequest=(request:Request)=>{
+        if(clickingSubmit&&request.method()==='POST'&&new URL(request.url()).origin===new URL(options.platformUrl).origin){
+          posts++;
+          submissionRequest ??= request;
+        }
+      };
       page.on('request',onRequest);
       try {
         for(let attempt=0;attempt<3;attempt++) {
           try {
             await consent();
             if(await securityChallenge())throw new Error('提交前显示安全验证，停止提交');
+            clickingSubmit=true;
             await clickRegistrationControl(submit, {timeout:3000});
             break;
           }catch(error){
+            clickingSubmit=false;
             const untouched=await button.evaluate(element=>{
               const state=(element as HTMLElement & {__autoVintedSubmit?:{pointer:number;click:number}}).__autoVintedSubmit;
               return element.isConnected&&!!state&&state.pointer===0&&state.click===0;
@@ -369,10 +407,32 @@ export async function registerEmail(
             await step('提交点击未发出，处理迟到弹窗后重试等待',async()=>{}, {attempt:attempt+1,pointerDispatches:0,clickDispatches:0,postRequests:0,...await scenarioScreenshot(page,{email:options.email,action:'submit-obstructed-before-dispatch'})});
           }
         }
+        const requestDeadline=Date.now()+5000;
+        while(!submissionRequest&&Date.now()<requestDeadline)await pause();
       }finally{page.off('request',onRequest);await button.dispose();}
     });
-    return await step('识别提交后的页面状态', inspect);
+    // The submitted request, rather than a fixed set of resulting page routes,
+    // determines when the first wallet visit may begin. A response is not by
+    // itself proof that registration was accepted.
+    if (submissionRequest && options.onSubmissionResponse) {
+      responseWait = (async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const response = await Promise.race([
+            submissionRequest!.response(),
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 20000); }),
+          ]);
+          if (!response) return;
+          await response.finished().catch(() => null);
+          options.onSubmissionResponse?.({ status: response.status(), url: response.url() });
+        } finally { if (timer) clearTimeout(timer); }
+      })().catch(() => {});
+    }
+    const result = await step('识别提交后的页面状态', inspect);
+    if (responseWait) await responseWait;
+    return result;
   } catch (error) {
+    if (responseWait) await responseWait;
     if (attemptedUsername) return step('核查提交结果', inspect).catch(() => ({
       status: '未知', remark: `${stage}后无法核查结果`, attemptedUsername,
     }));

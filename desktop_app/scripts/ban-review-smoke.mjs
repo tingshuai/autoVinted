@@ -10,6 +10,7 @@ import { reviewBanPage } from '../dist-electron/ban-review-page.js';
 import { reserveNetworkPair, saveNetworkPairs } from '../dist-electron/network-config.js';
 
 const root = 'D:/CodexData/CodexDownloads/vinted-ban-review';
+process.env.VINTED_SCENARIO_SCREENSHOT_DIR = `${root}/fixture-screenshots`;
 await mkdir(root, { recursive: true });
 const config = { host:'127.0.0.1',port:Number(process.env.VINTED_DESKTOP_DB_PORT??54329),user:'autovinted' };
 const dbname = 'autovinted_ban_review_test';
@@ -124,6 +125,14 @@ try {
   assert.equal(timed.banInterval,'27秒');assert.equal(timed.banTimeSource,'official-message');
   assert.equal(statusWrites.at(-2).status,'已封禁','Ban persisted before timestamp collection');
   assert.equal(context.pages().length,1,'Owned temporary tabs are closed');
+  mode='empty';
+  await page.goto('https://www.vinted.co.uk/main/banned');
+  const delayed=await reviewBanPage(page,'https://www.vinted.co.uk/',flat,step,async r=>statusWrites.push(r));
+  assert.equal(delayed.status,'已封禁','A late ban in the bound tab is direct evidence');
+  assert.equal(statusWrites.at(-1).status,'已封禁');
+  assert.equal(context.pages().length,1,'Late ban probe tabs are closed');
+  await page.goto('about:blank');
+  mode='banned';
 
   await mkdir(`${cache}/fixture-window`,{recursive:true});
   await writeFile(`${cache}/fixture-window/DevToolsActivePort`,await readFile(`${profile}/DevToolsActivePort`));

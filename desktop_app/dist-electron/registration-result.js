@@ -11,6 +11,11 @@ export function recoverAcceptedRegistration(result, fields) {
         attemptedUsername: fields.registration_attempt, username: fields.registration_attempt,
         registrationSubmittedAt: fields.registration_submitted_at };
 }
+export function preserveAppealUntilReinstated(result, previousStatus) {
+    if (previousStatus !== '已申诉' || result.status === '未知' || result.status === '已申诉')
+        return result;
+    return { ...result, status: '已申诉', remark: [result.remark, '复核未确认解封，保留已核对的申诉回执状态'].filter(Boolean).join('；') };
+}
 export function registrationFormRejection(text) {
     if (/this email is already registered on Vinted|(?:email|e-mail).{0,30}(?:already registered|already in use)|email.{0,30}già registrat/i.test(text)) {
         return { status: '未知', remark: '平台明确提示该邮箱已注册；须通过打开核实已有账号，不重复注册，不把本次候选密码当作店铺密码', registrationConfirmed: true, registrationRejected: 'email-already-registered' };
