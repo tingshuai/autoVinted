@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import { acceptPrivacy } from './login.js';
 import { pendingVerificationFromSettings } from './verification-status.js';
 import { scenarioScreenshot } from './registration-evidence.js';
+import { clickRegistrationControl, enterRegistrationText, pauseBeforeRegistrationClick } from './human-input.js';
 export function authenticatorCode(secret, now = Date.now()) {
     const normalized = secret.replace(/\s/g, '').toUpperCase();
     if (!/^[A-Z2-7]{16,}=*$/.test(normalized))
@@ -50,7 +51,7 @@ export async function requestVintedEmailCode(page, email, platformUrl) {
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname !== '/users/verification/email'
         || !(await page.locator('body').innerText()).toLowerCase().includes(email.toLowerCase()))
         throw new Error('验证码页账号不匹配');
-    await page.getByText(/Didn.t receive our email\?/, { exact: true }).click();
+    await clickRegistrationControl(page.getByText(/Didn.t receive our email\?/, { exact: true }));
     const input = page.locator('input[type="email"], input[name="email"]').filter({ visible: true });
     await input.waitFor({ timeout: 15000 });
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname !== '/users/verification/email_code'
@@ -58,6 +59,7 @@ export async function requestVintedEmailCode(page, email, platformUrl) {
         throw new Error('重发验证码邮箱不匹配');
     const resend = page.getByRole('button', { name: /^Resend verification code$/i });
     await resend.click({ trial: true, timeout: 5000 });
+    await pauseBeforeRegistrationClick();
     const requestedAfter = Date.now();
     await resend.click({ timeout: 5000 });
     await page.waitForURL(url => url.origin === origin && (url.pathname === '/users/verification/email'
@@ -145,10 +147,10 @@ export async function verifyRegistrationEmail(page, options, step) {
         }
         if (await input.count() !== 1)
             throw new Error('邮箱验证码输入框不唯一');
-        await input.fill(code);
+        await enterRegistrationText(input, code);
         if (await input.inputValue() !== code)
             throw new Error('邮箱验证码回读不一致');
-        await page.getByRole('button', { name: /^(Verify|Confirm|Verify email|Confirm email)$/i }).click({ timeout: 5000 });
+        await clickRegistrationControl(page.getByRole('button', { name: /^(Verify|Confirm|Verify email|Confirm email)$/i }), { timeout: 5000 });
         await page.waitForURL(url => url.origin === origin && !url.pathname.startsWith('/users/verification/email'), { timeout: 25000, waitUntil: 'domcontentloaded' });
     });
     const confirmed = await step('从受保护设置核实邮箱验证结果', () => confirmVerifiedEmail(page, options.email, options.platformUrl));

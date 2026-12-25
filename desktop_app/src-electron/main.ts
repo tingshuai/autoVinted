@@ -18,10 +18,10 @@ import { AccountLocks, type AccountResource } from './account-locks.js';
 import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
 import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
-import { assertRegistrationEligible, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
+import { assertRegistrationEligible, fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
 import { initializeBanReviews, scheduleBanReviews, claimBanReview, saveReviewBan, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
-import { getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs } from './network-config.js';
+import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs } from './network-config.js';
 import type { NetworkPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -49,11 +49,14 @@ function publishWorkbench(country: string) {
     status:batch ? batch.stopped ? 'stopping' : 'running' : 'idle' });
 }
 const openingApi = new BitBrowserApi();
+function hasHistoricalRegistration(fields: NonNullable<Parameters<typeof registrationEligibility>[0]>) {
+  return registrationEligibility(fields) === 'registered' || Boolean(fieldValue(fields, 'registration_submitted_at'));
+}
 let reconcilingNetwork = false;
 let legacyOwnership: Promise<void> | undefined;
 function recoverOpenNetworkWindows() {
   legacyOwnership ??= (async () => {
-    const { rows } = await database.query(`SELECT a.country_code,a.id,a.bitbrowser_window_id
+    const { rows } = await database.query(`SELECT a.country_code,a.id,a.bitbrowser_window_id,a.registration_network_pair_key
       FROM email_accounts a WHERE a.bitbrowser_window_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM desktop_network_windows n WHERE n.window_id=a.bitbrowser_window_id)`);
     for (let offset = 0; offset < rows.length; offset += 100) {
@@ -62,8 +65,10 @@ function recoverOpenNetworkWindows() {
       for (const row of batch) {
         if (!data?.[row.bitbrowser_window_id]) continue;
         const profile = await openingApi.detail(row.bitbrowser_window_id);
-        const pair = (await getNetworkPairs(database, row.country_code)).find(pair =>
-          isCompletePair(pair) && profileUsesSocks5(profile, pair.socks5));
+        const matches = (await getNetworkPairs(database, row.country_code)).filter(pair =>
+          isCompletePair(pair) && profileUsesSocks5(profile, pair.socks5) &&
+          (!row.registration_network_pair_key || networkPairKey(pair) === row.registration_network_pair_key));
+        const pair = matches.length === 1 ? matches[0] : undefined;
         if (!pair) continue;
         await database.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open)
           VALUES($1,$2,$3,$4,$5,0,true) ON CONFLICT DO NOTHING`,
@@ -110,13 +115,30 @@ async function assignNetwork(run: TaskRun, resource: AccountResource, keepOpen: 
   while (!shuttingDown && !run.finishing && !run.stopped) {
     try {
       let existingPairKey: string | undefined;
-      if (resource.windowId && await openingApi.pids(resource.windowId)) {
-        const profile = await openingApi.detail(resource.windowId);
-        const pair = (await getNetworkPairs(database,run.country)).find(pair => isCompletePair(pair) && profileUsesSocks5(profile,pair.socks5));
-        if (!pair) throw new Error('已打开的绑定窗口无匹配的系统网络配置，请关闭该窗口后重试');
-        existingPairKey = networkPairKey(pair);
+      let historicalPairKey: string | undefined;
+      if (resource.windowId) {
+        const { rows: [account] } = await database.query(
+          'SELECT fields,registration_network_pair_key FROM email_accounts WHERE country_code=$1 AND id=$2',
+          [run.country, resource.row]);
+        const boundKey = account?.registration_network_pair_key;
+        const historical = !boundKey && hasHistoricalRegistration(account?.fields ?? {});
+        const alive = await openingApi.pids(resource.windowId);
+        if (alive || historical) {
+          const profile = await openingApi.detail(resource.windowId);
+          const matches = (await getNetworkPairs(database, run.country)).filter(pair =>
+            profile && isCompletePair(pair) && profileUsesSocks5(profile, pair.socks5) &&
+            (!boundKey || networkPairKey(pair) === boundKey));
+          if (matches.length !== 1) {
+            throw new Error(historical ? '历史账号缺少注册配置绑定，且窗口代理无法唯一匹配系统配置' :
+              '已打开的窗口代理与系统配置不匹配，请关闭该窗口并检查原配置后重试');
+          }
+          const matchedKey = networkPairKey(matches[0]);
+          if (alive) existingPairKey = matchedKey;
+          else historicalPairKey = matchedKey;
+        }
       }
-      run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined, run.token, keepOpen, existingPairKey);
+      run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined,
+        run.token, keepOpen, existingPairKey, historicalPairKey);
       return;
     } catch (error) {
       if (!wait || !(error instanceof NoNetworkPair)) throw error;
@@ -130,10 +152,14 @@ async function networkAvailability(country: string) {
   const pairs = (await getNetworkPairs(database, country)).filter(isCompletePair);
   const { rows } = await database.query('SELECT pair_key,country_code,account_id FROM desktop_network_windows');
   const keys = new Set(pairs.map(networkPairKey));
+  const { rows: bound } = await database.query(
+    'SELECT id,registration_network_pair_key FROM email_accounts WHERE country_code=$1 AND registration_network_pair_key IS NOT NULL', [country]);
   return {
     total: pairs.length,
     free: pairs.filter(pair => !rows.some(row => row.pair_key === networkPairKey(pair))).length,
     occupiedAccounts: rows.filter(row => row.country_code === country && keys.has(row.pair_key)).map(row => Number(row.account_id)),
+    blockedAccounts: bound.filter(account => rows.some(row => row.pair_key === account.registration_network_pair_key &&
+      (row.country_code !== country || String(row.account_id) !== String(account.id)))).map(account => Number(account.id)),
   };
 }
 type RefreshEntry={client:IpRefresh;tail:Promise<void>;run?:TaskRun};
@@ -569,6 +595,9 @@ function launchWorker(run?:TaskRun) {
         const client = await database.connect();
         try {
           await client.query('BEGIN');
+          if (message.beforeSubmit === true) {
+            await bindRegistrationNetwork(client, country, message.row, message.windowId, run.token);
+          }
           const { status } = message.result;
           const fields = registrationFieldPatch(message.result);
           const remark = fields.registration_remark?.value ?? null;
@@ -651,16 +680,53 @@ countryHandler('system-config:get', getConfig);
 countryHandler('system-config:set', async (country, config: {refreshUrl:string;socks5:string}) => {
   const [first, ...others] = await getNetworkPairs(database, country);
   const [{ refreshUrl, socks5 }] = await saveNetworkPairs(database, country, [{ ...first, ...config }, ...others]);
+  publish(country, { type: 'network-pairs-saved' });
   return { refreshUrl, socks5 };
 });
 countryHandler('network-pairs:get', country => getNetworkPairs(database, country));
-countryHandler('network-pairs:set', (country, pairs: NetworkPair[]) => saveNetworkPairs(database, country, pairs));
+countryHandler('network-pairs:set', async (country, pairs: NetworkPair[]) => {
+  const saved = await saveNetworkPairs(database, country, pairs);
+  publish(country, { type: 'network-pairs-saved' });
+  return saved;
+});
 countryHandler('network-availability:get', networkAvailability);
 countryHandler('email-accounts:list', async country => {
   await ensureDatabase();
   const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
-  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_inventory_confirmed, e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
-  return { imports: result.rows, emails: emails.rows };
+  const pairs = await getNetworkPairs(database, country);
+  const configRows = new Map<string, number>();
+  pairs.forEach((pair, index) => {
+    if (isCompletePair(pair)) configRows.set(networkPairKey(pair), index + 1);
+  });
+  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_inventory_confirmed, e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.registration_network_pair_key, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
+  return { imports: result.rows, emails: emails.rows.map(({ registration_network_pair_key: key, ...email }) => ({
+    ...email, network_config_row: key ? configRows.get(key) ?? 'missing' : null,
+  })) };
+});
+countryHandler('email-accounts:historical-network-rows', async (country, requested: unknown) => {
+  if (!Array.isArray(requested)) return {};
+  const ids = requested.filter(id => typeof id === 'string' && /^[1-9]\d{0,18}$/.test(id)).slice(0, 20);
+  if (!ids.length) return {};
+  const { rows } = await database.query(`SELECT id, fields, bitbrowser_window_id FROM email_accounts
+    WHERE country_code=$1 AND id=ANY($2::bigint[])
+      AND registration_network_pair_key IS NULL AND bitbrowser_window_id IS NOT NULL`, [country, ids]);
+  const accounts = rows.filter(account => hasHistoricalRegistration(account.fields ?? {}));
+  if (!accounts.length) return {};
+  const pairs = (await getNetworkPairs(database, country))
+    .map((pair, index) => ({ pair, row: index + 1 })).filter(({ pair }) => isCompletePair(pair));
+  if (!pairs.length) return {};
+  const api = new BitBrowserApi(undefined, 2000);
+  const matches = await Promise.all(accounts.map(async account => {
+    try {
+      const profile = await api.detail(account.bitbrowser_window_id);
+      if (!profile) return [];
+      const matched = pairs.filter(({ pair }) => profileUsesSocks5(profile, pair.socks5));
+      return matched.length === 1 ? [[account.id, matched[0].row] as const] : [];
+    } catch {
+      return [];
+    }
+  }));
+  return Object.fromEntries(matches.flat());
 });
 countryHandler('email-accounts:set-enabled', async (country, id: number, enabled: boolean) => {
   await ensureDatabase();

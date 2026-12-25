@@ -39,6 +39,7 @@ export function networkPairKey(pair) {
 }
 export async function initializeNetworkConfig(db) {
     await db.query(`ALTER TABLE country_config ADD COLUMN IF NOT EXISTS network_pairs JSONB;
+    ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS registration_network_pair_key TEXT;
     UPDATE country_config SET network_pairs=jsonb_build_array(jsonb_build_object(
       'refreshUrl',refresh_url,'socks5',socks5,'intervalMinutes',5)) WHERE network_pairs IS NULL;
     CREATE TABLE IF NOT EXISTS desktop_network_windows (
@@ -82,24 +83,41 @@ export async function saveNetworkPairs(db, country, input) {
     return pairs;
 }
 export class NoNetworkPair extends Error {
-    constructor() { super('没有空闲的刷新链接和 SOCKS5 配置'); }
+    constructor(fixed = false) {
+        super(fixed ? '该账号原有的网络配置对正在使用，请等待释放后重试' : '没有空闲的刷新链接和 SOCKS5 配置');
+    }
 }
-export async function reserveNetworkPair(db, country, accountId, windowId, token, keepOpen, existingPairKey) {
+export async function bindRegistrationNetwork(db, country, accountId, windowId, token) {
+    const result = await db.query(`UPDATE email_accounts a SET registration_network_pair_key=n.pair_key
+    FROM desktop_network_windows n
+    WHERE a.country_code=$1 AND a.id=$2 AND a.bitbrowser_window_id=$3
+      AND n.country_code=a.country_code AND n.account_id=a.id AND n.window_id=a.bitbrowser_window_id
+      AND n.run_token=$4 AND (a.registration_network_pair_key IS NULL OR a.registration_network_pair_key=n.pair_key)`, [country, accountId, windowId, token]);
+    if (!result.rowCount)
+        throw new Error('无法确认注册窗口使用的网络配置对，已停止提交');
+}
+export async function reserveNetworkPair(db, country, accountId, windowId, token, keepOpen, existingPairKey, historicalPairKey) {
     const client = await db.connect();
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(631292702)');
         const pairs = (await getNetworkPairs(client, country)).filter(isCompletePair);
+        const { rows: [account] } = await client.query('SELECT registration_network_pair_key FROM email_accounts WHERE country_code=$1 AND id=$2', [country, accountId]);
+        const boundKey = account?.registration_network_pair_key;
+        if (boundKey && !pairs.some(pair => networkPairKey(pair) === boundKey)) {
+            throw new Error('该账号注册时绑定的网络配置对已不在系统配置中，请恢复原配置对');
+        }
+        const requiredKey = boundKey ?? historicalPairKey ?? existingPairKey;
         const { rows } = await client.query('SELECT * FROM desktop_network_windows');
         const own = rows.find(row => row.country_code === country && String(row.account_id) === String(accountId));
         const pair = own
-            ? pairs.find(pair => networkPairKey(pair) === own.pair_key)
+            ? pairs.find(pair => networkPairKey(pair) === own.pair_key && (!requiredKey || own.pair_key === requiredKey))
             : pairs.find(pair => {
                 const key = networkPairKey(pair);
-                return (!existingPairKey || existingPairKey === key) && !rows.some(row => row.pair_key === key);
+                return (!requiredKey || requiredKey === key) && !rows.some(row => row.pair_key === key);
             });
         if (!pair || (own && (own.window_id !== windowId || own.owner_pid !== 0)))
-            throw new NoNetworkPair();
+            throw new NoNetworkPair(!!(boundKey ?? historicalPairKey));
         const key = networkPairKey(pair);
         await client.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open)
       VALUES($1,$2,$3,$4,$5,$6,$7)

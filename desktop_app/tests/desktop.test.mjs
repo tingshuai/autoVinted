@@ -172,7 +172,7 @@ test('stage 2: email registration preparation fills only the bound email and rep
   const page = {
     url: () => 'https://www.vinted.co.uk/member/register/email',
     locator: selector => selector === 'input[name="email"]'
-      ? { count: async () => 1, isVisible: async () => true, fill: async value => { email = value; }, inputValue: async () => email }
+      ? { count: async () => 1, isVisible: async () => true, click: async () => {}, fill: async value => { email = value; }, pressSequentially: async value => { email += value; }, inputValue: async () => email }
       : { evaluateAll: async () => ['realName', 'login', 'password', 'zipCode'] },
   };
   const result = await prepareEmailRegistration(page, 'first@example.test', gbPolicy.platformUrl);
@@ -185,7 +185,7 @@ test('stage 2: registration preparation records separate field entry and missing
   const page = {
     url: () => 'https://www.vinted.co.uk/member/register/email',
     locator: selector => selector === 'input[name="email"]'
-      ? { count: async () => 1, isVisible: async () => true, fill: async value => { email = value; }, inputValue: async () => email }
+      ? { count: async () => 1, isVisible: async () => true, click: async () => {}, fill: async value => { email = value; }, pressSequentially: async value => { email += value; }, inputValue: async () => email }
       : { evaluateAll: async () => ['realName', 'password', 'zipCode'] },
   };
   const runStep = async (name, operation) => { names.push(name); return operation(); };

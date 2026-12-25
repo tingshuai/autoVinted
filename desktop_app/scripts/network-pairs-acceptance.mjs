@@ -7,7 +7,7 @@ import { _electron as electron } from 'playwright';
 import { expect } from 'playwright/test';
 import electronPath from 'electron';
 import pg from 'pg';
-import { getNetworkPairs, reserveNetworkPair, saveNetworkPairs, NoNetworkPair } from '../dist-electron/network-config.js';
+import { bindRegistrationNetwork, getNetworkPairs, networkPairKey, reserveNetworkPair, saveNetworkPairs, NoNetworkPair } from '../dist-electron/network-config.js';
 import { scheduleBanReviews, claimBanReview, finishBanReview } from '../dist-electron/ban-review.js';
 import { paymentProviderFromDisclosure } from '../dist-electron/wallet-provider.js';
 
@@ -32,7 +32,10 @@ const api = createServer(async (request,response) => {
     if (id !== 'retained-window' || !holdRetainedProcess) openWindows.delete(id);
   }
   const data = request.url === '/browser/pids/alive'
-    ? Object.fromEntries(ids.filter(window => openWindows.has(window)).map(window => [window, 200])) : {};
+    ? Object.fromEntries(ids.filter(window => openWindows.has(window)).map(window => [window, 200]))
+    : request.url === '/browser/detail' && id === 'banned-window'
+      ? { id, proxyType: 'socks5', host: 'second.example.invalid', port: 1080, proxyUserName: 'fixture' }
+      : {};
   response.setHeader('Content-Type','application/json');
   response.end(JSON.stringify({success:true,data}));
 });
@@ -99,13 +102,72 @@ try {
   await page.getByLabel('邮箱账号', {exact:true}).click();
   await page.getByRole('button',{name:'刷新',exact:true}).click();
   const spare = page.locator('tr').filter({hasText:'spare@example.invalid'});
-  const appeal = page.locator('tr').filter({hasText:'banned@example.invalid'}).getByRole('button',{name:'申诉',exact:true});
+  await expect(page.getByRole('columnheader', { name: '网络配置', exact: true })).toBeVisible();
+  await expect(spare.getByRole('cell', { name: '未绑定', exact: true })).toBeVisible();
+  const banned = page.locator('tr').filter({hasText:'banned@example.invalid'});
+  const appeal = banned.getByRole('button',{name:'申诉',exact:true});
+  await expect(banned.getByRole('cell', { name: '第 2 行（历史匹配）', exact: true })).toBeVisible();
   for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeDisabled();
   await expect(appeal).toBeDisabled();
   await db.query('DELETE FROM desktop_network_windows WHERE pair_key=(SELECT pair_key FROM desktop_network_windows LIMIT 1)');
   for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeEnabled();
   await expect(appeal).toBeEnabled();
   evidence('All four eligible row actions reflect occupied pairs and recover when a pair is released');
+
+  await db.query('DELETE FROM desktop_network_windows');
+  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'),
+    [pairs[0], pairs[1], { ...pairs[1], refreshUrl: 'https://different.example.invalid/' }]);
+  await expect(banned.getByRole('cell', { name: '未绑定', exact: true })).toBeVisible();
+  assert.deepEqual(await page.evaluate(() => window.desktop.getHistoricalNetworkRows(['51'], 'GB')), {});
+  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[0]]);
+  assert.deepEqual(await page.evaluate(() => window.desktop.getHistoricalNetworkRows(['51'], 'GB')), {});
+  await expect(banned.getByRole('cell', { name: '未绑定', exact: true })).toBeVisible();
+  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), pairs);
+  await expect(banned.getByRole('cell', { name: '第 2 行（历史匹配）', exact: true })).toBeVisible();
+  assert.deepEqual(await page.evaluate(() => window.desktop.getHistoricalNetworkRows(['50', '51'], 'GB')), { 51: 2 });
+  assert.equal((await db.query('SELECT registration_network_pair_key FROM email_accounts WHERE id=51')).rows[0].registration_network_pair_key, null);
+  evidence('Historical SOCKS5 lookup displays unique saved-profile matches, hides ambiguous and missing matches, and leaves the registration binding unchanged');
+  const originalKey = networkPairKey(pairs[1]);
+  const otherToken = randomUUID();
+  await reserveNetworkPair(db, 'GB', 51, 'banned-window', otherToken, false);
+  const registrationToken = randomUUID();
+  const registeredPair = await reserveNetworkPair(db, 'GB', 50, 'spare-window', registrationToken, false);
+  assert.equal(registeredPair.key, originalKey);
+  await bindRegistrationNetwork(db, 'GB', 50, 'spare-window', registrationToken);
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(spare.getByRole('cell', { name: '第 2 行', exact: true })).toBeVisible();
+  const displayedAccounts = await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
+  const displayed = displayedAccounts.emails.find(account => account.email === 'spare@example.invalid');
+  assert.equal(displayed.network_config_row, 2);
+  for (const secret of [originalKey, pairs[1].refreshUrl, pairs[1].socks5]) {
+    assert.ok(!JSON.stringify(displayed).includes(secret));
+  }
+  await assert.rejects(bindRegistrationNetwork(db, 'GB', 50, 'spare-window', otherToken), /停止提交/);
+  await db.query('DELETE FROM desktop_network_windows');
+  assert.equal((await db.query('SELECT registration_network_pair_key FROM email_accounts WHERE id=50')).rows[0].registration_network_pair_key, originalKey);
+  const reopened = await reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), true);
+  assert.equal(reopened.key, originalKey);
+  assert.equal(reopened.reusedOpenWindow, false);
+  await db.query('DELETE FROM desktop_network_windows');
+  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[1], pairs[0]]);
+  await expect(spare.getByRole('cell', { name: '第 1 行', exact: true })).toBeVisible();
+  await reserveNetworkPair(db, 'GB', 51, 'banned-window', randomUUID(), false);
+  await assert.rejects(reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false),
+    error => error instanceof NoNetworkPair && /原有/.test(error.message));
+  for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeDisabled();
+  const blockedScreenshot = path.join(profile, 'bound-pair-busy.png');
+  await page.screenshot({ path: blockedScreenshot, fullPage: true });
+  await db.query('DELETE FROM desktop_network_windows');
+  await expect(spare.getByRole('button',{name:'打开',exact:true})).toBeEnabled();
+  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[0]]);
+  await expect(spare.getByRole('cell', { name: '原配置已移除', exact: true })).toBeVisible();
+  await assert.rejects(reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false), /请恢复原配置对/);
+  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[0], { ...pairs[1], intervalMinutes: 11 }]);
+  await expect(spare.getByRole('cell', { name: '第 2 行', exact: true })).toBeVisible();
+  evidence('Account network column shows current system row, missing and unbound states without disclosing configuration secrets');
+  assert.equal((await reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false)).pair.intervalMinutes, 11);
+  await db.query('DELETE FROM desktop_network_windows');
+  evidence('Registration pair survives window release, blocks fallback when occupied or deleted, and restores with the original pair', { screenshot: blockedScreenshot });
 
   assert.equal(paymentProviderFromDisclosure('Your Vinted Balance is managed by Mango Pay and its terms mention VintedPay.'), 'MangoPay');
   assert.equal(paymentProviderFromDisclosure('Your Vinted Balance is managed by Vinted Pay; privacy: MangoPay'), 'VintedPay');
@@ -160,10 +222,11 @@ try {
   await db.query("UPDATE desktop_network_windows SET owner_pid=0 WHERE run_token=$1",[retained]);
   await expect.poll(() => closeAttempts.has('retained-window'),{timeout:10_000}).toBe(true);
   assert.ok(openWindows.has('retained-window'));
-  assert.deepEqual(await availability(),{total:2,free:1,occupiedAccounts:[100]});
+  assert.deepEqual(await availability(),{total:2,free:1,occupiedAccounts:[100],blockedAccounts:[]});
   holdRetainedProcess = false;
   await expect.poll(availability,{timeout:10_000}).toMatchObject({total:2,free:2,occupiedAccounts:[]});
   assert.equal(openWindows.size,0);
+  assert.equal((await reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false)).key, originalKey);
   evidence('Application restart reconciles closed windows and preserves a live lease until retention expires');
 } finally {
   await app?.close();

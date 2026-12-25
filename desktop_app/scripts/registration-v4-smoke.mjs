@@ -18,7 +18,7 @@ try {
     await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: true }); void win.loadURL('about:blank'); });
     return opened;
   };
-  let scenario = 'ban', submittedPassword, posts = 0, activations = 0;
+  let scenario = 'ban', submittedPassword, posts = 0, activations = 0, midInputVerified = false;
   let settingsEmailVerified = false;
   let externalRequests = 0;
   await page.context().route(/^https?:\/\//, route => {
@@ -45,7 +45,19 @@ try {
       <label for="login">Username</label><input id="login" name="login" autocomplete="username" required>
       <label for="email">Email</label><input id="email" name="email" type="email" required>
       <label for="password">Password</label><input id="password" name="password" type="password" minlength="8" maxlength="64" pattern=".{8,64}" required>
-      <input id="terms" type="checkbox" required><label for="terms">I accept the terms</label><button type="submit">Continue</button></form>`;
+      <input id="terms" type="checkbox" required><label for="terms">I accept the terms</label><button type="submit">Continue</button></form>
+      ${scenario === 'mid-input-consent' ? `<script>
+        window.consentClicks = 0;
+        document.querySelector('#email').addEventListener('input', event => {
+          if (event.target.value.length !== 5 || document.querySelector('#onetrust-accept-btn-handler')) return;
+          const cover = document.createElement('div');
+          cover.style = 'position:fixed;inset:0;background:white;z-index:9999';
+          cover.innerHTML = '<h2>Your privacy preferences</h2><button id="onetrust-accept-btn-handler">Accept all</button>';
+          document.body.append(cover);
+          cover.querySelector('button').onclick = () => { window.consentClicks++; cover.remove(); };
+          cover.querySelector('button').focus();
+        });
+      </script>` : ''}`;
     else if (url.pathname === '/') html = (scenario==='skeleton-home-email'?'<header>Loading profile</header>':'<header><button data-testid="user-menu-button">Profile</button></header>') + (scenario === 'challenge-home' ? '<button id="onetrust-accept-btn-handler" onclick="this.remove()">Accept all</button><iframe title="Verification system" src="/challenge-frame" style="position:fixed;inset:0;width:100%;height:100%;z-index:9999"></iframe><script>setTimeout(()=>document.querySelector("iframe").remove(),6000)</script>' : '<script src="/slow-page-script"></script>');
     else if (url.pathname === '/users/verification/email') html = '<h1>Email verification</h1><p>fixture@outlook.com</p><input><button>Verify</button>';
     else if (url.pathname === '/users/verification/phone') html = '<h1>Add a phone number to secure your account</h1>';
@@ -54,7 +66,7 @@ try {
     await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body>${style}${html}</body></html>` });
   });
   let settingsVerificationCalls=0;
-  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent'];
+  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent'];
   for (scenario of scenarios) {
     settingsEmailVerified=false;
     const writes = [];
@@ -71,6 +83,11 @@ try {
         await page.goto('https://www.vinted.co.uk/users/verification/phone');
       } : undefined,
     }, async (name, operation) => {
+      if (scenario === 'mid-input-consent' && name === '提交注册表单') {
+        assert.equal(await page.locator('#email').inputValue(), 'fixture@outlook.com');
+        assert.equal(await page.evaluate(() => window.consentClicks), 1);
+        midInputVerified = true;
+      }
       try { return await operation(); }
       catch (error) { console.error(name, error); throw error; }
     }, async result => {
@@ -105,6 +122,7 @@ try {
     }
   }
   assert.equal(posts, scenarios.length, 'One registration submission per explicit run');
+  if (scenarios.includes('mid-input-consent')) assert.ok(midInputVerified, 'Interrupted field must be verified before submission');
   assert.equal(settingsVerificationCalls,scenarios.filter(s=>['home-email','skeleton-home-email'].includes(s)).length,'Homepage registration must verify pending email through confirmed settings');
   scenario = 'unverified';
   await page.goto('https://www.vinted.co.uk/', { waitUntil: 'commit' });

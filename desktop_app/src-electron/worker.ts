@@ -8,7 +8,8 @@ import { verifyRegistrationEmail } from './email-verification.js';
 import { enrichWalletProvider } from './wallet-enrichment.js';
 import { appealAccount } from './appeal.js';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +32,58 @@ const sessions = new Map<string, { browser: Browser; context: BrowserContext; pa
 const flowHashes = Object.fromEntries(['registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','window-cleanup.js','worker.js'].map(name =>
   [name,createHash('sha256').update(fs.readFileSync(new URL(name,import.meta.url))).digest('hex')]));
 const emit = (event: unknown) => { if (process.connected) process.send?.(event, () => {}); };
+const execFileAsync = promisify(execFile);
+const passwordPromptMonitors = new Map<string, { timer: ReturnType<typeof setInterval>; accountRow: number; windowSeq?: string }>();
+function passwordPromptHelper() {
+  const base = path.dirname(fileURLToPath(import.meta.url));
+  const script = [path.join(base, '..', 'scripts', 'dismiss-password-prompt.py'), path.join(base, '..', '..', 'dismiss-password-prompt.py')].find(p => fs.existsSync(p));
+  const python = process.env.AUTOVINTED_XINLAN_UI_PYTHON ?? 'D:/CodexData/CodexDownloads/xinlan-ui-venv/Scripts/python.exe';
+  return script && fs.existsSync(python) ? { script, python } : undefined;
+}
+async function recordPasswordPrompt(accountRow: number, windowId: string, result: Record<string, unknown>) {
+  const runId = randomUUID(), stepId = randomUUID(), now = new Date().toISOString();
+  await ensureRecorder();
+  await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Dismiss browser save-password prompt', flow_version: 'desktop-email-v5', status: 'running', app_name: 'BitBrowser Desktop', metadata_json: { account_row: accountRow, window_id: windowId, module_hashes: flowHashes } });
+  await recorderRequest('POST', '/steps', { id: stepId, run_id: runId, seq: 1, action: '核对绑定窗口的保存密码提示并点击 Never', status: 'running', started_at: now, metadata_json: { account_row: accountRow, window_id: windowId, ...result } });
+  await recorderRequest('PATCH', `/steps/${stepId}`, { status: result.handled ? 'passed' : 'failed', ended_at: new Date().toISOString(), metadata_json: { account_row: accountRow, window_id: windowId, ...result } });
+  await recorderRequest('PATCH', `/runs/${runId}`, { status: result.handled ? 'passed' : 'failed', ended_at: new Date().toISOString(), result_code: result.handled ? 'never_clicked' : 'prompt_not_dismissed', summary: String(result.reason ?? '已点击 Never') });
+}
+function stopPasswordPromptMonitor(windowId: string) {
+  const monitor = passwordPromptMonitors.get(windowId);
+  if (monitor) clearInterval(monitor.timer);
+  passwordPromptMonitors.delete(windowId);
+}
+function startPasswordPromptMonitor(account: Pick<Account, 'row' | 'windowId' | 'windowSeq'>) {
+  const windowId = account.windowId;
+  if (process.platform !== 'win32' || !windowId || !passwordPromptHelper()) return;
+  const existing = passwordPromptMonitors.get(windowId);
+  const suppliedSeq = Number(account.windowSeq) > 0 ? String(account.windowSeq) : '';
+  if (existing) { existing.accountRow = account.row; existing.windowSeq = suppliedSeq || existing.windowSeq; return; }
+  const monitor = { timer: undefined as unknown as ReturnType<typeof setInterval>, accountRow: account.row, windowSeq: suppliedSeq };
+  let checking = false;
+  const check = async () => {
+    if (checking || !sessions.has(windowId)) return;
+    checking = true;
+    try {
+      const helper = passwordPromptHelper();
+      if (!helper) return;
+      const detail = monitor.windowSeq ? undefined : await bitbrowser.detail(windowId);
+      const seq = monitor.windowSeq || String(detail?.seq ?? detail?.serial ?? '');
+      const pid = Number(await bitbrowser.pids(windowId));
+      if (!/^\d+$/.test(seq) || !Number.isSafeInteger(pid) || pid <= 0) return;
+      monitor.windowSeq = seq;
+      const { stdout } = await execFileAsync(helper.python, [helper.script, '--pid', String(pid), '--window-seq', seq], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+      const result = JSON.parse(stdout) as Record<string, unknown>;
+      if (result.detected || result.handled) await recordPasswordPrompt(monitor.accountRow, windowId, result);
+    } catch (error) {
+      console.error('保存密码提示检查失败', error instanceof Error ? error.message : String(error));
+    } finally { checking = false; }
+  };
+  monitor.timer = setInterval(() => { void check(); }, 2000);
+  monitor.timer.unref();
+  passwordPromptMonitors.set(windowId, monitor);
+  void check();
+}
 emit({type:'worker-loaded',pid:process.pid,hashes:flowHashes,loadedAt:new Date().toISOString()});
 const bindingWaiters = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
 process.on('message', (message: any) => {
@@ -202,6 +255,7 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
     status('窗口已创建', undefined, { windowId: account.windowId, windowSeq: account.windowSeq });
     status('窗口启动中'); const pid = await step('Open BitBrowser and connect its CDP session', async () => { const alive = await bitbrowser.pids(account.windowId!); await openCdp(account.windowId!); return alive; });
     const { page } = sessions.get(account.windowId) as { browser: Browser; context: BrowserContext; page: import('playwright').Page };
+    startPasswordPromptMonitor(account);
     const detail = await step('Read back BitBrowser window sequence', () => bitbrowser.detail(account.windowId!));
     const windowSeq = String(window.seq ?? window.serial ?? detail?.seq ?? detail?.serial ?? '');
     const adPhoneNumber = windowSeq || account.windowId;
@@ -236,6 +290,7 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
   return terminal === 'passed';
 }
 async function closeWindow(id: string) {
+  stopPasswordPromptMonitor(id);
   const session = sessions.get(id); sessions.delete(id);
   // The official API still works when a stalled CDP connection cannot disconnect.
   await closeAccountWindow(bitbrowser,id);
@@ -327,6 +382,7 @@ async function recordRegistration<Result extends RegistrationResult | { status: 
   await ensureRecorder();
   const runId = randomUUID();
   await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: login ? 'Vinted bound account login check' : appeal ? '申述' : 'Vinted email registration', flow_version: 'desktop-email-v5', status: 'running', app_name: 'BitBrowser Desktop', labels_json: login ? ['bitbrowser', 'login', 'open-window'] : appeal ? ['bitbrowser', 'appeal'] : ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow, module_hashes:flowHashes } });
+  startPasswordPromptMonitor(account);
   let seq = 0;
   const step = async <T,>(name: string, operation: () => Promise<T>, evidence: Record<string, unknown> = {}) => {
     const id = randomUUID(), started = Date.now(); seq++;
@@ -385,11 +441,11 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
           verifyVintedPage(session!.page.url(), workflow.browserProfile.platformUrl);
         });
       }
-      const save = async (result: RegistrationResult) => {
+      const save = async (result: RegistrationResult, beforeSubmit = false) => {
         await new Promise<void>((resolve, reject) => {
         const requestId = randomUUID();
         bindingWaiters.set(requestId, { resolve, reject });
-        emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId, result });
+        emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId, result, beforeSubmit });
         setTimeout(() => {
           if (bindingWaiters.delete(requestId)) reject(new Error('未收到注册结果写入确认，可重新进入核查'));
         }, 10000).unref();

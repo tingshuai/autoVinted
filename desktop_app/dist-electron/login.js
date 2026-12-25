@@ -1,10 +1,11 @@
 import { pendingVerificationFromSettings } from './verification-status.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { verifyVintedPage } from './registration.js';
+import { clickRegistrationControl } from './human-input.js';
 export async function acceptPrivacy(page) {
     const button = page.getByRole('button', { name: /^(Accept all|Accetta tutt[oi])$/i }).filter({ visible: true });
     if (await button.count() === 1)
-        await button.click();
+        await clickRegistrationControl(button);
 }
 const authenticationPath = /^\/member\/(?:login|register|signup)(?:\/|$)/;
 const loginEntry = (page) => page.getByTestId('header--login-button').filter({ visible: true });

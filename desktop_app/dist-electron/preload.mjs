@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('desktop', {
     setNetworkPairs: (pairs, country = 'GB') => ipcRenderer.invoke('network-pairs:set', country, pairs),
     importTxt: (text) => ipcRenderer.invoke('accounts:parse', text),
     listEmailAccounts: (country = 'GB') => ipcRenderer.invoke('email-accounts:list', country),
+    getHistoricalNetworkRows: (ids, country = 'GB') => ipcRenderer.invoke('email-accounts:historical-network-rows', country, ids),
     openBoundWindow: (id, country = 'GB') => ipcRenderer.invoke('email-accounts:open-window', country, id),
     setEmailEnabled: (id, enabled, country = 'GB') => ipcRenderer.invoke('email-accounts:set-enabled', country, id, enabled),
     setShopStatus: (id, shopStatus, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
