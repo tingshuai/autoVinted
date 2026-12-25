@@ -9,7 +9,7 @@ export function registrationEligibility(fields = {}) {
         || registeredLegacyStatuses.has(fieldValue(fields, 'shop_status')))
         return 'registered';
     if (['registration_submitted_at', 'registration_attempt', 'registration_password_attempt', 'shop_name', 'shop_password', 'registration_date']
-        .some(key => fieldValue(fields, key)))
+        .some(key => Boolean(fieldValue(fields, key))))
         return 'review';
     // Unknown and future states fail closed until their meaning is established.
     return ['未注册', '注册失败'].includes(fieldValue(fields, 'shop_status')) ? 'eligible' : 'review';

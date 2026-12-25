@@ -13,7 +13,7 @@ contextBridge.exposeInMainWorld('desktop', {
   updateRefreshUrl: (id: number, refreshUrl: string, country = 'GB') => ipcRenderer.invoke('email-accounts:update-refresh-url', country, id, refreshUrl),
   deleteEmailAccount: (id: number, country = 'GB') => ipcRenderer.invoke('email-accounts:delete', country, id),
   importEmailFile: (filename: string, contents: string | ArrayBuffer, country = 'GB') => ipcRenderer.invoke('email-accounts:import', country, filename, contents),
-  start: (accounts: unknown[], concurrency: number, country = 'GB', launchAccount = false) => ipcRenderer.invoke('queue:start', country, accounts, concurrency, launchAccount),
+  start: (accounts: unknown[], concurrency: number, country = 'GB', launchAccount = false, source?: 'account-row') => ipcRenderer.invoke('queue:start', country, accounts, concurrency, launchAccount, source),
   startAppeal: (id: number, country = 'GB') => ipcRenderer.invoke('appeal:start', country, id),
   startRegistration: (account: unknown, country = 'GB') => ipcRenderer.invoke('registration:start', country, account),
   stop: (country = 'GB') => ipcRenderer.invoke('queue:stop', country),

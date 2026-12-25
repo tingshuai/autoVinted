@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
 import { loginBoundAccount, inspectAccountSession } from '../dist-electron/login.js';
-const app = await electron.launch({ executablePath: electronPath, args: ['.'] });
+import {mkdtemp} from 'node:fs/promises';
+process.env.VINTED_SCENARIO_SCREENSHOT_DIR=await mkdtemp('D:/CodexData/CodexDownloads/login-scenario-fixture-');
+const app = await electron.launch({ executablePath: electronPath, args: ['--user-data-dir='+process.env.VINTED_SCENARIO_SCREENSHOT_DIR+'/profile','scripts/browser-fixture.cjs'] });
 try {
   const page = await app.firstWindow();
   page.context().newPage = async () => {
     const opened = app.waitForEvent('window');
-    await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: false }); void win.loadURL('about:blank'); });
+    await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: true }); void win.loadURL('about:blank'); });
     return opened;
   };
   let logged = false, scenario = 'normal', submits = 0;
@@ -22,6 +24,7 @@ try {
       return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/")</script>' });
     }
     let html = '<header><button data-testid="user-menu-button">Profile</button></header>';
+    if (path === '/' && scenario === 'ban-heading') html += '<h1>Your account is blocked</h1>';
     if (path === '/settings/account') {
       if (!logged) return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/member/login")</script>' });
       if (scenario === 'ban') return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/main/banned")</script>' });
@@ -44,7 +47,14 @@ try {
     const result = await inspectAccountSession(page, options.platformUrl, options.email);
     assert.equal(result?.status, status, JSON.stringify({ scenario, logged, result, submits }));
   }
+  scenario = 'unverified';
+  await page.goto(new URL('/main/banned', options.platformUrl).href);
+  assert.equal((await inspectAccountSession(page, options.platformUrl, options.email))?.status, '已封禁', 'Bound ban URL takes priority over accessible unverified settings');
+  scenario = 'ban-heading';
+  await page.goto(options.platformUrl);
+  assert.equal((await inspectAccountSession(page, options.platformUrl, options.email))?.status, '已封禁', 'Visible ban heading takes priority over accessible settings');
   scenario = 'mismatch';
+  await page.goto(options.platformUrl);
   await assert.rejects(inspectAccountSession(page, options.platformUrl, options.email), /不一致/);
   logged = false;
   assert.equal((await loginBoundAccount(page, { ...options, password: undefined }, step)).status, '未知');

@@ -30,7 +30,7 @@ const restart = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-
 `], { encoding: 'utf8', timeout: 45000, env: { ...process.env, VINTED_RESTART_EXE: electronPath, VINTED_RESTART_CWD: process.cwd() } });
 assert.equal(restart.status, 0, restart.stderr);
 const hashes = {};
-for (const file of ['main.js', 'worker.js', 'registration.js', 'login.js', 'appeal.js', 'browser-tabs.js', 'email-verification.js', 'wallet-provider.js', 'wallet-enrichment.js', 'runtime-safety.js', 'registration-eligibility.js', 'registration-result.js', 'shared.js']) {
+for (const file of ['main.js', 'worker.js', 'auto-appeal.js', 'account-locks.js', 'ban-review-page.js', 'ban-review-worker.js', 'adapters.js', 'vinted-mail.js', 'registration.js', 'login.js', 'appeal.js', 'browser-tabs.js', 'email-verification.js', 'registration-evidence.js', 'window-cleanup.js', 'wallet-provider.js', 'wallet-enrichment.js', 'runtime-safety.js', 'registration-eligibility.js', 'registration-result.js', 'shared.js', 'xinlan-inventory.js', 'xinlan-settings.js', 'xinlan-settings-ui.js', 'xinlan-client.js', 'xinlan-groups.js', 'bhmailer-api.js']) {
   hashes[file] = createHash('sha256').update(await readFile(`dist-electron/${file}`)).digest('hex');
 }
 const evidence = { pid: Number(restart.stdout.trim()), restartedAt: new Date().toISOString(), hashes };

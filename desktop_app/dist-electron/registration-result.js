@@ -1,15 +1,55 @@
 import { registrationEligibility } from './registration-eligibility.js';
+/** Recover the saved username for an accepted submission, and its password only when missing. */
+export function recoverAcceptedRegistration(result, fields) {
+    if (registrationEligibility({ shop_status: result.status }) !== 'registered'
+        || fields.registration_rejected
+        || !fields.registration_attempt
+        || !fields.registration_submitted_at || !Number.isFinite(Date.parse(fields.registration_submitted_at)))
+        return result;
+    return { ...result, submitted: true,
+        ...(fields.shop_password || !fields.registration_password_attempt ? {} : { shopPassword: fields.registration_password_attempt }),
+        attemptedUsername: fields.registration_attempt, username: fields.registration_attempt,
+        registrationSubmittedAt: fields.registration_submitted_at };
+}
+export function registrationFormRejection(text) {
+    if (/this email is already registered on Vinted|(?:email|e-mail).{0,30}(?:already registered|already in use)|email.{0,30}già registrat/i.test(text)) {
+        return { status: '未知', remark: '平台明确提示该邮箱已注册；须通过打开核实已有账号，不重复注册，不把本次候选密码当作店铺密码', registrationConfirmed: true, registrationRejected: 'email-already-registered' };
+    }
+    return { status: '注册失败', remark: '注册表单报告错误', registrationRejected: 'form-error' };
+}
+/** Every new account remark is a timestamped append-only entry. */
+export function formatRemarkEntry(remark, at = new Date()) {
+    const text = remark.trim();
+    if (!text)
+        return null;
+    const timestamp = at.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+    return `[${timestamp}] ${text}`;
+}
 export function registrationFieldPatch(result) {
     if (!['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status))
         throw new Error('注册状态无效');
     const fields = {
         shop_status: { label: '店铺状态', value: result.status },
-        registration_remark: { label: '备注', value: result.remark || null },
+        ...(result.remark?.trim() ? { registration_remark: { label: '备注', value: formatRemarkEntry(result.remark) } } : {}),
     };
+    // The shop-status field is authoritative; do not leave an earlier pending
+    // state looking current after a later, verified status transition.
+    const pendingOrder = ['待验证邮箱', '待验证手机号', '待验证身份ID'];
+    const nextPending = pendingOrder.indexOf(result.status);
+    if (nextPending >= 0)
+        for (const status of pendingOrder.slice(0, nextPending)) {
+            fields[`verification_${status === '待验证邮箱' ? 'email' : status === '待验证手机号' ? 'phone' : 'identity'}_completed`] = { value: 'true' };
+        }
+    if (result.status === '正常') {
+        for (const kind of ['email', 'phone', 'identity'])
+            fields[`verification_${kind}_completed`] = { value: 'true' };
+    }
     const attempted = result.attemptedUsername || result.username;
-    if (result.submitted || registrationEligibility({ shop_status: result.status }) === 'registered') {
+    if (result.registrationConfirmed || result.submitted || registrationEligibility({ shop_status: result.status }) === 'registered') {
         fields.registration_confirmed = { value: 'true' };
     }
+    if (result.registrationRejected)
+        fields.registration_rejected = { value: result.registrationRejected };
     if (attempted)
         fields.registration_attempt = { value: attempted };
     if (result.passwordCandidate)
@@ -19,7 +59,12 @@ export function registrationFieldPatch(result) {
             throw new Error('未确认提交成功，不得写入店铺密码');
         fields.shop_password = { label: '店铺密码', value: result.shopPassword };
     }
-    if (['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result.status) && result.username)
+    // A confirmed submission saves the chosen username immediately, even while
+    // the account is awaiting a later status review. This is independent of the
+    // persistent registration eligibility fact above.
+    if (result.submitted && attempted)
+        fields.shop_name = { label: '店铺名', value: attempted };
+    else if (['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result.status) && result.username)
         fields.shop_name = { label: '店铺名', value: result.username };
     if (result.paymentMethod)
         fields.payment_method = { label: '支付方式', value: result.paymentMethod };

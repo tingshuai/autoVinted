@@ -37,6 +37,14 @@ test('only clearly unregistered accounts without submission evidence are eligibl
   }
 });
 
+test('empty imported registration columns are not evidence of a prior submission', () => {
+  const fields = Object.fromEntries(['shop_name','shop_password','registration_date','registration_submitted_at','registration_attempt','registration_password_attempt'].map(key => [key, { label: key, value: null }]));
+  fields.shop_status = { value: '未注册' };
+  assert.equal(registrationEligibility(fields), 'eligible');
+  fields.registration_submitted_at = { value: '2026-12-24T11:00:00.000Z' };
+  assert.equal(registrationEligibility(fields), 'review');
+});
+
 test('historical migration persists registration facts by country, is idempotent and preserves unknown results', async () => {
   const rows = [
     { id: 1, country_code: 'GB', fields: { shop_status: { value: '待验证邮箱' } } },

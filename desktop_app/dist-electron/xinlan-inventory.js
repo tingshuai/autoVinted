@@ -1,42 +1,96 @@
-import { spawn } from 'node:child_process';
-import path from 'node:path';
-export function readXinlanGroup(scriptDir, filename, emails) {
-    const python = process.env.AUTOVINTED_XINLAN_PYTHON ??
-        'D:/CodexData/CodexDownloads/desktop-automation/venv/Scripts/python.exe';
-    return new Promise(resolve => {
-        const child = spawn(python, ['-I', path.join(scriptDir, 'xinlan_inventory.py')], {
-            windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
-        });
-        let output = '';
-        const timer = setTimeout(() => {
-            child.kill();
-            resolve({ error: '心蓝分组核验超时' });
-        }, Math.min(2147483647, 150000 + 15000 * emails.length));
-        child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
-        child.on('error', () => {
-            clearTimeout(timer);
-            resolve({ error: '心蓝核验程序不可用' });
-        });
-        child.on('close', code => {
-            clearTimeout(timer);
-            if (code === 0) {
-                try {
-                    const data = JSON.parse(output);
-                    if (Array.isArray(data.members) && data.members.every((e) => typeof e === 'string')) {
-                        const expected = new Set(emails.map(email => email.toLowerCase()));
-                        resolve({ members: data.members.filter((email) => expected.has(email)) });
-                        return;
-                    }
-                    if (typeof data.error === 'string') {
-                        resolve({ error: data.error });
-                        return;
-                    }
-                }
-                catch { /* No reliable receipt. */ }
+import { setTimeout as delay } from 'node:timers/promises';
+import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
+import { assignXinlanSourceGroup } from './xinlan-groups.js';
+async function readInventory(api) {
+    try {
+        return await api.accountEmails();
+    }
+    catch (error) {
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await delay(2000);
+            try {
+                return await api.accountEmails();
             }
-            resolve({ error: '未收到心蓝分组核验结果' });
-        });
-        child.stdin.on('error', () => { });
-        child.stdin.end(JSON.stringify({ filename, emails }));
-    });
+            catch { /* Allow the client to sign in. */ }
+        }
+        throw error;
+    }
+}
+export async function syncStoredXinlanAccounts(database, country, accounts, sourceGroup) {
+    const verifier = await database.connect();
+    try {
+        await verifier.query('SELECT pg_advisory_lock(631292702)');
+        const receipt = await syncXinlanInventory(accounts);
+        if (receipt.confirmed.length || receipt.absent.length) {
+            await verifier.query(`UPDATE email_accounts SET xinlan_inventory_confirmed=lower(trim(email))=ANY($2::text[])
+        WHERE country_code=$1 AND lower(trim(email))=ANY($3::text[])`, [country, receipt.confirmed, [...receipt.confirmed, ...receipt.absent]]);
+        }
+        let groupVerified = 0;
+        let groupError;
+        if (sourceGroup && receipt.confirmed.length) {
+            try {
+                const group = await assignXinlanSourceGroup(receipt.confirmed, sourceGroup.name);
+                await verifier.query(`UPDATE email_accounts SET xinlan_verified_group=$1
+          WHERE country_code=$2 AND import_id=$3 AND lower(trim(email))=ANY($4::text[])`, [group.name, country, sourceGroup.importId, receipt.confirmed]);
+                groupVerified = group.verified;
+            }
+            catch (error) {
+                groupError = error instanceof Error ? error.message : '心蓝分组同步失败';
+            }
+        }
+        return { ...receipt, groupVerified, groupError };
+    }
+    finally {
+        try {
+            await verifier.query('SELECT pg_advisory_unlock(631292702)');
+        }
+        finally {
+            verifier.release();
+        }
+    }
+}
+export async function syncXinlanInventory(accounts) {
+    const confirmed = [];
+    const absent = [];
+    const api = BhMailerApi.fromEnv();
+    if (!api)
+        return { confirmed, absent, error: '未配置心蓝 API。' };
+    let inventory;
+    try {
+        inventory = await readInventory(api);
+    }
+    catch {
+        return { confirmed, absent, error: '无法读取心蓝账号清单，请检查客户端和 API 连接。' };
+    }
+    const attempted = [];
+    for (const account of accounts) {
+        const email = account.shop_email.value.trim().toLowerCase();
+        if (inventory.has(email)) {
+            confirmed.push(email);
+            continue;
+        }
+        const pass = account.shop_email_password.value || undefined;
+        const oauth = parseMailboxOAuth(account.login_credentials.value);
+        if (!pass && !oauth.refreshtoken) {
+            absent.push(email);
+            continue;
+        }
+        attempted.push(email);
+        try {
+            await api.setAccount({ email, pass, ...oauth, tfakey: account.two_factor_auth.value || undefined,
+                proofemail: account.recovery_email.value || undefined });
+        }
+        catch { /* A lost write response still requires inventory read-back. */ }
+    }
+    if (attempted.length) {
+        try {
+            inventory = await api.accountEmails();
+        }
+        catch {
+            return { confirmed, absent, error: '写入后未能读回心蓝账号清单。' };
+        }
+        for (const email of attempted)
+            (inventory.has(email) ? confirmed : absent).push(email);
+    }
+    return { confirmed, absent, error: absent.length ? `另有 ${absent.length} 个邮箱未导入，请检查邮箱凭据和心蓝授权。` : undefined };
 }

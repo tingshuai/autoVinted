@@ -1,4 +1,6 @@
 import { inspectAccountSession } from './login.js';
+import { registrationFormRejection } from './registration-result.js';
+import { scenarioScreenshot } from './registration-evidence.js';
 export function verifyVintedPage(value, platformUrl) {
     const url = new URL(value);
     const expected = new URL(platformUrl);
@@ -71,6 +73,7 @@ export async function registerEmail(page, options, step, save) {
     const pause = () => new Promise(resolve => setTimeout(resolve, 150));
     let attemptedUsername = options.attemptedUsername;
     let registrationPassword = options.registrationPassword;
+    let verificationTried = false;
     let registrationSubmittedAt = options.registrationSubmittedAt;
     const accepted = (result) => ({
         ...result, submitted: true, registrationSubmittedAt,
@@ -78,6 +81,14 @@ export async function registerEmail(page, options, step, save) {
         ...(registrationPassword ? { shopPassword: registrationPassword } : {}),
     });
     const deadlineMs = 22000;
+    const observedCases = new Set();
+    const observeScenario = async (name, key) => {
+        if (observedCases.has(key))
+            return;
+        observedCases.add(key);
+        await step(name, async () => { }, await scenarioScreenshot(page, { email: options.email, action: name }, key));
+    };
+    const securityChallenge = () => page.locator('[data-testid="captcha"], iframe[title*="captcha" i], iframe[title="Verification system"], iframe[src*="captcha-delivery.com/"]').filter({ visible: true }).count();
     const inspect = async () => {
         let end = Date.now() + deadlineMs + 8000;
         let current = '';
@@ -89,11 +100,40 @@ export async function registerEmail(page, options, step, save) {
             if (paths.blocked.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.blocked }))) {
                 return accepted({ status: '已封禁', remark: '' });
             }
+            // A service challenge can cover a late consent popup after submission.
+            // Wait passively within the existing observation window; never click
+            // through it or retry the registration submission.
+            if (await securityChallenge()) {
+                await observeScenario('记录安全验证层，等待其自行结束', 'security-overlay');
+                await pause();
+                continue;
+            }
+            await consent();
             if (/^\/users\/verification\/(?:identity|id|kyc)(?:\/|$)/.test(current))
                 return accepted({ status: '待验证身份ID', remark: '账号要求身份ID验证' });
             if (paths.verification.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.verify }))) {
                 if (current.startsWith('/users/verification/phone')) {
                     return accepted({ status: '待验证手机号', remark: '邮箱注册已提交，等待手机验证' });
+                }
+                if (current.startsWith('/users/verification/email') && options.verifyEmail && !verificationTried) {
+                    verificationTried = true;
+                    // Persist the accepted registration password before mailbox retrieval can
+                    // block or fail. The form submission itself must never be repeated.
+                    await save(accepted({ status: '未知', remark: '注册提交已接受，正在通过心蓝验证邮箱' }));
+                    try {
+                        await step('执行当前账号邮箱验证', () => options.verifyEmail());
+                    }
+                    catch {
+                        // The service can ban or finish verification between detection and
+                        // mailbox setup. Reclassify the live page before declaring failure.
+                        if (!location().startsWith('/users/verification/email')) {
+                            end = Date.now() + deadlineMs + 8000;
+                            continue;
+                        }
+                        return accepted({ status: '待验证邮箱', remark: '注册提交已接受，邮箱验证尚未完成，详情见执行记录' });
+                    }
+                    end = Date.now() + deadlineMs + 8000;
+                    continue;
                 }
                 const remark = current.startsWith('/users/verification/email') ? '提交后进入邮箱验证页面' : '提交后进入邮箱或手机验证页面';
                 return accepted({ status: current.startsWith('/users/verification/email') ? '待验证邮箱' : '未知', remark });
@@ -102,10 +142,16 @@ export async function registerEmail(page, options, step, save) {
                 return { status: '注册失败', remark: '提交后需要完成安全验证', attemptedUsername };
             }
             if (paths.form.test(current) && await page.locator('form [aria-invalid="true"]:visible, form [role="alert"]:visible').count()) {
-                return { status: '注册失败', remark: '注册表单报告错误', attemptedUsername };
+                return { ...registrationFormRejection(await page.locator('body').innerText()), attemptedUsername };
             }
             const profile = await uniqueVisible(page.locator('header [data-testid="user-menu-button"]'));
-            if (!paths.form.test(current) && profile) {
+            // The public homepage can keep its skeleton while the account is already
+            // authenticated. Use the same timed recheck, then protected settings;
+            // never infer registration or email completion from the homepage alone.
+            const submittedHome = !!attemptedUsername && /^\/(?:catalog(?:\/.*)?)?$/.test(current);
+            if (submittedHome && !profile)
+                await observeScenario('记录注册后首页仍在加载', 'homepage-loading');
+            if (!paths.form.test(current) && (profile || submittedHome)) {
                 signedInSince ||= Date.now();
                 const elapsed = Date.now() - signedInSince;
                 if (!rechecked && elapsed >= 8000) {
@@ -117,7 +163,22 @@ export async function registerEmail(page, options, step, save) {
                     continue;
                 }
                 if (rechecked && elapsed >= 3000) {
-                    const verified = await inspectAccountSession(page, options.platformUrl, options.email);
+                    const verified = await inspectAccountSession(page, options.platformUrl, options.email, step);
+                    if (verified?.status === '待验证邮箱' && options.verifyEmail && !verificationTried) {
+                        verificationTried = true;
+                        await save(accepted(verified));
+                        try {
+                            await step('验证已核实账号的待验证邮箱', () => options.verifyEmail(true));
+                        }
+                        catch {
+                            if (paths.blocked.test(location()) || await uniqueVisible(page.getByRole('heading', { name: (await labels()).blocked }))) {
+                                return accepted({ status: '已封禁', remark: '邮箱确认期间检测到封禁' });
+                            }
+                            return accepted({ status: '待验证邮箱', remark: '注册已确认，邮箱验证尚未完成，详情见执行记录' });
+                        }
+                        const afterVerification = await inspectAccountSession(page, options.platformUrl, options.email, step);
+                        return afterVerification ? accepted(afterVerification) : accepted(verified);
+                    }
                     return verified ? accepted(verified) : { status: '未知', remark: '首页出现头像，但未核实登录账号', attemptedUsername };
                 }
             }
@@ -126,19 +187,29 @@ export async function registerEmail(page, options, step, save) {
             }
             await pause();
         }
-        return { status: '未知', remark: `提交后未识别注册结果，页面路径：${current}`, attemptedUsername };
+        return { status: '未知', remark: await securityChallenge() ? '提交后仍显示安全验证，结果待复核；不重复提交注册' : `提交后未识别注册结果，页面路径：${current}`, attemptedUsername };
     };
     async function labels() {
         const lang = await page.locator('html').getAttribute('lang');
         return lang?.toLowerCase().startsWith('it') || (!lang && options.country === 'IT') ? languages.it : languages.en;
     }
     async function consent() {
+        if (await securityChallenge())
+            return;
         const button = await uniqueVisible(page.locator('#onetrust-accept-btn-handler, #didomi-notice-agree-button'))
             ?? await uniqueVisible(page.getByRole('button', { name: (await labels()).consent }));
         if (!button)
             return;
+        await observeScenario('记录隐私弹窗场景', 'cookie-consent');
         await step('接受隐私弹窗', async () => {
-            await button.click({ timeout: 2000 });
+            try {
+                await button.click({ timeout: 2000 });
+            }
+            catch (error) {
+                if (await securityChallenge())
+                    return;
+                throw error;
+            }
             await button.waitFor({ state: 'hidden', timeout: 3000 });
         });
     }
@@ -247,7 +318,46 @@ export async function registerEmail(page, options, step, save) {
             registrationSubmittedAt = new Date().toISOString();
             await save({ status: '未知', remark: '提交前已保存核查记录，等待确认结果', attemptedUsername: username, passwordCandidate: registrationPassword, registrationSubmittedAt });
             attemptedUsername = username;
-            await submit.click({ timeout: 3000 });
+            // Late consent may appear after the preflight and persistence round trip.
+            // Retry only when the same button proves zero pointer/click dispatch and
+            // no same-site POST was observed. Any uncertain dispatch stops retries.
+            const button = await submit.elementHandle();
+            if (!button)
+                throw new Error('提交按钮已变化，停止提交');
+            await button.evaluate(element => {
+                const state = { pointer: 0, click: 0 };
+                element.__autoVintedSubmit = state;
+                element.addEventListener('pointerdown', () => state.pointer++, { capture: true });
+                element.addEventListener('click', () => state.click++, { capture: true });
+            });
+            let posts = 0;
+            const onRequest = (request) => { if (request.method() === 'POST' && new URL(request.url()).origin === new URL(options.platformUrl).origin)
+                posts++; };
+            page.on('request', onRequest);
+            try {
+                for (let attempt = 0; attempt < 3; attempt++) {
+                    try {
+                        await consent();
+                        if (await securityChallenge())
+                            throw new Error('提交前显示安全验证，停止提交');
+                        await submit.click({ timeout: 3000 });
+                        break;
+                    }
+                    catch (error) {
+                        const untouched = await button.evaluate(element => {
+                            const state = element.__autoVintedSubmit;
+                            return element.isConnected && !!state && state.pointer === 0 && state.click === 0;
+                        }).catch(() => false);
+                        if (attempt === 2 || !untouched || posts || !paths.form.test(location()) || await securityChallenge())
+                            throw error;
+                        await step('提交点击未发出，处理迟到弹窗后重试等待', async () => { }, { attempt: attempt + 1, pointerDispatches: 0, clickDispatches: 0, postRequests: 0, ...await scenarioScreenshot(page, { email: options.email, action: 'submit-obstructed-before-dispatch' }) });
+                    }
+                }
+            }
+            finally {
+                page.off('request', onRequest);
+                await button.dispose();
+            }
         });
         return await step('识别提交后的页面状态', inspect);
     }

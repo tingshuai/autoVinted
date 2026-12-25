@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateRegistrationPassword } from '../dist-electron/registration-credentials.js';
-import { registrationFieldPatch } from '../dist-electron/registration-result.js';
+import { registrationFieldPatch, recoverAcceptedRegistration, registrationFormRejection, formatRemarkEntry } from '../dist-electron/registration-result.js';
 import { paymentProviderFromDisclosure } from '../dist-electron/wallet-provider.js';
 import { sendRendererEvent, sendWorkerReply } from '../dist-electron/runtime-safety.js';
 
@@ -24,9 +24,20 @@ test('candidate persistence is separate from accepted store-password persistence
   for (const status of ['已封禁', '待验证手机号', '注册失败', '正常']) {
     const accepted = registrationFieldPatch({ status, remark: '', submitted: true, shopPassword: candidate, username: 'fixture' });
     assert.equal(accepted.shop_password.value, candidate);
+    assert.equal(accepted.shop_name.value, 'fixture');
   }
+  const acceptedBeforeClassification = registrationFieldPatch({ status: '未知', remark: '正在核查账号', submitted: true, attemptedUsername: 'accepted_username' });
+  assert.equal(acceptedBeforeClassification.shop_name.value, 'accepted_username');
+  assert.equal(acceptedBeforeClassification.registration_confirmed.value, 'true');
+  assert.equal(registrationFieldPatch({ status: '未知', remark: '只点击了提交，结果待确认', attemptedUsername: 'uncertain_username' }).shop_name, undefined);
   assert.throws(() => registrationFieldPatch({ status: '未知', remark: '', shopPassword: candidate }));
   assert.ok(!('shop_password' in registrationFieldPatch({ status: '待验证手机号', remark: '' })), 'Do not invent historical passwords');
+});
+
+test('new remarks have a UTC timestamp prefix and empty remarks create no entry', () => {
+  assert.equal(formatRemarkEntry('复查未完成', new Date('2026-12-24T13:51:19.291Z')), '[2026-12-24 13:51:19 UTC] 复查未完成');
+  assert.equal(registrationFieldPatch({ status: '未知', remark: '' }).registration_remark, undefined);
+  assert.match(registrationFieldPatch({ status: '未知', remark: '复核中' }).registration_remark.value, /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\] 复核中$/);
 });
 
 test('payment provider comes only from an unambiguous rendered legal disclosure', () => {
@@ -37,6 +48,34 @@ test('payment provider comes only from an unambiguous rendered legal disclosure'
   ]) assert.equal(paymentProviderFromDisclosure(text), expected);
   assert.throws(() => paymentProviderFromDisclosure('Privacy Policy VintedPay MangoPay'));
   assert.throws(() => paymentProviderFromDisclosure('Your Vinted Balance is managed by VintedPay, licensed. Your Vinted Balance is managed by MangoPay, licensed.'));
+});
+
+test('bound-session recovery saves an existing submission candidate only after acceptance', () => {
+  const fields={registration_attempt:'fixture',registration_password_attempt:'Candidate-123!',registration_submitted_at:'2026-12-24T10:00:00Z'};
+  for(const status of ['待验证邮箱','待验证手机号','正常','已封禁']) {
+    const result=recoverAcceptedRegistration({status,remark:'verified bound session'},fields);
+    assert.equal(registrationFieldPatch(result).shop_password.value,fields.registration_password_attempt);
+    assert.equal(registrationFieldPatch(result).shop_name.value,fields.registration_attempt);
+    assert.equal(result.registrationSubmittedAt,fields.registration_submitted_at);
+  }
+  const savedPassword=recoverAcceptedRegistration({status:'待验证邮箱',remark:'verified bound session'},{...fields,shop_password:'already-saved'});
+  const savedFields=registrationFieldPatch(savedPassword);
+  assert.equal(savedFields.shop_name.value,fields.registration_attempt);
+  assert.equal(savedFields.shop_password,undefined,'Existing store password is not rewritten while username is recovered');
+  for(const status of ['未知','注册失败']) assert.ok(!recoverAcceptedRegistration({status,remark:''},fields).shopPassword);
+  for(const override of [{registration_rejected:'email-already-registered'},{registration_rejected:'form-error'},{shop_password:'historical'}, {registration_attempt:''}, {registration_submitted_at:''}, {registration_submitted_at:'bad'}, {registration_password_attempt:''}]) {
+    assert.ok(!recoverAcceptedRegistration({status:'待验证邮箱',remark:''},{...fields,...override}).shopPassword);
+  }
+});
+
+test('already registered email preserves the fact but never accepts the new candidate',()=>{
+ const result=registrationFormRejection('This email is already registered on Vinted');
+ const fields=registrationFieldPatch(result);
+ assert.equal(fields.registration_confirmed.value,'true');
+ assert.equal(fields.registration_rejected.value,'email-already-registered');
+ assert.ok(!fields.shop_password);
+ assert.ok(!result.submitted);
+ assert.ok(!registrationFieldPatch(registrationFormRejection('Password rejected')).registration_confirmed);
 });
 
 test('destroyed renderer and retiring worker callbacks never throw shutdown errors', () => {

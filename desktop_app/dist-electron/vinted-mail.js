@@ -1,0 +1,31 @@
+export const VINTED_MAIL_FIELDS = '$EMAIL$||$FROMEMAIL$||$TO$||$RECEIVED$||$TITLE$||$BODYTEXT$';
+const addresses = (text) => [...new Set(text.toLowerCase().match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? [])];
+export function parseVintedCodeMail(response, email, sender, since, now = Date.now()) {
+    if (response.code !== 0)
+        throw new Error(`心蓝未收到匹配的 Vinted 验证邮件（业务码 ${response.code}）`);
+    const parts = String(response.data?.result ?? '').split('||');
+    if (parts.length < 6)
+        throw new Error('心蓝验证邮件缺少完整回执');
+    const [mailbox, from, to, received, title, ...bodyParts] = parts;
+    if (mailbox.trim().toLowerCase() !== email.trim().toLowerCase()
+        || addresses(from).join(',') !== sender.toLowerCase()
+        || !addresses(to).includes(email.trim().toLowerCase()))
+        throw new Error('验证邮件的邮箱、发件人或收件人不匹配');
+    // RECEIVED is the signed-in BHMailer client's local time, on this workstation.
+    const stamp = response.data?.time;
+    const time = typeof stamp === 'number' ? (stamp > 10_000_000_000 ? stamp : stamp * 1000)
+        : /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(received.trim()) ? Date.parse(received.trim().replace(' ', 'T')) : NaN;
+    if (!Number.isFinite(time) || time < since || time > now + 60000)
+        throw new Error('验证邮件时间无效或早于本次请求');
+    const body = bodyParts.join('||').replace(/[\u200b-\u200f\ufeff]/g, '');
+    // HTML-to-text joins the number directly to "This". A word boundary loses real codes.
+    const codes = [...body.matchAll(/(?:Use this code to verify your email address on Vinted\s*:\s*|(?:verification|security|confirmation) code\s*[:：]\s*)(\d{6})(?!\d)/gi)].map(match => match[1]);
+    const unique = [...new Set(codes)];
+    if (unique.length !== 1) {
+        if (!unique.length && /confirm your email/i.test(title + ' ' + body))
+            throw new Error('收到的是确认邮箱链接邮件，不是数字验证码；需从验证码页请求重发验证码');
+        throw new Error('未找到唯一的六位 Vinted 验证码');
+    }
+    return { code: unique[0], email: mailbox.trim().toLowerCase(), sender: sender.toLowerCase(), recipient: email.trim().toLowerCase(),
+        receivedAt: new Date(time).toISOString(), requestedAfter: new Date(since).toISOString(), messageId: response.data?.id };
+}

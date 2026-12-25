@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Settings>
+  <Custom3AutoSetAux>True</Custom3AutoSetAux>
+  <Custom3AutoVerifyEmail>True</Custom3AutoVerifyEmail>
+  <Custom3AuthFindEmail2>True</Custom3AuthFindEmail2>
+  <Custom3SkipSetAux>False</Custom3SkipSetAux>
+  <Custom3AutoSetPhone>False</Custom3AutoSetPhone>
+  <Custom3AutoVerifySMS>False</Custom3AutoVerifySMS>
+  <Custom3AutoFindPhone>False</Custom3AutoFindPhone>
+  <Custom3OpenPOPIMAP2>False</Custom3OpenPOPIMAP2>
+  <Custom3GetProfile>False</Custom3GetProfile>
+  <Custom3EnableForward>0</Custom3EnableForward>
+  <Custom3KeepForward>True</Custom3KeepForward>
+</Settings>

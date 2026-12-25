@@ -4,6 +4,8 @@
 
 ## 文档
 
+- [心蓝邮箱 API 接入与验收](xinlan-integration-assessment.md) 说明客户端和凭据配置、导入读回与邮件投递核查。
+
 - [封禁间隔与识别等待报告](ban-timing.md)：统计规则、等待与提前结束分支、历史账号回填及验收。
 
 - [国家隔离](country-isolation.md) — 国家归属、数据迁移、任务上下文和验收标准。
@@ -14,7 +16,7 @@
 - [桌面应用说明](../../desktop_app/README.md)：Electron 应用结构、运行方式、配置及当前流程边界。
 - [测试数据库说明](../../docs/test-database.md)：Recorder 数据库和运行记录约定（跨端共用）。
 
-邮箱账号列表「启动」依次准备窗口和执行注册，英国站确认立即封禁时自动申诉。完成窗口准备后也可单独点击「邮箱注册」。详见[比特浏览器 Vinted 桌面流程中的注册阶段](bitbrowser-vinted-workflow.md#注册)。
+邮箱账号列表「启动」依次准备窗口和执行注册，各入口每次确认英国站封禁且尚未申诉时自动安排申诉。完成窗口准备后也可单独点击「邮箱注册」。详见[比特浏览器 Vinted 桌面流程中的注册阶段](bitbrowser-vinted-workflow.md#注册)。
 
 - [注册验证与支付方式验收](registration-verification-wallet.md)：邮箱自动验证、待验证手机号、支付方式与独立店铺密码。
 
@@ -23,3 +25,7 @@
 - [打开窗口登录与状态复核验收](open-login-acceptance.md)：自动登录、账号归属核对及窗口 2251 的邮箱未验证误判修复。
 
 - [待验证状态语义与验收](verification-status.md)：待验证邮箱、手机号、身份ID及第 9 条账号状态更新。
+
+- [检测封禁后自动申诉](first-ban-appeal.md)：统一检测入口、持久化排队、防重复提交与按钮忙碌提示。
+
+- [账号任务隔离](account-task-isolation.md)：不同账号并行、同账号/窗口互斥、独立 Worker、每次检测的自动申诉及验收。

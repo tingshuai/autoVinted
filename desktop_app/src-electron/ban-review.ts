@@ -45,7 +45,7 @@ export async function cancelBanReviews(db: Database, country: string, accountId:
     WHERE country_code=$1 AND account_id=$2 AND state='pending'`, [country, accountId]);
 }
 
-export async function claimBanReview(db: Database): Promise<BanReviewJob | undefined> {
+export async function claimBanReview(db: Database, busy: { accounts: string[]; windows: string[] } = {accounts:[],windows:[]}): Promise<BanReviewJob | undefined> {
   await db.query(`UPDATE desktop_ban_reviews SET state='pending',lease_until=NULL,last_error='复查进程中断，自动恢复'
     WHERE state='running' AND lease_until < now()`);
   await db.query(`UPDATE desktop_ban_reviews j SET state='cancelled',outcome='account-changed-or-banned'
@@ -55,29 +55,32 @@ export async function claimBanReview(db: Database): Promise<BanReviewJob | undef
         OR a.fields->'shop_status'->>'value' IN ('已封禁','已申诉','注册失败'))`);
   const result = await db.query(`WITH candidate AS (
       SELECT j.id FROM desktop_ban_reviews j WHERE j.state='pending' AND j.next_attempt_at<=now()
+      AND NOT ((j.country_code || ':' || j.account_id::text)=ANY($1::text[])) AND NOT (j.window_id=ANY($2::text[]))
       AND NOT EXISTS (SELECT 1 FROM desktop_ban_reviews r WHERE r.country_code=j.country_code AND r.account_id=j.account_id AND r.state='running')
       ORDER BY j.next_attempt_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
     ), claimed AS (
       UPDATE desktop_ban_reviews j SET state='running',attempts=attempts+1,lease_until=now()+interval '3 minutes'
       FROM candidate c WHERE j.id=c.id RETURNING j.*
-    ) SELECT j.*,a.fields FROM claimed j JOIN email_accounts a ON (a.country_code,a.id)=(j.country_code,j.account_id)`);
+    ) SELECT j.*,a.fields FROM claimed j JOIN email_accounts a ON (a.country_code,a.id)=(j.country_code,j.account_id)`,[busy.accounts,busy.windows]);
   return result.rows[0];
 }
 
 export async function saveReviewBan(db: Database, job: BanReviewJob, result: RegistrationResult) {
-  if (result.status !== '已封禁') throw new Error('定时复查只允许回写已确认封禁');
-  // Reinstatement and pending-verification decisions remain with the foreground
-  // flows; this read-only review never promotes an account to normal.
+  if (!['已封禁', '待验证邮箱', '待验证手机号', '待验证身份ID', '正常'].includes(result.status)) throw new Error('定时复查状态无效');
   const patch = registrationFieldPatch(result);
+  const remark = patch.registration_remark?.value ?? null;
+  delete patch.registration_remark;
   const saved = await db.query(`UPDATE email_accounts SET fields=fields || $1::jsonb ||
-      CASE WHEN fields->'shop_status'->>'value'='已申诉'
+      CASE WHEN $6::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('registration_remark',jsonb_build_object('label','备注',
+        'value',concat_ws(E'\\n',NULLIF(fields->'registration_remark'->>'value',''),$6))) END ||
+      CASE WHEN fields->'shop_status'->>'value'='已申诉' AND $7<>'正常'
         THEN jsonb_build_object('shop_status',fields->'shop_status') ELSE '{}'::jsonb END
     WHERE country_code=$2 AND id=$3 AND bitbrowser_window_id=$4
       AND fields->'registration_submitted_at'->>'value'=$5
     RETURNING fields->'shop_status'->>'value' AS status`,
-  [JSON.stringify(patch), job.country_code, job.account_id, job.window_id, new Date(job.submitted_at).toISOString()]);
+  [JSON.stringify(patch), job.country_code, job.account_id, job.window_id, new Date(job.submitted_at).toISOString(), remark, result.status]);
   if (!saved.rowCount) throw new Error('复查账号的国家、窗口或注册批次已变化');
-  await cancelBanReviews(db, job.country_code, job.account_id);
+  if (result.status === '已封禁') await cancelBanReviews(db, job.country_code, job.account_id);
   return saved.rows[0].status as string;
 }
 
@@ -87,4 +90,10 @@ export async function finishBanReview(db: Database, job: BanReviewJob, error?: s
       last_error=$3,outcome=CASE WHEN $3::text IS NULL THEN 'checked' ELSE 'retry' END,
       next_attempt_at=now()+make_interval(secs=>LEAST(300,30*power(2,LEAST(attempts-1,4)))::int)
     WHERE id=$1 AND state='running'`, [job.id, error ? 'pending' : 'done', error?.slice(0,400) ?? null]);
+  if (error) await db.query(`UPDATE email_accounts a SET fields=a.fields || jsonb_build_object('registration_remark',jsonb_build_object('label','备注','value',
+      concat_ws(E'\\n',NULLIF(a.fields->'registration_remark'->>'value',''),
+        '['||to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS "UTC"')||'] 定时复查失败：'||$2)))
+    FROM desktop_ban_reviews j WHERE j.id=$1 AND (a.country_code,a.id)=(j.country_code,j.account_id)
+      AND a.bitbrowser_window_id=j.window_id AND a.fields->'registration_submitted_at'->>'value'=to_char(j.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+    [job.id, error.slice(0,400)]);
 }

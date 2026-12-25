@@ -1,70 +1,63 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp } from 'node:fs/promises';
 import pg from 'pg';
-import electronPath from 'electron';
-import { _electron as electron } from 'playwright';
+import { syncStoredXinlanAccounts } from '../dist-electron/xinlan-inventory.js';
+import { toStructuredAccount } from '../dist-electron/shared.js';
 
-const email = process.env.AUTOVINTED_XINLAN_TEST_MAILBOX;
-assert.ok(email && process.env.AUTOVINTED_XINLAN_EXE, 'Select the authorized test mailbox and dedicated BHMailer client');
-const absent = 'absent-inventory@example.invalid';
-const a = '心蓝导入验收-A.txt';
-const b = '心蓝导入验收-B.csv';
-const profile = await mkdtemp('D:/CodexData/CodexDownloads/xinlan-inventory-test-');
-const dbName = 'autovinted_xinlan_acceptance_' + process.pid;
-const db = new pg.Client({ host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 54329),
-  user: 'autovinted', database: 'autovinted' });
-const groups = [];
-const bit = createServer(async (req,res) => {
-  let body = '';
-  for await (const chunk of req) body += chunk;
-  let data = { totalNum: groups.length, list: groups };
-  if (req.url === '/group/add') {
-    data = { id: String(groups.length + 1), groupName: JSON.parse(body).groupName };
-    groups.push(data);
-  } else if (req.url !== '/group/list') {
-    res.writeHead(404).end();
-    return;
-  }
-  res.setHeader('Content-Type', 'application/json');
-  res.end(JSON.stringify({ success:true, data }));
+// API/DB integration only. Native controls and file selection are covered by xinlan-import-live.
+const existing='existing@example.test', fresh='new@example.test', absent='absent@example.test';
+const inventory=new Map([[existing,{email:existing,groups:[9],username:'keep-me'}]]);
+const groups=[{id:9,parentId:0,name:'previous'},...['[GB] A.txt','[GB] B.txt','[IT] A.txt'].map((name,i)=>({id:i+1,parentId:0,name}))];
+let credentialWrites=0;
+const server=createServer((req,res)=>{
+  const url=new URL(req.url,'http://localhost');
+  let data;
+  if(url.pathname==='/accountList') data={total:inventory.size,value:[...inventory.values()]};
+  else if(url.pathname==='/groupList') data={total:groups.length,value:groups};
+  else if(url.pathname==='/accountSet') {
+    const email=url.searchParams.get('email');
+    if(url.searchParams.has('groups')) {
+      assert.ok(inventory.has(email));
+      inventory.get(email).groups=url.searchParams.get('groups').split('|').map(name=>groups.find(g=>g.name===name).id);
+    } else if(email===fresh) {
+      assert.equal(url.searchParams.get('pass'),'fixture-pass');
+      credentialWrites++;
+      inventory.set(email,{email,groups:[],username:'new'});
+    } else assert.equal(email,absent); // Acknowledge absent but never add it.
+  } else {res.writeHead(400).end();return;}
+  res.setHeader('Content-Type','application/json');
+  res.end(JSON.stringify({code:0,data}));
 });
-await db.connect();
-await db.query('CREATE DATABASE ' + dbName);
-let app;
+const config={host:'127.0.0.1',port:Number(process.env.VINTED_DESKTOP_DB_PORT??45432),user:'autovinted'};
+const admin=new pg.Client({...config,database:'autovinted'});
+const dbName='autovinted_xinlan_acceptance_'+process.pid;
+await admin.connect();
+await admin.query('CREATE DATABASE '+dbName);
+const db=new pg.Pool({...config,database:dbName});
 try {
-  bit.listen(0, '127.0.0.1');
-  await once(bit, 'listening');
-  app = await electron.launch({ executablePath:electronPath, args:['--user-data-dir='+profile,'.'],
-    env:{...process.env,VINTED_DESKTOP_DATABASE:dbName,VITE_DEV_SERVER_URL:'',BITBROWSER_API_URL:'http://127.0.0.1:'+bit.address().port} });
-  const page = await app.firstWindow();
-  await page.getByLabel('邮箱账号',{exact:true}).click();
-  const source = Buffer.from([email, email.toUpperCase(), absent].join('\r\n'));
-  for (const [index,filename] of [a,a,b].entries()) {
-    await page.locator('input[type=file]').setInputFiles({name:filename,mimeType:'text/plain',buffer:source});
-    const expected = index + 1;
-    const notice = page.getByText(/^已存档 2 个邮箱/);
-    await notice.waitFor({timeout:90000});
-    const message = await notice.innerText();
-    assert.ok(message.includes('心蓝目标组核实 1 个'),message);
-    const state = await page.evaluate(async () => {
-      const {emails,imports}=await window.desktop.listEmailAccounts('GB');
-      return {imports:imports.map(i=>i.filename),verified:emails.filter(r=>r.xinlan_imported).map(r=>r.filename),
-        falsePositives:emails.filter(r=>r.email.endsWith('@example.invalid') && r.xinlan_imported).length,rows:emails.length};
-    });
-    assert.equal(state.rows,expected*2);
-    assert.equal(state.falsePositives,0);
-    assert.deepEqual(state.verified.sort(),[a,a,b].slice(0,expected).sort());
-    await page.getByText('已导入',{exact:true}).first().waitFor();
-    await notice.waitFor({state:'hidden',timeout:10000});
+  await db.query('CREATE TABLE email_accounts(import_id bigint,email text,country_code text,xinlan_inventory_confirmed boolean,xinlan_verified_group text)');
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  process.env.XINLAN_BHMAILER_BASE='http://127.0.0.1:'+server.address().port;
+  process.env.XINLAN_BHMAILER_UID='fixture';process.env.XINLAN_BHMAILER_SIGN='fixture';
+  for(const [index,name] of ['[GB] A.txt','[GB] A.txt','[GB] B.txt','[IT] A.txt'].entries()) {
+    const country=name.slice(1,3),importId=index+1;
+    const accounts=[existing,fresh,absent].map(email=>toStructuredAccount({shop_email:email,shop_email_password:'fixture-pass',country}));
+    for(const email of [existing,fresh,absent]) await db.query('INSERT INTO email_accounts(import_id,email,country_code) VALUES($1,$2,$3)',[importId,email,country]);
+    const result=await syncStoredXinlanAccounts(db,country,accounts,{name,importId});
+    assert.equal(result.confirmed.length,2);assert.equal(result.absent.length,1);
+    assert.equal(result.groupVerified,2);assert.equal(result.groupError,undefined);
+    const rows=(await db.query('SELECT * FROM email_accounts WHERE import_id=$1',[importId])).rows;
+    assert.equal(rows.filter(r=>r.xinlan_inventory_confirmed).length,2);
+    assert.equal(rows.filter(r=>r.xinlan_verified_group===name).length,2);
+    console.log('EVIDENCE '+JSON.stringify({action:'Verify isolated API/DB import and source membership',country,importId,verified:2,unverified:1,group:name}));
   }
-  assert.equal(await page.evaluate(()=>typeof window.desktop.recordXinlanImport),'undefined');
-  console.log('PASS three real file uploads; same file twice, same mailbox across two groups, absent mailbox stayed unverified');
+  assert.equal(credentialWrites,1);
+  assert.deepEqual(inventory.get(existing).groups,[9,1,2,3]);
+  assert.equal(inventory.get(existing).username,'keep-me');
+  assert.equal((await db.query("SELECT count(*)::int n FROM email_accounts WHERE country_code='GB' AND xinlan_verified_group LIKE '[IT]%' ")).rows[0].n,0);
+  console.log('PASS duplicate reuse, preserved groups, authoritative read-back, source and country isolation');
 } finally {
-  if (app) await app.close();
-  bit.closeAllConnections();
-  bit.close();
-  await db.query('DROP DATABASE '+dbName+' WITH (FORCE)');
-  await db.end();
+  server.closeAllConnections();server.close();await db.end();
+  await admin.query('DROP DATABASE '+dbName+' WITH (FORCE)');await admin.end();
 }

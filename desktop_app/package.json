@@ -49,8 +49,10 @@
       "package.json"
     ],
     "extraResources": [
-      { "from": "scripts", "to": "xinlan", "filter": ["xinlan_inventory.py", "automation_status.py", "automation_session.py"] },
-      { "from": "scripts/focus-browser-window.ps1", "to": "focus-browser-window.ps1" }
+      { "from": "scripts/dismiss-password-prompt.py", "to": "dismiss-password-prompt.py" },
+      { "from": "scripts/focus-browser-window.ps1", "to": "focus-browser-window.ps1" },
+      { "from": "scripts/xinlan-settings-ui.py", "to": "xinlan-settings-ui.py" },
+      { "from": "scripts/run-xinlan-settings.ps1", "to": "run-xinlan-settings.ps1" }
     ],
     "win": {
       "target": "nsis",

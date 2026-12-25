@@ -1,6 +1,7 @@
 import { randomInt } from 'node:crypto';
 import type { Locator, Page } from 'playwright';
 import { verifyVintedPage, type RegistrationStepRunner } from './registration.js';
+import {scenarioScreenshot} from './registration-evidence.js';
 
 const openings = [
   'I am appealing the permanent restriction on this Vinted account.',
@@ -35,6 +36,15 @@ const locales = {
 
 type Pending = { decision: string; body: string; template: number };
 
+export function isAppealAcknowledgement(text:string) {
+  const value=text.replace(/\s+/g,' ').trim();
+  return /(?:our team has received your appeal|we (?:have|['’]ve) received your appeal)/i.test(value)
+    || (/this is an automated response/i.test(value)
+      && /our team is working on your request\. please allow up to \d+ days for us to reply/i.test(value)
+      && /you don.t need to create another ticket for this issue/i.test(value)
+      && /team vinted/i.test(value));
+}
+
 async function one(locator: Locator, error: string) {
   const visible = locator.filter({ visible: true });
   await visible.first().waitFor({ timeout: 10000 }).catch(() => { throw new Error(error); });
@@ -49,6 +59,7 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
   const language = (await page.locator('html').getAttribute('lang'))?.toLowerCase().split('-')[0];
   if (country !== 'GB' || (language && language !== 'en')) throw new Error('该国家或页面语言尚未配置申诉流程');
   const labels = locales.en;
+  const capture=async(key:string)=>step('记录申诉页面场景',async()=>{},await scenarioScreenshot(page,{action:key},key));
   const isThread = (url: URL) => /^\/inbox\/[^/]+\/?$/.test(url.pathname);
   const appealLink = () => page.getByRole('link', { name: labels.appeal });
   const inbox = () => page.locator('header a[href="/inbox"]').or(page.getByRole('link', { name: labels.inbox }));
@@ -62,15 +73,20 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
     const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
     await page.waitForFunction(body => [...document.querySelectorAll('p, div, span')].some(element =>
       element.getClientRects().length && element.textContent?.replace(/\s+/g, ' ').trim() === body), normalize(attempt.body), { timeout: 12000 });
-    await page.getByText(/(?:our team has received your appeal|we (?:have|['’]ve) received your appeal)/i)
-      .filter({ visible: true }).first().waitFor({ timeout: 12000 });
+    const deadline=Date.now()+12000;
+    while(!isAppealAcknowledgement(await page.locator('body').innerText())) {
+      if(Date.now()>deadline)throw new Error('未识别到对应申诉的官方客服回执');
+      await new Promise(resolve=>setTimeout(resolve,200));
+    }
+    await capture('appeal-support-receipt');
   };
   if (pending) {
     const saved = pending;
     await step('恢复并核对已尝试提交的申诉', async () => {
       if (!isThread(location())) {
-        if (!/^\/inbox\/[a-z0-9-]+\/?$/i.test(saved.decision)) throw new Error('保存的申诉通知无效');
-        await page.goto(new URL(saved.decision, platformUrl).href, { waitUntil: 'commit', timeout: 15000 });
+        const target=saved.decision;
+        if (!/^\/inbox\/[a-z0-9-]+\/?$/i.test(target)) throw new Error('保存的申诉通知无效');
+        await page.goto(new URL(target, platformUrl).href, { waitUntil: 'commit', timeout: 15000 });
       }
       await receipt(saved);
       await persist(saved, true);
@@ -127,7 +143,11 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
     if (!await checkbox.isChecked()) throw new Error('申诉复选框未勾选成功');
     await (await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮')).click({ timeout: 10000 });
   };
+  await one(page.getByRole('checkbox',{name:labels.eligibility}),'找不到唯一的申诉复选框');
+  await capture('appeal-eligibility');
   await step('确认申诉资格', () => acknowledge(labels.eligibility));
+  await one(page.getByRole('checkbox',{name:labels.acknowledgement}),'找不到唯一的申诉复选框');
+  await capture('appeal-conditions');
   await step('确认申诉条件', () => acknowledge(labels.acknowledgement));
   const template = randomInt(labels.templates.length);
   const body = labels.templates[template];
@@ -147,6 +167,7 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
   await step('提交申诉', async () => {
     const submit = await one(page.getByRole('button', { name: labels.submit }), '找不到唯一的提交按钮');
     if (!await submit.isEnabled()) throw new Error('申诉表单禁止提交');
+    await capture('appeal-form');
     await persist(attempt, false);
     await submit.click();
   });

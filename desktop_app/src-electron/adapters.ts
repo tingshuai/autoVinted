@@ -1,3 +1,9 @@
+import { BhMailerApi, loadBhMailerConfig, parseMailboxOAuth, type BhMailerAccountInput } from './bhmailer-api.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { VINTED_MAIL_FIELDS, parseVintedCodeMail } from './vinted-mail.js';
+
 export type BrowserProfilePolicy = {
   platformType: 'custom';
   platformUrl: string;
@@ -36,8 +42,24 @@ export async function reconcileWindowGroup(api: BitBrowserApi, id: string, group
   }
 }
 
+export function resolveBitBrowserBase(
+  explicit = process.env.BITBROWSER_API_URL,
+  discoveryFile = path.join(process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'), 'BitBrowser', 'config.json'),
+) {
+  if (explicit) return explicit.replace(/\/$/, '');
+  try {
+    const { localServerAddress } = JSON.parse(fs.readFileSync(discoveryFile, 'utf8'));
+    const url = new URL(localServerAddress);
+    if (url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+      && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/') {
+      return url.origin;
+    }
+  } catch { /* Client not installed, or no valid published loopback endpoint. */ }
+  return 'http://127.0.0.1:54345';
+}
+
 export class BitBrowserApi {
-  constructor(readonly base = process.env.BITBROWSER_API_URL ?? 'http://127.0.0.1:54345', readonly timeout = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000)) {}
+  constructor(readonly base = resolveBitBrowserBase(), readonly timeout = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000)) {}
   async post(route: string, payload: unknown) {
     const response = await fetch(`${this.base}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(this.timeout) });
     if (!response.ok) throw new Error(`BitBrowser ${route} returned HTTP ${response.status}`);
@@ -174,17 +196,68 @@ export async function waitRefreshReady(url: string, timeout = 15000, onWait: (se
   throw new Error('读取刷新链接状态超时');
 }
 export class XinlanMailbox {
-  constructor(readonly url: string, readonly key: string, readonly timeout = 15000) {}
-  async codeFor(email: string) {
-    const response = await fetch(this.url, { method: 'POST', headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ email }), signal: AbortSignal.timeout(this.timeout) });
-    if (!response.ok) throw new Error(`心蓝邮箱助手 HTTP ${response.status}`);
-    const data: any = await response.json();
-    if (data.email !== email || !/^[\w.+-]+@[\w.-]+$/.test(data.email)) throw new Error('邮件邮箱与当前账号不匹配');
-    const codes = String(data.code ?? data.body ?? '').match(/\b\d{4,8}\b/g) ?? [];
-    if (codes.length !== 1) throw new Error('未找到唯一验证码');
-    return codes[0];
+  readonly api: BhMailerApi;
+  readonly requestedEmail?: string;
+
+  constructor(apiOrUrl: BhMailerApi | string, keyOrEmail?: string, timeout = 15000) {
+    if (typeof apiOrUrl === 'string') {
+      this.api = new BhMailerApi({
+        base: apiOrUrl.replace(/\/$/, ''),
+        uid: process.env.XINLAN_BHMAILER_UID ?? '0',
+        sign: keyOrEmail ?? '',
+        timeoutMs: timeout,
+      });
+    } else {
+      this.api = apiOrUrl;
+      this.requestedEmail = keyOrEmail;
+    }
+  }
+
+  static fromEnv(): XinlanMailbox | null {
+    const api = BhMailerApi.fromEnv();
+    return api ? new XinlanMailbox(api) : null;
+  }
+
+  async codeFor(email: string, credentials: Omit<BhMailerAccountInput, 'email' | 'groups'> = {}, verification: {
+    platformUrl?: string; requestedAfter?: number;
+    onReceipt?: (receipt: ReturnType<typeof parseVintedCodeMail>) => Promise<void>;
+  } = {}) {
+    if (!email || !/^[\w.+-]+@[\w.-]+$/.test(email)) throw new Error('邮件邮箱与当前账号不匹配');
+    if (this.requestedEmail && this.requestedEmail.toLowerCase() !== email.toLowerCase()) {
+      throw new Error('邮件邮箱与当前账号不匹配');
+    }
+    const configuredAge = Number(process.env.XINLAN_BHMAILER_MAX_AGE_MINUTES ?? 10);
+    const ageMinutes = Number.isFinite(configuredAge) ? Math.max(1, Math.min(30, configuredAge)) : 10;
+    const started = Date.now();
+    const since = Math.max(started - ageMinutes * 60000, verification.requestedAfter ?? 0);
+    const host = new URL(verification.platformUrl ?? 'https://www.vinted.co.uk/').hostname;
+    if (!['www.vinted.co.uk', 'www.vinted.it'].includes(host)) throw new Error('不支持的 Vinted 邮件站点');
+    const sender = 'no-reply@' + host.replace(/^www\./, '');
+    const response = await this.api.checkMail(email, {
+      pass: credentials.pass,
+      tfakey: credentials.tfakey,
+      clientid: credentials.clientid,
+      refreshtoken: credentials.refreshtoken,
+      proofemail: credentials.proofemail,
+      sent: String(since),
+      from: sender,
+      title: 'verify your email|verification code|confirmation code|security code|confirm your email',
+      fields: VINTED_MAIL_FIELDS,
+    });
+    const receipt = parseVintedCodeMail(response, email, sender, since);
+    await verification.onReceipt?.(receipt);
+    return receipt.code;
+  }
+
+  async ensureAccount(input: BhMailerAccountInput) {
+    const result = await this.api.setAccount(input);
+    if (result.code !== 0) throw new Error(result.msg || '心蓝账号写入失败');
+    return result;
   }
 }
+
+export { loadBhMailerConfig, parseMailboxOAuth };
+
 export async function fillBoundVerificationCode(page: any, mailbox: XinlanMailbox, email: string) {
   const input = page.locator('input[autocomplete="one-time-code"], input[name="code"], input[aria-label*="verification code" i]');
   if (await input.count() !== 1 || !await input.isVisible()) return { filled: false };

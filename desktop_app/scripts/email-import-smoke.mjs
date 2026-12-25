@@ -11,7 +11,7 @@ const input = path.join(tempDir, filename);
 await mkdir(tempDir, { recursive: true });
 await writeFile(input, 'smoke-one@example.invalid----mail-pass-one----TOTP-ONE\nsmoke-two@example.invalid----mail-pass-two----TOTP-TWO\n');
 const database = new pg.Pool({ host: '127.0.0.1', port: 54329, database: 'autovinted', user: 'autovinted' });
-const app = await electron.launch({ executablePath: electronPath, args: ['.'], cwd: process.cwd(), timeout: 30000 });
+const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, XINLAN_BHMAILER_UID: '', XINLAN_BHMAILER_SIGN: '', XINLAN_BHMAILER_CREDENTIALS: path.join(tempDir, 'no-api.json') }, cwd: process.cwd(), timeout: 30000 });
 try {
   const page = await app.firstWindow();
   await page.getByRole('heading', { name: 'AutoVinted' }).waitFor();

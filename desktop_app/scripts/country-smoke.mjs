@@ -82,7 +82,7 @@ try {
     args: ['--user-data-dir=' + profile, '.'],
     cwd: process.cwd(),
     env: { ...process.env, VINTED_DESKTOP_DATABASE: name, VITE_DEV_SERVER_URL: '',
-      AUTOVINTED_XINLAN_PYTHON: profile + '/no-client-in-isolated-test.exe',
+      XINLAN_BHMAILER_UID: '', XINLAN_BHMAILER_SIGN: '', XINLAN_BHMAILER_CREDENTIALS: profile + '/no-api.json',
       BITBROWSER_API_URL: 'http://127.0.0.1:' + bitBrowser.address().port },
   });
   app = await launch();

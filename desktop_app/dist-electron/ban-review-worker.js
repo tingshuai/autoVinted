@@ -5,12 +5,18 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { BitBrowserApi } from './adapters.js';
 import { reviewBanPage } from './ban-review-page.js';
+import { closeAccountWindow } from './window-cleanup.js';
 const base = process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765';
 async function record(method, route, payload) {
     const response = await fetch(base + route, { method, headers: { 'Content-Type': 'application/json' },
         body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(5000) });
     if (!response.ok)
         throw new Error(`Recorder ${route}: HTTP ${response.status}`);
+    const recorded = payload;
+    if (method === 'POST' && route === '/runs' && recorded?.id)
+        process.send?.({ type: 'recorder-run', id: recorded.id, active: true });
+    if (method === 'PATCH' && /^\/runs\/[^/]+$/.test(route) && recorded?.status && recorded.status !== 'running')
+        process.send?.({ type: 'recorder-run', id: route.split('/').at(-1), active: false });
 }
 async function ensureRecorder() {
     try {
@@ -51,7 +57,8 @@ process.on('message', async (message) => {
     const job = message.job;
     const runId = randomUUID();
     let browser, anchor;
-    let openedRun = false, errorMessage, seq = 0;
+    let openedRun = false, openedWindow = false, errorMessage, seq = 0;
+    const api = new BitBrowserApi();
     const step = async (action, operation) => {
         const id = randomUUID(), started = Date.now();
         await record('POST', '/steps', { id, run_id: runId, seq: ++seq, action, status: 'running',
@@ -70,7 +77,7 @@ process.on('message', async (message) => {
     try {
         await ensureRecorder();
         await record('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: '注册后定时封禁复查',
-            flow_version: 'ban-review-v1', status: 'running', app_name: 'BitBrowser Desktop',
+            flow_version: 'ban-review-v2', status: 'running', app_name: 'BitBrowser Desktop',
             metadata_json: { country: job.country_code, account_row: job.account_id, minute: job.minute, workflow_version: job.version, node: process.version, os: process.platform } });
         openedRun = true;
         await step('连接原账号绑定窗口（不刷新IP、不修改配置）', async () => {
@@ -88,7 +95,8 @@ process.on('message', async (message) => {
             }
             catch { /* Reopen the same profile if it is closed. */ }
             if (!endpoint) {
-                const response = await new BitBrowserApi().open(job.window_id);
+                openedWindow = !await api.pids(job.window_id);
+                const response = await api.open(job.window_id);
                 endpoint = response.data?.ws;
             }
             if (!endpoint)
@@ -112,10 +120,18 @@ process.on('message', async (message) => {
         errorMessage = error instanceof Error ? error.message : '定时复查失败';
     }
     finally {
+        if (openedWindow) {
+            try {
+                await step('关闭本次定时复查新打开的窗口', () => closeAccountWindow(api, job.window_id));
+            }
+            catch (error) {
+                errorMessage = [errorMessage, `复查关窗失败：${String(error)}`].filter(Boolean).join('；');
+            }
+        }
         await anchor?.close().catch(() => { });
-        await browser?.close().catch(() => { }); // disconnect CDP; keep the account window
+        await browser?.close().catch(() => { }); // Existing manually opened windows stay open.
         if (openedRun)
-            await record('PATCH', `/runs/${runId}`, { status: errorMessage ? 'failed' : 'passed', ended_at: new Date().toISOString(), summary: errorMessage ?? '定时复查完成；未自动申诉' }).catch(() => { errorMessage ??= 'Recorder最终状态保存失败'; });
+            await record('PATCH', `/runs/${runId}`, { status: errorMessage ? 'failed' : 'passed', ended_at: new Date().toISOString(), summary: errorMessage ?? '定时复查完成；确认封禁时已持久化安排申诉' }).catch(() => { errorMessage ??= 'Recorder最终状态保存失败'; });
         process.send?.({ type: 'ban-review-complete', error: errorMessage }, () => process.disconnect?.());
     }
 });

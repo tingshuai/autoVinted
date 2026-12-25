@@ -12,7 +12,7 @@ export const workflowStages = {
     'Persist AD/phone number and BitBrowser window binding',
     'Load and verify the Vinted public homepage',
   ],
-  appeal: ['打开收件箱', '定位官方封禁通知', '确认申诉资格', '确认申诉条件', '填写申诉', '提交申诉', '核对客服回执'],
+  appeal: ['每次检测封禁核查申诉记录（账号独立调度）', '打开收件箱', '定位官方封禁通知', '确认申诉资格', '确认申诉条件', '填写申诉', '提交申诉（已有尝试只恢复核查）', '核对客服回执'],
   registration: [
     'Connect to the stage-one window CDP session',
     '接受隐私弹窗',

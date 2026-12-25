@@ -1,0 +1,21 @@
+import {chromium} from 'playwright';
+import {readFile} from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import {scenarioScreenshot} from '../dist-electron/registration-evidence.js';
+const id=Number(process.argv[2]);assert.ok(id>=98&&id<=117);
+const app=await chromium.connectOverCDP('http://127.0.0.1:9337');
+const ui=app.contexts()[0].pages().find(p=>p.url().startsWith('file:'));
+const a=await ui.evaluate(async id=>(await window.desktop.listEmailAccounts('GB')).emails.find(a=>Number(a.id)===id),id);
+assert.equal(Number(a.import_id),42);assert.equal(a.fields.shop_status.value,'待验证邮箱');
+const [port,socket]=(await readFile(`D:/bitbrowser-cache/${a.bitbrowser_window_id}/DevToolsActivePort`,'utf8')).trim().split(/\r?\n/);
+const browser=await chromium.connectOverCDP(`ws://127.0.0.1:${port}${socket}`);
+const page=browser.contexts()[0].pages().find(p=>p.url().startsWith('https://www.vinted.co.uk/'));
+const events=[];
+page.on('response',response=>{const url=new URL(response.url());if(url.origin==='https://www.vinted.co.uk')events.push({path:url.pathname,status:response.status(),type:response.request().resourceType()});});
+page.on('requestfailed',request=>{const url=new URL(request.url());events.push({origin:url.origin,path:url.pathname,type:request.resourceType(),failure:request.failure()?.errorText});});
+page.on('pageerror',error=>events.push({pageError:error.message.slice(0,500)}));
+await page.goto('https://www.vinted.co.uk/users/verification/email',{waitUntil:'commit',timeout:25000});
+let ready=false;
+try{await page.locator('input[name="code"]').waitFor({timeout:20000});ready=true;}catch{}
+console.log('EVIDENCE '+JSON.stringify({action:'Diagnose observed verification loading without requesting or submitting a code',id,ready,events,...await scenarioScreenshot(page,{account_row:id,action:'verification-loading-diagnostics'})}));
+process.exit();

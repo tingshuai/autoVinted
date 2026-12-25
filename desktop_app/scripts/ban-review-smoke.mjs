@@ -8,7 +8,7 @@ import { reviewBanPage } from '../dist-electron/ban-review-page.js';
 
 const root = 'D:/CodexData/CodexDownloads/vinted-ban-review';
 await mkdir(root, { recursive: true });
-const config = { host:'127.0.0.1',port:54329,user:'autovinted' };
+const config = { host:'127.0.0.1',port:Number(process.env.VINTED_DESKTOP_DB_PORT??54329),user:'autovinted' };
 const dbname = 'autovinted_ban_review_test';
 const admin = new pg.Pool({ ...config, database:'postgres' });
 try {
@@ -28,7 +28,7 @@ try {
   await initializeBanReviews(unit);
   await unit.query('TRUNCATE desktop_ban_reviews,email_accounts RESTART IDENTITY');
   const submittedAt = new Date(Date.now()-5000).toISOString();
-  const fields = {registration_submitted_at:{value:submittedAt},shop_status:{value:'待验证手机号'},shop_name:{value:'fixture'}};
+  const fields = {registration_submitted_at:{value:submittedAt},shop_status:{value:'待验证手机号'},shop_name:{value:'fixture'},shop_email:{value:'fixture@example.test'},verification_email_completed:{value:'true'},verification_phone_completed:{value:'true'},verification_identity_completed:{value:'true'}};
   await unit.query('INSERT INTO email_accounts VALUES(1,$1,$2,$3)', ['GB','fixture-window',fields]);
   await scheduleBanReviews(unit,'GB',1,'fixture-window',submittedAt,1,'https://www.vinted.co.uk/');
   await scheduleBanReviews(unit,'GB',1,'fixture-window',submittedAt,1,'https://www.vinted.co.uk/');
@@ -75,9 +75,11 @@ try {
     assert.equal(req.method(),'GET','Background checks must not submit anything');
     const pathname=new URL(req.url()).pathname;
     let body='';
+    if(pathname==='/settings/account') { body=`<html><body><main>fixture@example.test ${mode==='pending'?'Add your phone number':''}</main></body></html>`; await route.fulfill({contentType:'text/html',body}); return; }
     if(mode==='offline') { await route.abort('internetdisconnected'); return; }
     if(mode==='signed-out') {await route.fulfill({status:302,headers:{location:'https://www.vinted.co.uk/member/login'}});return;}
-    if(mode==='pending') body='<script>if(!location.pathname.includes("verification"))location.replace("/users/verification/phone")</script><h1>Verify your phone</h1>';
+    if(mode==='pending') body='<h1>Inbox</h1><p>No messages yet</p>';
+    else if(mode==='email-pending') body='<script>if(!location.pathname.includes("verification"))location.replace("/users/verification/email")</script><h1>Verify your email</h1>';
     else if(mode==='empty') body='<h1>Inbox</h1><p>No messages yet</p>';
     else if(pathname==='/inbox')body='<a href="/inbox/ban" data-testid="inbox-list-item-description">Account banned</a>';
     else body=`<div data-testid="conversation-content"><div><span title="${title}">now</span><p>Dear fixture, Your account has been permanently banned</p></div><div><span title="23/12/2026, 23:59:59">Appeal receipt</span></div></div>`;
@@ -85,19 +87,23 @@ try {
   });
   const page=context.pages()[0];
   const step=async(_name,op)=>op();
-  const flat={registration_submitted_at:submitTime,shop_name:'fixture'};
+  const flat={registration_submitted_at:submitTime,shop_name:'fixture',shop_email:'fixture@example.test',verification_email_completed:'true',verification_phone_completed:'true',verification_identity_completed:'true'};
   await reviewBanPage(page,'https://www.vinted.co.uk/',flat,step,async r=>statusWrites.push(r));
-  assert.equal(statusWrites.length,0,'Empty inbox never promotes status');
+  assert.equal(statusWrites.at(-1)?.status,'正常','Verified email and no pending prompt is classified normal');
   mode='pending';
   await reviewBanPage(page,'https://www.vinted.co.uk/',flat,step,async r=>statusWrites.push(r));
-  assert.equal(statusWrites.length,0,'Pending phone verification remains untouched');
+  assert.equal(statusWrites.at(-1)?.status,'待验证手机号','Pending phone verification is persisted');
+  mode='email-pending';
+  await reviewBanPage(page,'https://www.vinted.co.uk/',flat,step,async r=>statusWrites.push(r));
+  assert.equal(statusWrites.at(-1)?.status,'待验证邮箱','Email verification page is persisted');
+  mode='empty';
   mode='offline';
   await assert.rejects(reviewBanPage(page,'https://www.vinted.co.uk/',flat,step,async r=>statusWrites.push(r)));
-  assert.equal(statusWrites.length,0,'Network failure cannot write normal');
+  assert.equal(statusWrites.length,3,'Network failure cannot overwrite a prior status');
   mode='banned';
   const timed=await reviewBanPage(page,'https://www.vinted.co.uk/',flat,step,async r=>statusWrites.push(r));
   assert.equal(timed.banInterval,'27秒');assert.equal(timed.banTimeSource,'official-message');
-  assert.equal(statusWrites[0].status,'已封禁','Ban persisted before timestamp collection');
+  assert.equal(statusWrites.at(-2).status,'已封禁','Ban persisted before timestamp collection');
   assert.equal(context.pages().length,1,'Owned temporary tabs are closed');
 
   await mkdir(`${cache}/fixture-window`,{recursive:true});

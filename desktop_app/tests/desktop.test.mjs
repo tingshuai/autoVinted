@@ -1,10 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { accountForRegistration, browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
-import { BitBrowserApi, createBitBrowserWindow, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, reconcileWindowOsVersion, refreshIp, XinlanMailbox } from '../dist-electron/adapters.js';
+import { BitBrowserApi, createBitBrowserWindow, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, reconcileWindowOsVersion, refreshIp, resolveBitBrowserBase, XinlanMailbox } from '../dist-electron/adapters.js';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import path from 'node:path';
 import { prepareEmailRegistration } from '../dist-electron/registration.js';
+import { BhMailerApi } from '../dist-electron/bhmailer-api.js';
 
 const gbPolicy = { platformType: 'custom', platformUrl: 'https://www.vinted.co.uk/', allowMultipleOpen: false };
+
+test('official mailbox protocol keeps the original async job id and account update alias parameters', async t => {
+  const originalFetch = globalThis.fetch;
+  const originalTimer = globalThis.setTimeout;
+  t.after(() => { globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimer; });
+  globalThis.setTimeout = (callback, delay, ...args) => originalTimer(callback, delay === 3000 ? 0 : delay, ...args);
+  const calls = [];
+  let polls = 0;
+  globalThis.fetch = async (url, init) => {
+    const request = new URL(url);calls.push(request);
+    assert.equal(init.method, 'GET');
+    assert.equal(request.searchParams.get('uid'), 'fixture-uid');
+    assert.equal(request.searchParams.get('sign'), 'fixture-sign');
+    if (request.pathname.endsWith('/accountSet')) return Response.json({ code: 1 });
+    if (request.pathname.endsWith('/setAccount')) return Response.json({ code: 0, msg: 'updated' });
+    if (request.pathname.endsWith('/checkMail')) return Response.json({ code: 5, msg: 'original-job' });
+    assert.ok(request.pathname.endsWith('/getResult'));
+    assert.equal(request.searchParams.get('id'), 'original-job');
+    return Response.json(++polls === 1 ? { code: 5, msg: 'still processing' } : { code: 0, data: { result: '123456', time: Date.now() } });
+  };
+  const api = new BhMailerApi({ base: 'https://mailbox.example.test/bhmailer', uid: 'fixture-uid', sign: 'fixture-sign' });
+  assert.equal((await api.setAccount({ email: 'one@example.test', pass: 'fake+&value', tfakey: 'fake-twofa', groups: 'A.txt|B.csv' })).code, 0);
+  assert.equal(calls[1].searchParams.get('pass'), 'fake+&value');
+  assert.equal(calls[1].searchParams.get('groups'), 'A.txt|B.csv');
+  assert.equal((await api.checkMail('one@example.test')).code, 0);
+  assert.equal(polls, 2);
+});
+
+test('BitBrowser discovers a changed loopback port and rejects unsafe discovery addresses', async t => {
+  const parent = path.resolve('D:/CodexData/CodexDownloads');
+  const folder = await mkdtemp(path.join(parent, 'bitbrowser-endpoint-test-'));
+  t.after(async () => {
+    assert.equal(path.dirname(path.resolve(folder)), parent);
+    assert.ok(path.basename(folder).startsWith('bitbrowser-endpoint-test-'));
+    await rm(folder, { recursive: true, force: true });
+  });
+  const file = path.join(folder, 'config.json');
+  await writeFile(file, JSON.stringify({ localServerAddress: 'http://127.0.0.1:45445' }));
+  assert.equal(resolveBitBrowserBase('', file), 'http://127.0.0.1:45445');
+  assert.equal(resolveBitBrowserBase('http://127.0.0.1:41000/', file), 'http://127.0.0.1:41000');
+  for (const address of ['http://outside.example.test:45445', 'http://user:pass@127.0.0.1:45445', 'http://127.0.0.1:45445/private', 'http://127.0.0.1:45445/?secret=x']) {
+    await writeFile(file, JSON.stringify({ localServerAddress: address }));
+    assert.equal(resolveBitBrowserBase('', file), 'http://127.0.0.1:54345');
+  }
+  assert.equal(resolveBitBrowserBase('', path.join(folder, 'missing.json')), 'http://127.0.0.1:54345');
+});
 
 test('a new BitBrowser window delegates UA generation and rejects a wrong OS without a second write', async () => {
   const calls = [];
@@ -166,15 +215,21 @@ test('stage 4 mock: BitBrowser API methods bind requests to the specified window
 });
 test('stage 6 mock: mailbox result is strictly bound to the requesting account and one code', async t => {
   const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
-  globalThis.fetch = async (_url, init) => { assert.equal(JSON.parse(init.body).email, 'one@example.test'); return Response.json({ email: 'one@example.test', code: '481205' }); };
-  const mailbox = new XinlanMailbox('https://mailbox.example.test/api', 'mock-key');
+  const ok = (code, time = Date.now()) => Response.json({ code: 0, data: { result: `one@example.test||no-reply@vinted.co.uk||one@example.test||unused||Verify your email||Use this code to verify your email address on Vinted:${code}This one-time use code will expire in 30 minutes.`, id: 'mail-1', time } });
+  globalThis.fetch = async (url) => {
+    assert.match(String(url), /[?&]email=one%40example\.test/);
+    return ok('481205');
+  };
+  const mailbox = new XinlanMailbox('https://mailbox.example.test/bhmailer', 'mock-key');
   assert.equal(await mailbox.codeFor('one@example.test'), '481205');
-  globalThis.fetch = async () => Response.json({ email: 'two@example.test', code: '481205' }); await assert.rejects(() => mailbox.codeFor('one@example.test'), /不匹配/);
-  globalThis.fetch = async () => Response.json({ email: 'one@example.test', body: 'none' }); await assert.rejects(() => mailbox.codeFor('one@example.test'), /唯一验证码/);
-  globalThis.fetch = async () => Response.json({ email: 'one@example.test', body: 'codes 123456 and 654321' }); await assert.rejects(() => mailbox.codeFor('one@example.test'), /唯一验证码/);
+  await assert.rejects(() => mailbox.codeFor('bad'), /不匹配/);
+  globalThis.fetch = async () => Response.json({ code: 7, msg: 'no mail' });
+  await assert.rejects(() => mailbox.codeFor('one@example.test'), /业务码 7/);
+  globalThis.fetch = async () => ok('codes 123456 and 654321');
+  await assert.rejects(() => mailbox.codeFor('one@example.test'), /唯一.*验证码/);
   let filled = null;
   const page = { locator: () => ({ count: async () => 1, isVisible: async () => true, fill: async code => { filled = code; } }) };
-  globalThis.fetch = async (_url, init) => Response.json({ email: JSON.parse(init.body).email, code: '314159' });
+  globalThis.fetch = async () => ok('314159');
   assert.deepEqual(await fillBoundVerificationCode(page, mailbox, 'one@example.test'), { filled: true }); assert.equal(filled, '314159');
   const ambiguous = { locator: () => ({ count: async () => 2, isVisible: async () => true, fill: async () => assert.fail('ambiguous input must not be filled') }) };
   assert.deepEqual(await fillBoundVerificationCode(ambiguous, mailbox, 'one@example.test'), { filled: false });
@@ -204,4 +259,21 @@ test('single-account launch continues in order and appeals only a confirmed ban'
     });
     assert.deepEqual(calls, expected);
   }
+});
+
+test('mailbox inventory reads every page and rejects incomplete or repeated pages', async t => {
+  let pages;
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    assert.equal(url.pathname, '/accountList');
+    const page = Number(url.searchParams.get('page'));
+    return Response.json({ code: 0, data: { total: 2, value: pages[page - 1] } });
+  });
+  const api = new BhMailerApi({ base: 'https://inventory.invalid', uid: 'test', sign: 'fixture' });
+  pages = [[{ email: 'ONE@example.test' }], [{ email: 'two@example.test' }]];
+  assert.deepEqual([...await api.accountEmails()], ['one@example.test', 'two@example.test']);
+  pages[1] = [];
+  await assert.rejects(api.accountEmails(), /不完整/);
+  pages[1] = [{ email: 'one@example.test' }];
+  await assert.rejects(api.accountEmails(), /无法核实/);
 });

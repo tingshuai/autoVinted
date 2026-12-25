@@ -1,6 +1,10 @@
 import { loginBoundAccount } from './login.js';
 import { closeEmptyStartupTabs } from './browser-tabs.js';
 import { launchAccount } from './account-launch.js';
+import { recoverAcceptedRegistration } from './registration-result.js';
+import { scenarioScreenshot } from './registration-evidence.js';
+import {runAccountTask,closeAccountWindow} from './window-cleanup.js';
+import { verifyRegistrationEmail } from './email-verification.js';
 import { enrichWalletProvider } from './wallet-enrichment.js';
 import { appealAccount } from './appeal.js';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
@@ -8,17 +12,23 @@ import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { browserBinding, runQueue, type Account } from './shared.js';
 import { reconcileWindowGroup, reconcileBrowserProfile, type BrowserProfilePolicy, BitBrowserApi, configureWindowFingerprint, createBitBrowserWindow, fillBoundVerificationCode, parseSocks5Config, reconcileWindowOsVersion, verifyWindowFingerprint, XinlanMailbox } from './adapters.js';
 import { verifyVintedPage, registerEmail, type RegistrationResult } from './registration.js';
 import { banInterval, collectBanTiming } from './ban-timing.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
-const mailbox = process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs) : null;
+const mailbox = XinlanMailbox.fromEnv()
+  ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
+    ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs)
+    : null);
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map<string, { browser: Browser; context: BrowserContext; page: import('playwright').Page }>();
+const flowHashes = Object.fromEntries(['registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','window-cleanup.js','worker.js'].map(name =>
+  [name,createHash('sha256').update(fs.readFileSync(new URL(name,import.meta.url))).digest('hex')]));
 const emit = (event: unknown) => { if (process.connected) process.send?.(event, () => {}); };
+emit({type:'worker-loaded',pid:process.pid,hashes:flowHashes,loadedAt:new Date().toISOString()});
 const bindingWaiters = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
 process.on('message', (message: any) => {
   if (message?.type !== 'binding-result') return;
@@ -170,7 +180,8 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
       await recorderRequest('PATCH', `/steps/${id}`, { status: 'passed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started });
       return value;
     } catch (error) {
-      await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error) });
+      const capture=await scenarioScreenshot(sessions.get(account.windowId??'')?.page,{run_id:runId,step_id:id,account_row:account.row,action});
+      await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error), metadata_json:{account_row:account.row,window_id:account.windowId??null,...evidence,...capture} });
       throw error;
     }
   };
@@ -227,15 +238,47 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
   return terminal === 'passed';
 }
 async function closeWindow(id: string) {
-  const session = sessions.get(id); if (session) { await session.browser.close(); sessions.delete(id); }
-  await bitbrowser.close(id); const pids = await bitbrowser.pids(id);
-  emit({ type: 'window-closed', windowId: id, pid: pids });
+  const session = sessions.get(id); sessions.delete(id);
+  // The official API still works when a stalled CDP connection cannot disconnect.
+  await closeAccountWindow(bitbrowser,id);
+  if(session) {
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try{await Promise.race([session.browser.close().catch(()=>{}),new Promise<void>(resolve=>{timer=setTimeout(resolve,2000);})]);}
+    finally{clearTimeout(timer);}
+  }
+  emit({ type: 'window-closed', windowId: id, pid: null });
+}
+
+async function finishAutomaticWindow(account:Pick<Account,'row'|'windowId'>,workflow:WorkflowRun) {
+  const runId=randomUUID(),stepId=randomUUID(),started=Date.now();
+  let recorded=false, failure:unknown, recordingFailure:unknown;
+  try {
+    await ensureRecorder();
+    await recorderRequest('POST','/runs',{id:runId,project:'Vinted BitBrowser Desktop',flow_name:'Automatic flow window cleanup',flow_version:'desktop-email-v5',status:'running',app_name:'BitBrowser Desktop',metadata_json:{account_row:account.row,window_id:account.windowId,workflow,module_hashes:flowHashes}});
+    await recorderRequest('POST','/steps',{id:stepId,run_id:runId,seq:1,action:'流程结束关闭绑定窗口并核对进程',status:'running',started_at:new Date(started).toISOString()});
+    recorded=true;
+  }catch(error){recordingFailure=error;}
+  let evidence:Record<string,unknown>;
+  try{evidence=await scenarioScreenshot(sessions.get(account.windowId??'')?.page,{run_id:runId,account_row:account.row,action:'automatic-flow-finally'});}
+  catch(error){evidence={screenshotUnavailable:true,reason:String(error)};}
+  try{if(account.windowId)await closeWindow(account.windowId);}catch(error){failure=error;}
+  if(recorded) {
+    try {
+      await recorderRequest('PATCH',`/steps/${stepId}`,{status:failure?'failed':'passed',ended_at:new Date().toISOString(),duration_ms:Date.now()-started,error_message:failure?String(failure):undefined,metadata_json:{account_row:account.row,window_id:account.windowId,window_closed:!failure,window_created:!!account.windowId,...evidence}});
+      await recorderRequest('PATCH',`/runs/${runId}`,{status:failure?'failed':'passed',ended_at:new Date().toISOString(),summary:failure?String(failure):account.windowId?'窗口已关闭，账号数据和窗口配置保留':'没有绑定窗口，无需关闭'});
+    }catch(error){recordingFailure=error;}
+  }
+  if(failure)throw failure;
+  if(recordingFailure)throw new Error(`窗口收尾完成，但记录保存失败：${String(recordingFailure)}`);
 }
 
 async function recorderRequest(method: string, route: string, payload?: unknown) {
   const base = (process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765').replace(/\/$/, '');
   const response = await fetch(`${base}${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error(`Recorder ${route} returned HTTP ${response.status}`);
+  const recorded=payload as {id?:string;status?:string}|undefined;
+  if(method==='POST'&&route==='/runs'&&recorded?.id)emit({type:'recorder-run',id:recorded.id,active:true});
+  if(method==='PATCH'&&/^\/runs\/[^/]+$/.test(route)&&recorded?.status&&recorded.status!=='running')emit({type:'recorder-run',id:route.split('/').at(-1),active:false});
   return response.json() as Promise<any>;
 }
 
@@ -255,30 +298,43 @@ async function ensureRecorder() {
 }
 
 async function recordRegistration<Result extends RegistrationResult | { status: '已申诉'; remark: string }>(
-  account: Pick<Account, 'row' | 'windowId'>,
+  account: Pick<Account, 'row' | 'windowId' | 'windowSeq'>,
   workflow: WorkflowRun,
-  action: (step: <T>(name: string, operation: () => Promise<T>) => Promise<T>) => Promise<Result>,
+  action: (step: <T>(name: string, operation: () => Promise<T>, evidence?: Record<string, unknown>) => Promise<T>) => Promise<Result>,
   appeal = false,
   login = false,
 ) {
   await ensureRecorder();
   const runId = randomUUID();
-  await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: login ? 'Vinted bound account login check' : appeal ? '申述' : 'Vinted email registration', flow_version: login ? 'desktop-open-login-v1' : 'desktop-v4', status: 'running', app_name: 'BitBrowser Desktop', labels_json: login ? ['bitbrowser', 'login', 'open-window'] : appeal ? ['bitbrowser', 'appeal'] : ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow } });
+  await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: login ? 'Vinted bound account login check' : appeal ? '申述' : 'Vinted email registration', flow_version: 'desktop-email-v5', status: 'running', app_name: 'BitBrowser Desktop', labels_json: login ? ['bitbrowser', 'login', 'open-window'] : appeal ? ['bitbrowser', 'appeal'] : ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow, module_hashes:flowHashes } });
   let seq = 0;
-  const step = async <T,>(name: string, operation: () => Promise<T>) => {
+  const step = async <T,>(name: string, operation: () => Promise<T>, evidence: Record<string, unknown> = {}) => {
     const id = randomUUID(), started = Date.now(); seq++;
-    await recorderRequest('POST', '/steps', { id, run_id: runId, seq, action: name, status: 'running', started_at: new Date(started).toISOString(), metadata_json: { account_row: account.row, window_id: account.windowId } });
+    await recorderRequest('POST', '/steps', { id, run_id: runId, seq, action: name, status: 'running', started_at: new Date(started).toISOString(), metadata_json: { account_row: account.row, window_id: account.windowId, ...evidence } });
     try {
       const result = await operation();
       await recorderRequest('PATCH', `/steps/${id}`, { status: 'passed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started });
       return result;
     } catch (error) {
-      await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error) });
+      const page=sessions.get(account.windowId??'')?.page;
+      const capture=await scenarioScreenshot(page,{run_id:runId,step_id:id,account_row:account.row,action:name});
+      let nativePrompt:unknown;
+      if(process.platform==='win32'&&error instanceof Error&&error.name==='TimeoutError'&&account.windowId&&account.windowSeq) {
+        try {
+          const base=path.dirname(fileURLToPath(import.meta.url));
+          const script=[path.join(base,'..','scripts','dismiss-password-prompt.py'),path.join(base,'..','..','dismiss-password-prompt.py')].find(p=>fs.existsSync(p));
+          const python=process.env.AUTOVINTED_XINLAN_UI_PYTHON??'D:/CodexData/CodexDownloads/xinlan-ui-venv/Scripts/python.exe';
+          if(script&&fs.existsSync(python))nativePrompt=JSON.parse(execFileSync(python,[script,'--pid',String(await bitbrowser.pids(account.windowId)),'--window-seq',String(account.windowSeq)],{encoding:'utf8',timeout:10000,windowsHide:true}));
+          else nativePrompt={handled:false,reason:'Native prompt helper or UI Python environment unavailable'};
+        }catch{nativePrompt={handled:false,reason:'Native prompt inspection unavailable'};}
+      }
+      await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error), metadata_json:{account_row:account.row,window_id:account.windowId,...evidence,...capture,nativePrompt} });
       throw error;
     }
   };
   try {
     const result = await action(step);
+    await step('记录实际终态与路线分支证据',async()=>{}, {outcome:result.status,reason:result.remark,...await scenarioScreenshot(sessions.get(account.windowId??'')?.page,{run_id:runId,account_row:account.row,action:'terminal',outcome:result.status})});
     await recorderRequest('PATCH', `/runs/${runId}`, { status: ['已封禁', '正常', '已申诉', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result.status) ? 'passed' : 'failed', ended_at: new Date().toISOString(), result_code: result.status, summary: result.remark || result.status });
     return result;
   } catch (error) {
@@ -325,6 +381,17 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         email: account.fields.shop_email ?? '',
         registrationPassword: account.fields.registration_attempt
           ? account.fields.registration_password_attempt ?? account.fields.shop_password ?? undefined : undefined,
+        verifyEmail: mailbox ? (openFromConfirmedSettings) => verifyRegistrationEmail(session!.page, {
+          email: account.fields.shop_email ?? '',
+          mailPassword: account.fields.shop_email_password ?? undefined,
+          twoFactorAuth: account.fields.two_factor_auth ?? undefined,
+          loginCredentials: account.fields.login_credentials ?? undefined,
+          recoveryEmail: account.fields.recovery_email ?? undefined,
+          platformUrl: workflow.browserProfile.platformUrl,
+          mailbox,
+          openFromConfirmedSettings,
+          requestedAfter: account.fields.registration_submitted_at ? Date.parse(account.fields.registration_submitted_at) : undefined,
+        }, step) : undefined,
         attemptedUsername: account.fields.registration_attempt ?? undefined,
         registrationSubmittedAt: account.fields.registration_submitted_at ?? undefined,
       }, step, save);
@@ -397,10 +464,13 @@ process.on('message', async (message: any) => {
   if (message?.type === 'appeal') {
     const { account, workflow, recheck } = message;
     let status = 'completed';
+    emit({ type: 'account', account: { row: account.id, status: '申诉处理中', action: 'appeal' } });
     try {
-      await startAppeal(account.id, account.bitbrowser_window_id, workflow, account.pending, recheck);
+      await runAccountTask(()=>startAppeal(account.id, account.bitbrowser_window_id, workflow, account.pending, recheck),()=>finishAutomaticWindow({row:account.id,windowId:account.bitbrowser_window_id},workflow));
+      emit({ type: 'account', account: { row: account.id, status: '已申诉' } });
     } catch (error) {
       status = 'failed';
+      emit({ type: 'account', account: { row: account.id, status: '失败', detail: error instanceof Error ? error.message : String(error) } });
       emit({ type: 'appeal-error', detail: error instanceof Error ? error.message : String(error) });
     }
     emit({ type: 'appeal-complete', status });
@@ -410,12 +480,13 @@ process.on('message', async (message: any) => {
     const { account, workflow } = message;
     let status = 'completed';
     try {
-      await recordRegistration({ row: account.row, windowId: account.windowId }, workflow, async step => {
+      await recordRegistration({ row: account.row, windowId: account.windowId, windowSeq: account.windowSeq }, workflow, async step => {
         const page = await step('连接账号绑定窗口', async () => (await openCdp(account.windowId)).page);
         let result = await loginBoundAccount(page, {
           platformUrl: workflow.browserProfile.platformUrl, email: account.fields.shop_email ?? '',
           password: account.fields.shop_password ?? undefined, previousStatus: account.fields.shop_status,
         }, step);
+        result = recoverAcceptedRegistration(result, account.fields);
         const save = (result: RegistrationResult) => new Promise<void>((resolve, reject) => {
           const requestId = randomUUID();
           bindingWaiters.set(requestId, { resolve, reject });
@@ -424,7 +495,7 @@ process.on('message', async (message: any) => {
         });
         result = await enrichWalletProvider(page, workflow.browserProfile.platformUrl, result, step, save);
         // Preserve an appeal receipt unless a new confirmed result supersedes it.
-        if (result.status === '已封禁' && account.fields.shop_status === '已申诉') return { status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
+        if (result.status === '已封禁' && account.fields.shop_status === '已申诉') return { ...result, status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
         if (result.status === '已封禁') result = await step('复核封禁通知时间及注册间隔', () => collectBanTiming(page, workflow.browserProfile.platformUrl, account.fields, result));
         await step('保存核实后的登录状态', () => save(result));
         return result;
@@ -437,8 +508,10 @@ process.on('message', async (message: any) => {
     return;
   }
   if (message?.type === 'registration') {
-    const result = await startRegistration(message.account, message.workflow);
-    emit({ type: 'registration-complete', status: result === '正常' || result === '已封禁' || ['待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result ?? '') ? 'completed' : 'failed' });
+    try {
+      const result = await runAccountTask(()=>startRegistration(message.account, message.workflow),()=>finishAutomaticWindow(message.account,message.workflow));
+      emit({ type: 'registration-complete', status: result === '正常' || result === '已封禁' || ['待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result ?? '') ? 'completed' : 'failed' });
+    }catch(error){emit({type:'account',account:{row:message.account.row,status:'失败',detail:String(error)}});emit({type:'registration-complete',status:'failed'});}
     return;
   }
   if (message?.type !== 'start') return;
@@ -448,6 +521,7 @@ process.on('message', async (message: any) => {
   await runQueue(accounts, limit, async account => {
     const status = (value: string, detail?: string) => emit({ type: 'account', account: { row: account.row, status: value, detail } });
     try {
+      await runAccountTask(async()=>{
       if (!message.launchAccount) {
         await runOne(account, systemConfig, workflow, true);
         return;
@@ -463,9 +537,10 @@ process.on('message', async (message: any) => {
         },
         registrationFailed: result => status('失败', `注册结果为「${result}」，详情见邮箱账号备注。`),
       });
+      },()=>finishAutomaticWindow(account,workflow),message.keepWindowOpen===true);
     } catch (error) {
       status('失败', error instanceof Error ? error.message : String(error));
-    }
+    } finally { emit({type:'account-task-finished',row:account.row}); }
   }, () => stopped);
   emit({ type: 'queue', status: stopped ? 'stopped' : 'completed' });
 });

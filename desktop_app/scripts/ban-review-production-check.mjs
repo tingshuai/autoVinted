@@ -3,7 +3,7 @@ import pg from 'pg';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-const db=new pg.Pool({host:'127.0.0.1',port:54329,user:'autovinted',database:'autovinted'});
+const db=new pg.Pool({host:'127.0.0.1',port:Number(process.env.VINTED_DESKTOP_DB_PORT??54329),user:'autovinted',database:'autovinted'});
 try {
   let ready=false;
   for(let i=0;i<40;i++){

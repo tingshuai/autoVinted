@@ -1,67 +1,90 @@
-import { readXinlanGroup } from './xinlan-inventory.js';
+import { syncStoredXinlanAccounts } from './xinlan-inventory.js';
+import { prepareXinlanImport } from './xinlan-client.js';
+import { xinlanSourceGroup } from './xinlan-groups.js';
 import { app, BrowserWindow, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { execFile, fork, ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, fork, ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
-import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
-import { IpRefresh } from './ip-refresh.js';
+import { accountForRegistration, parseTxt, toStructuredAccount, runQueue } from './shared.js';
+import { IpRefresh, authorizedRefreshUrl } from './ip-refresh.js';
+import { AccountLocks, type AccountResource } from './account-locks.js';
 import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
 import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
 import { initializeBanReviews, scheduleBanReviews, cancelBanReviews, claimBanReview, saveReviewBan, finishBanReview } from './ban-review.js';
+import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
 let mainWindow: BrowserWindow | null = null;
 let shuttingDown = false;
 let shutdownComplete = false;
-const ipRefresh = new IpRefresh(status => {
-  if (activeRun) publish(activeRun.country, { type: 'ip-refresh', status });
-});
-let worker: ChildProcess | null = null;
-let reviewWorker: ChildProcess | null = null;
-let backgroundReview: Promise<void> | undefined;
-let reviewBusy = false;
-let interactiveRequests = 0;
+let worker: ChildProcess | null = null; // Idle utility worker; account tasks own separate children.
+const backgroundReviews = new Set<Promise<void>>();
+let schedulingAppeal = false;
+const locks = new AccountLocks();
+type TaskRun = { token: string; country: string; id: string; action: string; resources: AccountResource[];
+  child?: ChildProcess; autoAppealId?: string; error?: string; hadError: boolean; finishing?: boolean; batch?: boolean; stopped?: boolean;
+  recordingIds: Set<string>; completion: Promise<string>; complete: (status: string) => void };
+const activeRuns = new Map<string, TaskRun>();
+type RefreshEntry={client:IpRefresh;tail:Promise<void>;run?:TaskRun};
+const refreshers = new Map<string,RefreshEntry>();
+function refreshForRun(run: TaskRun, value: string) {
+  const key = authorizedRefreshUrl(value).searchParams.get('license')!;
+  let entry = refreshers.get(key);
+  if (!entry) {
+    const created: RefreshEntry = { client: new IpRefresh(status => {
+      if (created.run) publish(created.run.country, { type: 'ip-refresh', status, runId: created.run.token });
+    }), tail: Promise.resolve() };
+    refreshers.set(key, created); entry = created;
+  }
+  const current = entry;
+  const task = current.tail.catch(() => {}).then(async () => {
+    if (shuttingDown || run.finishing) throw new Error('账号任务已结束');
+    current.run = run;
+    try { await current.client.run(value); } finally { current.run = undefined; }
+  });
+  current.tail = task.catch(() => {});
+  return task;
+}
 let tray: Tray | null = null;
 const brandingPath = path.join(app.getAppPath(), app.isPackaged ? 'dist' : 'public', 'VT-bit');
 const trayLabels = { idle: '就绪', running: '运行中', paused: '已停止调度', error: '异常', offline: '离线' };
-let queueHadError = false;
-
 function setTrayStatus(status: keyof typeof trayLabels) {
   if (shuttingDown || !tray || tray.isDestroyed()) return;
   tray.setImage(path.join(brandingPath, 'tray', `${status}.ico`));
   tray.setToolTip(`AutoVinted · ${trayLabels[status]}`);
 }
-
-function updateTrayFromWorker(message: any) {
-  if (message?.type === 'account' && message.account?.status === '失败') {
-    queueHadError = true;
-    setTrayStatus('error');
-  }
-  if (message?.type !== 'queue') return;
-  switch (message.status) {
-    case 'running':
-      queueHadError = false;
-      setTrayStatus('running');
-      break;
-    case 'stopping':
-    case 'stopped':
-      setTrayStatus('paused');
-      break;
-    case 'completed':
-      setTrayStatus(queueHadError ? 'error' : 'idle');
-      break;
-  }
+function publishQueue(country: string) {
+  const runs=[...activeRuns.values()].filter(run=>run.country===country&&!run.finishing);
+  publish(country,{type:'queue',status:runs.length?'running':'completed',activeCount:runs.length});
+  setTrayStatus(activeRuns.size?'running':'idle');
 }
-const database = new pg.Pool({ host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 54329), database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
+function databasePort(): number {
+  if (process.env.VINTED_DESKTOP_DB_PORT !== undefined) return Number(process.env.VINTED_DESKTOP_DB_PORT);
+  // A Windows launcher can retain an environment from before the user's port was set.
+  if (process.platform === 'win32' && process.env.SystemRoot) {
+    const reg = path.join(process.env.SystemRoot, 'System32', 'reg.exe');
+    try {
+      const entry = execFileSync(reg, ['query', 'HKCU\\Environment', '/v', 'VINTED_DESKTOP_DB_PORT'], {
+        encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const value = entry.match(/^\s*VINTED_DESKTOP_DB_PORT\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/im);
+      if (value) return Number(value[1]);
+    } catch {
+      // With no saved override, use the standard desktop port.
+    }
+  }
+  return 54329;
+}
+const database = new pg.Pool({ host: '127.0.0.1', port: databasePort(), database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
 const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
 const emptyConfig = { refreshUrl: '', socks5: '' };
 let databaseSetup: Promise<void> | undefined;
@@ -86,7 +109,7 @@ async function initializeDatabase() {
   await client.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
-  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS xinlan_verified_group TEXT`);
+  await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS xinlan_verified_group TEXT, ADD COLUMN IF NOT EXISTS xinlan_inventory_confirmed BOOLEAN`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS ip_refresh_url TEXT`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_id TEXT`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS bitbrowser_window_seq TEXT`);
@@ -97,6 +120,8 @@ async function initializeDatabase() {
     await migrateCountries(client, config);
     await migrateRegistrationFacts(client);
     await initializeBanReviews(client);
+    await initializeAutoAppeals(client);
+    await recoverAutoAppeals(client);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('ban_interval', jsonb_build_object('label','封禁间隔','value',NULL::text)) WHERE NOT fields ? 'ban_interval'`);
     await client.query(`INSERT INTO country_workflows(country_code, version, stages)
@@ -133,92 +158,152 @@ function countryHandler<T extends unknown[]>(channel: string, handler: (country:
     if (typeof country !== 'string' || !(await database.query('SELECT 1 FROM countries WHERE code=$1', [country])).rowCount) {
       throw new Error('国家无效');
     }
-    interactiveRequests++;
-    try { return await handler(country, ...args); }
-    finally { interactiveRequests--; }
+    return await handler(country, ...args);
   });
 }
 
-let activeRun: {country: string; id: string} | undefined;
 const eventsByCountry = new Map<string, Map<string, any>>();
 
 function publish(country: string, message: any) {
-  if (message.type === 'queue' && message.status === 'running') {
-    const previous = eventsByCountry.get(country)?.get('queue');
-    if (previous?.status !== 'running') eventsByCountry.delete(country);
-  }
   const events = eventsByCountry.get(country) ?? new Map();
-  events.set(message.type === 'account' ? 'account:' + message.account.row : message.type, message);
+  const key = message.type === 'account' ? 'account:' + message.account.row
+    : message.type === 'task-state' ? 'task:' + message.row : message.type;
+  events.set(key, message);
   eventsByCountry.set(country, events);
   if (!shuttingDown) sendRendererEvent(mainWindow, { ...message, country });
 }
 
-async function finishRun(status: string) {
-  const run = activeRun;
-  if (!run) return;
-  activeRun = undefined;
-  await database.query('UPDATE country_workflow_runs SET status=$2 WHERE id=$1', [run.id, status]);
+function reserveTask(country: string, resources: AccountResource[], action: string) {
+  if (shuttingDown) throw new Error('应用正在退出');
+  const token = randomUUID();
+  locks.acquire(token,country,resources);
+  let complete!: (status: string) => void;
+  const completion = new Promise<string>(resolve => { complete=resolve; });
+  const run: TaskRun={token,country,id:'',action,resources,hadError:false,recordingIds:new Set(),completion,complete};
+  activeRuns.set(token,run);
+  for(const resource of resources) publish(country,{type:'task-state',row:resource.row,runId:token,action,active:true});
+  publishQueue(country);
+  return run;
 }
-
-async function dispatch(country: string, stage: keyof typeof workflowStages, payload: object) {
-  const browserProfile = await getBrowserProfilePolicy(country);
-  const result = await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1', [country]);
-  const definition = result.rows[0];
-  const stages: (keyof typeof workflowStages)[] = stage === 'launch' ? [stage, 'prepare', 'registration', 'appeal'] : [stage];
-  if (!definition || stages.some(key => JSON.stringify(definition.stages[key]) !== JSON.stringify(workflowStages[key]))) {
-    throw new Error('当前国家没有兼容的流程版本');
+function releaseRows(run:TaskRun, rows:AccountResource[]) {
+  for(const resource of rows) if(locks.owns(run.token,resource.row)) {
+    locks.release(run.token,resource.row);
+    publish(run.country,{type:'task-state',row:resource.row,runId:run.token,action:run.action,active:false});
   }
-  if (reviewBusy) throw new Error('正在进行注册后定时复查，请稍后重试');
-  if (activeRun || !worker?.connected) throw new Error('Worker 不可用或正在执行任务');
-  const child = worker;
-  const pendingRun = { country, id: '' };
-  activeRun = pendingRun;
+}
+async function finishRun(run: TaskRun, status: string, error?: string) {
+  if(run.finishing) return run.completion;
+  run.finishing=true;
+  run.child?.kill();
   try {
-    const run = await database.query('INSERT INTO country_workflow_runs(country_code,version,stage) VALUES($1,$2,$3) RETURNING id', [country, definition.version, stage]);
-    pendingRun.id = run.rows[0].id;
-    publish(country, { type: 'queue', status: 'running' });
-    child.send({ ...payload, workflow: { country, browserProfile, version: definition.version, runId: pendingRun.id } }, error => {
-      if (error && activeRun === pendingRun) {
-        publish(country, { type: 'queue', status: 'completed' });
-        void finishRun('failed').catch(console.error);
+    if(run.id) await database.query('UPDATE country_workflow_runs SET status=$2 WHERE id=$1',[run.id,status]);
+    if(run.autoAppealId) await finishAutoAppeal(database,run.autoAppealId,status,error??run.error);
+    if(run.recordingIds.size) {
+      const base=process.env.VINTED_TEST_DB_URL??'http://127.0.0.1:8765';
+      const patch=async(route:string,value:object)=>{
+        const response=await fetch(base+route,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(value),signal:AbortSignal.timeout(5000)});
+        if(!response.ok)throw new Error('Worker 中断记录写入失败');
+      };
+      for(const id of run.recordingIds) {
+        const response=await fetch(base+'/steps?run_id='+encodeURIComponent(id),{signal:AbortSignal.timeout(5000)});
+        if(!response.ok)throw new Error('Worker 中断步骤读取失败');
+        const ended_at=new Date().toISOString(),reason=error??run.error??'应用退出或账号 Worker 中断；原页面截图不可用';
+        for(const step of await response.json() as {id:string;status:string}[])if(step.status==='running')await patch('/steps/'+step.id,{status:'failed',ended_at,error_type:'WorkerInterrupted',error_message:reason});
+        await patch('/runs/'+id,{status:status==='cancelled'?'cancelled':'failed',ended_at,result_code:'worker_interrupted',summary:reason});
       }
-    });
-  } catch (error) {
-    if (activeRun === pendingRun) activeRun = undefined;
-    throw error;
+    }
+  } finally {
+    releaseRows(run,run.resources);
+    activeRuns.delete(run.token);
+    run.child?.kill();
+    publishQueue(run.country);
+    if(!activeRuns.size&&status==='failed')setTrayStatus('error');
+    run.complete(status);
   }
-  return { accepted: true };
+  return status;
+}
+async function withTask<T>(country:string, resources:AccountResource[], action:string, operation:(run:TaskRun)=>Promise<T>) {
+  const run=reserveTask(country,resources,action);
+  try { return await operation(run); }
+  catch(error) { await finishRun(run,'failed',error instanceof Error?error.message:String(error));throw error; }
+  finally { if(!run.child&&!run.batch&&!run.finishing) await finishRun(run,'completed'); }
+}
+function dispatchBatch(run:TaskRun, payload:any) {
+  run.batch=true;
+  void runQueue(payload.accounts,Math.max(1,Math.min(8,Number(payload.concurrency)||1)),async (account:any)=>{
+    // Transfer the queued reservation atomically to this account's own Worker.
+    releaseRows(run,[account]);
+    const task=reserveTask(run.country,[account],'launch');
+    try {
+      await dispatch(run.country,'prepare',{...payload,accounts:[account],concurrency:1},undefined,task);
+      if(await task.completion!=='completed')run.hadError=true;
+    }catch(error){run.hadError=true;publish(run.country,{type:'account',account:{row:account.row,status:'失败',detail:String(error)}});}
+  },()=>!!run.stopped||!!run.finishing).then(()=>finishRun(run,run.stopped?'stopped':run.hadError?'failed':'completed'))
+    .catch(error=>finishRun(run,'failed',String(error))).catch(console.error);
+  return {accepted:true,runId:run.token};
+}
+async function dispatch(country: string, stage: keyof typeof workflowStages, payload: any, autoAppealId?: string, reserved?:TaskRun) {
+  const resources:AccountResource[]=payload.accounts??[{row:payload.account.row??payload.account.id,windowId:payload.account.windowId??payload.account.bitbrowser_window_id}];
+  const run=reserved??reserveTask(country,resources,payload.type==='login'?'open':stage==='prepare'?'launch':stage);
+  run.autoAppealId=autoAppealId;
+  try {
+    const browserProfile=await getBrowserProfilePolicy(country);
+    const result=await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1',[country]);
+    const definition=result.rows[0];
+    const stages:(keyof typeof workflowStages)[]=stage==='launch'?[stage,'prepare','registration','appeal']:[stage];
+    if(!definition||stages.some(key=>JSON.stringify(definition.stages[key])!==JSON.stringify(workflowStages[key])))throw new Error('当前国家没有兼容的流程版本');
+    if(shuttingDown)throw new Error('应用正在退出');
+    for(const resource of resources)if(resource.windowId)locks.bind(run.token,resource.row,resource.windowId);
+    const saved=await database.query('INSERT INTO country_workflow_runs(country_code,version,stage) VALUES($1,$2,$3) RETURNING id',[country,definition.version,stage]);
+    run.id=saved.rows[0].id;
+    const child=launchWorker(run);
+    child.send({...payload,workflow:{country,browserProfile,version:definition.version,runId:run.id,autoAppealId}},error=>{
+      if(error)void finishRun(run,'failed',error.message).catch(console.error);
+    });
+    return {accepted:true,runId:run.token};
+  }catch(error){await finishRun(run,'failed',error instanceof Error?error.message:String(error));throw error;}
 }
 
 async function runDueBanReview() {
-  if (shuttingDown || reviewBusy || activeRun || interactiveRequests || !worker?.connected) return;
-  reviewBusy = true;
+  if (shuttingDown) return;
+  let task: TaskRun | undefined;
   try {
     await ensureDatabase();
-    if (shuttingDown || activeRun || interactiveRequests) return;
-    const job = await claimBanReview(database);
+    const job = await claimBanReview(database,locks.exclusions());
     if (!job) return;
+    try { task=reserveTask(job.country_code,[{row:job.account_id,windowId:job.window_id}],'review'); }
+    catch { await database.query("UPDATE desktop_ban_reviews SET state='pending',lease_until=NULL,attempts=attempts-1 WHERE id=$1",[job.id]);return; }
     let failure: string | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
         const child = fork(path.join(__dirname, 'ban-review-worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-        reviewWorker = child;
+        task!.child=child;
         let finished = false;
         const complete = (error?: Error) => {
           if (finished) return;
           finished = true;
           clearTimeout(timer);
           child.kill();
-          if (reviewWorker === child) reviewWorker = null;
           error ? reject(error) : resolve();
         };
         const timer = setTimeout(() => complete(new Error('定时复查超时，稍后自动重试')), 150000);
         child.once('error', complete);
         child.once('exit', () => complete(new Error('定时复查进程中断，稍后自动重试')));
         child.on('message', (message: any) => {
+          if(message.type==='recorder-run'){if(message.active)task!.recordingIds.add(message.id);else task!.recordingIds.delete(message.id);return;}
           if (message.type === 'ban-review-complete') { complete(message.error ? new Error(message.error) : undefined); return; }
           if (message.type !== 'ban-review-save') return;
-          void saveReviewBan(database, job, message.result).then(status => {
+          void (async () => {
+            const client = await database.connect();
+            try {
+              await client.query('BEGIN');
+              const status = await saveReviewBan(client, job, message.result);
+              if (status === '已封禁') await scheduleAutoAppeal(client, job.country_code, job.account_id, job.window_id, 'scheduled-ban-review');
+              await client.query('COMMIT');
+              return status;
+            } catch (error) { await client.query('ROLLBACK'); throw error; }
+            finally { client.release(); }
+          })().then(status => {
             if (!shuttingDown) publish(job.country_code, { type: 'registration-saved', status, row: job.account_id, source: 'scheduled-ban-review' });
             sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId });
           }).catch(error => sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId, error: error instanceof Error ? error.message : '复查保存失败' }));
@@ -227,47 +312,81 @@ async function runDueBanReview() {
       });
     } catch (error) { failure = error instanceof Error ? error.message : '定时复查失败'; }
     await finishBanReview(database, job, failure);
-  } finally { reviewBusy = false; }
+    await finishRun(task,failure?'failed':'completed',failure);
+  } finally { if(task&&!task.finishing)await finishRun(task,'failed'); }
 }
 
 function tickBanReviews() {
-  if (backgroundReview || shuttingDown) return;
-  backgroundReview = runDueBanReview().catch(error => console.error('定时封禁复查调度失败', error instanceof Error ? error.message : 'unknown'))
-    .finally(() => { backgroundReview = undefined; });
+  if(shuttingDown)return;
+  if(!schedulingAppeal) {
+    schedulingAppeal=true;
+    void runDueAutoAppeal().catch(console.error).finally(()=>{schedulingAppeal=false;});
+  }
+  if(backgroundReviews.size<8) {
+    const check=runDueBanReview().catch(console.error).finally(()=>backgroundReviews.delete(check));
+    backgroundReviews.add(check);
+  }
+}
+async function runDueAutoAppeal() {
+  if(shuttingDown)return;
+  await ensureDatabase();
+  const job=await claimAutoAppeal(database,locks.exclusions());
+  if(!job)return;
+  let task:TaskRun;
+  try { task=reserveTask(job.country_code,[{row:job.account_id,windowId:job.window_id}],'appeal'); }
+  catch { await database.query("UPDATE desktop_auto_appeals SET state='pending' WHERE id=$1 AND state='running'",[job.id]);return; }
+  task.autoAppealId=job.id;
+  try {
+    const result=await database.query(`SELECT id,bitbrowser_window_id,fields->'appeal_attempt' AS pending
+      FROM email_accounts WHERE country_code=$1 AND id=$2 AND bitbrowser_window_id=$3
+      AND fields->'shop_status'->>'value'='已封禁'`,[job.country_code,job.account_id,job.window_id]);
+    if(!result.rows[0])throw new Error('自动申诉账号状态或绑定窗口已变化');
+    await dispatch(job.country_code,'appeal',{type:'appeal',account:result.rows[0]},job.id,task);
+  }catch(error){await finishRun(task,'failed',error instanceof Error?error.message:String(error));}
 }
 
-function launchWorker() {
-  if (worker && !worker.killed) worker.kill();
-  const child = fork(path.join(__dirname, 'worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-  worker = child;
-  queueHadError = false;
-  setTrayStatus('idle');
-  child.on('error', () => { if (worker === child) setTrayStatus('error'); });
-  child.on('disconnect', () => {
-    if (worker !== child) return;
-    setTrayStatus('offline');
-    if (activeRun) {
-      publish(activeRun.country, { type: 'queue', status: 'completed' });
-      void finishRun('failed').catch(console.error);
+function launchWorker(run?:TaskRun) {
+  if(!run&&worker&&!worker.killed)worker.kill();
+  const child=fork(path.join(__dirname,'worker.js'),run?[run.token]:[],{stdio:['ignore','ignore','ignore','ipc']});
+  if(run)run.child=child;else worker=child;
+  const failed=(error?:Error)=>{
+    if(run&&!run.finishing) {
+      run.error=error?.message??'账号 Worker 已中断';
+      for(const resource of run.resources)if(locks.owns(run.token,resource.row))publish(run.country,{type:'account',account:{row:resource.row,status:'失败',detail:run.error},runId:run.token});
+      void finishRun(run,'failed',run.error).catch(console.error);
     }
-  });
-  child.on('message', rawMessage => {
-    if (worker !== child) return;
-    const message = rawMessage as any;
-    if (message?.type === 'close-result' || message?.type === 'window-closed') return;
-    if (message?.type === 'ip-refresh-request') {
-      const respond = (error?: string) => {
-        if (child.connected) child.send({ type: 'ip-refresh-result', requestId: message.requestId, error }, () => {});
-      };
-      void ipRefresh.run(message.url).then(() => respond(), (error: Error) => respond(error.message));
+  };
+  child.on('error',failed);
+  child.on('disconnect',()=>failed());
+  child.on('exit',()=>failed());
+  child.on('message',rawMessage=>{
+    const message=rawMessage as any;
+    if(message?.type==='worker-loaded') {
+      void (async()=>{
+        const runId=randomUUID();
+        const base=(process.env.VINTED_TEST_DB_URL??'http://127.0.0.1:8765').replace(/\/$/,'');
+        const response=await fetch(`${base}/runs`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:runId,project:'Vinted BitBrowser Desktop',flow_name:'Production Worker module load',flow_version:'desktop-email-v5',status:'passed',app_name:'AutoVinted',started_at:message.loadedAt,ended_at:message.loadedAt,metadata_json:{pid:message.pid,loadedAt:message.loadedAt,module_hashes:message.hashes,workflow_run_id:run?.id??null}}),signal:AbortSignal.timeout(5000)});
+        if(!response.ok)throw new Error(`Recorder returned HTTP ${response.status}`);
+      })().catch(error=>console.error('Worker startup hash Recorder write failed',error));
       return;
     }
-    const country = activeRun?.country;
-    if (!country) return;
-    updateTrayFromWorker(message);
-    if (message.type === 'registration-complete' || message.type === 'appeal-complete' || (message.type === 'queue' && ['completed', 'stopped'].includes(message.status))) {
-      void finishRun(message.status === 'completed' && queueHadError ? 'failed' : message.status).catch(console.error);
-      if (message.type === 'registration-complete' || message.type === 'appeal-complete') publish(country, { type: 'queue', status: 'completed' });
+    if(!run||run.finishing)return;
+    const country=run.country;
+    if(message.type==='recorder-run') {if(message.active)run.recordingIds.add(message.id);else run.recordingIds.delete(message.id);return;}
+    if(message?.type==='close-result'||message?.type==='window-closed')return;
+    if(message?.type==='ip-refresh-request') {
+      const respond=(error?:string)=>sendWorkerReply(child,{type:'ip-refresh-result',requestId:message.requestId,error});
+      void refreshForRun(run,message.url).then(()=>respond(),(error:Error)=>respond(error.message));return;
+    }
+    if(message.type==='account-task-finished') {releaseRows(run,[{row:message.row}]);return;}
+    if(message.type==='account'&&message.account?.status==='失败')run.hadError=true;
+    if(message.type==='appeal-error')run.error=message.detail;
+    if(message.type==='registration-complete'||message.type==='appeal-complete'||message.type==='queue'&&['completed','stopped'].includes(message.status)) {
+      void finishRun(run,message.status==='completed'&&run.hadError?'failed':message.status).catch(console.error);return;
+    }
+    if(message.type==='queue') {publishQueue(country);return;}
+    if(['appeal-write','registration-result','window-binding'].includes(message.type)&&!locks.owns(run.token,message.row)) {
+      sendWorkerReply(child,{type:'binding-result',requestId:message.requestId,ok:false,error:'结果不属于本次账号任务'});return;
     }
     if (message.type === 'appeal-write') {
       void (async () => {
@@ -291,8 +410,10 @@ function launchWorker() {
             AND (CASE WHEN $5 THEN fields->'appeal_attempt'=$6::jsonb ELSE fields->'appeal_attempt' IS NULL END)
             RETURNING id`, [JSON.stringify(update), row, country, windowId, confirmed, JSON.stringify(attempt)]);
           if (!saved.rowCount) throw new Error('申诉状态或窗口绑定已变化');
+          if (confirmed) await database.query(`UPDATE desktop_auto_appeals SET state='done',last_error=NULL,finished_at=now()
+            WHERE country_code=$1 AND account_id=$2 AND window_id=$3`, [country,row,windowId]);
           sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
-          if (confirmed) publish(country, { type: 'appeal-saved', status: '已申诉' });
+          if (confirmed) publish(country, { type: 'appeal-saved', status: '已申诉', row });
         } catch (error) {
           sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -306,21 +427,28 @@ function launchWorker() {
           await client.query('BEGIN');
           const { status } = message.result;
           const fields = registrationFieldPatch(message.result);
+          const remark = fields.registration_remark?.value ?? null;
+          delete fields.registration_remark;
           const result = await client.query(
-            'UPDATE email_accounts SET fields = fields || $1::jsonb WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 RETURNING id',
-            [JSON.stringify(fields), message.row, country, message.windowId],
+            `UPDATE email_accounts SET fields = fields || $1::jsonb || CASE WHEN $5::text IS NULL THEN '{}'::jsonb ELSE
+              jsonb_build_object('registration_remark', jsonb_build_object('label','备注','value', concat_ws(E'\\n', NULLIF(fields->'registration_remark'->>'value',''), $5))) END
+              WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 RETURNING id`,
+            [JSON.stringify(fields), message.row, country, message.windowId, remark],
           );
           if (!result.rowCount) throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
           if (message.result.passwordCandidate && message.result.registrationSubmittedAt) {
-            const definition = await client.query('SELECT version FROM country_workflow_runs WHERE id=$1 AND country_code=$2', [activeRun?.id, country]);
+            const definition = await client.query('SELECT version FROM country_workflow_runs WHERE id=$1 AND country_code=$2', [run.id, country]);
             if (!definition.rows[0]) throw new Error('注册运行版本不存在');
             await scheduleBanReviews(client, country, message.row, message.windowId, message.result.registrationSubmittedAt,
               definition.rows[0].version, (await getBrowserProfilePolicy(country)).platformUrl);
           }
-          if (status === '已封禁') await cancelBanReviews(client, country, message.row);
+          if (status === '已封禁') {
+            await cancelBanReviews(client, country, message.row);
+            await scheduleAutoAppeal(client, country, message.row, message.windowId, 'registration-or-open');
+          }
           await client.query('COMMIT');
           sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
-          publish(country, { type: 'registration-saved', status });
+          publish(country, { type: 'registration-saved', status, row:message.row, runId:run.token });
         } catch (error) {
           await client.query('ROLLBACK');
           sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -328,13 +456,14 @@ function launchWorker() {
       })();
       return;
     }
-    if (message?.type !== 'window-binding') { publish(country, message); return; }
+    if (message?.type !== 'window-binding') { publish(country, {...message,runId:run.token}); return; }
     void (async () => {
       try {
         await ensureDatabase();
         const number = String(message.adPhoneNumber ?? '').trim();
         const windowId = String(message.windowId ?? '').trim();
         if (!number || !windowId) throw new Error('BitBrowser 窗口绑定信息不完整');
+        locks.bind(run.token,message.row,windowId);
         const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 AND country_code=$5 RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null, country]);
         if (!result.rowCount) throw new Error('邮箱账号不存在');
         sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true, binding: result.rows[0] });
@@ -344,6 +473,7 @@ function launchWorker() {
       }
     })();
   });
+  return child;
 }
 app.setAppUserModelId('com.vinted.bitbrowser.desktop');
 app.whenReady().then(() => {
@@ -383,7 +513,7 @@ countryHandler('system-config:set', async (country, config: {refreshUrl:string;s
 countryHandler('email-accounts:list', async country => {
   await ensureDatabase();
   const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
-  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
+  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_inventory_confirmed, e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
   return { imports: result.rows, emails: emails.rows };
 });
 countryHandler('email-accounts:set-enabled', async (country, id: number, enabled: boolean) => {
@@ -393,6 +523,7 @@ countryHandler('email-accounts:set-enabled', async (country, id: number, enabled
   return result.rows[0];
 });
 countryHandler('email-accounts:set-shop-status', async (country, id: number, shopStatus: string) => {
+  if(locks.busy(country,id))throw new Error('该账号正在执行任务，请等待该账号完成');
   await ensureDatabase();
   if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(shopStatus)) throw new Error('店铺状态无效');
   const fact = registrationEligibility({ shop_status: shopStatus }) === 'registered' ? { registration_confirmed: { value: 'true' } } : {};
@@ -401,6 +532,7 @@ countryHandler('email-accounts:set-shop-status', async (country, id: number, sho
   return result.rows[0];
 });
 countryHandler('email-accounts:update-refresh-url', async (country, id: number, refreshUrl: string) => {
+  if(locks.busy(country,id))throw new Error('该账号正在执行任务，请等待该账号完成');
   await ensureDatabase();
   const value = refreshUrl.trim();
   if (value) {
@@ -412,6 +544,7 @@ countryHandler('email-accounts:update-refresh-url', async (country, id: number, 
   return result.rows[0];
 });
 countryHandler('email-accounts:delete', async (country, id: number) => {
+  if(locks.busy(country,id))throw new Error('该账号正在执行任务，请等待该账号完成');
   await ensureDatabase();
   const client = await database.connect();
   try {
@@ -427,6 +560,9 @@ countryHandler('email-accounts:delete', async (country, id: number) => {
   finally { client.release(); }
 });
 countryHandler('email-accounts:import', async (country, filename: string, input: string | ArrayBuffer) => {
+  const sourceFilename = path.basename(filename);
+  const groupName = xinlanSourceGroup(country, sourceFilename);
+  const preflight = await prepareXinlanImport(groupName);
   await ensureDatabase();
   const source = typeof input === 'string' ? Buffer.from(input) : Buffer.from(new Uint8Array(input));
   const contents = source.toString('utf8');
@@ -444,11 +580,12 @@ countryHandler('email-accounts:import', async (country, filename: string, input:
     return true;
   });
   if (!accounts.length) throw new Error('文件中没有找到有效邮箱地址');
-  const sourceFilename = path.basename(filename);
   const client = await database.connect();
+  let importId: number;
   try {
     await client.query('BEGIN');
     const batch = await client.query('INSERT INTO email_imports(filename,email_count,country_code,source_contents) VALUES($1,$2,$3,$4) RETURNING id', [sourceFilename, accounts.length, country, source]);
+    importId = Number(batch.rows[0].id);
     for (const account of accounts) {
       const email = account.shop_email.value;
       if (email) await client.query('INSERT INTO email_accounts(import_id,email,fields,country_code) VALUES($1,$2,$3::jsonb,$4)', [batch.rows[0].id, email, JSON.stringify(account), country]);
@@ -458,41 +595,25 @@ countryHandler('email-accounts:import', async (country, filename: string, input:
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
 
-  const emails = accounts.map(account => account.shop_email.value!).filter(Boolean);
-  const directory = app.isPackaged ? path.join(process.resourcesPath, 'xinlan') : path.join(app.getAppPath(), 'scripts');
-  const verifier = await database.connect();
-  try {
-    // BHMailer has one active desktop selection across all import batches.
-    await verifier.query('SELECT pg_advisory_lock(631292702)');
-    const collision = await verifier.query(
-      'SELECT 1 FROM email_imports WHERE country_code<>$1 AND filename=$2 LIMIT 1', [country,sourceFilename]);
-    if (collision.rowCount) return { imported: accounts.length, verified: 0,
-      inventoryError: '另一国家使用了相同文件名，无法在当前心蓝客户端隔离分组' };
-    const receipt = await readXinlanGroup(directory, sourceFilename, emails);
-    if ('error' in receipt) return { imported: accounts.length, verified: 0, inventoryError: receipt.error };
-    await verifier.query(`UPDATE email_accounts a
-      SET xinlan_verified_group=CASE WHEN lower(a.email)=ANY($4::text[]) THEN i.filename ELSE NULL END
-      FROM email_imports i WHERE (a.country_code,a.import_id)=(i.country_code,i.id)
-      AND a.country_code=$1 AND i.filename=$2 AND lower(a.email)=ANY($3::text[])`,
-      [country,sourceFilename,emails.map(email => email.toLowerCase()),receipt.members]);
-    return { imported: accounts.length, verified: receipt.members.length };
-  } finally {
-    try { await verifier.query('SELECT pg_advisory_unlock(631292702)'); }
-    finally { verifier.release(); }
-  }
+  const receipt = await syncStoredXinlanAccounts(database, country, accounts, { name: groupName, importId });
+  return { imported: accounts.length, verified: receipt.confirmed.length, inventoryError: receipt.error,
+    groupName, groupVerified: receipt.groupVerified, groupError: receipt.groupError, preflight };
 });
+
 countryHandler('worker:restart', () => {
-  if (activeRun) throw new Error('Worker 正在执行任务');
   launchWorker();
   return { ok: true };
 });
-countryHandler('queue:start', async (country, accounts: {row: number}[], concurrency: number, launchAccount = false) => {
+countryHandler('queue:start', async (country, accounts: {row: number}[], concurrency: number, launchAccount = false, source?: 'account-row') => {
+  if(source!==undefined&&(source!=='account-row'||!launchAccount||accounts.length!==1))throw new Error('手动启动来源无效');
   if (launchAccount && accounts.length !== 1) throw new Error('单账号启动仅接受一个邮箱账号');
+  return withTask(country,accounts.map(a=>({row:a.row})),!launchAccount&&accounts.length>1?'queued':'launch',async task=>{
   const rows = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.country_code=$1 AND e.id=ANY($2::bigint[]) AND e.enabled`, [country, accounts.map(account => account.row)]);
   if (rows.rowCount !== accounts.length || !rows.rowCount) throw new Error('邮箱账号不存在或已停用');
   for (const row of rows.rows) assertRegistrationEligible(row.fields ?? {});
+  for(const row of rows.rows)if(row.bitbrowser_window_id)locks.bind(task.token,row.id,row.bitbrowser_window_id);
   const groups = new Map<string, string>();
   const api = new BitBrowserApi();
   for (const filename of new Set(rows.rows.map(row => String(row.filename)))) {
@@ -505,45 +626,53 @@ countryHandler('queue:start', async (country, accounts: {row: number}[], concurr
     refreshUrl: row.ip_refresh_url ?? '',
     windowId: row.bitbrowser_window_id ?? undefined,
   }));
-  return dispatch(country, launchAccount ? 'launch' : 'prepare', { type: 'start', launchAccount, accounts: scopedAccounts, concurrency, systemConfig: await getConfig(country) });
+  const payload={type:'start',launchAccount,keepWindowOpen:source==='account-row',accounts:scopedAccounts,concurrency,systemConfig:await getConfig(country)};
+  if(!launchAccount&&accounts.length>1)return dispatchBatch(task,payload);
+  return dispatch(country, launchAccount ? 'launch' : 'prepare',payload,undefined,task);
+  });
 });
 countryHandler('appeal:start', async (country, id: number) => {
   if (country !== 'GB') throw new Error('该国家尚未配置申诉流程');
+  return withTask(country,[{row:id}],'appeal',async task=>{
   const result = await database.query(`SELECT id, bitbrowser_window_id, fields->'appeal_attempt' AS pending
     FROM email_accounts WHERE id=$1 AND country_code=$2 AND fields->'shop_status'->>'value'='已封禁'`, [id, country]);
   const account = result.rows[0];
   if (!account?.bitbrowser_window_id) throw new Error('申诉需要已封禁且已绑定窗口的邮箱账号');
-  return dispatch(country, 'appeal', { type: 'appeal', account });
+  return dispatch(country, 'appeal', { type: 'appeal', account },undefined,task);
+  });
 });
 countryHandler('registration:start', async (country, requested: {row?: unknown}) => {
-  if (!worker?.connected) throw new Error('Worker is unavailable');
   await ensureDatabase();
   const rowId = Number(requested?.row);
   if (!Number.isSafeInteger(rowId) || rowId < 1) throw new Error('邮箱账号行无效');
+  return withTask(country,[{row:rowId}],'registration',async task=>{
   const result = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.id=$1 AND e.country_code=$2 AND e.enabled`, [rowId, country]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   const account = accountForRegistration(requested, result.rows[0]);
+  if(account.windowId)locks.bind(task.token,rowId,account.windowId);
   const groupId = await resolveImportGroup(database, new BitBrowserApi(), country, result.rows[0].filename);
-  return dispatch(country, 'registration', { type: 'registration', account: { ...account, groupId } });
+  return dispatch(country, 'registration', { type: 'registration', account: { ...account, groupId } },undefined,task);
+  });
 });
 countryHandler('queue:stop', country => {
-  if (activeRun?.country !== country) throw new Error('当前国家没有运行中的任务');
-  worker?.send({ type: 'stop' });
-  return { accepted: true };
+  const runs=[...activeRuns.values()].filter(run=>run.country===country&&['launch','queued'].includes(run.action)&&!run.finishing);
+  if(!runs.length)throw new Error('当前国家没有运行中的队列');
+  for(const run of runs){run.stopped=true;run.child?.send({type:'stop'});}
+  return {accepted:true};
 });
 countryHandler('email-accounts:open-window', async (country, id: number | string) => {
-  if (reviewBusy) throw new Error('正在进行注册后定时复查，请稍后重试');
-  if (activeRun || !worker?.connected) throw new Error('Worker 不可用或正在执行任务');
   const rowId = String(id);
   if (!/^[1-9]\d{0,18}$/.test(rowId)) throw new Error('邮箱账号行无效');
+  return withTask(country,[{row:rowId}],'open',async task=>{
   await ensureDatabase();
-  const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.fields->'shop_status'->>'value' AS shop_status, i.filename
+  const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.fields->'shop_status'->>'value' AS shop_status, i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.id=$1 AND e.country_code=$2`, [rowId, country]);
   const windowId = result.rows[0]?.bitbrowser_window_id?.trim();
   if (!windowId) throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
+  locks.bind(task.token,rowId,windowId);
   const api = new BitBrowserApi();
   const groupId = await resolveImportGroup(database, api, country, result.rows[0].filename);
   await reconcileWindowGroup(api, windowId, groupId);
@@ -568,31 +697,19 @@ countryHandler('email-accounts:open-window', async (country, id: number | string
     const detail = error && typeof error === 'object' && 'stderr' in error ? String(error.stderr).trim().slice(-1000) : '';
     throw new Error(`已打开绑定窗口，但 Windows 未能将它切到前台${detail ? `：${detail}` : ''}`);
   }
-  const child = worker!;
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => complete(new Error('登录核查超时，详见执行记录')), 180000);
-    const complete = (error?: Error) => {
-      clearTimeout(timer);
-      child.off('message', receive);
-      child.off('disconnect', disconnected);
-      error ? reject(error) : resolve();
-    };
-    const disconnected = () => complete(new Error('Worker 已中断登录核查'));
-    const receive = (message: any) => {
-      if (message.type === 'registration-complete') complete(message.status === 'failed' ? new Error('登录核查失败，详见执行记录') : undefined);
-    };
-    child.on('message', receive);
-    child.once('disconnect', disconnected);
-    void dispatch(country, 'registration', { type: 'login', account: {
-      row: Number(rowId), windowId,
-      fields: Object.fromEntries(Object.entries(result.rows[0].fields ?? {}).map(([key, value]) => [key, (value as { value?: string })?.value ?? null])),
-    } }).catch(complete);
+  await dispatch(country,'registration',{type:'login',account:{
+    row:Number(rowId),windowId,windowSeq:result.rows[0].bitbrowser_window_seq,
+    fields:Object.fromEntries(Object.entries(result.rows[0].fields??{}).map(([key,value])=>[key,(value as {value?:string})?.value??null])),
+  }},undefined,task);
+  // Completion belongs to this child only; another account cannot resolve it.
+  if(await task.completion!=='completed')throw new Error('登录核查失败，详见该账号执行记录');
   });
 });
 countryHandler('bitbrowser:close', async (country, windowId: string) => {
-  const result = await database.query('SELECT 1 FROM email_accounts WHERE country_code=$1 AND bitbrowser_window_id=$2', [country, windowId]);
+  const result = await database.query('SELECT id FROM email_accounts WHERE country_code=$1 AND bitbrowser_window_id=$2', [country, windowId]);
   if (!result.rowCount || !worker?.connected) throw new Error('窗口不存在或 Worker 不可用');
-  const child = worker;
+  return withTask(country,result.rows.map(r=>({row:r.id,windowId})),'close',async ()=>{
+  const child = worker!;
   const requestId = randomUUID();
   return new Promise((resolve, reject) => {
     const complete = (error?: Error) => {
@@ -610,6 +727,7 @@ countryHandler('bitbrowser:close', async (country, windowId: string) => {
     child.on('message', receive);
     child.send({ type: 'close', windowId, requestId }, error => { if (error) complete(error); });
   });
+  });
 });
 app.on('before-quit', event => {
   if (shutdownComplete) return;
@@ -619,11 +737,10 @@ app.on('before-quit', event => {
   const child = worker;
   worker = null; // Ignore disconnect/message callbacks from this retiring child.
   child?.kill();
-  reviewWorker?.kill();
   if (tray && !tray.isDestroyed()) tray.destroy();
   tray = null;
   void (async () => {
-    try { await backgroundReview; await finishRun('cancelled'); }
+    try { await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
     finally { await database.end(); }
   })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });
 });
