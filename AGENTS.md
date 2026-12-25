@@ -16,6 +16,8 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 
 # 本项目最高优先级默认操作语义
 
+- **AutoVinted 桌面端分支隔离（项目顶级规则）：** `AutoVinted-bit` 是独立应用分支。日常提交只在 `AutoVinted-bit` 进行，推送只指向 `origin/AutoVinted-bit`。除非用户明确要求当次将指定变更合并到主分支，否则严禁将本分支或其变更通过合并、变基、摘取、推送或以主分支为目标的 PR 带入任何本地或远端主分支（包括 `master`）。「提交」「推送」或「发布」的通用指令不构成向主分支合并的授权。明确授权仅适用于当次指定操作，本规则优先于任何通用 Git 集成默认值。
+
 - **桌面端流程结束关窗：**自动队列及其他自动流程在成功、失败或提前结束时，先保存实际结果和证据，再自动关闭本次账号窗口，保留账号数据、窗口配置及绑定。同一流程的中间阶段继续复用窗口。用户手动点击账号列表每行的「启动」以及「打开」完成后保留窗口；工作台「启动队列」不属于保留窗口的例外。由 AI 自动执行的测试即使点击账号列表「启动」，也须在流程实际结束、证据保存后关闭本次窗口；不得以入口相同套用人工保留窗口规则。
 
 - **桌面端测试场景与路线分支记录：**测试遇到的所有有影响情况（包括成功、失败、未到目标步骤、恢复和最终受阻）都须持久化记录触发条件、实际页面证据、采取动作、结果、失败原因、账号/窗口/国家、代码版本及关联 Recorder 运行和步骤。记录必须支持后续 AI 汇总为可验证的路线分支并固化到流程代码；区分已验证处理、待验证建议和需要人工介入，不把单次观察或未经实测的方案视为成熟自动化路线。生产代码按已核实证据判断分支，不用猜测代替账号归属、验证码或安全状态核实。
@@ -106,7 +108,6 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 
 ## Git integration defaults
 
-- **AutoVinted 桌面端分支独立发布：** `AutoVinted-bit` 是独立应用分支，代码提交和推送仅使用 `AutoVinted-bit` 及 `origin/AutoVinted-bit`。任何时候都不得把该分支或其变更推送、合并、变基或摘取到任何远端或本地的 `master`，也不得创建或更新以 `master` 为目标的 PR。本规则覆盖通用 Git 集成默认值。
 - Upstream may be consulted only when needed or explicitly requested. Fetching or comparing upstream does not authorize incorporating its changes. Any upstream sync requires an explicit user request.
 - Before deleting branches or worktrees, verify that all unique commits and working-tree changes are preserved in the intended branch and, when appropriate, pushed to `origin`.
 
