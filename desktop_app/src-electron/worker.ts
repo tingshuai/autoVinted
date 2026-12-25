@@ -20,6 +20,7 @@ import { banInterval, collectBanTiming } from './ban-timing.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
 import { reviewBanPage } from './ban-review-page.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
+const vintedHomepageTimeoutMs = 60_000;
 const mailbox = XinlanMailbox.fromEnv()
   ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
     ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs)
@@ -211,7 +212,7 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
     }), { ad_phone_number: adPhoneNumber, window_seq: windowSeq });
     status('网页加载中', undefined, { windowId: account.windowId, windowSeq: windowSeq || account.windowSeq, pid });
     const { title, loginVisible } = await step('Load and verify the Vinted public homepage', async () => {
-      await page.goto(workflow.browserProfile.platformUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      await page.goto(workflow.browserProfile.platformUrl, { waitUntil: 'domcontentloaded', timeout: vintedHomepageTimeoutMs });
       verifyVintedPage(page.url(), workflow.browserProfile.platformUrl);
       const title = await page.title();
       const loginVisible = await page.getByRole('link', { name: /log in|sign in/i }).first().isVisible().catch(() => false);
