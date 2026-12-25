@@ -56,8 +56,10 @@ export async function requestVintedEmailCode(page, email, platformUrl) {
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname !== '/users/verification/email_code'
         || await input.count() !== 1 || (await input.inputValue()).toLowerCase() !== email.toLowerCase())
         throw new Error('重发验证码邮箱不匹配');
-    const requestedAfter = Date.now() - 2000; // Client receipt precision is one second.
-    await page.getByRole('button', { name: /^Resend verification code$/i }).click();
+    const resend = page.getByRole('button', { name: /^Resend verification code$/i });
+    await resend.click({ trial: true, timeout: 5000 });
+    const requestedAfter = Date.now();
+    await resend.click({ timeout: 5000 });
     await page.waitForURL(url => url.origin === origin && (url.pathname === '/users/verification/email'
         || (url.pathname === '/users/verification/email_code' && url.searchParams.get('view') === 'enterCode')), { timeout: 15000, waitUntil: 'domcontentloaded' });
     await page.locator('input[name="code"]').waitFor({ timeout: 15000 });

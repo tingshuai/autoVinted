@@ -518,9 +518,17 @@ process.on('message', async (message: any) => {
           setTimeout(() => { if (bindingWaiters.delete(requestId)) reject(new Error('登录结果保存超时')); }, 10000).unref();
         });
         result = await enrichWalletProvider(page, workflow.browserProfile.platformUrl, result, step, save);
-        // Preserve an appeal receipt unless a new confirmed result supersedes it.
-        if (result.status === '已封禁' && account.fields.shop_status === '已申诉') return { ...result, status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
-        if (result.status === '已封禁') result = await step('复核封禁通知时间及注册间隔', () => collectBanTiming(page, workflow.browserProfile.platformUrl, account.fields, result));
+        const needsOriginalBanTime = account.fields.ban_detected_at && account.fields.ban_time_source !== 'official-message';
+        if (result.status === '已封禁' || needsOriginalBanTime) {
+          const observedStatus = result.status;
+          const timing = await step('复核封禁通知时间及注册间隔', () => collectBanTiming(
+            page, workflow.browserProfile.platformUrl, account.fields, { ...result, status: '已封禁' },
+          ));
+          result = { ...timing, status: observedStatus };
+        }
+        if (result.status === '已封禁' && account.fields.shop_status === '已申诉') {
+          result = { ...result, status: '已申诉', remark: '复核仍封禁，保留已核对的申诉回执状态' };
+        }
         await step('保存核实后的登录状态', () => save(result));
         return result;
       }, false, true);

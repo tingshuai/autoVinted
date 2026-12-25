@@ -9,7 +9,8 @@ test('actual Vinted text format extracts digits joined to following prose',()=>{
   assert.equal(parseVintedCodeMail(receipt(),email,sender,since,now).code,'123456');
 });
 test('reject wrong mailbox, sender, recipient, old mail and incomplete receipts',()=>{
-  for(const value of [receipt({result:receipt().data.result.replace(email,'other@outlook.com')}),receipt({result:receipt().data.result.replace(sender,'attacker@example.test')}),receipt({result:receipt().data.result.replace(`${email}<${email}>`,'other@outlook.com')}),receipt({time:since-1}),receipt({time:NaN}),receipt({result:'123456'})]) assert.throws(()=>parseVintedCodeMail(value,email,sender,since,now));
+  for(const value of [receipt({result:receipt().data.result.replace(email,'other@outlook.com')}),receipt({result:receipt().data.result.replace(sender,'attacker@example.test')}),receipt({result:receipt().data.result.replace(`${email}<${email}>`,'other@outlook.com')}),receipt({time:since-1}),receipt({time:since}),receipt({time:NaN}),receipt({result:'123456'})]) assert.throws(()=>parseVintedCodeMail(value,email,sender,since,now));
+  assert.equal(parseVintedCodeMail(receipt({time:since+1}),email,sender,since,now).code,'123456');
 });
 test('confirmation link mail and unrelated or conflicting numbers are never codes',()=>{
   const prefix=`${email}||${sender}||${email}||unused||Confirm your email address||`;

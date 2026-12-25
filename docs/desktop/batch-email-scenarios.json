@@ -1,0 +1,346 @@
+{
+  "schema_version": 1,
+  "scope": {
+    "country": "GB",
+    "import_id": 42,
+    "account_ids": [
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117
+    ]
+  },
+  "purpose": "保留实际条件、动作和结果，供后续 AI 归纳、验证并固化路线分支；一次观察不代表成熟路线。",
+  "cases": [
+    {
+      "key": "harness-combobox-label",
+      "trigger": "桌面分组选择器的输入框和列表框共用 aria-label，通用 getByLabel 不唯一",
+      "action": "按 combobox 角色和精确名称定位，再核对完整 20 条分组记录与实际加载模块哈希",
+      "validation": "live_fixed",
+      "evidence_runs": [
+        "bc13bf10-ade2-43d9-8b78-022b4fdb4327",
+        "47003234-d335-446c-b8d7-9a0c6b993289",
+        "0fad5d22-48c6-4ae8-ab6c-de307f419377"
+      ]
+    },
+    {
+      "key": "ip-refresh-cooldown",
+      "trigger": "刷新服务返回有效链接及下一次允许刷新时间",
+      "action": "保持顺序调度，等待服务允许后继续；不重复启动该账号或提前提交注册",
+      "validation": "live_wait_and_refresh_observed",
+      "evidence_runs": [
+        "fd39cc39-fc61-40e4-8e0a-cbec910ee937"
+      ]
+    },
+    {
+      "key": "fixture-hidden-screenshot",
+      "trigger": "模拟测试使用隐藏 Electron 窗口，直接合成帧截图等待渲染表面",
+      "action": "截图等待设上限，夹具窗口可见，截图保存在独立 fixture 目录；真实浏览器图库不混入模拟截图",
+      "validation": "fixture_passed",
+      "evidence_runs": [
+        "2baabaa5-7219-4063-989a-796da85b4a99",
+        "b9c03dc4-f5b7-4d4e-b4b7-67b016d234a2"
+      ]
+    },
+    {
+      "key": "build-transient-mapped-file-lock",
+      "trigger": "Windows 暂时不允许覆盖 mapped section 正在使用的编译文件",
+      "action": "等待测试进程结束，重新构建并校验成功后才重启生产；不把失败构建当成已部署",
+      "validation": "rebuild_passed",
+      "evidence_runs": [
+        "41f3a893-abe9-4da6-a8a1-c84129bc18bb",
+        "5d07db9b-5993-460b-9ea4-0d3e4c26f4b8"
+      ]
+    },
+    {
+      "key": "late-consent-blocks-submit",
+      "accounts": [
+        102
+      ],
+      "trigger": "提交前校验通过，但隐私弹窗在保存提交记录期间出现并挡住按钮",
+      "action": "增加保存后的弹窗检查；仅在同一按钮证明指针和点击均未发出、同站 POST 数为零时，允许处理遮挡并重新等待；有任何提交疑点即停止，不重提账号102",
+      "validation": "fixture_passed_live_followup_pending",
+      "evidence_runs": [
+        "879c0712-f3d5-480f-b0c2-1d9345aeed77",
+        "3d3d710d-c018-45db-b615-1c31ed370f75"
+      ]
+    },
+    {
+      "key": "late-ban",
+      "accounts": [
+        98,
+        99,
+        101,
+        103,
+        104,
+        105,
+        106,
+        108
+      ],
+      "trigger": "注册提交后先出现首页或待验证邮箱，新的官方请求随后显示封禁",
+      "action": "停止该账号取码，保留注册事实、提交时间、已核实密码及封禁间隔，继续指定组下一账号",
+      "validation": "live_observed",
+      "human_action_required": false
+    },
+    {
+      "key": "security-overlay-covers-consent",
+      "accounts": [
+        99
+      ],
+      "trigger": "Verification system iframe 遮挡 Accept all，点击超时",
+      "action": "在原观察期限内被动等待安全层消失；不穿透点击、不解答安全挑战、不重新提交注册",
+      "validation": "fixture_passed_live_followup_pending",
+      "evidence_runs": [
+        "e3bc337e-adb5-42b6-a6bc-c01ca99944b6",
+        "57e81d2c-b259-4919-8756-293b51bdf79f"
+      ]
+    },
+    {
+      "key": "homepage-skeleton",
+      "accounts": [
+        98,
+        101
+      ],
+      "trigger": "注册已提交但主页头像和内容仍处于加载状态",
+      "action": "复用原时间规则重新请求官网并从受保护设置核对账号，不能用头像出现与否决定是否注册成功",
+      "validation": "fixture_passed_live_followup_pending",
+      "evidence_runs": [
+        "bab27671-7a74-45b9-8e86-4e9c87387b15",
+        "5ef5910d-127e-4446-990c-209c94952de1"
+      ]
+    },
+    {
+      "key": "existing-email-rejection",
+      "accounts": [
+        100
+      ],
+      "trigger": "表单明确显示 This email is already registered on Vinted",
+      "action": "保存注册事实和本次注册被拒绝的标记，禁止重复注册，不保存本次候选为已有账号密码",
+      "validation": "live_readback_and_unit_passed",
+      "evidence_runs": [
+        "662c64a3-b622-438e-a156-6a168bc4d024",
+        "6234acee-958d-4ab2-aa06-a44ba47a318d"
+      ]
+    },
+    {
+      "key": "delayed-acceptance-password",
+      "accounts": [
+        98,
+        99,
+        101
+      ],
+      "trigger": "初次提交结果未知，稍后绑定会话复核已注册；店铺密码为空而本次提交候选、时间及用户名均存在",
+      "action": "仅恢复该次已接受提交的候选，不覆盖历史密码，拒绝提交标记存在时不恢复候选",
+      "validation": "live_readback_and_unit_passed",
+      "evidence_runs": [
+        "662c64a3-b622-438e-a156-6a168bc4d024"
+      ]
+    },
+    {
+      "key": "verification-route-redirect",
+      "accounts": [
+        99
+      ],
+      "trigger": "设置仍显示未验证，访问数字验证码路径却返回首页",
+      "action": "不认为邮箱已验证；用新的官方请求核实当前状态；本次最终确认封禁",
+      "validation": "live_observed",
+      "evidence_runs": [
+        "8bc58298-3c98-47bd-a8cd-a80b20b4bfab",
+        "9a82230a-3b31-497a-ab77-79fd4778d83f"
+      ]
+    },
+    {
+      "key": "password-save-bubble",
+      "accounts": [
+        98,
+        107,
+        108
+      ],
+      "trigger": "浏览器显示 Save password 提示",
+      "action": "正常网页操作不处理；超时后可用绑定进程及窗口编号唯一核对原生提示并点从不，记录是否关闭，不因此重提表单或宣称网络已恢复。实际107提示成功关闭，108连接问题需重开原配置恢复。",
+      "validation": "live_native_dismissal_verified",
+      "evidence_runs": [
+        "13b44cca-ccf4-45d8-9213-de6b3c5fc7cb",
+        "56572b95-5295-4d21-a4cb-0ccbafbb6704"
+      ]
+    },
+    {
+      "key": "mail-receipt-ownership-and-freshness",
+      "trigger": "进入所属账号的数字验证码页面",
+      "action": "比对邮箱、官方发件人、收件人及本次请求时间；只接收唯一六位验证码，填入回读且仅提交一次，再读受保护设置",
+      "validation": "fixture_passed_live_pending"
+    },
+    {
+      "key": "harness-country-field",
+      "trigger": "验收脚本读取不存在的顶层 country_code",
+      "action": "改读正式 IPC 返回的 fields.country.value；失败发生在业务操作前",
+      "validation": "fixed",
+      "evidence_runs": [
+        "6d18871f-5135-4bff-83aa-278080390ae9"
+      ]
+    },
+    {
+      "key": "harness-window-binding",
+      "trigger": "独立注册 IPC 未携带已绑定 windowId，被后端正确拒绝",
+      "action": "读取同一账号已持久化窗口并显式传入；不重复窗口准备",
+      "validation": "fixed",
+      "evidence_runs": [
+        "c2c27ccc-4e39-463c-b8b0-f1281ba3ad08"
+      ]
+    },
+    {
+      "key": "scheduled-review-busy",
+      "accounts": [
+        108
+      ],
+      "trigger": "启动或打开在任务派发前被后台定时复查锁明确拒绝",
+      "action": "等待最多180秒后重试，仅重试这一明确未派发的错误；其他不确定错误不重发",
+      "validation": "live_capture_and_focused_test_passed",
+      "evidence_runs": [
+        "3a646466-4001-4885-bcce-6531360febe2",
+        "81477b21-abff-466e-a66e-742d6d14359e",
+        "302ad33f-e6e3-4f44-8a6e-5429357bd55c"
+      ]
+    },
+    {
+      "key": "navigation-timeout-cdp-stall",
+      "accounts": [
+        108
+      ],
+      "trigger": "重新请求官网超时后，独立CDP连接也超时，原窗口仍在钱包设置页",
+      "action": "保存完整原生窗口；按授权点从不关闭保存密码提示，但未据此认定故障解决；关闭仅该账号的浏览器进程，保留配置并重开同一绑定窗口；截图观测全阶段增加超时边界",
+      "validation": "live_recovered_same_profile_then_banned",
+      "evidence_runs": [
+        "54c7f0dd-5e28-4542-a6ed-0d712096304a",
+        "56572b95-5295-4d21-a4cb-0ccbafbb6704",
+        "07a5cdc9-5c87-4704-8202-9c12e2641ae2",
+        "302ad33f-e6e3-4f44-8a6e-5429357bd55c",
+        "b81d2252-97db-40e8-a7e3-97aae13fc860",
+        "1bb179b0-8758-4dd7-976d-544edf35ceb5"
+      ]
+    },
+    {
+      "key": "fixture-production-main-isolation",
+      "trigger": "代码审阅发现网页模拟测试原先启动完整桌面主进程，带有正式后台调度入口",
+      "action": "改用独立最小Electron测试宿主，单独的D盘浏览器配置及截图目录，不连接业务数据库、不启动后台Worker",
+      "validation": "isolated_browser_regression_passed",
+      "evidence_runs": [
+        "5a2b8485-0e46-488c-abb1-8bebf3cc8546",
+        "90f6c2da-e82c-4bb4-9d02-c14e8eff2be2",
+        "95a54c95-8b66-41d4-a42c-0cdf4af80c20"
+      ]
+    },
+    {
+      "key": "verification-page-loading-without-input",
+      "accounts": [
+        113
+      ],
+      "trigger": "已核对待验证邮箱，但验证码网址只显示持续加载框架，没有邮箱文字或验证码输入框",
+      "action": "不调用邮箱取码API、不提交；保存独立加载场景截图，读取官方页面加载结果后确认封禁并正常结束。加载框架与就绪输入页使用不同去重键，避免前者占用后者截图。",
+      "validation": "live_observed_banned_without_code_request",
+      "evidence_runs": [
+        "6444cf88-2599-4513-a7d8-7ccb075d1247",
+        "f588f7ef-1397-43aa-aba8-ff433cfb7a10",
+        "bbc7dd5d-4384-4e2b-b0c0-c9421753b6e7",
+        "02bfc1b1-2c50-4fc0-adb5-e939da841e97",
+        "1036cfc6-b703-4d25-b80b-2e210f3aad60",
+        "0f1f71f9-f539-49d4-b447-9ae0d0a6b7e8",
+        "919031f7-2398-4a4b-a037-a8bec598f53b"
+      ]
+    },
+    {
+      "key": "audit-reselected-group-deselects",
+      "trigger": "审计再次点击已选分组选项，Select默认allowDeselect使其切回全部，随后找不到目标组账号",
+      "action": "先回读分组选择值，已选目标则不再点击；选择和刷新后均核验筛选值；使用现有完整分组选择现场图",
+      "validation": "live_fixed_idempotent_audit",
+      "evidence_runs": [
+        "33e742f0-eac9-441c-b92f-eb6dd70d9343",
+        "49a767d0-6096-4c20-9077-61e2e753cf58",
+        "1657184a-c04e-4198-a69c-b4e64224dc07",
+        "83a5dc74-3cf6-4f0f-b5b8-14fc68b8f6a7"
+      ]
+    },
+    {
+      "key": "actual-account-row-complete-launch",
+      "accounts": [
+        117
+      ],
+      "trigger": "用户要求完整流程，原98–116分阶段测试不能替代真实账号列表启动",
+      "action": "改由真实账号行启动按钮单次触发；同窗准备、注册、验证及符合条件的申诉；结果不确定不重提。先核验人工入口保留窗口，再由自动测试收尾关闭。",
+      "validation": "live_full_entry_early_unknown_no_email_success",
+      "evidence_runs": [
+        "4e31b6d7-32d1-479e-b738-096e4a5c303d",
+        "617ed15a-1d7b-4caf-b2e6-af6a87a2aee5",
+        "8be27062-1bff-4910-950b-de4e9cb29085"
+      ]
+    },
+    {
+      "key": "terminal-window-cleanup-api-rate-limit",
+      "accounts": [
+        98,
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+        113,
+        114,
+        115,
+        116,
+        117
+      ],
+      "trigger": "自动测试终态应关闭绑定窗口；连续查询进程遇HTTP429",
+      "action": "只关闭当前已完成测试的绑定窗口；证据保存后调用官方关闭API并读回进程消失；限流等待后重试，保留原流程和关闭双重错误；用户人工启动/打开保持保留窗口。无独立网页错误现场，沿用对应任务页面完整截图，API异常保留Recorder原文。",
+      "validation": "live_cleanup_and_deterministic_failure_guards_passed",
+      "evidence_runs": [
+        "1e485231-a041-453d-a854-3d72814a8b3d",
+        "871b0856-05a1-4cf9-a282-548148a38f98",
+        "de92f44c-16f5-4d85-8f6c-1eaa28f1e66f",
+        "f049ad14-f376-43b0-8649-3637fc1c1015"
+      ]
+    },
+    {
+      "key": "official-appeal-delayed-support-acknowledgement",
+      "accounts": [
+        117
+      ],
+      "trigger": "首次提交后官方客服回复正在处理请求、最多5天、无需再建工单，旧代码只识别received your appeal而误判缺回执",
+      "action": "保留第一次提交和完整回执截图；支持已核实的组合文案，仍要求官方会话及保存的完整申诉正文；仅恢复核对，禁止重发；成功写已申诉并关闭窗口。申诉中间页旧现场未截图，不补造，新代码补齐按场景截图。",
+      "validation": "live_recovery_passed_without_second_submission",
+      "evidence_runs": [
+        "f8bf1603-3f16-431b-9776-c01ba9e2ff74",
+        "ee315b4b-844e-4c28-91e0-05d5997197e5",
+        "08d64ea3-2f4c-4c44-bc93-f5d1675d41d1",
+        "dd03a388-c5ef-484e-9625-2bb7a8f9aa11",
+        "0ff9c7f9-d869-4210-b36e-427e9d0aa170",
+        "23667666-be12-4380-b992-42f6dbfdcee9",
+        "4958cecb-6472-4ec2-ba6f-75954d6f7165"
+      ]
+    }
+  ]
+}

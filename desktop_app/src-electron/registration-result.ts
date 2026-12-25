@@ -29,7 +29,7 @@ export function formatRemarkEntry(remark: string, at = new Date()): string | nul
 }
 
 export function registrationFieldPatch(result: RegistrationResult) {
-  if (!['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
+  if (!['已封禁', '已申诉', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
   const fields: Record<string, { label?: string; value: string | null }> = {
     shop_status: { label: '店铺状态', value: result.status },
     ...(result.remark?.trim() ? { registration_remark: { label: '备注', value: formatRemarkEntry(result.remark)! } } : {}),
@@ -63,7 +63,7 @@ export function registrationFieldPatch(result: RegistrationResult) {
     fields.shop_name = { label: '店铺名', value: result.username };
   if (result.paymentMethod) fields.payment_method = { label: '支付方式', value: result.paymentMethod };
   if (result.registrationSubmittedAt) fields.registration_submitted_at = { value: result.registrationSubmittedAt };
-  if (result.status === '已封禁') {
+  if (result.status === '已封禁' || result.status === '已申诉' || result.banTimeSource === 'official-message') {
     if (result.banInterval) fields.ban_interval = { label: '封禁间隔', value: result.banInterval };
     if (result.bannedAt) fields.banned_at = { value: result.bannedAt };
     if (result.banDetectedAt) fields.ban_detected_at = { value: result.banDetectedAt };

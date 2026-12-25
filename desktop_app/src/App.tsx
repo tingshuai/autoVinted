@@ -6,7 +6,7 @@ import { registrationEligibility } from '../src-electron/registration-eligibilit
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { Activity, CircleCheck, CircleX, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import {
-  AppShell, Badge, Button, FileButton, Group, NavLink, Notification, Paper, Switch,
+  AppShell, Badge, Button, Checkbox, FileButton, Group, NavLink, Notification, Paper, Switch,
   Modal, ScrollArea, Select, SimpleGrid, Stack, Table, Text, Title, Tooltip,
 } from '@mantine/core';
 
@@ -49,6 +49,8 @@ declare global {
       deleteEmailAccount: (id:number,country?:string) => Promise<{ok:boolean}>;
       listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;xinlan_imported:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
       importEmailFile: (filename:string, contents:string | ArrayBuffer,country?:string) => Promise<{imported:number;verified:number;inventoryError?:string;groupVerified:number;groupError?:string}>;
+      addToWorkbenchQueue: (ids: string[],country:string) => Promise<{added:number;skipped:number}>;
+      startWorkbenchQueue: (concurrency:number,country:string) => Promise<unknown>;
       start: (rows: Row[], concurrency: number,country?:string,launchAccount?:boolean,source?:'account-row') => Promise<unknown>;
       startAppeal: (id: number, country?: string) => Promise<unknown>;
       startRegistration: (account: Row,country?:string) => Promise<unknown>;
@@ -91,6 +93,10 @@ function CountryWorkspace({ country, countries, setCountry }: {
   const [rows, setRows] = useState<Row[]>([]);
   const [ipRefresh, setIpRefresh] = useState<RefreshStatus | null>(null);
   const [queue, setQueue] = useState('idle');
+  const [workbench, setWorkbench] = useState<{status:'idle'|'running'|'stopping';pending:string[]}>({status:'idle',pending:[]});
+  const [checkedAccounts, setCheckedAccounts] = useState<string[]>([]);
+  const [addingToQueue,setAddingToQueue] = useState(false);
+  const [queueCommand,setQueueCommand] = useState<'start'|'stop'|null>(null);
   const [pendingActions, setPendingActions] = useState<Record<number,string>>({});
   const [accountTasks,setAccountTasks] = useState<Record<string,{runId:string;action:string}>>({});
   const rowActions:Record<string,string>={...pendingActions,...Object.fromEntries(Object.entries(accountTasks).map(([row,task])=>[row,task.action]))};
@@ -199,6 +205,14 @@ function CountryWorkspace({ country, countries, setCountry }: {
       }
       if (event.type === 'appeal-error') setNotice(event.detail ?? '申诉失败');
       if (event.type === 'queue') setQueue(event.status);
+      if (event.type === 'workbench-queue') {
+        setWorkbench({status:event.status,pending:event.pending});
+        setRows(current=>{
+          const ordered:Row[]=event.pending.map((id:string)=>({...(current.find(row=>String(row.row)===id) ?? {row:Number(id),fields:{},refreshUrl:''}),
+            status:'待执行',detail:undefined,launchAccount:true}));
+          return [...current.filter(row=>!event.pending.includes(String(row.row))),...ordered];
+        });
+      }
       if (event.type === 'window-closed') setNotice(`窗口 ${event.windowId} 已关闭；PID 状态已复核。`);
       if (event.type === 'code-ready') setNotice(`第 ${event.row} 行收到当前邮箱匹配验证码；已关联窗口 ${event.windowId}。`);
     };
@@ -213,10 +227,37 @@ function CountryWorkspace({ country, countries, setCountry }: {
     return () => { active = false; unsubscribe(); };
   }, [country]);
   const totals = useMemo(() => rows.reduce<Record<string, number>>((a, r) => (a[r.status] = (a[r.status] ?? 0) + 1, a), {}), [rows]);
-  const running = queue === 'running' || queue === 'stopping';
+  const running = queue === 'running' || workbench.status !== 'idle' || queueCommand !== null;
   const selectedEmails = mail.emails.filter(item => !selectedImport || String(item.import_id) === selectedImport);
   const mailPageCount = Math.max(1, Math.ceil(selectedEmails.length / 20));
   const visibleEmails = selectedEmails.slice((mailPage - 1) * 20, mailPage * 20);
+  const eligibleForQueue = (item: (typeof mail.emails)[number]) =>
+    item.enabled && !rowActions[item.id] && registrationEligibility(item.fields)==='eligible';
+  const queuedIds = new Set(workbench.pending);
+  const canSelect = (item: (typeof mail.emails)[number]) => eligibleForQueue(item) && !queuedIds.has(String(item.id));
+  const selectableIds = visibleEmails.filter(canSelect).map(item=>String(item.id));
+  const selectedCount = selectableIds.filter(id=>checkedAccounts.includes(id)).length;
+  const selectedForQueue = mail.emails.filter(item=>checkedAccounts.includes(String(item.id)) && canSelect(item)).map(item=>String(item.id));
+
+  async function addSelectedAccounts() {
+    setAddingToQueue(true);
+    try {
+      const result=await window.desktop.addToWorkbenchQueue(selectedForQueue,country);
+      setCheckedAccounts(current=>current.filter(id=>!selectedForQueue.includes(id)));
+      setNotice(`已加入队列 ${result.added} 条${result.skipped ? `，${result.skipped} 条已失去资格` : ''}。`);
+    } catch(error) { setNotice(String(error)); }
+    finally { setAddingToQueue(false); }
+  }
+
+  async function runQueueCommand(command: 'start'|'stop') {
+    setQueueCommand(command);
+    try {
+      if (command==='start') await window.desktop.startWorkbenchQueue(effectiveConcurrency,country);
+      else await window.desktop.stop(country);
+    } catch(error) { setNotice(String(error)); }
+    finally { setQueueCommand(null); }
+  }
+
   async function updateRefreshUrl(itemId:number, value:string) {
     try {
       const result = await window.desktop.updateRefreshUrl(itemId, value, country);
@@ -344,8 +385,12 @@ function CountryWorkspace({ country, countries, setCountry }: {
             <ScrollArea className="json-scroll" h="55vh" type="auto" scrollbarSize={10}><pre className="json">{JSON.stringify({ 'accounts-a.txt': [Object.fromEntries(fields.map(field => [field.key, { label: field.label, value: field.key === 'country' ? country : field.key === 'shop_email' ? 'account-a@example.com' : field.key === 'shop_email_password' ? 'example-password' : field.key === 'two_factor_auth' ? 'example-2fa' : null }]))] }, null, 2)}</pre></ScrollArea>
             <Text mt="sm">切换文件下拉选项会筛选对应文件的邮箱；选择“全部”会显示所有文件中的邮箱。示例邮箱、密码和 2FA 均为占位内容。</Text>
           </Modal>
-          <Group className="file-picker-row" justify="space-between" align="end"><div><Title order={3}>已导入文件</Title><Text c="dimmed">选择“全部”查看所有文件中的邮箱；选择具体文件只显示该文件记录。</Text></div><Group gap="xs" align="end"><Select aria-label="选择导入文件" withCheckIcon={false} classNames={{ option: 'import-file-option' }} value={selectedImport} onChange={value => {setSelectedImport(value ?? '');setMailPage(1);}} data={[{value:'',label:'全部'}, ...mail.imports.map(item=>({value:String(item.id),label:`${item.filename} · ${item.email_count} 个账号`}))]} w={420} /><Button variant="default" leftSection={<RefreshCw size={16} />} loading={refreshingMail} disabled={refreshingMail} onClick={() => void refreshEmailAccounts()}>刷新</Button></Group></Group>
-          <Paper className="panel" withBorder radius="lg"><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th className="mail-id">ID</Table.Th><Table.Th className="shop-status-column">店铺状态</Table.Th><Table.Th>备注</Table.Th>{['ad_phone_number','shop_name','shop_password','shop_email','shop_email_password','payment_method'].map(key => { const field = fields.find(entry => entry.key === key); return field ? <Table.Th key={key}>{field.label}</Table.Th> : null; })}<Table.Th>导入心蓝</Table.Th>{fields.filter(field => !['shop_status','registration_remark','ad_phone_number','shop_name','shop_password','shop_email','shop_email_password','payment_method'].includes(field.key)).map(field=><Table.Th key={field.key}>{field.label}</Table.Th>)}<Table.Th>IP 刷新链接</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th className="mail-actions">操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map(item=><Table.Tr key={item.id}><Table.Td className="mail-id">{item.id}</Table.Td>
+          <Group className="file-picker-row" justify="space-between" align="end"><div><Title order={3}>已导入文件</Title><Text c="dimmed">选择“全部”查看所有文件中的邮箱；选择具体文件只显示该文件记录。</Text></div><Group gap="xs" align="end"><Select aria-label="选择导入文件" withCheckIcon={false} classNames={{ option: 'import-file-option' }} value={selectedImport} onChange={value => {setSelectedImport(value ?? '');setMailPage(1);}} data={[{value:'',label:'全部'}, ...mail.imports.map(item=>({value:String(item.id),label:`${item.filename} · ${item.email_count} 个账号`}))]} w={420} /><Button variant="default" leftSection={<RefreshCw size={16} />} loading={refreshingMail} disabled={refreshingMail} onClick={() => void refreshEmailAccounts()}>刷新</Button><Button disabled={!selectedForQueue.length} loading={addingToQueue} onClick={()=>void addSelectedAccounts()}>加入队列</Button></Group></Group>
+          <Paper className="panel" withBorder radius="lg"><ScrollArea className="table-scroll" type="auto"><Table className="accounts-table mail-accounts-table" verticalSpacing="sm" horizontalSpacing="sm" highlightOnHover><Table.Thead><Table.Tr><Table.Th className="mail-index"><Checkbox aria-label="选择当前页可入队账号" disabled={!selectableIds.length}
+            checked={selectableIds.length>0 && selectedCount===selectableIds.length} indeterminate={selectedCount>0 && selectedCount<selectableIds.length}
+            onChange={event=>{const checked=event.currentTarget.checked;setCheckedAccounts(current=>checked?[...new Set([...current,...selectableIds])]:current.filter(id=>!selectableIds.includes(id)));}} /></Table.Th><Table.Th className="mail-id">ID</Table.Th><Table.Th className="shop-status-column">店铺状态</Table.Th><Table.Th>备注</Table.Th>{['ad_phone_number','shop_name','shop_password','shop_email','shop_email_password','payment_method'].map(key => { const field = fields.find(entry => entry.key === key); return field ? <Table.Th key={key}>{field.label}</Table.Th> : null; })}<Table.Th>导入心蓝</Table.Th>{fields.filter(field => !['shop_status','registration_remark','ad_phone_number','shop_name','shop_password','shop_email','shop_email_password','payment_method'].includes(field.key)).map(field=><Table.Th key={field.key}>{field.label}</Table.Th>)}<Table.Th>IP 刷新链接</Table.Th><Table.Th>来源文件</Table.Th><Table.Th>导入时间</Table.Th><Table.Th className="mail-actions">操作</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{visibleEmails.map(item=><Table.Tr key={item.id}><Table.Td className="mail-index"><Checkbox aria-label={`选择账号 ${item.id}`} disabled={!canSelect(item)}
+            checked={canSelect(item) && checkedAccounts.includes(String(item.id))}
+            onChange={event=>{const id=String(item.id), checked=event.currentTarget.checked;setCheckedAccounts(current=>checked?[...new Set([...current,id])]:current.filter(value=>value!==id));}} /></Table.Td><Table.Td className="mail-id">{item.id}</Table.Td>
             <Table.Td className="shop-status-column"><Badge aria-label={`${item.email} 店铺状态`} className="shop-status-badge" color={shopStatusColors[item.fields?.shop_status?.value ?? '未注册'] ?? 'violet'} variant="light">{item.fields?.shop_status?.value ?? '未注册'}</Badge></Table.Td>
             <Table.Td>{item.fields?.registration_remark?.value?.trim() ? <Tooltip label={formatRemarkLines(item.fields.registration_remark.value)} multiline maw={480} withArrow withinPortal interactive closeDelay={250} events={{ hover: true, focus: true, touch: false }} classNames={{ tooltip: 'remark-tooltip' }} styles={{ tooltip: { fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 'min(60vh, 480px)', overflowY: 'auto' } }}><span className="mail-remark" tabIndex={0}>{item.fields.registration_remark.value}</span></Tooltip> : '—'}</Table.Td>
             {['ad_phone_number','shop_name','shop_password','shop_email','shop_email_password','payment_method'].map(key => { const field = fields.find(entry => entry.key === key); if (!field) return null;
@@ -367,7 +412,7 @@ function CountryWorkspace({ country, countries, setCountry }: {
           })}<Table.Td>{item.ip_refresh_url ? <button type="button" className="refresh-link" title="点击复制 IP 刷新链接" aria-label={`${item.email} IP 刷新链接，点击复制`} onClick={() => void copyMailValue(item.ip_refresh_url!, 'IP 刷新链接已复制')}><Link size={18} aria-hidden="true" /></button> : <input className="url-input" aria-label={`${item.email} IP 刷新链接`} defaultValue="" placeholder="HTTPS 刷新链接" onBlur={event => {
             const value = event.currentTarget.value.trim();
             if (value) void updateRefreshUrl(item.id, value);
-          }} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls"><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || registrationEligibility(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'launch'} onClick={()=>void runRowAction(item.id, 'launch', () => startAccount(item), true)}>启动</Button><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || !item.bitbrowser_window_id?.trim()} loading={rowActions[item.id] === 'open'} onClick={()=>void runRowAction(item.id, 'open', () => openAccountWindow(item))}>打开</Button><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || !item.bitbrowser_window_id || registrationEligibility(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'registration'} onClick={()=>void runRowAction(item.id, 'registration', () => startRegistration(item), true)}>邮箱注册</Button><Button variant="default" size="sm" title={rowActions[item.id] ? '本账号正在执行任务，结束后恢复操作；其他账号可正常操作' : country !== 'GB' ? '该国家尚未配置申诉流程' : !item.bitbrowser_window_id ? '尚未绑定窗口' : item.fields?.shop_status?.value !== '已封禁' ? '仅已封禁账号可申诉' : '提交申诉或恢复核对已有回执'} disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || country !== 'GB' || !item.bitbrowser_window_id?.trim() || item.fields?.shop_status?.value !== '已封禁'} loading={rowActions[item.id] === 'appeal'} onClick={()=>void runRowAction(item.id, 'appeal', () => window.desktop.startAppeal(item.id,country), true)}>申诉</Button><Switch className="mail-enabled-switch" aria-label={`${item.email} 启用`} onLabel="启用" offLabel="停用" checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled,country);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id,country);const fresh=await window.desktop.listEmailAccounts(country);setMail(fresh);setMailPage(page=>Math.min(page,Math.max(1,Math.ceil(fresh.emails.filter(email=>!selectedImport||String(email.import_id)===selectedImport).length/20))));setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+6} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">邮箱总数 {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
+          }} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls"><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || registrationEligibility(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'launch'} onClick={()=>void runRowAction(item.id, 'launch', () => startAccount(item), true)}>启动</Button><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || !item.bitbrowser_window_id?.trim()} loading={rowActions[item.id] === 'open'} onClick={()=>void runRowAction(item.id, 'open', () => openAccountWindow(item))}>打开</Button><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || !item.bitbrowser_window_id || registrationEligibility(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'registration'} onClick={()=>void runRowAction(item.id, 'registration', () => startRegistration(item), true)}>邮箱注册</Button><Button variant="default" size="sm" title={rowActions[item.id] ? '本账号正在执行任务，结束后恢复操作；其他账号可正常操作' : country !== 'GB' ? '该国家尚未配置申诉流程' : !item.bitbrowser_window_id ? '尚未绑定窗口' : item.fields?.shop_status?.value !== '已封禁' ? '仅已封禁账号可申诉' : '提交申诉或恢复核对已有回执'} disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || country !== 'GB' || !item.bitbrowser_window_id?.trim() || item.fields?.shop_status?.value !== '已封禁'} loading={rowActions[item.id] === 'appeal'} onClick={()=>void runRowAction(item.id, 'appeal', () => window.desktop.startAppeal(item.id,country), true)}>申诉</Button><Switch className="mail-enabled-switch" aria-label={`${item.email} 启用`} onLabel="启用" offLabel="停用" checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled,country);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id,country);const fresh=await window.desktop.listEmailAccounts(country);setMail(fresh);setMailPage(page=>Math.min(page,Math.max(1,Math.ceil(fresh.emails.filter(email=>!selectedImport||String(email.import_id)===selectedImport).length/20))));setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>)}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+7} className="empty">{mail.imports.length ? '当前文件没有邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">邮箱总数 {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
         </> : <>
 
         <div className="workbench-header">
@@ -380,17 +425,20 @@ function CountryWorkspace({ country, countries, setCountry }: {
             </div>
             <div className="workbench-actions" role="group" aria-label="队列调度">
               <Select className="concurrency-control" label="并发上限" value={String(effectiveConcurrency)} onChange={setConcurrency} data={pairCount ? Array.from({ length: pairCount }, (_, index) => String(index + 1)) : ['0']} disabled={!pairCount} allowDeselect={false} />
-              <Button variant="filled" color="green" disabled={!effectiveConcurrency || !networkAvailability.free || !mail.emails.some(item => item.enabled && !rowActions[item.id] && registrationEligibility(item.fields) === 'eligible')} onClick={() => { const pending = mail.emails.filter(item => item.enabled && !rowActions[item.id] && registrationEligibility(item.fields) === 'eligible').map(item => ({ row:item.id, fields:Object.fromEntries(Object.entries(item.fields).map(([key,field])=>[key,field.value])), refreshUrl:item.ip_refresh_url ?? '', status:'待处理' })); setRows(pending); void window.desktop.start(pending, effectiveConcurrency, country).catch(error => setNotice(String(error))); }}>启动队列</Button>
-              <Button color="red" variant="light" disabled={!Object.values(rowActions).some(action=>['launch','queued'].includes(action))} onClick={() => void window.desktop.stop(country)}>停止调度</Button>
+              <Button variant="filled" color="green" disabled={workbench.status!=='idle' || queueCommand!==null || !effectiveConcurrency ||
+                !networkAvailability.free || (!workbench.pending.length && !mail.emails.some(eligibleForQueue))}
+                onClick={()=>void runQueueCommand('start')}>启动队列</Button>
+              <Button color="red" variant="light" disabled={workbench.status!=='running' || queueCommand!==null}
+                onClick={()=>void runQueueCommand('stop')}>停止调度</Button>
             </div>
           </div>
         </div>
 
         <SimpleGrid className="metrics" cols={5} spacing="sm">
           <Metric label="账号总数" value={rows.length} tone="green" />
-          <Metric label="等待处理" value={totals['待处理'] ?? 0} />
-          <Metric label="执行中" value={rows.filter(x => /中$/.test(x.status)).length} />
-          <Metric label="成功 / 暂停" value={(totals['成功'] ?? 0) + (totals['等待人工指示'] ?? 0)} />
+          <Metric label="等待处理" value={(totals['待处理'] ?? 0)+(totals['待执行'] ?? 0)} />
+          <Metric label="执行中" value={rows.filter(x => rowActions[x.row] && x.status!=='待执行').length} />
+          <Metric label="成功 / 暂停" value={rows.filter(row=>!rowActions[row.row] && ['注册成功，未封禁','待验证邮箱','待验证手机号','待验证身份ID','已申诉','已封禁'].includes(row.status)).length} />
           <Metric label="失败" value={(totals['失败'] ?? 0)} tone="red" />
         </SimpleGrid>
 
@@ -401,13 +449,13 @@ function CountryWorkspace({ country, countries, setCountry }: {
           </Group>
           <ScrollArea className="table-scroll" type="auto" scrollbarSize={10}>
             <Table className="accounts-table" verticalSpacing="md" horizontalSpacing="sm" highlightOnHover>
-              <Table.Thead><Table.Tr><Table.Th>行</Table.Th><Table.Th>当前状态</Table.Th><Table.Th>BitBrowser 窗口</Table.Th><Table.Th>执行详情</Table.Th><Table.Th>恢复 / 回收</Table.Th></Table.Tr></Table.Thead>
+              <Table.Thead><Table.Tr><Table.Th>行</Table.Th><Table.Th>当前状态</Table.Th><Table.Th>BitBrowser 窗口</Table.Th><Table.Th>执行详情</Table.Th><Table.Th>重试 / 关闭</Table.Th></Table.Tr></Table.Thead>
               <Table.Tbody>{rows.map(row => <Table.Tr key={row.row}>
                 <Table.Td className="row-num">{row.row}</Table.Td>
                 <Table.Td><Badge variant="light" color={row.status === '失败' ? 'red' : row.status === '等待人工指示' ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
                 <Table.Td>{row.windowId ? <><Text fw={600}>#{row.windowSeq || '—'}</Text><Text size="sm" c="dimmed">{row.windowId}</Text></> : '—'}</Table.Td>
                 <Table.Td className="detail">{row.detail ?? '等待调度'}</Table.Td>
-                <Table.Td>{row.status === '失败' && <Button variant="subtle" size="sm" disabled={!!rowActions[row.row]} onClick={() => { setRows(current => current.map(item => item.row === row.row ? { ...item, status: '待处理', detail: undefined } : item)); void window.desktop.start([{ ...row, status: '待处理', detail: undefined }], 1,country,row.launchAccount).catch(error => { setRows(current => current.map(item => item.row === row.row ? row : item)); setNotice(String(error)); }); }}>重试</Button>}{row.windowId && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!,country)}>关闭</Button>}</Table.Td>
+                <Table.Td>{row.status === '失败' && <Button variant="subtle" size="sm" disabled={!!rowActions[row.row]} onClick={() => { setRows(current => current.map(item => item.row === row.row ? { ...item, status: '待处理', detail: undefined } : item)); void window.desktop.start([{ ...row, status: '待处理', detail: undefined }], 1,country,true).catch(error => { setRows(current => current.map(item => item.row === row.row ? row : item)); setNotice(String(error)); }); }}>重试</Button>}{row.windowId && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!,country)}>关闭</Button>}</Table.Td>
               </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={5} className="empty">启动队列或从邮箱账号启动单个任务。</Table.Td></Table.Tr>}</Table.Tbody>
             </Table>
           </ScrollArea>

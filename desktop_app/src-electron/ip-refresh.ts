@@ -41,6 +41,14 @@ export function readRefreshStatus(text: string, now: number): RefreshStatus | un
   if (readyAt) return { phase: 'cooldown', valid, before, readyAt };
 }
 
+function httpCooldownSeconds(response: Response, message: unknown) {
+  const retryAfter = response.headers.get('retry-after') ?? '';
+  if (/^\d+$/.test(retryAfter)) return Math.max(1, Number(retryAfter));
+  if (typeof message !== 'string') return;
+  const wait = message.match(/\bplease try again in\s+(?:about\s+)?(\d+)\s+(minutes?|seconds?)\b/i);
+  if (wait) return Math.max(1, Number(wait[1]) * (/^minute/i.test(wait[2]) ? 60 : 1));
+}
+
 export class IpRefresh {
   private active = false;
   private readonly cooldowns = new Map<string, number>();
@@ -77,14 +85,15 @@ export class IpRefresh {
         while (Date.now() < deadline) {
           this.publish({ phase: 'running' });
           const response = await fetch(candidate, { redirect: 'error', signal: AbortSignal.timeout(65_000) });
-          const body = await response.json() as { status?: string };
-          if (response.ok && body.status === 'ok') {
+          const body = await response.json() as { status?: string; message?: unknown } | null;
+          if (response.ok && body?.status === 'ok') {
             this.publish({ phase: 'changed', valid: true });
             return;
           }
-          const retryAfter = response.headers.get('retry-after') ?? '';
-          if (response.status !== 429 || body.status !== 'cooldown' || !/^\d+$/.test(retryAfter)) break;
-          const readyAt = Date.now() + Math.max(1, Number(retryAfter)) * 1000;
+          if ((!response.ok && response.status !== 429) || body?.status !== 'cooldown') break;
+          const seconds = httpCooldownSeconds(response, body.message);
+          if (seconds === undefined) break;
+          const readyAt = Date.now() + seconds * 1000;
           if (readyAt >= deadline) break;
           this.publish({ phase: 'cooldown', valid: true, readyAt });
           await delay(readyAt - Date.now());

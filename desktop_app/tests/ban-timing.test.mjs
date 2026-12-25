@@ -27,5 +27,13 @@ test('confirmed timing survives repeated checks and unavailable inbox without hi
   const patch = registrationFieldPatch(result);
   assert.equal(patch.ban_interval.value, '27秒');
   assert.equal(patch.banned_at.value, fields.banned_at);
+  const appealed = registrationFieldPatch({ ...result, status: '已申诉' });
+  assert.equal(appealed.shop_status.value, '已申诉');
+  assert.equal(appealed.ban_time_source.value, 'official-message');
+  assert.equal(appealed.ban_interval.value, '27秒');
+  assert.equal(appealed.ban_detected_at.value, fields.ban_detected_at);
+  const recovered = registrationFieldPatch({ ...result, status: '待验证邮箱' });
+  assert.equal(recovered.shop_status.value, '待验证邮箱');
+  assert.equal(recovered.ban_interval.value, '27秒');
   assert.ok(!registrationFieldPatch({status:'正常',remark:''}).ban_interval, 'Opening a non-banned page must not erase history');
 });

@@ -12,7 +12,7 @@ import pg from 'pg';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
-import { accountForRegistration, parseTxt, toStructuredAccount, runQueue } from './shared.js';
+import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
 import { IpRefresh } from './ip-refresh.js';
 import { AccountLocks, type AccountResource } from './account-locks.js';
 import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
@@ -36,9 +36,18 @@ let schedulingAppeal = false;
 const locks = new AccountLocks();
 type TaskRun = { token: string; country: string; id: string; action: string; resources: AccountResource[];
   network?: Awaited<ReturnType<typeof reserveNetworkPair>>; retainUntil?: number;
-  child?: ChildProcess; autoAppealId?: string; error?: string; hadError: boolean; finishing?: boolean; batch?: boolean; stopped?: boolean;
+  child?: ChildProcess; autoAppealId?: string; error?: string; hadError: boolean; finishing?: boolean; stopped?: boolean;
   recordingIds: Set<string>; completion: Promise<string>; complete: (status: string) => void };
 const activeRuns = new Map<string, TaskRun>();
+type WorkbenchBatch = { stopped: boolean; waiting?: TaskRun };
+const workbenchBatches = new Map<string, WorkbenchBatch>();
+const workbenchPending = new Map<string, string[]>();
+
+function publishWorkbench(country: string) {
+  const batch = workbenchBatches.get(country);
+  publish(country, { type:'workbench-queue', pending:workbenchPending.get(country) ?? [],
+    status:batch ? batch.stopped ? 'stopping' : 'running' : 'idle' });
+}
 const openingApi = new BitBrowserApi();
 let reconcilingNetwork = false;
 let legacyOwnership: Promise<void> | undefined;
@@ -336,22 +345,8 @@ async function finishRun(run: TaskRun, status: string, error?: string) {
 async function withTask<T>(country:string, resources:AccountResource[], action:string, operation:(run:TaskRun)=>Promise<T>) {
   const run=reserveTask(country,resources,action);
   try { return await operation(run); }
-  catch(error) { await finishRun(run,'failed',error instanceof Error?error.message:String(error));throw error; }
-  finally { if(!run.child&&!run.batch&&!run.finishing) await finishRun(run,'completed'); }
-}
-function dispatchBatch(run:TaskRun, payload:any) {
-  run.batch=true;
-  void runQueue(payload.accounts,Math.max(1,Number(payload.concurrency)||1),async (account:any)=>{
-    // Transfer the queued reservation atomically to this account's own Worker.
-    releaseRows(run,[account]);
-    const task=reserveTask(run.country,[account],'launch');
-    try {
-      await dispatch(run.country,'prepare',{...payload,accounts:[account],concurrency:1,waitForNetwork:true},undefined,task);
-      if(await task.completion!=='completed')run.hadError=true;
-    }catch(error){run.hadError=true;publish(run.country,{type:'account',account:{row:account.row,status:'失败',detail:String(error)}});}
-  },()=>!!run.stopped||!!run.finishing).then(()=>finishRun(run,run.stopped?'stopped':run.hadError?'failed':'completed'))
-    .catch(error=>finishRun(run,'failed',String(error))).catch(console.error);
-  return {accepted:true,runId:run.token};
+  catch(error) { await finishRun(run,run.stopped?'stopped':'failed',error instanceof Error?error.message:String(error));throw error; }
+  finally { if(!run.child&&!run.finishing) await finishRun(run,'completed'); }
 }
 async function dispatch(country: string, stage: keyof typeof workflowStages, payload: any, autoAppealId?: string, reserved?:TaskRun) {
   const resources:AccountResource[]=payload.accounts??[{row:payload.account.row??payload.account.id,windowId:payload.account.windowId??payload.account.bitbrowser_window_id}];
@@ -368,13 +363,18 @@ async function dispatch(country: string, stage: keyof typeof workflowStages, pay
     for(const resource of resources)if(resource.windowId)locks.bind(run.token,resource.row,resource.windowId);
     const saved=await database.query('INSERT INTO country_workflow_runs(country_code,version,stage) VALUES($1,$2,$3) RETURNING id',[country,definition.version,stage]);
     run.id=saved.rows[0].id;
+    if (shuttingDown || run.finishing || run.stopped) throw new Error('窗口任务已停止');
+    if (run.action==='queued') {
+      run.action='launch';
+      publish(country,{type:'task-state',row:resources[0].row,runId:run.token,action:run.action,active:true});
+    }
     const child=launchWorker(run);
     child.send({...payload,systemConfig:run.network!.pair,reusedOpenWindow:run.network!.reusedOpenWindow,
       workflow:{country,browserProfile,version:definition.version,runId:run.id,autoAppealId}},error=>{
       if(error)void finishRun(run,'failed',error.message).catch(console.error);
     });
     return {accepted:true,runId:run.token};
-  }catch(error){await finishRun(run,'failed',error instanceof Error?error.message:String(error));throw error;}
+  }catch(error){await finishRun(run,run.stopped?'stopped':'failed',error instanceof Error?error.message:String(error));throw error;}
 }
 
 async function runDueBanReview() {
@@ -750,34 +750,110 @@ countryHandler('worker:restart', () => {
   launchWorker();
   return { ok: true };
 });
-countryHandler('queue:start', async (country, accounts: {row: number}[], concurrency: number, launchAccount = false, source?: 'account-row') => {
-  if(source!==undefined&&(source!=='account-row'||!launchAccount||accounts.length!==1))throw new Error('手动启动来源无效');
-  if (launchAccount && accounts.length !== 1) throw new Error('单账号启动仅接受一个邮箱账号');
-  return withTask(country,accounts.map(a=>({row:a.row})),!launchAccount&&accounts.length>1?'queued':'launch',async task=>{
-  const rows = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, i.filename
+async function readWorkbenchAccounts(country: string) {
+  const {rows}=await database.query(`SELECT e.id,e.enabled,e.fields,e.bitbrowser_window_id,i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
-    WHERE e.country_code=$1 AND e.id=ANY($2::bigint[]) AND e.enabled`, [country, accounts.map(account => account.row)]);
-  if (rows.rowCount !== accounts.length || !rows.rowCount) throw new Error('邮箱账号不存在或已停用');
-  for (const row of rows.rows) assertRegistrationEligible(row.fields ?? {});
-  for(const row of rows.rows)if(row.bitbrowser_window_id)locks.bind(task.token,row.id,row.bitbrowser_window_id);
-  const groups = new Map<string, string>();
-  const api = new BitBrowserApi();
-  for (const filename of new Set(rows.rows.map(row => String(row.filename)))) {
-    groups.set(filename, await resolveImportGroup(database, api, country, filename));
+    WHERE e.country_code=$1 ORDER BY i.imported_at DESC,e.id`,[country]);
+  return rows;
+}
+
+async function launchAccountTask(country: string, id: string, task: TaskRun, manual: boolean) {
+  const {rows:[account]}=await database.query(`SELECT e.id,e.fields,e.bitbrowser_window_id,i.filename
+    FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
+    WHERE e.country_code=$1 AND e.id=$2 AND e.enabled`,[country,id]);
+  if (!account) throw new Error('邮箱账号不存在或已停用');
+  assertRegistrationEligible(account.fields ?? {});
+  if (account.bitbrowser_window_id) locks.bind(task.token,id,account.bitbrowser_window_id);
+  const groupId=await resolveImportGroup(database,new BitBrowserApi(),country,account.filename);
+  if (task.stopped) throw new Error('窗口任务已停止');
+  return dispatch(country,'launch',{type:'start',launchAccount:true,keepWindowOpen:manual,waitForNetwork:!manual,concurrency:1,
+    accounts:[{row:id,groupId,windowId:account.bitbrowser_window_id,
+      fields:Object.fromEntries(Object.entries(account.fields as Record<string,{value:unknown}>).map(([key,field])=>[key,field.value]))}]},undefined,task);
+}
+
+countryHandler('queue:start', async (country, accounts: {row:number|string}[], _concurrency: number, launchAccount: boolean, source?: string) => {
+  if (!launchAccount || accounts.length!==1 || (source!==undefined && source!=='account-row')) throw new Error('请通过工作台启动队列或选择一个账号启动');
+  const id=String(accounts[0].row);
+  if (!/^[1-9]\d*$/.test(id)) throw new Error('邮箱账号行无效');
+  return withTask(country,[{row:id}],'launch',task=>launchAccountTask(country,id,task,source==='account-row'));
+});
+
+countryHandler('workbench:add', async (country, ids: (string|number)[]) => {
+  if (!Array.isArray(ids) || !ids.length) throw new Error('请选择要加入队列的账号');
+  const requested=new Set(ids.map(String));
+  const accounts=await readWorkbenchAccounts(country);
+  const accepted=accounts.filter(a=>requested.has(String(a.id)) && a.enabled && registrationEligibility(a.fields)==='eligible'
+    && !locks.busy(country,a.id,a.bitbrowser_window_id));
+  const pending=new Set(workbenchPending.get(country));
+  let added=0;
+  for (const a of accepted) if (!pending.has(String(a.id))) {pending.add(String(a.id));added++;}
+  workbenchPending.set(country,[...pending]);
+  publishWorkbench(country);
+  return {added,skipped:requested.size-accepted.length};
+});
+
+async function runWorkbenchBatch(country: string, batch: WorkbenchBatch, ids: string[], limit: number) {
+  const inFlight=new Set<Promise<void>>();
+  const removePending=(id: string) => {
+    workbenchPending.set(country,(workbenchPending.get(country) ?? []).filter(row=>row!==id));
+    publishWorkbench(country);
+  };
+  try {
+    for (const id of ids) {
+      if (inFlight.size>=limit) await Promise.race(inFlight);
+      if (batch.stopped || shuttingDown) break;
+      try {
+        await withTask(country,[{row:id}],'queued',async task=>{
+          batch.waiting=task;
+          await launchAccountTask(country,id,task,false);
+          if (batch.waiting===task) batch.waiting=undefined;
+          removePending(id);
+          const done=task.completion.then(()=>{inFlight.delete(done);});
+          inFlight.add(done);
+        });
+      } catch(error) {
+        if (!batch.stopped || !batch.waiting?.stopped) {
+          publish(country,{type:'account',account:{row:id,status:'失败',detail:error instanceof Error?error.message:String(error)}});
+          removePending(id);
+        }
+      } finally { batch.waiting=undefined; }
+    }
+  } finally {
+    await Promise.all(inFlight);
+    try { await reconcileNetworkWindows(); }
+    finally {
+      workbenchBatches.delete(country);
+      publishWorkbench(country);
+    }
   }
-  const scopedAccounts = rows.rows.map(row => ({
-    groupId: groups.get(row.filename),
-    row: row.id,
-    fields: Object.fromEntries(Object.entries(row.fields as Record<string, {value: unknown}>).map(([key, field]) => [key, field.value])),
-    refreshUrl: row.ip_refresh_url ?? '',
-    windowId: row.bitbrowser_window_id ?? undefined,
-  }));
-  const completePairs=(await getNetworkPairs(database,country)).filter(isCompletePair).length;
-  if (!completePairs) throw new Error('请先保存一对完整的刷新链接和 SOCKS5 配置');
-  const payload={type:'start',launchAccount,keepWindowOpen:source==='account-row',accounts:scopedAccounts,concurrency:Math.min(completePairs,concurrency)};
-  if(!launchAccount)return dispatchBatch(task,payload);
-  return dispatch(country, launchAccount ? 'launch' : 'prepare',payload,undefined,task);
-  });
+}
+
+countryHandler('workbench:start', async (country, concurrency:number) => {
+  if (workbenchBatches.has(country)) throw new Error('当前国家已有工作台队列正在执行');
+  if (!Number.isSafeInteger(concurrency) || concurrency<1) throw new Error('并发上限无效');
+  const batch:WorkbenchBatch={stopped:false};
+  workbenchBatches.set(country,batch);
+  publishWorkbench(country);
+  try {
+    const limit=Math.min((await getNetworkPairs(database,country)).filter(isCompletePair).length,concurrency);
+    if (!limit) throw new Error('请先保存一对完整的刷新链接和 SOCKS5 配置');
+    let ids=workbenchPending.get(country) ?? [];
+    if (!ids.length) {
+      ids=(await readWorkbenchAccounts(country)).filter(a=>a.enabled && registrationEligibility(a.fields)==='eligible'
+        && !locks.busy(country,a.id,a.bitbrowser_window_id)).map(a=>String(a.id));
+      // An explicit selection made while the inventory was being read takes precedence.
+      ids=(workbenchPending.get(country)?.length ? workbenchPending.get(country)! : ids);
+    }
+    if (!ids.length) throw new Error('当前国家没有可启动的邮箱账号');
+    workbenchPending.set(country,ids);
+    publishWorkbench(country);
+    void runWorkbenchBatch(country,batch,ids,limit).catch(error=>console.error('工作台队列收尾失败',error));
+    return {accepted:true};
+  } catch(error) {
+    workbenchBatches.delete(country);
+    publishWorkbench(country);
+    throw error;
+  }
 });
 countryHandler('appeal:start', async (country, id: number) => {
   if (country !== 'GB') throw new Error('该国家尚未配置申诉流程');
@@ -805,9 +881,11 @@ countryHandler('registration:start', async (country, requested: {row?: unknown})
   });
 });
 countryHandler('queue:stop', country => {
-  const runs=[...activeRuns.values()].filter(run=>run.country===country&&['launch','queued'].includes(run.action)&&!run.finishing);
-  if(!runs.length)throw new Error('当前国家没有运行中的队列');
-  for(const run of runs){run.stopped=true;run.child?.send({type:'stop'});}
+  const batch=workbenchBatches.get(country);
+  if (!batch || batch.stopped) throw new Error('当前国家没有可停止调度的队列');
+  batch.stopped=true;
+  if (batch.waiting && !batch.waiting.child) batch.waiting.stopped=true;
+  publishWorkbench(country);
   return {accepted:true};
 });
 countryHandler('email-accounts:open-window', async (country, id: number | string) => {

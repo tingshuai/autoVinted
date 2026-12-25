@@ -21,11 +21,16 @@ let db;
 let app;
 let created = false;
 const openWindows = new Set(['retained-window']);
+const closeAttempts = new Set();
+let holdRetainedProcess = false;
 const api = createServer(async (request,response) => {
   let body = '';
   for await (const chunk of request) body += chunk;
   const { ids = [], id } = JSON.parse(body || '{}');
-  if (request.url === '/browser/close') openWindows.delete(id);
+  if (request.url === '/browser/close') {
+    closeAttempts.add(id);
+    if (id !== 'retained-window' || !holdRetainedProcess) openWindows.delete(id);
+  }
   const data = request.url === '/browser/pids/alive'
     ? Object.fromEntries(ids.filter(window => openWindows.has(window)).map(window => [window, 200])) : {};
   response.setHeader('Content-Type','application/json');
@@ -86,14 +91,21 @@ try {
     VALUES (50,$1,'spare@example.invalid','GB','spare-window',$2)`, [source.id, {
       shop_email:{value:'spare@example.invalid'}, shop_status:{value:'未注册'},
     }]);
+  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields)
+    VALUES (51,$1,'banned@example.invalid','GB','banned-window',$2)`, [source.id, {
+      shop_email:{value:'banned@example.invalid'}, shop_status:{value:'已封禁'},
+    }]);
   await page.keyboard.press('Escape');
   await page.getByLabel('邮箱账号', {exact:true}).click();
   await page.getByRole('button',{name:'刷新',exact:true}).click();
   const spare = page.locator('tr').filter({hasText:'spare@example.invalid'});
+  const appeal = page.locator('tr').filter({hasText:'banned@example.invalid'}).getByRole('button',{name:'申诉',exact:true});
   for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeDisabled();
+  await expect(appeal).toBeDisabled();
   await db.query('DELETE FROM desktop_network_windows WHERE pair_key=(SELECT pair_key FROM desktop_network_windows LIMIT 1)');
-  await expect(spare.getByRole('button',{name:'启动',exact:true})).toBeEnabled();
-  evidence('Email row actions reflect occupied pairs and recover when a pair is released');
+  for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeEnabled();
+  await expect(appeal).toBeEnabled();
+  evidence('All four eligible row actions reflect occupied pairs and recover when a pair is released');
 
   assert.equal(paymentProviderFromDisclosure('Your Vinted Balance is managed by Mango Pay and its terms mention VintedPay.'), 'MangoPay');
   assert.equal(paymentProviderFromDisclosure('Your Vinted Balance is managed by Vinted Pay; privacy: MangoPay'), 'VintedPay');
@@ -133,7 +145,23 @@ try {
   const availability = () => restored.evaluate(() => window.desktop.getNetworkAvailability('GB'));
   await expect.poll(availability).toMatchObject({total:2,free:1,occupiedAccounts:[100]});
   assert.ok(openWindows.has('retained-window'));
-  await db.query("UPDATE desktop_network_windows SET retain_until=now()-interval '1 second' WHERE run_token=$1",[retained]);
+  const expiredOrphan = randomUUID();
+  openWindows.add('expired-orphan');
+  await reserveNetworkPair(db,'GB',102,'expired-orphan',expiredOrphan,false);
+  await db.query(`UPDATE desktop_network_windows SET retain_until=now()-interval '1 second',
+    owner_pid=CASE WHEN run_token=$1 THEN $3 ELSE 0 END WHERE run_token IN ($1,$2)`,
+    [retained,expiredOrphan,process.pid]);
+  await expect.poll(() => closeAttempts.has('expired-orphan'),{timeout:10_000}).toBe(true);
+  await expect.poll(availability,{timeout:10_000}).toMatchObject({total:2,free:1,occupiedAccounts:[100]});
+  assert.ok(!closeAttempts.has('retained-window'),'An expired interval must not close a live owner’s window');
+  evidence('Expired interval leaves the live owner’s workflow window allocated while an expired orphan is closed');
+
+  holdRetainedProcess = true;
+  await db.query("UPDATE desktop_network_windows SET owner_pid=0 WHERE run_token=$1",[retained]);
+  await expect.poll(() => closeAttempts.has('retained-window'),{timeout:10_000}).toBe(true);
+  assert.ok(openWindows.has('retained-window'));
+  assert.deepEqual(await availability(),{total:2,free:1,occupiedAccounts:[100]});
+  holdRetainedProcess = false;
   await expect.poll(availability,{timeout:10_000}).toMatchObject({total:2,free:2,occupiedAccounts:[]});
   assert.equal(openWindows.size,0);
   evidence('Application restart reconciles closed windows and preserves a live lease until retention expires');

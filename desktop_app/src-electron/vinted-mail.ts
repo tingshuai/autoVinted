@@ -15,7 +15,7 @@ export function parseVintedCodeMail(response: BhMailerResponse, email: string, s
   const stamp = response.data?.time;
   const time = typeof stamp === 'number' ? (stamp > 10_000_000_000 ? stamp : stamp * 1000)
     : /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(received.trim()) ? Date.parse(received.trim().replace(' ', 'T')) : NaN;
-  if (!Number.isFinite(time) || time < since || time > now + 60000) throw new Error('验证邮件时间无效或早于本次请求');
+  if (!Number.isFinite(time) || time <= since || time > now + 60000) throw new Error('验证邮件时间无效或不晚于本次请求');
   const body = bodyParts.join('||').replace(/[\u200b-\u200f\ufeff]/g, '');
   // HTML-to-text joins the number directly to "This". A word boundary loses real codes.
   const codes = [...body.matchAll(/(?:Use this code to verify your email address on Vinted\s*:\s*|(?:verification|security|confirmation) code\s*[:：]\s*)(\d{6})(?!\d)/gi)].map(match => match[1]);

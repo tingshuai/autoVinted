@@ -60,7 +60,7 @@ import { generateRegistrationPassword } from './registration-credentials.js';
 import type { Locator, Page, Request } from 'playwright';
 
 export type RegistrationResult = {
-  status: '已封禁' | '正常' | '待验证邮箱' | '待验证手机号' | '待验证身份ID' | '注册失败' | '未知';
+  status: '已封禁' | '已申诉' | '正常' | '待验证邮箱' | '待验证手机号' | '待验证身份ID' | '注册失败' | '未知';
   remark: string;
   username?: string;
   attemptedUsername?: string;

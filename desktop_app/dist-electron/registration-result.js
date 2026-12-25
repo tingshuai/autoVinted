@@ -26,7 +26,7 @@ export function formatRemarkEntry(remark, at = new Date()) {
     return `[${timestamp}] ${text}`;
 }
 export function registrationFieldPatch(result) {
-    if (!['已封禁', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status))
+    if (!['已封禁', '已申诉', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status))
         throw new Error('注册状态无效');
     const fields = {
         shop_status: { label: '店铺状态', value: result.status },
@@ -70,7 +70,7 @@ export function registrationFieldPatch(result) {
         fields.payment_method = { label: '支付方式', value: result.paymentMethod };
     if (result.registrationSubmittedAt)
         fields.registration_submitted_at = { value: result.registrationSubmittedAt };
-    if (result.status === '已封禁') {
+    if (result.status === '已封禁' || result.status === '已申诉' || result.banTimeSource === 'official-message') {
         if (result.banInterval)
             fields.ban_interval = { label: '封禁间隔', value: result.banInterval };
         if (result.bannedAt)

@@ -26,7 +26,10 @@ test('IP refresh retries after service cooldown and bounds excessive waits', asy
   try {
     const mocked = source.replace(/import \{ BrowserWindow, session \} from 'electron';/, 'const { BrowserWindow, session } = globalThis.__refreshTest;')
       .replace(/import \{ setTimeout as delay \} from 'node:timers\/promises';/, 'const { delay } = globalThis.__refreshTest;');
-    const { IpRefresh } = await import('data:text/javascript;base64,' + Buffer.from(mocked).toString('base64'));
+    const { IpRefresh, readRefreshStatus } = await import('data:text/javascript;base64,' + Buffer.from(mocked).toString('base64'));
+    assert.deepEqual(readRefreshStatus('链接有效\nIP 已更换\nIPv6\n2001:db8::10\n2001:db8::20\n用时 15 秒。现在可以再次更换。', 0), {
+      phase: 'changed', valid: true, before: '2001:db8::10', after: '2001:db8::20', elapsed: 15, readyAt: undefined,
+    });
     const statuses = [];
     await new IpRefresh(status => statuses.push(status)).run('https://rotate.changeip.cloud/backend/api_v1/proxy/change-ip?license=fictional-test');
     assert.equal(state.loads, 2);
@@ -45,12 +48,35 @@ test('IP refresh retries after service cooldown and bounds excessive waits', asy
       globalThis.fetch = async (_url, options) => {
         assert.equal(options.redirect, 'error');
         return ++calls === 1
-          ? new Response('{"status":"cooldown"}', {status:429,headers:{'Retry-After':'7'}})
+          ? new Response('{"status":"cooldown","message":"Please try again in about 5 minutes."}', {status:429,headers:{'Retry-After':'7'}})
           : new Response('{"status":"ok"}');
       };
       await new IpRefresh(status => routeStates.push(status.phase)).run('http://example.invalid/r/fixture');
       assert.deepEqual(routeStates, ['running','cooldown','running','changed']);
       assert.equal(calls,2);
+      assert.ok(state.waits.at(-1) >= 6900 && state.waits.at(-1) <= 7000);
+      calls = 0;
+      routeStates.length = 0;
+      const waitsBefore = state.waits.length;
+      globalThis.fetch = async () => ++calls === 1
+        ? Response.json({
+          status: 'cooldown',
+          message: 'Less than 5 minutes have passed since the last IP change. Please try again in about 5 minutes.',
+        })
+        : Response.json({ status: 'ok' });
+      await new IpRefresh(status => routeStates.push(status.phase)).run('http://example.invalid/r/fixture');
+      assert.deepEqual(routeStates, ['running','cooldown','running','changed']);
+      assert.equal(calls, 2);
+      assert.ok(state.waits[waitsBefore] >= 299_900 && state.waits[waitsBefore] <= 300_000);
+      for (const message of ['Please try again later.', 'Please try again in about 20 minutes.']) {
+        calls = 0;
+        globalThis.fetch = async () => {
+          calls++;
+          return Response.json({ status: 'cooldown', message });
+        };
+        await assert.rejects(new IpRefresh(()=>{}).run('http://example.invalid/r/fixture'), /未确认 IP/);
+        assert.equal(calls, 1);
+      }
       globalThis.fetch = async () => new Response('{"status":"error"}');
       await assert.rejects(new IpRefresh(()=>{}).run('http://example.invalid/r/fixture'), /未确认 IP/);
     } finally { globalThis.fetch = originalFetch; }
