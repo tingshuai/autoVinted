@@ -84,6 +84,6 @@ export async function migrateCountries(client: PoolClient, config: { refreshUrl:
       ADD FOREIGN KEY(country_code,import_id) REFERENCES email_imports(country_code,id) ON DELETE CASCADE;
     CREATE INDEX ON email_accounts(country_code, id);
   `);
-  await client.query("INSERT INTO country_config VALUES ('GB',$1,$2)", [config.refreshUrl, config.socks5]);
+  await client.query("INSERT INTO country_config(country_code,refresh_url,socks5) VALUES ('GB',$1,$2)", [config.refreshUrl, config.socks5]);
   await client.query("INSERT INTO country_workflows VALUES ('GB',1,$1)", [JSON.stringify(workflowStages)]);
 }

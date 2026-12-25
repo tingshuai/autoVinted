@@ -14,9 +14,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { browserBinding, runQueue } from './shared.js';
-import { reconcileWindowGroup, reconcileBrowserProfile, BitBrowserApi, configureWindowFingerprint, createBitBrowserWindow, fillBoundVerificationCode, parseSocks5Config, reconcileWindowOsVersion, verifyWindowFingerprint, XinlanMailbox } from './adapters.js';
+import { reconcileWindowGroup, reconcileBrowserProfile, BitBrowserApi, configureWindowFingerprint, configureWindowNetwork, createBitBrowserWindow, fillBoundVerificationCode, parseSocks5Config, reconcileWindowOsVersion, verifyWindowFingerprint, XinlanMailbox } from './adapters.js';
 import { verifyVintedPage, registerEmail } from './registration.js';
 import { banInterval, collectBanTiming } from './ban-timing.js';
+import { ensureBitBrowser } from './bitbrowser-service.js';
+import { reviewBanPage } from './ban-review-page.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const mailbox = XinlanMailbox.fromEnv()
     ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
@@ -49,36 +51,6 @@ async function reserveStartup() {
     startupTail = new Promise(resolve => { release = resolve; });
     await previous;
     return release;
-}
-async function ensureBitBrowser() {
-    try {
-        await bitbrowser.list();
-        return;
-    }
-    catch { /* launch installed app below */ }
-    const candidates = [process.env.BITBROWSER_EXE, 'D:\\program\\bitbrowser\\比特浏览器.exe'];
-    try {
-        const registry = execFileSync('reg', ['query', 'HKCU\\Software', '/f', 'InstallLocation', '/s'], { encoding: 'utf8', timeout: 5000 });
-        for (const match of registry.matchAll(/InstallLocation\s+REG_SZ\s+(.+)\r?$/gim)) {
-            candidates.push(path.join(match[1].trim(), '比特浏览器.exe'), path.join(match[1].trim(), 'BitBrowser.exe'));
-        }
-    }
-    catch { /* fixed and explicit executable paths remain available */ }
-    const executable = candidates.find((value) => !!value && fs.existsSync(value));
-    if (!executable)
-        throw new Error('BitBrowser Local API 不可用，且未找到已安装的 BitBrowser 程序');
-    const child = spawn(executable, [], { detached: true, stdio: 'ignore' });
-    child.unref();
-    const deadline = Date.now() + 30000;
-    while (Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 750));
-        try {
-            await bitbrowser.list();
-            return;
-        }
-        catch { /* wait for Local API */ }
-    }
-    throw new Error('已启动 BitBrowser，但 Local API 在 30 秒内未就绪');
 }
 async function createWindow(account, systemConfig, workflow) {
     const binding = browserBinding(account, workflow.country);
@@ -185,7 +157,7 @@ async function checkSocks5(raw, platformUrl) {
         check.stdin.end(options.join('\n') + '\n');
     });
 }
-function refreshInBackground(url) {
+function refreshInBackground() {
     return new Promise((resolve, reject) => {
         const requestId = randomUUID();
         const receive = (message) => {
@@ -195,10 +167,10 @@ function refreshInBackground(url) {
             if (message.error)
                 reject(new Error(message.error));
             else
-                resolve();
+                resolve(message.retainUntil);
         };
         process.on('message', receive);
-        process.send({ type: 'ip-refresh-request', requestId, url }, error => {
+        process.send({ type: 'ip-refresh-request', requestId }, error => {
             if (!error)
                 return;
             process.off('message', receive);
@@ -206,7 +178,8 @@ function refreshInBackground(url) {
         });
     });
 }
-async function runOne(account, systemConfig, workflow, prepareOnly) {
+let retainUntil = 0;
+async function runOne(account, systemConfig, workflow, prepareOnly, reuseOpen) {
     const status = (value, detail, extra = {}) => emit({ type: 'account', account: { row: account.row, status: value, detail, ...extra } });
     let unlock, runId = '', seq = 0, terminal = 'passed', resultCode = 'homepage_loaded', summary = 'BitBrowser 窗口已打开并绑定到邮箱账号。';
     const step = async (action, operation, evidence = {}) => {
@@ -229,22 +202,35 @@ async function runOne(account, systemConfig, workflow, prepareOnly) {
         runId = randomUUID();
         await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v4', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row, workflow } });
         status('BitBrowser 检查中');
-        await step('Check BitBrowser Local API', ensureBitBrowser);
-        const refreshUrl = account.refreshUrl || systemConfig.refreshUrl;
-        if (!refreshUrl)
-            throw new Error('请先为该邮箱账号配置 IP 刷新链接，或在工作台系统配置中设置共享链接');
+        await step('Check BitBrowser Local API', () => ensureBitBrowser(bitbrowser));
+        if (!systemConfig.refreshUrl)
+            throw new Error('请先在工作台配置成对的刷新链接和 SOCKS5');
         if (!systemConfig.socks5)
             throw new Error('请先在工作台配置 SOCKS5');
         unlock = await reserveStartup();
-        status('IP 刷新中');
-        await step('Refresh IP in the background and verify the new address', () => refreshInBackground(refreshUrl));
+        if (!reuseOpen) {
+            status('IP 刷新中');
+            retainUntil = await step('Refresh IP in the background and verify the new address', refreshInBackground);
+        }
         status('SOCKS5 检查中');
         await step('Verify SOCKS5 access to Vinted before opening the window', () => checkSocks5(systemConfig.socks5, workflow.browserProfile.platformUrl));
         status('IP 刷新完成');
-        status('窗口创建中');
-        const window = await step('Create and read back the account BitBrowser profile', () => createWindow(account, systemConfig, workflow));
+        status(reuseOpen ? '复用已有窗口' : '窗口创建中');
+        const window = reuseOpen
+            ? await step('核实已打开窗口使用本次分配的网络配置', async () => {
+                await configureWindowNetwork(bitbrowser, account.windowId, systemConfig.socks5);
+                return bitbrowser.detail(account.windowId);
+            })
+            : await step('Create and read back the account BitBrowser profile', () => createWindow(account, systemConfig, workflow));
         account.windowId = String(window.id);
         account.windowSeq = Number(window.seq ?? window.serial ?? 0);
+        await step('开窗前持久化网络配置与窗口关联', () => new Promise((resolve, reject) => {
+            const requestId = randomUUID();
+            bindingWaiters.set(requestId, { resolve, reject });
+            emit({ type: 'network-window-bind', requestId, windowId: account.windowId });
+            setTimeout(() => { if (bindingWaiters.delete(requestId))
+                reject(new Error('保存网络配置与窗口绑定超时')); }, 10000).unref();
+        }));
         status('窗口已创建', undefined, { windowId: account.windowId, windowSeq: account.windowSeq });
         status('窗口启动中');
         const pid = await step('Open BitBrowser and connect its CDP session', async () => { const alive = await bitbrowser.pids(account.windowId); await openCdp(account.windowId); return alive; });
@@ -352,6 +338,32 @@ async function finishAutomaticWindow(account, workflow) {
         throw failure;
     if (recordingFailure)
         throw new Error(`窗口收尾完成，但记录保存失败：${String(recordingFailure)}`);
+}
+async function observeRetainedWindow(account, workflow, registered) {
+    if (!account.windowId || !sessions.has(account.windowId))
+        return;
+    const page = sessions.get(account.windowId).page;
+    while (!page.isClosed() && Date.now() < retainUntil) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(10_000, retainUntil - Date.now())));
+        if (!registered || page.isClosed())
+            continue;
+        const outcome = await recordRegistration(account, workflow, async (step) => {
+            const result = await reviewBanPage(page, workflow.browserProfile.platformUrl, account.fields, step, result => {
+                if (result.status !== '已封禁')
+                    return Promise.resolve();
+                return new Promise((resolve, reject) => {
+                    const requestId = randomUUID();
+                    bindingWaiters.set(requestId, { resolve, reject });
+                    emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId, result });
+                    setTimeout(() => { if (bindingWaiters.delete(requestId))
+                        reject(new Error('保留窗口封禁结果保存超时')); }, 10000).unref();
+                });
+            });
+            return result ?? { status: '正常', remark: '保留窗口只读复核完成，未观察到封禁' };
+        }).catch(() => undefined);
+        if (outcome?.status === '已封禁')
+            registered = false;
+    }
 }
 async function recorderRequest(method, route, payload) {
     const base = (process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765').replace(/\/$/, '');
@@ -475,6 +487,8 @@ async function startRegistration(account, workflow) {
                 });
                 if (result.registrationSubmittedAt)
                     account.fields.registration_submitted_at = result.registrationSubmittedAt;
+                if (result.username && result.submitted)
+                    account.fields.shop_name = result.username;
             };
             let result = await registerEmail(session.page, {
                 country: workflow.country, platformUrl: workflow.browserProfile.platformUrl,
@@ -576,7 +590,10 @@ process.on('message', async (message) => {
         let status = 'completed';
         emit({ type: 'account', account: { row: account.id, status: '申诉处理中', action: 'appeal' } });
         try {
-            await runAccountTask(() => startAppeal(account.id, account.bitbrowser_window_id, workflow, account.pending, recheck), () => finishAutomaticWindow({ row: account.id, windowId: account.bitbrowser_window_id }, workflow));
+            await runAccountTask(async () => {
+                await configureWindowNetwork(bitbrowser, account.bitbrowser_window_id, message.systemConfig.socks5);
+                return startAppeal(account.id, account.bitbrowser_window_id, workflow, account.pending, recheck);
+            }, () => finishAutomaticWindow({ row: account.id, windowId: account.bitbrowser_window_id }, workflow), message.reusedOpenWindow === true);
             emit({ type: 'account', account: { row: account.id, status: '已申诉' } });
         }
         catch (error) {
@@ -591,12 +608,14 @@ process.on('message', async (message) => {
         const { account, workflow } = message;
         let status = 'completed';
         try {
-            await recordRegistration({ row: account.row, windowId: account.windowId, windowSeq: account.windowSeq }, workflow, async (step) => {
+            const loginResult = await recordRegistration({ row: account.row, windowId: account.windowId, windowSeq: account.windowSeq }, workflow, async (step) => {
                 const page = await step('连接账号绑定窗口', async () => (await openCdp(account.windowId)).page);
                 let result = await loginBoundAccount(page, {
                     platformUrl: workflow.browserProfile.platformUrl, email: account.fields.shop_email ?? '',
-                    password: account.fields.shop_password ?? undefined, previousStatus: account.fields.shop_status,
+                    password: account.fields.shop_password ?? undefined,
                 }, step);
+                if (result.status === '未知')
+                    return result;
                 result = recoverAcceptedRegistration(result, account.fields);
                 const save = (result) => new Promise((resolve, reject) => {
                     const requestId = randomUUID();
@@ -614,6 +633,8 @@ process.on('message', async (message) => {
                 await step('保存核实后的登录状态', () => save(result));
                 return result;
             }, false, true);
+            if (loginResult.status === '未知')
+                throw new Error(loginResult.remark);
         }
         catch (error) {
             status = 'failed';
@@ -624,7 +645,10 @@ process.on('message', async (message) => {
     }
     if (message?.type === 'registration') {
         try {
-            const result = await runAccountTask(() => startRegistration(message.account, message.workflow), () => finishAutomaticWindow(message.account, message.workflow));
+            const result = await runAccountTask(async () => {
+                await configureWindowNetwork(bitbrowser, message.account.windowId, message.systemConfig.socks5);
+                return startRegistration(message.account, message.workflow);
+            }, () => finishAutomaticWindow(message.account, message.workflow), message.reusedOpenWindow === true);
             emit({ type: 'registration-complete', status: result === '正常' || result === '已封禁' || ['待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result ?? '') ? 'completed' : 'failed' });
         }
         catch (error) {
@@ -641,25 +665,35 @@ process.on('message', async (message) => {
     const workflow = message.workflow;
     await runQueue(accounts, limit, async (account) => {
         const status = (value, detail) => emit({ type: 'account', account: { row: account.row, status: value, detail } });
+        let registered = false;
         try {
             await runAccountTask(async () => {
-                if (!message.launchAccount) {
-                    await runOne(account, systemConfig, workflow, true);
-                    return;
+                try {
+                    if (!message.launchAccount) {
+                        await runOne(account, systemConfig, workflow, true, message.reusedOpenWindow === true);
+                        return;
+                    }
+                    await launchAccount({
+                        prepare: () => runOne(account, systemConfig, workflow, false, message.reusedOpenWindow === true),
+                        register: async () => {
+                            const result = await startRegistration(account, workflow);
+                            registered = ['正常', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result ?? '');
+                            return result;
+                        },
+                        appeal: async () => {
+                            if (workflow.country !== 'GB')
+                                throw new Error('已封禁，当前国家尚未配置申诉流程');
+                            status('申诉处理中');
+                            await startAppeal(account.row, account.windowId, workflow);
+                            status('已申诉', '已核对 Vinted 客服回执');
+                        },
+                        registrationFailed: result => status('失败', `注册结果为「${result}」，详情见邮箱账号备注。`),
+                    });
                 }
-                await launchAccount({
-                    prepare: () => runOne(account, systemConfig, workflow, false),
-                    register: () => startRegistration(account, workflow),
-                    appeal: async () => {
-                        if (workflow.country !== 'GB')
-                            throw new Error('已封禁，当前国家尚未配置申诉流程');
-                        status('申诉处理中');
-                        await startAppeal(account.row, account.windowId, workflow);
-                        status('已申诉', '已核对 Vinted 客服回执');
-                    },
-                    registrationFailed: result => status('失败', `注册结果为「${result}」，详情见邮箱账号备注。`),
-                });
-            }, () => finishAutomaticWindow(account, workflow), message.keepWindowOpen === true);
+                finally {
+                    await observeRetainedWindow(account, workflow, registered);
+                }
+            }, () => finishAutomaticWindow(account, workflow), message.keepWindowOpen === true || message.reusedOpenWindow === true);
         }
         catch (error) {
             status('失败', error instanceof Error ? error.message : String(error));

@@ -49,6 +49,8 @@ export function resolveBitBrowserBase(explicit = process.env.BITBROWSER_API_URL,
     catch { /* Client not installed, or no valid published loopback endpoint. */ }
     return 'http://127.0.0.1:54345';
 }
+export class BitBrowserConnectionError extends Error {
+}
 export class BitBrowserApi {
     base;
     timeout;
@@ -57,7 +59,15 @@ export class BitBrowserApi {
         this.timeout = timeout;
     }
     async post(route, payload) {
-        const response = await fetch(`${this.base}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(this.timeout) });
+        const body = JSON.stringify(payload);
+        const signal = AbortSignal.timeout(this.timeout);
+        let response;
+        try {
+            response = await fetch(`${this.base}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal });
+        }
+        catch (cause) {
+            throw new BitBrowserConnectionError(`比特浏览器本地 API${signal.aborted ? '响应超时' : '连接失败'}（${route}）`, { cause });
+        }
         if (!response.ok)
             throw new Error(`BitBrowser ${route} returned HTTP ${response.status}`);
         const result = await response.json();
@@ -175,6 +185,21 @@ export function parseSocks5Config(raw) {
         throw new Error('系统 SOCKS5 格式应为 socks5:host:port:user:password、host:port、user:password@host:port 或 host:port:user:password');
     return { proxyMethod: 2, proxyType: 'socks5', host: host.replace(/^\[|\]$/g, ''), port,
         proxyUserName: uri?.[1] ?? legacy?.[3] ?? '', proxyPassword: uri?.[2] ?? legacy?.[4] ?? '' };
+}
+export function profileUsesSocks5(profile, raw) {
+    const proxy = parseSocks5Config(raw);
+    return String(profile.proxyType).toLowerCase() === proxy.proxyType &&
+        String(profile.host).toLowerCase() === proxy.host.toLowerCase() &&
+        Number(profile.port) === proxy.port &&
+        String(profile.proxyUserName ?? '') === proxy.proxyUserName;
+}
+export async function configureWindowNetwork(api, windowId, socks5) {
+    if (!await api.pids(windowId)) {
+        await api.post('/browser/update/partial', { ids: [windowId], ...parseSocks5Config(socks5) });
+    }
+    const profile = await api.detail(windowId);
+    if (!profile || !profileUsesSocks5(profile, socks5))
+        throw new Error('绑定窗口的 SOCKS5 与占用配置不一致');
 }
 export async function waitRefreshReady(url, timeout = 15000, onWait = () => { }, maxCountdownSeconds = 600) {
     const target = new URL(url);

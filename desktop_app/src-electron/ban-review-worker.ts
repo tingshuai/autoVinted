@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { BitBrowserApi } from './adapters.js';
+import { BitBrowserApi, configureWindowNetwork } from './adapters.js';
 import { reviewBanPage } from './ban-review-page.js';
 import {closeAccountWindow} from './window-cleanup.js';
 import type { BanReviewJob } from './ban-review.js';
@@ -66,8 +66,9 @@ process.on('message', async (message: any) => {
       flow_version: 'ban-review-v2', status: 'running', app_name: 'BitBrowser Desktop',
       metadata_json: { country: job.country_code, account_row: job.account_id, minute: job.minute, workflow_version: job.version, node: process.version, os: process.platform } });
     openedRun = true;
-    await step('连接原账号绑定窗口（不刷新IP、不修改配置）', async () => {
+    await step('应用分配的 SOCKS5 并连接账号绑定窗口', async () => {
       if (!/^[a-zA-Z0-9-]+$/.test(job.window_id)) throw new Error('窗口ID无效');
+      await configureWindowNetwork(api,job.window_id,message.networkPair.socks5);
       let endpoint: string | undefined;
       try {
         const [port, socket] = readFileSync(path.join(process.env.BITBROWSER_CACHE_DIR ?? 'D:\\bitbrowser-cache', job.window_id, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
@@ -103,7 +104,7 @@ process.on('message', async (message: any) => {
     }
     await anchor?.close().catch(() => {});
     await browser?.close().catch(() => {}); // Existing manually opened windows stay open.
-    if (openedRun) await record('PATCH', `/runs/${runId}`, { status: errorMessage ? 'failed' : 'passed', ended_at: new Date().toISOString(), summary: errorMessage ?? '定时复查完成；确认封禁时已持久化安排申诉' }).catch(() => { errorMessage ??= 'Recorder最终状态保存失败'; });
+    if (openedRun) await record('PATCH', `/runs/${runId}`, { status: errorMessage ? 'failed' : 'passed', ended_at: new Date().toISOString(), summary: errorMessage ?? '定时复查完成' }).catch(() => { errorMessage ??= 'Recorder最终状态保存失败'; });
     process.send?.({ type: 'ban-review-complete', error: errorMessage }, () => process.disconnect?.());
   }
 });

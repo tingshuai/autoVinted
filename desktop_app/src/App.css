@@ -45,7 +45,10 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .notice-notification { position: fixed; top: 20px; right: 24px; z-index: 1100; width: min(440px, calc(100vw - 260px)); box-shadow: 0 8px 28px #18231d24; }
 .notice-notification .mantine-Notification-description { font-size: 14px; line-height: 1.5; }
 .toolbar { flex: 0 0 auto; }
-.system-config-field { display: grid; gap: 5px; min-width: 260px; flex: 1; font-size: 14px; font-weight: 600; }
+.system-config-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 124px auto auto; gap: 8px; align-items: end; }
+.system-config-field { display: grid; gap: 5px; min-width: 0; font-size: 14px; font-weight: 600; }
+.system-config-field input { width: 100%; min-width: 0; }
+.system-config-icon { padding-inline: 9px; }
 .mail-toolbar { align-items: end; }
 .mail-stats { min-height: 38px; color: #18231d; white-space: nowrap; }
 .mail-stats p { font-size: 14px; }

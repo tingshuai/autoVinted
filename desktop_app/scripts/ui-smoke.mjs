@@ -59,6 +59,7 @@ try {
   assert.equal(await page.getByLabel('工作台').count(), 1);
   assert.equal(await page.getByLabel('邮箱账号').count(), 1);
   await page.getByRole('button', { name: '系统配置' }).click();
+  await page.getByLabel('刷新链接').waitFor();
   assert.equal(await page.getByRole('heading', { name: '系统配置' }).count(), 1);
   assert.equal(await page.getByLabel('刷新链接').count(), 1);
   assert.equal(await page.getByLabel('SOCKS5 配置').count(), 1);

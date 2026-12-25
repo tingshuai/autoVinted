@@ -18,20 +18,23 @@ try {
     if (route.request().method() === 'POST') {
       submits++;
       const body = new URLSearchParams(route.request().postData());
-      assert.equal(body.get('login'), 'fixture@outlook.com');
+      assert.equal(body.get('username'), 'fixture@outlook.com');
       assert.equal(body.get('password'), 'Store-only-123!');
       logged = true;
       return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/")</script>' });
     }
-    let html = '<header><button data-testid="user-menu-button">Profile</button></header>';
+    let html = logged ? '<header><button data-testid="user-menu-button">Profile</button></header>'
+      : '<header><a data-testid="header--login-button" href="/member/signup/select_type">Sign up | Log in</a></header>';
     if (path === '/' && scenario === 'ban-heading') html += '<h1>Your account is blocked</h1>';
     if (path === '/settings/account') {
-      if (!logged) return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/member/login")</script>' });
+      if (!logged) return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/member/signup/select_type")</script>' });
       if (scenario === 'ban') return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/main/banned")</script>' });
       if (scenario === 'phone') return route.fulfill({ contentType: 'text/html', body: '<script>location.replace("/users/verification/phone")</script>' });
       html = `<p>${scenario === 'mismatch' ? 'other@outlook.com' : 'fixture@outlook.com'}</p>${scenario === 'unverified' ? "<p>You haven't confirmed your email address. Confirm email.</p>" : scenario === 'missing-phone' ? '<p>Add your phone number for extra security</p>' : scenario === 'identity' ? '<p>Verify your identity</p>' : '<p>Account settings</p>'}`;
     }
-    if (path === '/member/login') html = '<form method="POST" action="/login"><input name="login"><input type="password" name="password"><button>Log in</button></form>';
+    if (path === '/member/signup/select_type') html += '<a data-testid="auth-select-type--register-switch" href="/member/login/select_type">Log in</a>';
+    if (path === '/member/login/select_type') html += '<a data-testid="auth-select-type--login-email" href="/member/login/email">email</a>';
+    if (path === '/member/login/email') html += '<form method="POST" action="/login"><input name="username"><input type="password" name="password"><button>Continue</button></form>';
     await route.fulfill({ contentType: 'text/html', body: `<html><body>${html}</body></html>` });
   });
   const steps = [];

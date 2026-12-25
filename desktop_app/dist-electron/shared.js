@@ -51,7 +51,7 @@ export function accountForRegistration(requested, saved) {
     return { row, fields, refreshUrl: saved.ip_refresh_url ?? '', status: '注册处理中', windowId: String(saved.bitbrowser_window_id), windowSeq };
 }
 export async function runQueue(items, concurrency, execute, isStopped = () => false) {
-    const limit = Math.max(1, Math.min(8, Math.floor(Number(concurrency) || 1)));
+    const limit = Math.max(1, Math.floor(Number(concurrency) || 1));
     let next = 0;
     const loop = async () => { while (!isStopped()) {
         const index = next++;

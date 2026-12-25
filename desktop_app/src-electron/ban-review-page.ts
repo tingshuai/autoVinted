@@ -22,7 +22,7 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
         if (await heading.count()) return { banned: true };
         const notices = probe.getByTestId('inbox-list-item-description');
         const notice = notices.filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
-        if (await notice.count()) {
+        if (!fields.ban_detected_at && !['已封禁', '已申诉'].includes(fields.shop_status ?? '') && await notice.count()) {
           await notice.first().click({ timeout: 3000 });
           const content = probe.getByTestId('conversation-content');
           await content.waitFor({ timeout: 12000 });
@@ -61,7 +61,7 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
     }
     const detectedAt = fields.ban_detected_at ?? new Date().toISOString();
     const confirmed: RegistrationResult = {
-      status: '已封禁', remark: '注册后定时复查确认封禁；已安排自动申诉',
+      status: '已封禁', remark: '只读复查确认封禁；再次申诉须核实官方资格',
       registrationSubmittedAt: fields.registration_submitted_at ?? undefined,
       banDetectedAt: detectedAt, bannedAt: fields.banned_at ?? detectedAt,
       banTimeSource: fields.ban_time_source ?? 'first-detected',

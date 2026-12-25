@@ -10,16 +10,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { migrateCountries, workflowStages } from './countries.js';
-import { BitBrowserApi, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
+import { BitBrowserApi, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
+import { ensureBitBrowser } from './bitbrowser-service.js';
 import { accountForRegistration, parseTxt, toStructuredAccount, runQueue } from './shared.js';
-import { IpRefresh, authorizedRefreshUrl } from './ip-refresh.js';
+import { IpRefresh } from './ip-refresh.js';
 import { AccountLocks, type AccountResource } from './account-locks.js';
 import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
 import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
-import { initializeBanReviews, scheduleBanReviews, cancelBanReviews, claimBanReview, saveReviewBan, finishBanReview } from './ban-review.js';
+import { initializeBanReviews, scheduleBanReviews, claimBanReview, saveReviewBan, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
+import { getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs } from './network-config.js';
+import type { NetworkPair } from './network-pair-types.js';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
@@ -31,13 +35,103 @@ const backgroundReviews = new Set<Promise<void>>();
 let schedulingAppeal = false;
 const locks = new AccountLocks();
 type TaskRun = { token: string; country: string; id: string; action: string; resources: AccountResource[];
+  network?: Awaited<ReturnType<typeof reserveNetworkPair>>; retainUntil?: number;
   child?: ChildProcess; autoAppealId?: string; error?: string; hadError: boolean; finishing?: boolean; batch?: boolean; stopped?: boolean;
   recordingIds: Set<string>; completion: Promise<string>; complete: (status: string) => void };
 const activeRuns = new Map<string, TaskRun>();
+const openingApi = new BitBrowserApi();
+let reconcilingNetwork = false;
+let legacyOwnership: Promise<void> | undefined;
+function recoverOpenNetworkWindows() {
+  legacyOwnership ??= (async () => {
+    const { rows } = await database.query(`SELECT a.country_code,a.id,a.bitbrowser_window_id
+      FROM email_accounts a WHERE a.bitbrowser_window_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM desktop_network_windows n WHERE n.window_id=a.bitbrowser_window_id)`);
+    for (let offset = 0; offset < rows.length; offset += 100) {
+      const batch = rows.slice(offset, offset + 100);
+      const { data } = await openingApi.post('/browser/pids/alive', { ids: batch.map(row => row.bitbrowser_window_id) });
+      for (const row of batch) {
+        if (!data?.[row.bitbrowser_window_id]) continue;
+        const profile = await openingApi.detail(row.bitbrowser_window_id);
+        const pair = (await getNetworkPairs(database, row.country_code)).find(pair =>
+          isCompletePair(pair) && profileUsesSocks5(profile, pair.socks5));
+        if (!pair) continue;
+        await database.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open)
+          VALUES($1,$2,$3,$4,$5,0,true) ON CONFLICT DO NOTHING`,
+        [networkPairKey(pair), row.country_code, row.id, row.bitbrowser_window_id, randomUUID()]);
+      }
+    }
+  })().catch(error => { legacyOwnership = undefined; throw error; });
+  return legacyOwnership;
+}
+async function reconcileNetworkWindows() {
+  if (reconcilingNetwork) return;
+  reconcilingNetwork = true;
+  try {
+    const { rows } = await database.query('SELECT * FROM desktop_network_windows');
+    for (const row of rows) {
+      if (activeRuns.has(row.run_token)) continue;
+      if (row.owner_pid && row.owner_pid !== process.pid) {
+        try { process.kill(row.owner_pid, 0); continue; } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+        }
+      }
+      try {
+        const alive = row.window_id && await openingApi.pids(row.window_id);
+        if (alive) {
+          if (!row.keep_open) {
+            if (row.retain_until && +new Date(row.retain_until) > Date.now()) continue;
+            await openingApi.close(row.window_id);
+            if (await openingApi.pids(row.window_id)) continue;
+          } else {
+            await database.query('UPDATE desktop_network_windows SET owner_pid=0 WHERE run_token=$1', [row.run_token]);
+            continue;
+          }
+        }
+        await database.query('DELETE FROM desktop_network_windows WHERE run_token=$1', [row.run_token]);
+      } catch { /* An unverified window continues to occupy its configuration. */ }
+    }
+  } finally { reconcilingNetwork = false; }
+}
+
+async function assignNetwork(run: TaskRun, resource: AccountResource, keepOpen: boolean, wait = false) {
+  if (run.network) return;
+  await ensureBitBrowser(openingApi);
+  await recoverOpenNetworkWindows();
+  while (!shuttingDown && !run.finishing && !run.stopped) {
+    try {
+      let existingPairKey: string | undefined;
+      if (resource.windowId && await openingApi.pids(resource.windowId)) {
+        const profile = await openingApi.detail(resource.windowId);
+        const pair = (await getNetworkPairs(database,run.country)).find(pair => isCompletePair(pair) && profileUsesSocks5(profile,pair.socks5));
+        if (!pair) throw new Error('已打开的绑定窗口无匹配的系统网络配置，请关闭该窗口后重试');
+        existingPairKey = networkPairKey(pair);
+      }
+      run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined, run.token, keepOpen, existingPairKey);
+      return;
+    } catch (error) {
+      if (!wait || !(error instanceof NoNetworkPair)) throw error;
+      await delay(1000);
+    }
+  }
+  throw new Error('窗口任务已停止');
+}
+
+async function networkAvailability(country: string) {
+  const pairs = (await getNetworkPairs(database, country)).filter(isCompletePair);
+  const { rows } = await database.query('SELECT pair_key,country_code,account_id FROM desktop_network_windows');
+  const keys = new Set(pairs.map(networkPairKey));
+  return {
+    total: pairs.length,
+    free: pairs.filter(pair => !rows.some(row => row.pair_key === networkPairKey(pair))).length,
+    occupiedAccounts: rows.filter(row => row.country_code === country && keys.has(row.pair_key)).map(row => Number(row.account_id)),
+  };
+}
 type RefreshEntry={client:IpRefresh;tail:Promise<void>;run?:TaskRun};
 const refreshers = new Map<string,RefreshEntry>();
-function refreshForRun(run: TaskRun, value: string) {
-  const key = authorizedRefreshUrl(value).searchParams.get('license')!;
+function refreshForRun(run: TaskRun) {
+  if (!run.network) throw new Error('账号没有本次运行的网络配置');
+  const { pair, key } = run.network;
   let entry = refreshers.get(key);
   if (!entry) {
     const created: RefreshEntry = { client: new IpRefresh(status => {
@@ -49,9 +143,25 @@ function refreshForRun(run: TaskRun, value: string) {
   const task = current.tail.catch(() => {}).then(async () => {
     if (shuttingDown || run.finishing) throw new Error('账号任务已结束');
     current.run = run;
-    try { await current.client.run(value); } finally { current.run = undefined; }
+    try {
+      const { rows } = await database.query('SELECT ready_at FROM desktop_network_refreshes WHERE pair_key=$1', [key]);
+      const readyAt = rows[0] ? +new Date(rows[0].ready_at) : 0;
+      if (Date.now() < readyAt) {
+        publish(run.country, {type:'ip-refresh',status:{phase:'cooldown',readyAt},runId:run.token});
+        while (Date.now() < readyAt && !run.stopped && !run.finishing && !shuttingDown) await delay(Math.min(1000, readyAt - Date.now()));
+      }
+      if (run.stopped || run.finishing || shuttingDown) throw new Error('账号任务已结束');
+      await current.client.run(pair.refreshUrl);
+      run.retainUntil = Date.now() + pair.intervalMinutes * 60_000;
+      await database.query(`WITH refreshed AS (
+          INSERT INTO desktop_network_refreshes(pair_key,ready_at) VALUES($1,$2)
+          ON CONFLICT(pair_key) DO UPDATE SET ready_at=excluded.ready_at RETURNING ready_at
+        ) UPDATE desktop_network_windows SET retain_until=refreshed.ready_at FROM refreshed WHERE run_token=$3`,
+      [key, new Date(run.retainUntil), run.token]);
+      return run.retainUntil;
+    } finally { current.run = undefined; }
   });
-  current.tail = task.catch(() => {});
+  current.tail = task.then(() => {}, () => {});
   return task;
 }
 let tray: Tray | null = null;
@@ -118,6 +228,7 @@ async function initializeDatabase() {
     await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"正常"') WHERE fields->'shop_status'->>'value'='未核实'`);
     await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"待验证手机号"') WHERE fields->'shop_status'->>'value'='待验手机'`);
     await migrateCountries(client, config);
+    await initializeNetworkConfig(client);
     await migrateRegistrationFacts(client);
     await initializeBanReviews(client);
     await initializeAutoAppeals(client);
@@ -148,8 +259,7 @@ async function getBrowserProfilePolicy(country: string): Promise<BrowserProfileP
 }
 
 async function getConfig(country: string) {
-  const result = await database.query('SELECT refresh_url AS "refreshUrl", socks5 FROM country_config WHERE country_code=$1', [country]);
-  return result.rows[0] ?? emptyConfig;
+  return (await getNetworkPairs(database, country))[0];
 }
 
 function countryHandler<T extends unknown[]>(channel: string, handler: (country: string, ...args: T) => unknown) {
@@ -220,6 +330,7 @@ async function finishRun(run: TaskRun, status: string, error?: string) {
     if(!activeRuns.size&&status==='failed')setTrayStatus('error');
     run.complete(status);
   }
+  if (run.network && !shuttingDown) await reconcileNetworkWindows();
   return status;
 }
 async function withTask<T>(country:string, resources:AccountResource[], action:string, operation:(run:TaskRun)=>Promise<T>) {
@@ -230,12 +341,12 @@ async function withTask<T>(country:string, resources:AccountResource[], action:s
 }
 function dispatchBatch(run:TaskRun, payload:any) {
   run.batch=true;
-  void runQueue(payload.accounts,Math.max(1,Math.min(8,Number(payload.concurrency)||1)),async (account:any)=>{
+  void runQueue(payload.accounts,Math.max(1,Number(payload.concurrency)||1),async (account:any)=>{
     // Transfer the queued reservation atomically to this account's own Worker.
     releaseRows(run,[account]);
     const task=reserveTask(run.country,[account],'launch');
     try {
-      await dispatch(run.country,'prepare',{...payload,accounts:[account],concurrency:1},undefined,task);
+      await dispatch(run.country,'prepare',{...payload,accounts:[account],concurrency:1,waitForNetwork:true},undefined,task);
       if(await task.completion!=='completed')run.hadError=true;
     }catch(error){run.hadError=true;publish(run.country,{type:'account',account:{row:account.row,status:'失败',detail:String(error)}});}
   },()=>!!run.stopped||!!run.finishing).then(()=>finishRun(run,run.stopped?'stopped':run.hadError?'failed':'completed'))
@@ -247,17 +358,19 @@ async function dispatch(country: string, stage: keyof typeof workflowStages, pay
   const run=reserved??reserveTask(country,resources,payload.type==='login'?'open':stage==='prepare'?'launch':stage);
   run.autoAppealId=autoAppealId;
   try {
+    await assignNetwork(run, resources[0], !!payload.keepWindowOpen || payload.type === 'login', !!payload.waitForNetwork);
     const browserProfile=await getBrowserProfilePolicy(country);
     const result=await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1',[country]);
     const definition=result.rows[0];
     const stages:(keyof typeof workflowStages)[]=stage==='launch'?[stage,'prepare','registration','appeal']:[stage];
     if(!definition||stages.some(key=>JSON.stringify(definition.stages[key])!==JSON.stringify(workflowStages[key])))throw new Error('当前国家没有兼容的流程版本');
-    if(shuttingDown)throw new Error('应用正在退出');
+    if(shuttingDown || run.finishing || run.stopped)throw new Error('窗口任务已停止');
     for(const resource of resources)if(resource.windowId)locks.bind(run.token,resource.row,resource.windowId);
     const saved=await database.query('INSERT INTO country_workflow_runs(country_code,version,stage) VALUES($1,$2,$3) RETURNING id',[country,definition.version,stage]);
     run.id=saved.rows[0].id;
     const child=launchWorker(run);
-    child.send({...payload,workflow:{country,browserProfile,version:definition.version,runId:run.id,autoAppealId}},error=>{
+    child.send({...payload,systemConfig:run.network!.pair,reusedOpenWindow:run.network!.reusedOpenWindow,
+      workflow:{country,browserProfile,version:definition.version,runId:run.id,autoAppealId}},error=>{
       if(error)void finishRun(run,'failed',error.message).catch(console.error);
     });
     return {accepted:true,runId:run.token};
@@ -271,8 +384,19 @@ async function runDueBanReview() {
     await ensureDatabase();
     const job = await claimBanReview(database,locks.exclusions());
     if (!job) return;
-    try { task=reserveTask(job.country_code,[{row:job.account_id,windowId:job.window_id}],'review'); }
-    catch { await database.query("UPDATE desktop_ban_reviews SET state='pending',lease_until=NULL,attempts=attempts-1 WHERE id=$1",[job.id]);return; }
+    const resource={row:job.account_id,windowId:job.window_id};
+    const defer = () => database.query(`UPDATE desktop_ban_reviews SET state='pending',lease_until=NULL,attempts=attempts-1
+      WHERE id=$1 AND state='running'`,[job.id]);
+    try { task=reserveTask(job.country_code,[resource],'review'); }
+    catch { await defer(); return; }
+    try {
+      await assignNetwork(task,resource,false);
+    } catch (error) {
+      if (error instanceof NoNetworkPair) await defer();
+      else await finishBanReview(database,job,error instanceof Error ? error.message : '复查窗口准备失败');
+      await finishRun(task,error instanceof NoNetworkPair ? 'completed' : 'failed');
+      return;
+    }
     let failure: string | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
@@ -308,7 +432,7 @@ async function runDueBanReview() {
             sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId });
           }).catch(error => sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId, error: error instanceof Error ? error.message : '复查保存失败' }));
         });
-        child.send({ type: 'ban-review', job }, error => { if (error) complete(error); });
+        child.send({ type: 'ban-review', job, networkPair:task!.network!.pair }, error => { if (error) complete(error); });
       });
     } catch (error) { failure = error instanceof Error ? error.message : '定时复查失败'; }
     await finishBanReview(database, job, failure);
@@ -318,6 +442,7 @@ async function runDueBanReview() {
 
 function tickBanReviews() {
   if(shuttingDown)return;
+  void ensureDatabase().then(reconcileNetworkWindows).catch(() => {});
   if(!schedulingAppeal) {
     schedulingAppeal=true;
     void runDueAutoAppeal().catch(console.error).finally(()=>{schedulingAppeal=false;});
@@ -337,6 +462,14 @@ async function runDueAutoAppeal() {
   catch { await database.query("UPDATE desktop_auto_appeals SET state='pending' WHERE id=$1 AND state='running'",[job.id]);return; }
   task.autoAppealId=job.id;
   try {
+    try { await assignNetwork(task,{row:job.account_id,windowId:job.window_id},false); }
+    catch (error) {
+      if (!(error instanceof NoNetworkPair)) throw error;
+      await database.query("UPDATE desktop_auto_appeals SET state='pending' WHERE id=$1 AND state='running'",[job.id]);
+      task.autoAppealId=undefined;
+      await finishRun(task,'cancelled');
+      return;
+    }
     const result=await database.query(`SELECT id,bitbrowser_window_id,fields->'appeal_attempt' AS pending
       FROM email_accounts WHERE country_code=$1 AND id=$2 AND bitbrowser_window_id=$3
       AND fields->'shop_status'->>'value'='已封禁'`,[job.country_code,job.account_id,job.window_id]);
@@ -375,11 +508,22 @@ function launchWorker(run?:TaskRun) {
     if(message.type==='recorder-run') {if(message.active)run.recordingIds.add(message.id);else run.recordingIds.delete(message.id);return;}
     if(message?.type==='close-result'||message?.type==='window-closed')return;
     if(message?.type==='ip-refresh-request') {
-      const respond=(error?:string)=>sendWorkerReply(child,{type:'ip-refresh-result',requestId:message.requestId,error});
-      void refreshForRun(run,message.url).then(()=>respond(),(error:Error)=>respond(error.message));return;
+      const respond=(error?:string, retainUntil?:number)=>sendWorkerReply(child,{type:'ip-refresh-result',requestId:message.requestId,error,retainUntil});
+      void Promise.resolve().then(()=>refreshForRun(run)).then(until=>respond(undefined,until),(error:Error)=>respond(error.message));return;
     }
-    if(message.type==='account-task-finished') {releaseRows(run,[{row:message.row}]);return;}
-    if(message.type==='account'&&message.account?.status==='失败')run.hadError=true;
+    if (message.type === 'network-window-bind') {
+      void database.query('UPDATE desktop_network_windows SET window_id=$2 WHERE run_token=$1 RETURNING pair_key',
+        [run.token, message.windowId]).then(result => {
+        if (!result.rowCount) throw new Error('窗口没有有效的网络配置占用');
+        sendWorkerReply(child,{type:'binding-result',requestId:message.requestId,ok:true});
+      }).catch(() => sendWorkerReply(child,{type:'binding-result',requestId:message.requestId,ok:false,error:'无法保存网络配置与窗口绑定'}));
+      return;
+    }
+    if(message.type==='account-task-finished') return;
+    if(message.type==='account'&&message.account?.status==='失败') {
+      run.hadError=true;
+      if(run.action==='open')run.error=message.account.detail;
+    }
     if(message.type==='appeal-error')run.error=message.detail;
     if(message.type==='registration-complete'||message.type==='appeal-complete'||message.type==='queue'&&['completed','stopped'].includes(message.status)) {
       void finishRun(run,message.status==='completed'&&run.hadError?'failed':message.status).catch(console.error);return;
@@ -432,18 +576,20 @@ function launchWorker(run?:TaskRun) {
           const result = await client.query(
             `UPDATE email_accounts SET fields = fields || $1::jsonb || CASE WHEN $5::text IS NULL THEN '{}'::jsonb ELSE
               jsonb_build_object('registration_remark', jsonb_build_object('label','备注','value', concat_ws(E'\\n', NULLIF(fields->'registration_remark'->>'value',''), $5))) END
-              WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 RETURNING id`,
+              WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4
+              RETURNING fields->'registration_submitted_at'->>'value' AS submitted_at,
+                fields->'payment_method'->>'value' AS payment_method`,
             [JSON.stringify(fields), message.row, country, message.windowId, remark],
           );
           if (!result.rowCount) throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
-          if (message.result.passwordCandidate && message.result.registrationSubmittedAt) {
+          const { submitted_at, payment_method } = result.rows[0];
+          if (payment_method === 'MangoPay' && submitted_at) {
             const definition = await client.query('SELECT version FROM country_workflow_runs WHERE id=$1 AND country_code=$2', [run.id, country]);
             if (!definition.rows[0]) throw new Error('注册运行版本不存在');
-            await scheduleBanReviews(client, country, message.row, message.windowId, message.result.registrationSubmittedAt,
+            await scheduleBanReviews(client, country, message.row, message.windowId, submitted_at,
               definition.rows[0].version, (await getBrowserProfilePolicy(country)).platformUrl);
           }
           if (status === '已封禁') {
-            await cancelBanReviews(client, country, message.row);
             await scheduleAutoAppeal(client, country, message.row, message.windowId, 'registration-or-open');
           }
           await client.query('COMMIT');
@@ -503,13 +649,13 @@ countryHandler('country:events', country => [...(eventsByCountry.get(country)?.v
 countryHandler('ip-refresh:get', country => eventsByCountry.get(country)?.get('ip-refresh')?.status ?? null);
 countryHandler('system-config:get', getConfig);
 countryHandler('system-config:set', async (country, config: {refreshUrl:string;socks5:string}) => {
-  const refreshUrl = config.refreshUrl.trim();
-  if (refreshUrl && new URL(refreshUrl).protocol !== 'https:') throw new Error('刷新链接必须使用 HTTPS');
-  const socks5 = config.socks5.trim();
-  await database.query(`INSERT INTO country_config VALUES ($1,$2,$3)
-    ON CONFLICT(country_code) DO UPDATE SET refresh_url=excluded.refresh_url,socks5=excluded.socks5`, [country, refreshUrl, socks5]);
+  const [first, ...others] = await getNetworkPairs(database, country);
+  const [{ refreshUrl, socks5 }] = await saveNetworkPairs(database, country, [{ ...first, ...config }, ...others]);
   return { refreshUrl, socks5 };
 });
+countryHandler('network-pairs:get', country => getNetworkPairs(database, country));
+countryHandler('network-pairs:set', (country, pairs: NetworkPair[]) => saveNetworkPairs(database, country, pairs));
+countryHandler('network-availability:get', networkAvailability);
 countryHandler('email-accounts:list', async country => {
   await ensureDatabase();
   const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
@@ -626,8 +772,10 @@ countryHandler('queue:start', async (country, accounts: {row: number}[], concurr
     refreshUrl: row.ip_refresh_url ?? '',
     windowId: row.bitbrowser_window_id ?? undefined,
   }));
-  const payload={type:'start',launchAccount,keepWindowOpen:source==='account-row',accounts:scopedAccounts,concurrency,systemConfig:await getConfig(country)};
-  if(!launchAccount&&accounts.length>1)return dispatchBatch(task,payload);
+  const completePairs=(await getNetworkPairs(database,country)).filter(isCompletePair).length;
+  if (!completePairs) throw new Error('请先保存一对完整的刷新链接和 SOCKS5 配置');
+  const payload={type:'start',launchAccount,keepWindowOpen:source==='account-row',accounts:scopedAccounts,concurrency:Math.min(completePairs,concurrency)};
+  if(!launchAccount)return dispatchBatch(task,payload);
   return dispatch(country, launchAccount ? 'launch' : 'prepare',payload,undefined,task);
   });
 });
@@ -674,6 +822,9 @@ countryHandler('email-accounts:open-window', async (country, id: number | string
   if (!windowId) throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
   locks.bind(task.token,rowId,windowId);
   const api = new BitBrowserApi();
+  await ensureBitBrowser(api);
+  await assignNetwork(task,{row:rowId,windowId},true);
+  await configureWindowNetwork(api,windowId,task.network!.pair.socks5);
   const groupId = await resolveImportGroup(database, api, country, result.rows[0].filename);
   await reconcileWindowGroup(api, windowId, groupId);
   await reconcileBrowserProfile(api, windowId, await getBrowserProfilePolicy(country));
@@ -702,7 +853,7 @@ countryHandler('email-accounts:open-window', async (country, id: number | string
     fields:Object.fromEntries(Object.entries(result.rows[0].fields??{}).map(([key,value])=>[key,(value as {value?:string})?.value??null])),
   }},undefined,task);
   // Completion belongs to this child only; another account cannot resolve it.
-  if(await task.completion!=='completed')throw new Error('登录核查失败，详见该账号执行记录');
+  if(await task.completion!=='completed')throw new Error(task.error || '登录核查失败，详见该账号执行记录');
   });
 });
 countryHandler('bitbrowser:close', async (country, windowId: string) => {

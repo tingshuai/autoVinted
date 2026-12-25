@@ -38,5 +38,21 @@ test('IP refresh retries after service cooldown and bounds excessive waits', asy
     state.destroyed = false;
     await assert.rejects(new IpRefresh(() => {}).run('https://rotate.changeip.cloud/backend/api_v1/proxy/change-ip?license=fictional-test'));
     assert.equal(state.destroyed, true);
+    const originalFetch = globalThis.fetch;
+    try {
+      let calls = 0;
+      const routeStates = [];
+      globalThis.fetch = async (_url, options) => {
+        assert.equal(options.redirect, 'error');
+        return ++calls === 1
+          ? new Response('{"status":"cooldown"}', {status:429,headers:{'Retry-After':'7'}})
+          : new Response('{"status":"ok"}');
+      };
+      await new IpRefresh(status => routeStates.push(status.phase)).run('http://example.invalid/r/fixture');
+      assert.deepEqual(routeStates, ['running','cooldown','running','changed']);
+      assert.equal(calls,2);
+      globalThis.fetch = async () => new Response('{"status":"error"}');
+      await assert.rejects(new IpRefresh(()=>{}).run('http://example.invalid/r/fixture'), /未确认 IP/);
+    } finally { globalThis.fetch = originalFetch; }
   } finally { delete globalThis.__refreshTest; }
 });

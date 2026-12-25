@@ -65,7 +65,7 @@ export function accountForRegistration(requested: unknown, saved?: {
 }
 
 export async function runQueue<T>(items: T[], concurrency: number, execute: (item: T, index: number) => Promise<void>, isStopped: () => boolean = () => false) {
-  const limit = Math.max(1, Math.min(8, Math.floor(Number(concurrency) || 1)));
+  const limit = Math.max(1, Math.floor(Number(concurrency) || 1));
   let next = 0;
   const loop = async () => { while (!isStopped()) { const index = next++; if (index >= items.length) return; await execute(items[index], index); } };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, loop));

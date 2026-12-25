@@ -1,6 +1,7 @@
 import { BrowserWindow, session } from 'electron';
 import { isIP } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import { randomUUID } from 'node:crypto';
 const origin = 'https://rotate.changeip.cloud';
 const pathname = '/backend/api_v1/proxy/change-ip';
 export function authorizedRefreshUrl(value) {
@@ -41,7 +42,7 @@ export class IpRefresh {
     getSession() {
         if (this.browserSession)
             return this.browserSession;
-        const isolated = session.fromPartition('ip-refresh', { cache: false });
+        const isolated = session.fromPartition(`ip-refresh-${randomUUID()}`, { cache: false });
         isolated.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
         isolated.setPermissionCheckHandler(() => false);
         isolated.on('will-download', event => event.preventDefault());
@@ -58,6 +59,29 @@ export class IpRefresh {
         let view;
         let last;
         try {
+            const candidate = URL.parse(value);
+            if (candidate?.protocol === 'http:' && /^\/r\/[a-z\d_-]+$/i.test(candidate.pathname) &&
+                !candidate.username && !candidate.password && !candidate.search && !candidate.hash) {
+                const deadline = Date.now() + 660_000;
+                while (Date.now() < deadline) {
+                    this.publish({ phase: 'running' });
+                    const response = await fetch(candidate, { redirect: 'error', signal: AbortSignal.timeout(65_000) });
+                    const body = await response.json();
+                    if (response.ok && body.status === 'ok') {
+                        this.publish({ phase: 'changed', valid: true });
+                        return;
+                    }
+                    const retryAfter = response.headers.get('retry-after') ?? '';
+                    if (response.status !== 429 || body.status !== 'cooldown' || !/^\d+$/.test(retryAfter))
+                        break;
+                    const readyAt = Date.now() + Math.max(1, Number(retryAfter)) * 1000;
+                    if (readyAt >= deadline)
+                        break;
+                    this.publish({ phase: 'cooldown', valid: true, readyAt });
+                    await delay(readyAt - Date.now());
+                }
+                throw new Error('HTTP 刷新服务未确认本次成功');
+            }
             const url = authorizedRefreshUrl(value);
             const key = url.searchParams.get('license');
             const readyAt = this.cooldowns.get(key) ?? 0;
@@ -114,8 +138,9 @@ export class IpRefresh {
             throw new Error('刷新服务未在 120 秒内确认 IP 已更换');
         }
         catch {
-            const detail = !view ? '请配置有效的已授权 IP 刷新链接' :
-                last?.phase === 'failed' ? last.detail : '未能确认 IP 已更换，请检查刷新服务状态';
+            const detail = value.startsWith('http:') ? 'HTTP 刷新服务不可达或未确认 IP 已更换' :
+                !view ? '请配置有效的已授权 IP 刷新链接' :
+                    last?.phase === 'failed' ? last.detail : '未能确认 IP 已更换，请检查刷新服务状态';
             this.publish({ ...last, phase: 'failed', detail });
             throw new Error(detail);
         }

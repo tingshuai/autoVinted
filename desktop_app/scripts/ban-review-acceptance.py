@@ -15,7 +15,7 @@ with Recorder('Desktop scheduled ban review acceptance', flow_version='ban-revie
     with run.step('Build and run registration and timing regression tests'):
         subprocess.run(['npm.cmd', 'run', 'build'], cwd=ROOT / 'desktop_app', check=True, timeout=120)
         subprocess.run(['npm.cmd', 'test'], cwd=ROOT / 'desktop_app', check=True, timeout=120)
-    with run.step('Verify persisted 1/5/30/60 minute schedule, retry, isolation and GET-only browser checks'):
+    with run.step('Verify MangoPay long-term schedule, network availability, retry, isolation and GET-only browser checks'):
         subprocess.run(['node', 'scripts/ban-review-smoke.mjs'], cwd=ROOT / 'desktop_app', check=True, timeout=180)
     with run.step('Restart production desktop and verify newly loaded scheduler'):
         subprocess.run(['node', 'scripts/restart-production.mjs'], cwd=ROOT / 'desktop_app', check=True, timeout=60)
