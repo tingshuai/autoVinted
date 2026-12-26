@@ -19,7 +19,7 @@ import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
 import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
-import { initializeBanReviews, scheduleBanReviews, claimBanReview, saveReviewBan, finishBanReview } from './ban-review.js';
+import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs } from './network-config.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -284,6 +284,7 @@ async function initializeDatabase() {
         await recoverAutoAppeals(client);
         await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
         await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('ban_interval', jsonb_build_object('label','封禁间隔','value',NULL::text)) WHERE NOT fields ? 'ban_interval'`);
+        await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('public_review_result', jsonb_build_object('label','复查时间/结果','value',NULL::text)) WHERE NOT fields ? 'public_review_result'`);
         await client.query(`INSERT INTO country_workflows(country_code, version, stages)
       SELECT country_code, version + 1, stages || $1::jsonb
       FROM (SELECT DISTINCT ON (country_code) * FROM country_workflows ORDER BY country_code, version DESC) latest
@@ -448,38 +449,15 @@ async function dispatch(country, stage, payload, autoAppealId, reserved) {
 async function runDueBanReview() {
     if (shuttingDown)
         return;
-    let task;
-    try {
+    {
         await ensureDatabase();
-        const job = await claimBanReview(database, locks.exclusions());
+        const job = await claimBanReview(database);
         if (!job)
             return;
-        const resource = { row: job.account_id, windowId: job.window_id };
-        const defer = () => database.query(`UPDATE desktop_ban_reviews SET state='pending',lease_until=NULL,attempts=attempts-1
-      WHERE id=$1 AND state='running'`, [job.id]);
-        try {
-            task = reserveTask(job.country_code, [resource], 'review');
-        }
-        catch {
-            await defer();
-            return;
-        }
-        try {
-            await assignNetwork(task, resource, false);
-        }
-        catch (error) {
-            if (error instanceof NoNetworkPair)
-                await defer();
-            else
-                await finishBanReview(database, job, error instanceof Error ? error.message : '复查窗口准备失败');
-            await finishRun(task, error instanceof NoNetworkPair ? 'completed' : 'failed');
-            return;
-        }
         let failure;
         try {
             await new Promise((resolve, reject) => {
                 const child = fork(path.join(__dirname, 'ban-review-worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-                task.child = child;
                 let finished = false;
                 const complete = (error) => {
                     if (finished)
@@ -493,13 +471,8 @@ async function runDueBanReview() {
                 child.once('error', complete);
                 child.once('exit', () => complete(new Error('定时复查进程中断，稍后自动重试')));
                 child.on('message', (message) => {
-                    if (message.type === 'recorder-run') {
-                        if (message.active)
-                            task.recordingIds.add(message.id);
-                        else
-                            task.recordingIds.delete(message.id);
+                    if (message.type === 'recorder-run')
                         return;
-                    }
                     if (message.type === 'ban-review-complete') {
                         complete(message.error ? new Error(message.error) : undefined);
                         return;
@@ -510,7 +483,10 @@ async function runDueBanReview() {
                         const client = await database.connect();
                         try {
                             await client.query('BEGIN');
-                            const status = await saveReviewBan(client, job, message.result);
+                            const result = message.result;
+                            if (typeof result?.found !== 'boolean' || !result.username || !result.screenshot)
+                                throw new Error('公开会员复查结果不完整');
+                            const status = await savePublicReview(client, job, result.found, result.username, `页面 ${result.url}；截图 ${result.screenshot}`);
                             if (status === '已封禁')
                                 await scheduleAutoAppeal(client, job.country_code, job.account_id, job.window_id, 'scheduled-ban-review');
                             await client.query('COMMIT');
@@ -529,7 +505,7 @@ async function runDueBanReview() {
                         sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId });
                     }).catch(error => sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId, error: error instanceof Error ? error.message : '复查保存失败' }));
                 });
-                child.send({ type: 'ban-review', job, networkPair: task.network.pair }, error => { if (error)
+                child.send({ type: 'ban-review', job }, error => { if (error)
                     complete(error); });
             });
         }
@@ -537,11 +513,6 @@ async function runDueBanReview() {
             failure = error instanceof Error ? error.message : '定时复查失败';
         }
         await finishBanReview(database, job, failure);
-        await finishRun(task, failure ? 'failed' : 'completed', failure);
-    }
-    finally {
-        if (task && !task.finishing)
-            await finishRun(task, 'failed');
     }
 }
 function tickBanReviews() {
@@ -731,7 +702,7 @@ function launchWorker(run) {
                     if (!result.rowCount)
                         throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
                     const { submitted_at, payment_method } = result.rows[0];
-                    if (payment_method === 'MangoPay' && submitted_at) {
+                    if (['MangoPay', 'VintedPay'].includes(payment_method) && submitted_at) {
                         const definition = await client.query('SELECT version FROM country_workflow_runs WHERE id=$1 AND country_code=$2', [run.id, country]);
                         if (!definition.rows[0])
                             throw new Error('注册运行版本不存在');
@@ -878,7 +849,7 @@ countryHandler('email-accounts:set-shop-status', async (country, id, shopStatus)
     if (locks.busy(country, id))
         throw new Error('该账号正在执行任务，请等待该账号完成');
     await ensureDatabase();
-    if (!['已注册', '未注册', '已封禁', '正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(shopStatus))
+    if (!['已注册', '未注册', '已封禁', '正常', '复查正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(shopStatus))
         throw new Error('店铺状态无效');
     const fact = registrationEligibility({ shop_status: shopStatus }) === 'registered' ? { registration_confirmed: { value: 'true' } } : {};
     const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) || $4::jsonb WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country, JSON.stringify(fact)]);

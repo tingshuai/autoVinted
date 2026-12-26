@@ -1,9 +1,8 @@
 import type { Pool, PoolClient } from 'pg';
-import type { RegistrationResult } from './registration.js';
-import { registrationFieldPatch } from './registration-result.js';
+import { formatRemarkEntry } from './registration-result.js';
+import { banInterval } from './ban-timing.js';
 
-const reviewWindows = `(VALUES (1440, interval '1 day'), (10080, interval '1 week'),
-  (43200, interval '1 month'), (216000, interval '5 months')) AS timing(minute, delay)`;
+const reviewWindows = `(VALUES (4320, interval '3 days'), (43200, interval '1 month')) AS timing(minute, delay)`;
 type Database = Pick<Pool | PoolClient, 'query'>;
 export type BanReviewJob = {
   id: string; country_code: string; account_id: string; window_id: string;
@@ -29,8 +28,11 @@ export async function initializeBanReviews(db: Database) {
     CREATE INDEX IF NOT EXISTS desktop_ban_reviews_due ON desktop_ban_reviews(next_attempt_at) WHERE state='pending';
     CREATE UNIQUE INDEX IF NOT EXISTS desktop_ban_reviews_one_running ON desktop_ban_reviews(country_code,account_id) WHERE state='running';
     ALTER TABLE desktop_ban_reviews DROP CONSTRAINT IF EXISTS desktop_ban_reviews_minute_check;
-    UPDATE desktop_ban_reviews SET state='cancelled',lease_until=NULL,outcome='superseded-short-review'
-      WHERE minute IN (1,5,30,60) AND state IN ('pending','running');
+    UPDATE desktop_ban_reviews SET state='cancelled',lease_until=NULL,outcome='superseded-review-schedule'
+      WHERE minute NOT IN (4320,43200) AND state IN ('pending','running');
+    UPDATE desktop_ban_reviews j SET state='cancelled',lease_until=NULL,outcome='superseded-provider-schedule'
+      FROM email_accounts a WHERE (a.country_code,a.id)=(j.country_code,j.account_id)
+      AND j.state IN ('pending','running') AND j.minute=43200 AND a.fields->'payment_method'->>'value' <> 'MangoPay';
     INSERT INTO desktop_ban_reviews(country_code,account_id,window_id,submitted_at,minute,version,platform_url,due_at,next_attempt_at)
     SELECT a.country_code,a.id,a.bitbrowser_window_id,submitted.at,timing.minute,
       COALESCE(source.version,latest.version),COALESCE(source.platform_url,profile.platform_url),due.at,due.at
@@ -47,7 +49,9 @@ export async function initializeBanReviews(db: Database) {
     ) source ON true
     CROSS JOIN ${reviewWindows}
     CROSS JOIN LATERAL (SELECT ((submitted.at AT TIME ZONE 'UTC') + timing.delay) AT TIME ZONE 'UTC' AS at) due
-    WHERE a.fields->'payment_method'->>'value'='MangoPay' AND a.bitbrowser_window_id IS NOT NULL AND submitted.at IS NOT NULL
+    WHERE a.fields->'payment_method'->>'value' IN ('MangoPay','VintedPay')
+      AND (timing.minute=4320 OR a.fields->'payment_method'->>'value'='MangoPay')
+      AND a.bitbrowser_window_id IS NOT NULL AND submitted.at IS NOT NULL
     ON CONFLICT DO NOTHING`);
 }
 
@@ -59,12 +63,13 @@ export async function scheduleBanReviews(db: Database, country: string, accountI
     FROM ${reviewWindows}
     CROSS JOIN LATERAL (SELECT (($4::timestamptz AT TIME ZONE 'UTC') + timing.delay) AT TIME ZONE 'UTC' AS at) due
     WHERE EXISTS (SELECT 1 FROM email_accounts WHERE country_code=$1 AND id=$2
-      AND bitbrowser_window_id=$3 AND fields->'payment_method'->>'value'='MangoPay')
+      AND bitbrowser_window_id=$3 AND fields->'payment_method'->>'value' IN ('MangoPay','VintedPay')
+      AND (timing.minute=4320 OR fields->'payment_method'->>'value'='MangoPay'))
     ON CONFLICT DO NOTHING`,
   [country, accountId, windowId, submittedAt, version, platformUrl]);
 }
 
-export async function claimBanReview(db: Database, busy: { accounts: string[]; windows: string[] } = {accounts:[],windows:[]}): Promise<BanReviewJob | undefined> {
+export async function claimBanReview(db: Database): Promise<BanReviewJob | undefined> {
   await db.query(`UPDATE desktop_ban_reviews SET state='pending',lease_until=NULL,last_error='复查进程中断，自动恢复'
     WHERE state='running' AND lease_until < now()`);
   await db.query(`UPDATE desktop_ban_reviews j SET state='cancelled',outcome='account-changed'
@@ -75,31 +80,43 @@ export async function claimBanReview(db: Database, busy: { accounts: string[]; w
   const result = await db.query(`WITH candidate AS (
       SELECT j.id FROM desktop_ban_reviews j WHERE j.state='pending' AND j.next_attempt_at<=now()
       AND EXISTS (SELECT 1 FROM email_accounts a WHERE (a.country_code,a.id)=(j.country_code,j.account_id)
-        AND a.fields->'payment_method'->>'value'='MangoPay')
-      AND NOT ((j.country_code || ':' || j.account_id::text)=ANY($1::text[])) AND NOT (j.window_id=ANY($2::text[]))
+        AND a.fields->'payment_method'->>'value' IN ('MangoPay','VintedPay')
+        AND (j.minute=4320 OR a.fields->'payment_method'->>'value'='MangoPay'))
       AND NOT EXISTS (SELECT 1 FROM desktop_ban_reviews r WHERE r.country_code=j.country_code AND r.account_id=j.account_id AND r.state='running')
       ORDER BY j.next_attempt_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
     ), claimed AS (
       UPDATE desktop_ban_reviews j SET state='running',attempts=attempts+1,lease_until=now()+interval '3 minutes'
       FROM candidate c WHERE j.id=c.id RETURNING j.*
-    ) SELECT j.*,a.fields FROM claimed j JOIN email_accounts a ON (a.country_code,a.id)=(j.country_code,j.account_id)`,[busy.accounts,busy.windows]);
+    ) SELECT j.*,a.fields FROM claimed j JOIN email_accounts a ON (a.country_code,a.id)=(j.country_code,j.account_id)`);
   return result.rows[0];
 }
 
-export async function saveReviewBan(db: Database, job: BanReviewJob, result: RegistrationResult) {
-  if (!['已封禁', '待验证邮箱', '待验证手机号', '待验证身份ID', '正常'].includes(result.status)) throw new Error('定时复查状态无效');
-  const patch = registrationFieldPatch(result);
-  const remark = patch.registration_remark?.value ?? null;
-  delete patch.registration_remark;
-  const saved = await db.query(`UPDATE email_accounts SET fields=fields || $1::jsonb ||
-      CASE WHEN $6::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('registration_remark',jsonb_build_object('label','备注',
-        'value',concat_ws(E'\\n',NULLIF(fields->'registration_remark'->>'value',''),$6))) END ||
-      CASE WHEN fields->'shop_status'->>'value'='已申诉' AND $7<>'正常'
-        THEN jsonb_build_object('shop_status',fields->'shop_status') ELSE '{}'::jsonb END
-    WHERE country_code=$2 AND id=$3 AND bitbrowser_window_id=$4
-      AND fields->'registration_submitted_at'->>'value'=$5
+export async function savePublicReview(db: Database, job: BanReviewJob, found: boolean, username: string, evidence: string) {
+  const previousStatus = job.fields.shop_status?.value ?? null;
+  const status = found
+    ? (previousStatus === '已封禁' || previousStatus === '已申诉' ? '复查正常' : previousStatus)
+    : (previousStatus === '已申诉' ? '已申诉' : '已封禁');
+  if (!status) throw new Error('复查账号缺少原店铺状态');
+  const checkedAt = new Date();
+  const reviewValue = `${checkedAt.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC')} · ${found ? '搜到店铺' : '未搜到店铺'}`;
+  const remark = formatRemarkEntry(`公开会员搜索${found ? '找到' : '未找到'}完全匹配店铺名 ${username}；${evidence}`)!;
+  const detectedAt = status === '已封禁' && !job.fields.ban_detected_at?.value ? checkedAt.toISOString() : null;
+  const banFields = detectedAt ? {
+    ban_detected_at: { value: detectedAt }, banned_at: { value: detectedAt },
+    ban_time_source: { value: 'first-detected' },
+    ban_interval: { label: '封禁间隔', value: banInterval(new Date(job.submitted_at).toISOString(), detectedAt, true) },
+  } : {};
+  const saved = await db.query(`UPDATE email_accounts SET fields=fields ||
+      jsonb_build_object('shop_status',jsonb_build_object('label','店铺状态','value',$1::text),
+        'public_review_result',jsonb_build_object('label','复查时间/结果','value',$10::text),
+        'registration_remark',jsonb_build_object('label','备注','value',
+          concat_ws(E'\\n',NULLIF(fields->'registration_remark'->>'value',''),$2::text))) || $9::jsonb
+    WHERE country_code=$3 AND id=$4 AND bitbrowser_window_id=$5
+      AND fields->'registration_submitted_at'->>'value'=$6
+      AND fields->'shop_name'->>'value'=$7
+      AND fields->'shop_status'->>'value' IS NOT DISTINCT FROM $8::text
     RETURNING fields->'shop_status'->>'value' AS status`,
-  [JSON.stringify(patch), job.country_code, job.account_id, job.window_id, new Date(job.submitted_at).toISOString(), remark, result.status]);
+  [status,remark,job.country_code,job.account_id,job.window_id,new Date(job.submitted_at).toISOString(),username,previousStatus,JSON.stringify(banFields),reviewValue]);
   if (!saved.rowCount) throw new Error('复查账号的国家、窗口或注册批次已变化');
   return saved.rows[0].status as string;
 }

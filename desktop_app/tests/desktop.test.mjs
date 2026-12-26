@@ -113,12 +113,12 @@ test('refresh countdown parser reads JSON and localized response text', () => {
   assert.equal(parseRefreshCountdown('{"success":true}'), 0);
 });
 
-test('stage 1: three-column TXT preserves order, trims edges and maps all 19 JSON fields including ban timing', () => {
+test('stage 1: three-column TXT preserves order, trims edges and maps all 20 JSON fields', () => {
   const parsed = parseTxt(' one@example.test ---- Pass A ---- TOTP-X \r\n\r\ntwo@example.test ---- pass-B ---- TOTP-Y');
   assert.equal(parsed.totalLines, 2); assert.equal(parsed.rows.length, 2); assert.equal(parsed.errors.length, 0);
   assert.deepEqual(parsed.rows.map(row => row.fields.shop_email), ['one@example.test', 'two@example.test']);
   assert.equal(parsed.rows[0].fields.shop_email_password, 'Pass A'); assert.equal(parsed.rows[0].fields.two_factor_auth, 'TOTP-X');
-  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 19);
+  assert.equal(parsed.rows[1].fields.two_factor_auth, 'TOTP-Y'); assert.equal(Object.keys(parsed.rows[0].fields).length, 20);
   for (const key of ['shop_type','ad_phone_number','country','shop_name','registration_date','shop_password','recovery_email','login_credentials','shop_verification_phone','email_verification_phone','ip_address','ip_expires_at','shop_status']) assert.equal(parsed.rows[0].fields[key], null);
 });
 test('stage 1: third TXT column is classified as recovery email, 2FA or full login credential payload', () => {
@@ -139,12 +139,13 @@ test('stage 1: malformed and empty columns point to the physical source line', (
 test('structured account data uses stable keys with labels and values', () => {
   const row = parseTxt('one@example.test ---- MailPass ---- TOTP-X').rows[0];
   const account = toStructuredAccount(row.fields);
-  assert.equal(Object.keys(account).length, 19);
+  assert.equal(Object.keys(account).length, 20);
   assert.deepEqual(account.shop_email, { label: '店铺邮箱', value: 'one@example.test' });
   assert.deepEqual(account.shop_email_password, { label: '店铺邮箱密码', value: 'MailPass' });
   assert.deepEqual(account.two_factor_auth, { label: '2FA', value: 'TOTP-X' });
   assert.deepEqual(account.shop_name, { label: '店铺名', value: null });
   assert.deepEqual(account.shop_status, { label: '店铺状态', value: '未注册' });
+  assert.deepEqual(account.public_review_result, { label: '复查时间/结果', value: null });
 });
 test('email account produces a unique deterministic BitBrowser profile binding before AD number assignment', () => {
   const account = { row: 3, fields: { shop_email: 'test@example.test', ad_phone_number: 'AD-1042' } };

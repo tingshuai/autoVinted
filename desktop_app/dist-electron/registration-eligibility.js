@@ -3,7 +3,7 @@ export function fieldValue(fields, key) {
     return (typeof field === 'string' ? field : field?.value ?? '').trim();
 }
 // Legacy evidence is interpreted here once; action buttons must not own status lists.
-const registeredLegacyStatuses = new Set(['已注册', '已封禁', '正常', '已申诉', '未核实', '待验证邮箱', '待验证手机号', '待验证身份ID', '待验手机']);
+const registeredLegacyStatuses = new Set(['已注册', '已封禁', '正常', '复查正常', '已申诉', '未核实', '待验证邮箱', '待验证手机号', '待验证身份ID', '待验手机']);
 export function registrationEligibility(fields = {}) {
     if (fieldValue(fields, 'registration_confirmed') === 'true'
         || registeredLegacyStatuses.has(fieldValue(fields, 'shop_status')))

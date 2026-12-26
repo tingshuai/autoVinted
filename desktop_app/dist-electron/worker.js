@@ -20,7 +20,7 @@ import { reconcileWindowGroup, reconcileBrowserProfile, BitBrowserApi, configure
 import { verifyVintedPage, registerEmail } from './registration.js';
 import { banInterval, collectBanTiming } from './ban-timing.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
-import { reviewBanPage } from './ban-review-page.js';
+import { reviewBanPage } from './late-ban-review.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const vintedHomepageTimeoutMs = 60_000;
 const mailbox = XinlanMailbox.fromEnv()
