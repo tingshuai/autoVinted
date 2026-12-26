@@ -19,7 +19,7 @@ AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windo
 ## 当前 VPS 部署
 
 - SSH 别名：`company-vps`（`43.139.54.101`）。ChatGPT 桌面端的 SSH 别名只接受英文、数字、下划线和连字符。
-- 访问地址：`http://43.139.54.101/`。尚未绑定域名或启用 HTTPS。
-- Nginx 配置：`/etc/nginx/conf.d/autovinted.conf`，站点根目录为 `/var/www/autovinted/current`，当前指向 `/var/www/autovinted/releases/20261226-01`。
+- 当前对外可访问地址：`http://43.139.54.101/`，尚未绑定域名。部分应用内浏览器会自动改用 HTTPS，需在普通浏览器中明确输入 `http://`。
+- Nginx 配置：`/etc/nginx/conf.d/autovinted.conf`，站点根目录为 `/var/www/autovinted/current`，当前指向 `/var/www/autovinted/releases/20261226-01`。服务器已监听 443，Let's Encrypt IP 证书和自动续期均已验证，但云侧外网 443 连接超时，故 HTTPS 暂不可从公网访问；需在云服务器安全组放行 TCP 443 后重新验收。
 - 当前下载文件为上述 v0.0.0 预览安装包，发布前后用 SHA-256 核对原件，并从公开地址核对页面、资源、下载响应和分段下载。
 - 后续更新时新建独立发布目录，先传输并核对全部文件，再切换 `current` 链接，执行 `nginx -t` 和重载，最后从公开地址验收。
