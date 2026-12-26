@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
+import { mkdtemp } from 'node:fs/promises';
 import { appealAccount, englishAppeals } from '../dist-electron/appeal.js';
 
 assert.equal(new Set(englishAppeals).size, 30);
 assert.ok(englishAppeals.every(text => text.length >= 100 && text.length <= 1900 && !/[\[\]{}]/.test(text)));
-const app = await electron.launch({ executablePath: electronPath, args: ['.'] });
+const flowOnly = process.argv.includes('--flow-only');
+const profile = await mkdtemp('D:/CodexData/CodexDownloads/appeal-fixture-');
+process.env.VINTED_SCENARIO_SCREENSHOT_DIR = profile + '/scenario-evidence';
+const args = flowOnly ? [`--user-data-dir=${profile}`, 'scripts/browser-fixture.cjs'] : ['.'];
+const app = await electron.launch({ executablePath: electronPath, args });
 try {
-  if (!process.argv.includes('--flow-only')) {
+  if (!flowOnly) {
     const renderer = await app.firstWindow();
     await renderer.getByLabel('邮箱账号').click();
     await renderer.getByRole('heading', { name: '邮箱账号' }).waitFor();
@@ -42,11 +47,36 @@ try {
   const site = 'https://www.vinted.co.uk';
   let submissions = 0;
   let body;
+  const privacyScript = `<script>
+    const showPrivacy = () => {
+      const overlay = document.createElement('div');
+      overlay.style = 'position:fixed;inset:0;background:white;z-index:9999';
+      overlay.innerHTML = '<button id="onetrust-accept-btn-handler">Accept all</button>';
+      const button = overlay.querySelector('button');
+      button.onclick = event => {
+        if (event.detail > 0) overlay.remove();
+        else sessionStorage.keyboardConsent = 'true';
+      };
+      document.body.append(overlay);
+      button.focus();
+    };
+    if (document.querySelector('[data-testid="inbox-list-item-description"]')) showPrivacy();
+    const message = document.querySelector('textarea');
+    if (message) {
+      const duringInput = () => {
+        if (message.value.length !== 4) return;
+        message.removeEventListener('input', duringInput);
+        showPrivacy();
+      };
+      message.addEventListener('input', duringInput);
+    }
+  </script>`;
   await page.route(`${site}/**`, async route => {
     const url = new URL(route.request().url());
     const fixtures = {
       '/main/banned': '<header><a href="/inbox">Inbox</a></header>',
-      '/inbox': '<a href="/inbox/ban">Account banned</a>',
+      '/inbox': `<a href="/inbox/ban"><span data-testid="inbox-list-item-description">Account banned</span></a>
+        <div role="alert" aria-live="assertive" id="__next-route-announcer__">Account banned</div>`,
       '/inbox/ban': '<aside>Account banned</aside><h2>Account banned</h2><img src="/slow-notice-image"><a id="appeal" style="display:none" href="/dsa/appeal_education?conversation_id=ban">appeal</a><script>setTimeout(() => document.querySelector("#appeal").style.display="block", 700)</script>',
       '/inbox/retry': '<a href="/dsa/appeal_education?conversation_id=retry">appeal</a>',
       '/dsa/appeal_education': url.searchParams.has('view')
@@ -60,7 +90,7 @@ try {
       submissions++;
       body = new URLSearchParams(route.request().postData()).get('message');
     }
-    await route.fulfill({ contentType: 'text/html', body: `<html lang="en-GB">${fixtures[url.pathname]}${url.pathname === '/inbox/support' ? `<p>${body}</p>` : ''}</html>` });
+    await route.fulfill({ contentType: 'text/html', body: `<html lang="en-GB"><body>${fixtures[url.pathname]}${url.pathname === '/inbox/support' ? `<p>${body}</p>` : ''}${privacyScript}</body></html>` });
   });
   await page.goto(`${site}/main/banned`);
   const writes = [];
@@ -70,7 +100,8 @@ try {
   await appealAccount(page, site, 'GB', step, undefined, persist);
   assert.deepEqual(writes.map(write => write.confirmed), [false, true]);
   assert.equal(writes[0].attempt.body, body);
-  assert.equal(steps.length, 11);
+  assert.equal(steps.filter(name => name === '接受隐私弹窗').length, 2, steps.join(' → '));
+  assert.equal(await page.evaluate(() => sessionStorage.keyboardConsent), undefined);
   await appealAccount(page, site, 'GB', step, writes[0].attempt, persist);
   assert.equal(submissions, 1);
   assert.equal(writes.at(-1).confirmed, true);

@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('desktop', {
+    onlineStatus: () => ipcRenderer.invoke('online:status'),
+    onlineLogin: (username, password) => ipcRenderer.invoke('online:login', username, password),
     listCountries: () => ipcRenderer.invoke('countries:list'),
     getCountryEvents: (country = 'GB') => ipcRenderer.invoke('country:events', country),
     getSystemConfig: (country = 'GB') => ipcRenderer.invoke('system-config:get', country),

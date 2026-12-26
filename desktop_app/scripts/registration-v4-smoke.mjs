@@ -18,7 +18,7 @@ try {
     await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: true }); void win.loadURL('about:blank'); });
     return opened;
   };
-  let scenario = 'ban', submittedPassword, posts = 0, activations = 0, midInputVerified = false;
+  let scenario = 'ban', submittedPassword, posts = 0, consentPosts = 0, activations = 0, midInputVerified = false;
   let settingsEmailVerified = false;
   let externalRequests = 0;
   await page.context().route(/^https?:\/\//, route => {
@@ -29,6 +29,11 @@ try {
   await page.context().route('https://www.vinted.co.uk/**', async route => {
     const url = new URL(route.request().url());
     if (route.request().method() === 'POST') {
+      if (url.pathname === '/cookies/accept') {
+        consentPosts++;
+        await route.fulfill({ status: 204 });
+        return;
+      }
       posts++;
       submittedPassword = new URLSearchParams(route.request().postData()).get('password');
       if (url.pathname === '/activate') activations++;
@@ -45,9 +50,21 @@ try {
       <label for="login">Username</label><input id="login" name="login" autocomplete="username" required>
       <label for="email">Email</label><input id="email" name="email" type="email" required>
       <label for="password">Password</label><input id="password" name="password" type="password" minlength="8" maxlength="64" pattern=".{8,64}" required>
-      ${scenario === 'styled-checkbox' ? `<label for="newsletter" class="styled-check"><input id="newsletter" name="subscribeToNewsletter" type="checkbox"><span class="styled-square"><span>News</span></span></label>
+      ${['styled-checkbox','checkbox-consent'].includes(scenario) ? `<label for="newsletter" class="styled-check"><input id="newsletter" name="subscribeToNewsletter" type="checkbox"><span class="styled-square"><span>News</span></span></label>
       <label for="terms" class="styled-check"><input id="terms" name="agreeRules" type="checkbox" required><span class="styled-square"><span>I accept the terms</span></span></label>
       <style>.styled-check{position:relative;width:260px;height:38px;display:block}.styled-check input{position:absolute;left:0;top:0;width:24px;height:24px;margin:0}.styled-square{position:absolute;inset:0;background:linear-gradient(90deg,#ddd 24px,transparent 24px);pointer-events:auto}</style>` : '<input id="terms" type="checkbox" required><label for="terms">I accept the terms</label>'}<button type="submit">Continue</button></form>
+      ${scenario === 'checkbox-consent' ? `<script>
+        window.consentClicks = 0;
+        document.querySelector('label[for="terms"]').addEventListener('pointerover', () => {
+          if (window.consentClicks || document.querySelector('#onetrust-accept-btn-handler')) return;
+          const cover = document.createElement('div');
+          cover.id = 'onetrust-consent-sdk';
+          cover.style = 'position:fixed;inset:0;background:white;z-index:9999';
+          cover.innerHTML = '<h2>Your privacy preferences</h2><button id="onetrust-accept-btn-handler">Accept all</button>';
+          document.body.append(cover);
+          cover.querySelector('button').onclick = () => { window.consentClicks++; cover.remove(); };
+        }, { once: true });
+      </script>` : ''}
       ${scenario === 'mid-input-consent' ? `<script>
         window.consentClicks = 0;
         document.querySelector('#email').addEventListener('input', event => {
@@ -71,7 +88,7 @@ try {
     await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body>${style}${html}</body></html>` });
   });
   let settingsVerificationCalls=0;
-  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'block-direct', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent','styled-checkbox','navigation-pending-load'];
+  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'block-direct', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent','styled-checkbox','checkbox-consent','navigation-pending-load'];
   for (scenario of scenarios) {
     settingsEmailVerified=false;
     let walletStarted = false;
@@ -81,7 +98,7 @@ try {
     const initialPages = page.context().pages().length;
     await page.goto(scenario === 'navigation-pending-load' ? 'https://www.vinted.co.uk/' : 'https://www.vinted.co.uk/member/register/email', { waitUntil: 'domcontentloaded' });
     await page.bringToFront();
-    if (scenario === 'styled-checkbox') {
+    if (['styled-checkbox','checkbox-consent'].includes(scenario)) {
       await assert.rejects(page.locator('#newsletter').click({ trial: true, timeout: 450 }), /Timeout/);
     }
     const result = await registerEmail(page, {
@@ -93,7 +110,7 @@ try {
         settingsEmailVerified = true;
         await page.goto('https://www.vinted.co.uk/users/verification/phone');
       } : undefined,
-      onSubmissionResponse: ['phone','ban','reject','other-page'].includes(scenario) ? response => {
+      onSubmissionResponse: ['phone','ban','reject','other-page','late-consent'].includes(scenario) ? response => {
         walletStarted = true;
         assert.equal(response.status, 200);
         walletStartedPath = new URL(response.url).pathname;
@@ -104,9 +121,10 @@ try {
         })();
       } : undefined,
     }, async (name, operation) => {
-      if (scenario === 'styled-checkbox' && name === '提交注册表单') {
+      if (['styled-checkbox','checkbox-consent'].includes(scenario) && name === '提交注册表单') {
         assert.equal(await page.locator('#newsletter').isChecked(), true);
         assert.equal(await page.locator('#terms').isChecked(), true);
+        if (scenario === 'checkbox-consent') assert.equal(await page.evaluate(() => window.consentClicks), 1);
       }
       if (scenario === 'mid-input-consent' && name === '提交注册表单') {
         assert.equal(await page.locator('#email').inputValue(), 'fixture@outlook.com');
@@ -117,11 +135,21 @@ try {
       catch (error) { console.error(name, error); throw error; }
     }, async result => {
       writes.push(registrationFieldPatch(result));
-      if(scenario==='late-consent'&&result.passwordCandidate) await page.evaluate(()=>{
-        const cover=document.createElement('div');cover.id='late-consent';cover.style='position:fixed;inset:0;background:white;z-index:9999';
-        cover.innerHTML='<h2>Your privacy preferences</h2><button id="onetrust-accept-btn-handler">Accept all</button>';
-        cover.querySelector('button').onclick=()=>cover.remove();document.body.append(cover);
-      });
+      if (scenario === 'late-consent' && result.passwordCandidate) {
+        await page.mouse.move(0, 0);
+        await page.locator('button[type="submit"]').evaluate(button => {
+          button.addEventListener('pointerover', () => {
+            const cover = document.createElement('div');
+            cover.style = 'position:fixed;inset:0;background:white;z-index:9999';
+            cover.innerHTML = '<h2>Your privacy preferences</h2><button id="onetrust-accept-btn-handler">Accept all</button>';
+            cover.querySelector('button').onclick = async () => {
+              await fetch('/cookies/accept', { method: 'POST' });
+              cover.remove();
+            };
+            document.body.append(cover);
+          }, { once: true });
+        });
+      }
     });
     const receivedProvider = await walletProbe;
     if (result.submitted && receivedProvider) result.paymentMethod = receivedProvider;
@@ -148,6 +176,10 @@ try {
       if (scenario === 'other-page') {
         assert.equal(walletStartedPath, '/submit');
         assert.equal(writes.at(-1).payment_method.value, 'VintedPay');
+      }
+      if (scenario === 'late-consent') {
+        assert.equal(consentPosts, 1);
+        assert.equal(walletStartedPath, '/submit', 'Cookie consent POST must not count as a registration response');
       }
       assert.equal(result.shopPassword, submittedPassword);
       assert.equal(writes.at(-1).shop_password.value, submittedPassword);

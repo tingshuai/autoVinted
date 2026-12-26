@@ -2,7 +2,7 @@ import { inspectAccountSession } from './login.js';
 import { registrationFormRejection } from './registration-result.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickRegistrationControl, enterRegistrationText } from './human-input.js';
-import { acceptVintedPrivacy, hasSecurityChallenge } from './privacy-consent.js';
+import { acceptVintedPrivacy, hasSecurityChallenge, isHandlingVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 export function verifyVintedPage(value, platformUrl) {
     const url = new URL(value);
     const expected = new URL(platformUrl);
@@ -70,7 +70,10 @@ async function uniqueVisible(locator) {
     const candidates = locator.filter({ visible: true });
     return await candidates.count() === 1 ? candidates : null;
 }
-export async function registerEmail(page, options, step, save) {
+export function registerEmail(page, options, step, save) {
+    return withVintedPrivacy(page, options.platformUrl, step, 'registration', () => runRegistration(page, options, step, save));
+}
+async function runRegistration(page, options, step, save) {
     const paths = countryPages[options.country];
     const location = () => verifyVintedPage(page.url(), options.platformUrl).pathname;
     const pause = () => new Promise(resolve => setTimeout(resolve, 150));
@@ -313,17 +316,17 @@ export async function registerEmail(page, options, step, save) {
             return { status: '未知', remark: `无法识别当前注册页面：${location()}` };
         const form = page.locator('form').filter({ has: page.locator('input[type="email"], input[name="email"]') });
         const username = `vt${randomBytes(5).toString('hex')}`;
+        const fields = () => [
+            ['input[name="login"], input[name="username"], input[autocomplete="username"]', username],
+            ['input[type="email"], input[name="email"]', options.email.trim()],
+            ['input[type="password"]', registrationPassword],
+        ];
         stage = '填写邮箱注册表单';
         await step(stage, async () => {
             const passwordInput = await locate(() => uniqueVisible(form.locator('input[type="password"]')), false);
             const rules = await passwordInput.evaluate((input) => ({ minLength: input.minLength, maxLength: input.maxLength, pattern: input.getAttribute('pattern') }));
             registrationPassword ??= generateRegistrationPassword(rules);
-            const fields = [
-                ['input[name="login"], input[name="username"], input[autocomplete="username"]', username],
-                ['input[type="email"], input[name="email"]', options.email.trim()],
-                ['input[type="password"]', registrationPassword],
-            ];
-            for (const [selector, value] of fields) {
+            for (const [selector, value] of fields()) {
                 const input = await locate(() => uniqueVisible(form.locator(selector)), false);
                 await enterRegistrationText(input, value, consent);
                 await consent();
@@ -333,7 +336,7 @@ export async function registerEmail(page, options, step, save) {
                     throw new Error('注册输入未通过页面规则');
             }
             // A late popup can interrupt a previous field or reset part of the form.
-            for (const [selector, value] of fields) {
+            for (const [selector, value] of fields()) {
                 await consent();
                 const input = await locate(() => uniqueVisible(form.locator(selector)), false);
                 if (await input.inputValue() !== value) {
@@ -366,7 +369,7 @@ export async function registerEmail(page, options, step, save) {
                 if (await label.count() !== 1 || !await label.evaluate((element, id) => element.control?.id === id, checkboxId)) {
                     throw new Error('注册复选框标签关联不一致');
                 }
-                await clickRegistrationControl(label, { position: { x: 12, y: 12 }, timeout: 3000 });
+                await clickRegistrationControl(label, { position: { x: 12, y: 12 }, timeout: 8000 });
                 if (!await checkbox.isChecked())
                     throw new Error('注册复选框未选中');
             }
@@ -376,6 +379,16 @@ export async function registerEmail(page, options, step, save) {
             const submit = await locate(async () => await uniqueVisible(form.locator('button[type="submit"], input[type="submit"]'))
                 ?? await uniqueVisible(form.getByRole('button', { name: (await labels()).submit })));
             await consent();
+            for (const [selector, value] of fields()) {
+                const input = await locate(() => uniqueVisible(form.locator(selector)), false);
+                if (await input.inputValue() !== value || !await input.evaluate((element) => element.validity.valid)) {
+                    throw new Error('提交前注册输入回读或页面规则不一致');
+                }
+            }
+            for (const checkbox of await form.getByRole('checkbox').filter({ visible: true }).all()) {
+                if (!await checkbox.isChecked())
+                    throw new Error('提交前注册复选框未选中');
+            }
             registrationSubmittedAt = new Date().toISOString();
             await save({ status: '未知', remark: '提交前已保存核查记录，等待确认结果', attemptedUsername: username, passwordCandidate: registrationPassword, registrationSubmittedAt }, true);
             attemptedUsername = username;
@@ -394,7 +407,7 @@ export async function registerEmail(page, options, step, save) {
             let posts = 0;
             let clickingSubmit = false;
             const onRequest = (request) => {
-                if (clickingSubmit && request.method() === 'POST' && new URL(request.url()).origin === new URL(options.platformUrl).origin) {
+                if (clickingSubmit && !isHandlingVintedPrivacy(page) && request.method() === 'POST' && new URL(request.url()).origin === new URL(options.platformUrl).origin) {
                     posts++;
                     submissionRequest ??= request;
                 }
@@ -407,7 +420,7 @@ export async function registerEmail(page, options, step, save) {
                         if (await securityChallenge())
                             throw new Error('提交前显示安全验证，停止提交');
                         clickingSubmit = true;
-                        await clickRegistrationControl(submit, { timeout: 3000 });
+                        await clickRegistrationControl(submit, { timeout: 8000 });
                         break;
                     }
                     catch (error) {

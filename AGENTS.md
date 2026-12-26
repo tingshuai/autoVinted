@@ -10,11 +10,14 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 - 密码不得显示、写入命令输出、日志、文件或发送至其他服务。若钥匙串拒绝访问、凭据失效，或系统要求设备持有人亲自完成额外安全确认，才请求最小必要动作。
 - 此授权仅适用于该 Mac 的本机登录/管理员认证，不适用于其他账号、设备或服务。
 
-- Default all agent-initiated downloads and installations to `D:\\CodexData\\CodexDownloads`, including tools, software, models, plugins, SDKs, package caches, and temporary installer artifacts.
-- Do not use the system drive for those artifacts unless Windows or the relevant tool cannot be configured to use another location. Before doing so, state the exception and why it is required.
+- For agent-initiated downloads and installations performed on this Windows PC, default to `D:\\CodexData\\CodexDownloads`, including tools, software, models, plugins, SDKs, package caches, and temporary installer artifacts.
+- On this Windows PC, do not use the system drive for those artifacts unless Windows or the relevant tool cannot be configured to use another location. Before doing so, state the exception and why it is required.
+- This D-drive rule does not apply to work performed on a Mac, VPS, or another remote host. Use storage paths appropriate to that host; the absence of a D drive there is not an exception requiring notice.
 - Keep project source, user-selected workspace files, and operating-system-managed locations unchanged unless the task explicitly requires otherwise.
 
 # 本项目最高优先级默认操作语义
+
+- **官网下载桌面端线上数据（项目最高语义）：**从官网下载的 `AutoVinted-bit` 所产生和修改的业务数据必须持久保存到线上数据库，并在应用内读回核实；不得将用户电脑上的 PostgreSQL 或其他本地存储当作正式数据源。线上服务不可用时须明确报错，不能把本地写入误报为线上保存成功。发布安装包前，须用官网实际下载的安装包验证线上写入、读回和重启后的数据保留，并保护服务端数据库凭据，不将其内置于安装包。现有本地数据迁移须先核实归属并保留原件和备份。
 
 - **AutoVinted 官网版本语义：**官网使用 AutoVinted 作为产品系列名，按目标环境分别说明版本及可下载状态。面向 Windows 上比特浏览器环境的桌面版统一称为 `AutoVinted-bit`；计划推出的 iOS 版单独展示，发布前不提供下载入口。安装包按对应版本分发。桌面版两个下载按钮固定使用 `/downloads/AutoVinted-bit-Setup.exe`；以后更新安装包时保持地址不变，在新发布目录替换对应文件，同时更新页面版本和大小，并从公开地址核验下载内容。
 
@@ -23,6 +26,8 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 - **桌面端注册输入迟钝（项目最高语义）：**桌面端注册流程的所有输入框（含邮箱验证码）都模拟人工输入：聚焦前等待、聚焦后等待、逐字触发键盘事件；每次切换输入框重新等待。填写后回读核对，不能用整段即时填充代替输入。输入账号信息时如弹出隐私协议，按点击迟钝规则点击「Accept all」，继续中断的输入，并回读核对各字段；提交前再次核对完整表单。
 
 - **桌面端注册页面点击迟钝（项目最高语义）：**注册及其邮箱验证页面的按钮、链接等可点击控件，每次实际点击前加入随机等待；仅用于可操作性检查的试点击不等待。注册和验证码提交仍遵守既有单次提交与结果核查规则；请求验证码的时间戳在等待之后、实际点击之前记录。
+
+- **桌面端 Vinted 隐私弹窗（项目最高语义）：**账号任务在所属国家的 Vinted 页面操作期间统一处理已识别的 Cookie 隐私弹窗。在操作检查和等待结果的检查点发现弹窗时，先按对应流程的点击等待规则点击唯一可见的「Accept all」，再接续原操作。输入中断时回到原输入框继续逐字输入并回读核对；注册、验证码请求及提交、申诉提交仍遵守原有单次规则。遇到安全验证层或无法唯一确认按钮时，沿用对应页面的原有结果核查和异常处理。处理结果和现场关联 Recorder。
 
 - **桌面端申诉操作迟钝（项目最高语义）：**英国站官方申诉流程中，收件箱、封禁通知、申诉链接、复选框、继续及提交等控件每次实际操作前随机等待；申诉正文输入前等待、聚焦后再次等待，逐字触发键盘事件，填写后回读核对。资格检查不作为实际操作，仍沿用同一决定单次提交及回执核查规则。
 

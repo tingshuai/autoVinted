@@ -30,7 +30,7 @@ const mailbox = XinlanMailbox.fromEnv()
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map<string, { browser: Browser; context: BrowserContext; page: import('playwright').Page }>();
-const flowHashes = Object.fromEntries(['registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','privacy-consent.js','ban-timing.js','late-ban-review.js','window-cleanup.js','worker.js'].map(name =>
+const flowHashes = Object.fromEntries(['registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','privacy-consent.js','human-input.js','wallet-provider.js','ban-review-page.js','ban-timing.js','late-ban-review.js','window-cleanup.js','worker.js'].map(name =>
   [name,createHash('sha256').update(fs.readFileSync(new URL(name,import.meta.url))).digest('hex')]));
 const emit = (event: unknown) => { if (process.connected) process.send?.(event, () => {}); };
 const execFileAsync = promisify(execFile);
@@ -519,7 +519,7 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
         onSubmissionResponse: response => {
           walletProbe = step('收到注册提交响应后打开钱包设置页采集支付方式', async () => {
             const probe = await session!.page.context().newPage();
-            try { return await collectWalletPaymentProvider(probe, workflow.browserProfile.platformUrl); }
+            try { return await collectWalletPaymentProvider(probe, workflow.browserProfile.platformUrl, step); }
             finally { await probe.close().catch(() => {}); }
           }, { responseStatus: response.status, responsePath: new URL(response.url).pathname }).catch(() => undefined);
         },

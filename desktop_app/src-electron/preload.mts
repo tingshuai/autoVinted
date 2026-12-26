@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { ImportProgress } from './import-progress.js';
 contextBridge.exposeInMainWorld('desktop', {
+  onlineStatus: () => ipcRenderer.invoke('online:status'),
+  onlineLogin: (username: string, password: string) => ipcRenderer.invoke('online:login', username, password),
   listCountries: () => ipcRenderer.invoke('countries:list'),
   getCountryEvents: (country = 'GB') => ipcRenderer.invoke('country:events', country),
   getSystemConfig: (country = 'GB') => ipcRenderer.invoke('system-config:get', country),

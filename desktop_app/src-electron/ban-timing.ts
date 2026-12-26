@@ -1,6 +1,6 @@
 import type { Page } from 'playwright';
 import { verifyVintedPage, type RegistrationResult, type RegistrationStepRunner } from './registration.js';
-import { acceptVintedPrivacy } from './privacy-consent.js';
+import { withVintedPrivacy } from './privacy-consent.js';
 
 export function banInterval(submittedAt?: string | null, bannedAt?: string | null, estimated = false) {
   const start = Date.parse(submittedAt ?? ''), end = Date.parse(bannedAt ?? '');
@@ -44,13 +44,7 @@ export async function collectBanTiming(page: Page, platformUrl: string, fields: 
       verifyVintedPage(probe.url(), platformUrl);
       const notice = probe.getByTestId('inbox-list-item-description').filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
       await notice.first().waitFor({ timeout: 12000 });
-      const consent = () => acceptVintedPrivacy(probe!, step ?? ((_name, operation) => operation()), 'ban-review');
-      await consent();
-      try { await notice.first().click({ timeout: 3000 }); }
-      catch (error) {
-        if (!(error instanceof Error) || error.name !== 'TimeoutError' || !await consent()) throw error;
-        await notice.first().click({ timeout: 3000 });
-      }
+      await withVintedPrivacy(probe, platformUrl, step, 'ban-review', () => notice.first().click({ timeout: 8000 }));
       const content = probe.getByTestId('conversation-content');
       await content.waitFor({ timeout: 12000 });
       await content.getByText(/permanently ban|account.*bloccato/i).first().waitFor({ timeout: 8000 });

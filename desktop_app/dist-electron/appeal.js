@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { verifyVintedPage } from './registration.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickAppealControl, enterAppealText, pressAppealCheckbox } from './human-input.js';
-import { acceptVintedPrivacy } from './privacy-consent.js';
+import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 const openings = [
     'I am appealing the permanent restriction on this Vinted account.',
     'Please review the decision to permanently block my account.',
@@ -43,7 +43,10 @@ async function one(locator, error) {
         throw new Error(error);
     return visible;
 }
-export async function appealAccount(page, platformUrl, country, step, pending, persist) {
+export function appealAccount(page, platformUrl, country, step, pending, persist) {
+    return withVintedPrivacy(page, platformUrl, step, 'appeal', () => runAppeal(page, platformUrl, country, step, pending, persist));
+}
+async function runAppeal(page, platformUrl, country, step, pending, persist) {
     const location = () => verifyVintedPage(page.url(), platformUrl);
     location();
     const language = (await page.locator('html').getAttribute('lang'))?.toLowerCase().split('-')[0];
@@ -54,17 +57,7 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         location();
         return acceptVintedPrivacy(page, step, 'appeal');
     };
-    const clickNavigation = async (target) => {
-        const options = { timeout: 3000 };
-        try {
-            await clickAppealControl(target, options, consent);
-        }
-        catch (error) {
-            if (!(error instanceof Error) || error.name !== 'TimeoutError' || !await consent())
-                throw error;
-            await clickAppealControl(target, options, consent);
-        }
-    };
+    const clickNavigation = (target) => clickAppealControl(target, { timeout: 8000 }, consent);
     const capture = async (key) => step('记录申诉页面场景', async () => { }, await scenarioScreenshot(page, { action: key }, key));
     const isThread = (url) => /^\/inbox\/[^/]+\/?$/.test(url.pathname);
     const appealLink = () => page.getByRole('link', { name: labels.appeal });
@@ -123,15 +116,15 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         location();
     });
     const decision = await step('定位官方封禁通知', async () => {
-        // Inbox can auto-select the notice before its message and appeal link finish
-        // rendering. The sidebar and conversation title then contain the same text.
+        // The route announcer and conversation title can repeat the sidebar label.
+        // Scope the click to the notice row even if they render during the delay.
+        const notices = page.getByTestId('inbox-list-item-description').filter({ hasText: labels.notice, visible: true });
         const deadline = Date.now() + 15000;
         let selected = false;
         while (Date.now() < deadline) {
             if (isThread(location()) && await appealLink().filter({ visible: true }).count() === 1)
                 break;
             if (!isThread(location()) && !selected) {
-                const notices = page.getByText(labels.notice, { exact: true }).filter({ visible: true });
                 if (await notices.count() === 1) {
                     await clickNavigation(notices);
                     selected = true;
@@ -159,7 +152,7 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
         if (!await checkbox.isEnabled())
             throw new Error('申诉复选框不可用');
         if (!await checkbox.isChecked())
-            await pressAppealCheckbox(checkbox);
+            await pressAppealCheckbox(checkbox, consent);
         if (!await checkbox.isChecked())
             throw new Error('申诉复选框未勾选成功');
         await clickNavigation(await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮'));
@@ -193,9 +186,9 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
             throw new Error('申诉表单禁止提交');
         await capture('appeal-form');
         await consent();
-        await submit.click({ trial: true, timeout: 3000 });
+        await submit.click({ trial: true, timeout: 8000 });
         await persist(attempt, false);
-        await clickAppealControl(submit, { timeout: 3000 }, consent);
+        await clickAppealControl(submit, { timeout: 8000 }, consent);
     });
     await step('核对客服回执', async () => {
         await receipt(attempt);

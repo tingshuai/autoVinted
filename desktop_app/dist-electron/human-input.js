@@ -15,58 +15,54 @@ export async function clickAppealControl(target, options, beforeClick) {
         await beforeClick();
     await target.click(options);
 }
-export async function pressAppealCheckbox(target) {
+export async function pressAppealCheckbox(target, beforePress) {
     await wait(500, 1100);
+    await beforePress?.();
     await target.press('Space', { timeout: 10000 });
 }
+const appealTyping = { beforeFocus: [450, 850], afterFocus: [250, 500], character: [90, 160], clickTimeout: 10000, endKey: 'Control+End' };
+const registrationTyping = { beforeFocus: [350, 700], afterFocus: [180, 360], character: [80, 150], clickTimeout: 8000, endKey: 'End' };
 /** Focus after a pause, settle, then produce one keyboard event per character. */
-export async function enterAppealText(input, value, beforeFocus) {
-    await wait(450, 850);
-    if (beforeFocus)
-        await beforeFocus();
-    await input.click({ timeout: 10000 });
-    await wait(250, 500);
-    await input.fill('');
-    await input.pressSequentially(value, { delay: randomInt(90, 161), timeout: Math.max(30000, value.length * 350) });
+export function enterAppealText(input, value, handleInterruption) {
+    return enterText(input, value, appealTyping, handleInterruption);
 }
 /** Pause when moving to a field, then enter text through keyboard events. */
-export async function enterRegistrationText(input, value, handleInterruption) {
-    await wait(350, 700);
-    if (handleInterruption)
-        await handleInterruption();
-    try {
-        await input.click({ timeout: 3000 });
-    }
-    catch (error) {
-        if (!handleInterruption || !await handleInterruption())
-            throw error;
-        await wait(350, 700);
-        await input.click({ timeout: 3000 });
-    }
-    await wait(180, 360);
+export function enterRegistrationText(input, value, handleInterruption) {
+    return enterText(input, value, registrationTyping, handleInterruption);
+}
+async function enterText(input, value, timing, handleInterruption) {
+    const focus = async () => {
+        await wait(timing.beforeFocus[0], timing.beforeFocus[1]);
+        await handleInterruption?.();
+        await input.click({ timeout: timing.clickTimeout });
+        await wait(timing.afterFocus[0], timing.afterFocus[1]);
+    };
+    await focus();
     await input.fill('');
+    const delay = () => randomInt(timing.character[0], timing.character[1] + 1);
     if (!handleInterruption) {
-        await input.pressSequentially(value, { delay: randomInt(80, 151) });
+        await input.pressSequentially(value, { delay: delay(), timeout: Math.max(30000, value.length * 350) });
         return;
     }
     let offset = 0;
     let stalled = 0;
     while (offset < value.length) {
         const interrupted = await handleInterruption();
-        if (interrupted || !await input.evaluate(element => document.activeElement === element)) {
-            await wait(350, 700);
-            await input.click();
-            await wait(180, 360);
-        }
+        const needsFocus = interrupted || !await input.evaluate(element => document.activeElement === element);
+        if (needsFocus)
+            await focus();
         const before = await input.inputValue();
         if (!value.startsWith(before))
-            throw new Error('注册输入被弹窗中断后内容不一致');
+            throw new Error('输入被弹窗中断后内容不一致');
+        if (needsFocus || before.length !== offset)
+            await input.press(timing.endKey);
         offset = before.length;
-        if (offset === value.length)
+        const character = value.codePointAt(offset);
+        if (character === undefined)
             break;
         try {
-            await input.press('End');
-            await input.pressSequentially(value.slice(offset, offset + 3), { delay: randomInt(80, 151) });
+            // Recheck between keystrokes so a space cannot activate a newly focused consent button.
+            await input.pressSequentially(String.fromCodePoint(character), { delay: delay() });
         }
         catch (error) {
             if (!await handleInterruption())
@@ -74,10 +70,10 @@ export async function enterRegistrationText(input, value, handleInterruption) {
         }
         const actual = await input.inputValue();
         if (!value.startsWith(actual))
-            throw new Error('注册输入被弹窗中断后内容不一致');
+            throw new Error('输入被弹窗中断后内容不一致');
         stalled = actual.length > offset ? 0 : stalled + 1;
         if (stalled >= 3)
-            throw new Error('注册输入连续被中断');
+            throw new Error('输入连续被中断');
         offset = actual.length;
     }
 }

@@ -1,5 +1,6 @@
 import type { Page } from 'playwright';
-import { verifyVintedPage } from './registration.js';
+import { verifyVintedPage, type RegistrationStepRunner } from './registration.js';
+import { withVintedPrivacy } from './privacy-consent.js';
 
 export function paymentProviderFromDisclosure(text: string) {
   const statements = [...text.matchAll(/(?:Vinted\s+Balance\s+(?:is\s+)?managed\s+by|saldo\s+Vinted\s+[èe]\s+gestito\s+da)\s+(vinted\s*pay\b|mango\s*pay\b|mongo\s*pay\b|[^,;\n]+(?=[,;]|\n|$))/gi)];
@@ -16,7 +17,11 @@ export function paymentProviderFromDisclosure(text: string) {
   return providers[0];
 }
 
-export async function collectWalletPaymentProvider(page: Page, platformUrl: string) {
+export function collectWalletPaymentProvider(page: Page, platformUrl: string, step?: RegistrationStepRunner) {
+  return withVintedPrivacy(page, platformUrl, step, 'registration', () => readPaymentProvider(page, platformUrl));
+}
+
+async function readPaymentProvider(page: Page, platformUrl: string) {
   const target = new URL('/wallet/setup', platformUrl).href;
   await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
   const location = verifyVintedPage(page.url(), platformUrl);

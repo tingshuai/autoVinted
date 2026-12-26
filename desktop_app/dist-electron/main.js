@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { RemotePool } from './remote-db.js';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup } from './adapters.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
@@ -23,7 +24,8 @@ import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
 import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
-import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs } from './network-config.js';
+import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
+import { deviceIdForUserData } from './device-identity.js';
 import { setTimeout as delay } from 'node:timers/promises';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
@@ -43,22 +45,31 @@ function publishWorkbench(country) {
         status: batch ? batch.stopped ? 'stopping' : 'running' : 'idle' });
 }
 const openingApi = new BitBrowserApi();
+let deviceId = LEGACY_DEVICE_ID;
+function assertDeviceOwner(owner, windowId) {
+    if (windowId && owner !== deviceId)
+        throw new Error('该账号的比特浏览器窗口绑定在另一台设备，不能在本机操作');
+}
 function hasHistoricalRegistration(fields) {
     return registrationEligibility(fields) === 'registered' || Boolean(fieldValue(fields, 'registration_submitted_at'));
 }
 async function assertWindowOwner(country, row, windowId) {
-    const conflict = await database.query(`SELECT 1 FROM email_accounts WHERE bitbrowser_window_id=$3
-    AND (country_code,id) IS DISTINCT FROM ($1::text,$2::bigint) LIMIT 1`, [country, row, windowId]);
+    const conflict = await database.query(`SELECT 1 FROM email_accounts WHERE bitbrowser_window_id=$3 AND bitbrowser_device_id=$4
+    AND (country_code,id) IS DISTINCT FROM ($1::text,$2::bigint) LIMIT 1`, [country, row, windowId, deviceId]);
     if (conflict.rowCount)
         throw new Error('比特浏览器窗口已绑定其他账号，请先核对窗口归属');
+    const { rows: [account] } = await database.query('SELECT bitbrowser_window_id,bitbrowser_device_id FROM email_accounts WHERE country_code=$1 AND id=$2', [country, row]);
+    if (!account)
+        throw new Error('邮箱账号不存在');
+    assertDeviceOwner(account.bitbrowser_device_id, account.bitbrowser_window_id);
 }
 let reconcilingNetwork = false;
 let legacyOwnership;
 function recoverOpenNetworkWindows() {
     legacyOwnership ??= (async () => {
         const { rows } = await database.query(`SELECT a.country_code,a.id,a.bitbrowser_window_id,a.registration_network_pair_key
-      FROM email_accounts a WHERE a.bitbrowser_window_id IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM desktop_network_windows n WHERE n.window_id=a.bitbrowser_window_id)`);
+      FROM email_accounts a WHERE a.bitbrowser_window_id IS NOT NULL AND a.bitbrowser_device_id=$1
+      AND NOT EXISTS (SELECT 1 FROM desktop_network_windows n WHERE n.device_id=$1 AND n.window_id=a.bitbrowser_window_id)`, [deviceId]);
         for (let offset = 0; offset < rows.length; offset += 100) {
             const batch = rows.slice(offset, offset + 100);
             const { data } = await openingApi.post('/browser/pids/alive', { ids: batch.map(row => row.bitbrowser_window_id) });
@@ -71,8 +82,8 @@ function recoverOpenNetworkWindows() {
                 const pair = matches.length === 1 ? matches[0] : undefined;
                 if (!pair)
                     continue;
-                await database.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open)
-          VALUES($1,$2,$3,$4,$5,0,true) ON CONFLICT DO NOTHING`, [networkPairKey(pair), row.country_code, row.id, row.bitbrowser_window_id, randomUUID()]);
+                await database.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open,device_id)
+          VALUES($1,$2,$3,$4,$5,0,true,$6) ON CONFLICT DO NOTHING`, [networkPairKey(pair), row.country_code, row.id, row.bitbrowser_window_id, randomUUID(), deviceId]);
             }
         }
     })().catch(error => { legacyOwnership = undefined; throw error; });
@@ -83,7 +94,7 @@ async function reconcileNetworkWindows() {
         return;
     reconcilingNetwork = true;
     try {
-        const { rows } = await database.query('SELECT * FROM desktop_network_windows');
+        const { rows } = await database.query('SELECT * FROM desktop_network_windows WHERE device_id=$1', [deviceId]);
         for (const row of rows) {
             if (activeRuns.has(row.run_token))
                 continue;
@@ -108,11 +119,11 @@ async function reconcileNetworkWindows() {
                             continue;
                     }
                     else {
-                        await database.query('UPDATE desktop_network_windows SET owner_pid=0 WHERE run_token=$1', [row.run_token]);
+                        await database.query('UPDATE desktop_network_windows SET owner_pid=0 WHERE run_token=$1 AND device_id=$2', [row.run_token, deviceId]);
                         continue;
                     }
                 }
-                await database.query('DELETE FROM desktop_network_windows WHERE run_token=$1', [row.run_token]);
+                await database.query('DELETE FROM desktop_network_windows WHERE run_token=$1 AND device_id=$2', [row.run_token, deviceId]);
             }
             catch { /* An unverified window continues to occupy its configuration. */ }
         }
@@ -133,7 +144,8 @@ async function assignNetwork(run, resource, keepOpen, wait = false) {
             let existingPairKey;
             let historicalPairKey;
             if (resource.windowId) {
-                const { rows: [account] } = await database.query('SELECT fields,registration_network_pair_key FROM email_accounts WHERE country_code=$1 AND id=$2', [run.country, resource.row]);
+                const { rows: [account] } = await database.query('SELECT fields,registration_network_pair_key,bitbrowser_device_id FROM email_accounts WHERE country_code=$1 AND id=$2', [run.country, resource.row]);
+                assertDeviceOwner(account?.bitbrowser_device_id, resource.windowId);
                 const boundKey = account?.registration_network_pair_key;
                 const historical = !boundKey && hasHistoricalRegistration(account?.fields ?? {});
                 const alive = await openingApi.pids(resource.windowId);
@@ -152,7 +164,7 @@ async function assignNetwork(run, resource, keepOpen, wait = false) {
                         historicalPairKey = matchedKey;
                 }
             }
-            run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined, run.token, keepOpen, existingPairKey, historicalPairKey);
+            run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined, run.token, keepOpen, existingPairKey, historicalPairKey, deviceId);
             return;
         }
         catch (error) {
@@ -165,15 +177,16 @@ async function assignNetwork(run, resource, keepOpen, wait = false) {
 }
 async function networkAvailability(country) {
     const pairs = (await getNetworkPairs(database, country)).filter(isCompletePair);
-    const { rows } = await database.query('SELECT pair_key,country_code,account_id FROM desktop_network_windows');
+    const { rows } = await database.query('SELECT pair_key,country_code,account_id,device_id FROM desktop_network_windows');
     const keys = new Set(pairs.map(networkPairKey));
-    const { rows: bound } = await database.query('SELECT id,registration_network_pair_key FROM email_accounts WHERE country_code=$1 AND registration_network_pair_key IS NOT NULL', [country]);
+    const { rows: bound } = await database.query('SELECT id,registration_network_pair_key,bitbrowser_window_id,bitbrowser_device_id FROM email_accounts WHERE country_code=$1', [country]);
     return {
         total: pairs.length,
         free: pairs.filter(pair => !rows.some(row => row.pair_key === networkPairKey(pair))).length,
-        occupiedAccounts: rows.filter(row => row.country_code === country && keys.has(row.pair_key)).map(row => Number(row.account_id)),
-        blockedAccounts: bound.filter(account => rows.some(row => row.pair_key === account.registration_network_pair_key &&
-            (row.country_code !== country || String(row.account_id) !== String(account.id)))).map(account => Number(account.id)),
+        occupiedAccounts: rows.filter(row => row.country_code === country && row.device_id === deviceId && keys.has(row.pair_key)).map(row => Number(row.account_id)),
+        blockedAccounts: bound.filter(account => (account.bitbrowser_window_id && account.bitbrowser_device_id !== deviceId) ||
+            rows.some(row => row.pair_key === account.registration_network_pair_key &&
+                (row.country_code !== country || String(row.account_id) !== String(account.id) || row.device_id !== deviceId))).map(account => Number(account.id)),
     };
 }
 const refreshers = new Map();
@@ -271,12 +284,17 @@ function databasePort() {
     }
     return 54329;
 }
-const database = new pg.Pool({ host: '127.0.0.1', port: databasePort(), database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
+const remoteDatabase = app.isPackaged ? new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101:80/api/v1') : null;
+const database = remoteDatabase ? remoteDatabase : new pg.Pool({ host: '127.0.0.1', port: databasePort(), database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
 const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
 const emptyConfig = { refreshUrl: '', socks5: '' };
 let databaseSetup;
 function ensureDatabase() {
-    databaseSetup ??= initializeDatabase().catch(error => { databaseSetup = undefined; throw error; });
+    databaseSetup ??= (remoteDatabase ? (async () => {
+        await remoteDatabase.ping();
+        if (process.env.AUTOVINTED_ACCEPTANCE_MODE !== '1')
+            await recoverAutoAppeals(database, deviceId);
+    })() : initializeDatabase()).catch(error => { databaseSetup = undefined; throw error; });
     return databaseSetup;
 }
 async function initializeDatabase() {
@@ -309,7 +327,7 @@ async function initializeDatabase() {
         await initializeBanReviews(client);
         await initializeAutoAppeals(client);
         await initializeEmailImportIdentity(client);
-        await recoverAutoAppeals(client);
+        await recoverAutoAppeals(client, deviceId);
         await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
         await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('ban_interval', jsonb_build_object('label','封禁间隔','value',NULL::text)) WHERE NOT fields ? 'ban_interval'`);
         await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('public_review_result', jsonb_build_object('label','复查时间/结果','value',NULL::text)) WHERE NOT fields ? 'public_review_result'`);
@@ -551,6 +569,10 @@ async function runDueBanReview() {
 function tickBanReviews() {
     if (shuttingDown)
         return;
+    if (process.env.AUTOVINTED_ACCEPTANCE_MODE === '1')
+        return;
+    if (remoteDatabase && !remoteDatabase.authenticated)
+        return;
     void ensureDatabase().then(reconcileNetworkWindows).catch(() => { });
     if (!schedulingAppeal) {
         schedulingAppeal = true;
@@ -565,7 +587,7 @@ async function runDueAutoAppeal() {
     if (shuttingDown)
         return;
     await ensureDatabase();
-    const job = await claimAutoAppeal(database, locks.exclusions());
+    const job = await claimAutoAppeal(database, locks.exclusions(), deviceId);
     if (!job)
         return;
     let task;
@@ -590,8 +612,8 @@ async function runDueAutoAppeal() {
             return;
         }
         const result = await database.query(`SELECT id,bitbrowser_window_id,bitbrowser_window_seq,fields->'appeal_attempt' AS pending
-      FROM email_accounts WHERE country_code=$1 AND id=$2 AND bitbrowser_window_id=$3
-      AND fields->'shop_status'->>'value'='已封禁'`, [job.country_code, job.account_id, job.window_id]);
+      FROM email_accounts WHERE country_code=$1 AND id=$2 AND bitbrowser_window_id=$3 AND bitbrowser_device_id=$4
+      AND fields->'shop_status'->>'value'='已封禁'`, [job.country_code, job.account_id, job.window_id, deviceId]);
         if (!result.rows[0])
             throw new Error('自动申诉账号状态或绑定窗口已变化');
         await dispatch(job.country_code, 'appeal', { type: 'appeal', account: result.rows[0] }, job.id, task);
@@ -672,7 +694,7 @@ function launchWorker(run) {
                     throw new Error('窗口绑定不属于本次账号任务');
                 await assertWindowOwner(country, message.row, message.windowId);
                 locks.bind(run.token, message.row, message.windowId);
-                const result = await database.query('UPDATE desktop_network_windows SET window_id=$2 WHERE run_token=$1 AND account_id=$3 RETURNING pair_key', [run.token, message.windowId, message.row]);
+                const result = await database.query('UPDATE desktop_network_windows SET window_id=$2 WHERE run_token=$1 AND account_id=$3 AND device_id=$4 RETURNING pair_key', [run.token, message.windowId, message.row, deviceId]);
                 if (!result.rowCount)
                     throw new Error('窗口没有有效的网络配置占用');
                 sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
@@ -707,8 +729,8 @@ function launchWorker(run) {
                     if (message.reinstated) {
                         const restored = await database.query(`UPDATE email_accounts SET fields=(fields - 'appeal_attempt') ||
               jsonb_build_object('shop_status', jsonb_build_object('label','店铺状态','value','正常'))
-              WHERE id=$1 AND country_code=$2 AND bitbrowser_window_id=$3
-              AND fields->'shop_status'->>'value' IN ('已申诉','已封禁')`, [row, country, windowId]);
+              WHERE id=$1 AND country_code=$2 AND bitbrowser_window_id=$3 AND bitbrowser_device_id=$4
+              AND fields->'shop_status'->>'value' IN ('已申诉','已封禁')`, [row, country, windowId, deviceId]);
                         if (!restored.rowCount)
                             throw new Error('解封复核对应的账号状态或窗口已变化');
                         sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
@@ -719,9 +741,9 @@ function launchWorker(run) {
                         ? { shop_status: { label: '店铺状态', value: '已申诉' } }
                         : { appeal_attempt: attempt };
                     const saved = await database.query(`UPDATE email_accounts SET fields=fields || $1::jsonb
-            WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 AND fields->'shop_status'->>'value'='已封禁'
+            WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 AND bitbrowser_device_id=$7 AND fields->'shop_status'->>'value'='已封禁'
             AND (CASE WHEN $5 THEN fields->'appeal_attempt'=$6::jsonb ELSE fields->'appeal_attempt' IS NULL END)
-            RETURNING id`, [JSON.stringify(update), row, country, windowId, confirmed, JSON.stringify(attempt)]);
+            RETURNING id`, [JSON.stringify(update), row, country, windowId, confirmed, JSON.stringify(attempt), deviceId]);
                     if (!saved.rowCount)
                         throw new Error('申诉状态或窗口绑定已变化');
                     if (confirmed)
@@ -743,7 +765,7 @@ function launchWorker(run) {
                 try {
                     await client.query('BEGIN');
                     if (message.beforeSubmit === true) {
-                        await bindRegistrationNetwork(client, country, message.row, message.windowId, run.token);
+                        await bindRegistrationNetwork(client, country, message.row, message.windowId, run.token, deviceId);
                     }
                     const { status } = message.result;
                     const fields = registrationFieldPatch(message.result);
@@ -751,9 +773,9 @@ function launchWorker(run) {
                     delete fields.registration_remark;
                     const result = await client.query(`UPDATE email_accounts SET fields = fields || $1::jsonb || CASE WHEN $5::text IS NULL THEN '{}'::jsonb ELSE
               jsonb_build_object('registration_remark', jsonb_build_object('label','备注','value', concat_ws(E'\\n', NULLIF(fields->'registration_remark'->>'value',''), $5::text))) END
-              WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4
+              WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4 AND bitbrowser_device_id=$6
               RETURNING fields->'registration_submitted_at'->>'value' AS submitted_at,
-                fields->'payment_method'->>'value' AS payment_method`, [JSON.stringify(fields), message.row, country, message.windowId, remark]);
+                fields->'payment_method'->>'value' AS payment_method`, [JSON.stringify(fields), message.row, country, message.windowId, remark, deviceId]);
                     if (!result.rowCount)
                         throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
                     const { submitted_at, payment_method } = result.rows[0];
@@ -793,7 +815,7 @@ function launchWorker(run) {
                     throw new Error('BitBrowser 窗口绑定信息不完整');
                 await assertWindowOwner(country, message.row, windowId);
                 locks.bind(run.token, message.row, windowId);
-                const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 AND country_code=$5 RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null, country]);
+                const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4, bitbrowser_device_id=$6 WHERE id=$1 AND country_code=$5 AND (bitbrowser_window_id IS NULL OR (bitbrowser_window_id=$3 AND bitbrowser_device_id=$6)) RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null, country, deviceId]);
                 if (!result.rowCount)
                     throw new Error('邮箱账号不存在');
                 sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true, binding: result.rows[0] });
@@ -807,7 +829,9 @@ function launchWorker(run) {
     return child;
 }
 app.setAppUserModelId('com.vinted.bitbrowser.desktop');
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+    if (remoteDatabase)
+        deviceId = await deviceIdForUserData(app.getPath('userData'));
     mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
         icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
@@ -827,6 +851,15 @@ app.whenReady().then(() => {
     launchWorker();
     tickBanReviews();
     setInterval(tickBanReviews, 5000).unref();
+});
+ipcMain.handle('online:status', () => ({ required: Boolean(remoteDatabase), authenticated: remoteDatabase ? remoteDatabase.authenticated : true }));
+ipcMain.handle('online:login', async (_event, username, password) => {
+    if (!remoteDatabase)
+        return { required: false, authenticated: true };
+    await remoteDatabase.login(username, password);
+    await ensureDatabase();
+    tickBanReviews();
+    return { required: true, authenticated: true };
 });
 ipcMain.handle('accounts:parse', (_event, text) => parseTxt(text));
 ipcMain.handle('countries:list', async () => {
@@ -1076,16 +1109,17 @@ countryHandler('worker:restart', () => {
     return { ok: true };
 });
 async function readWorkbenchAccounts(country) {
-    const { rows } = await database.query(`SELECT e.id,e.enabled,e.fields,e.bitbrowser_window_id,i.filename
+    const { rows } = await database.query(`SELECT e.id,e.enabled,e.fields,e.bitbrowser_window_id,e.bitbrowser_device_id,i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.country_code=$1 ORDER BY i.imported_at DESC,e.id`, [country]);
     return rows;
 }
 async function launchAccountTask(country, id, task, manual) {
-    const { rows: [account] } = await database.query(`SELECT id,fields,bitbrowser_window_id
+    const { rows: [account] } = await database.query(`SELECT id,fields,bitbrowser_window_id,bitbrowser_device_id
     FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled`, [country, id]);
     if (!account)
         throw new Error('邮箱账号不存在或已停用');
+    assertDeviceOwner(account.bitbrowser_device_id, account.bitbrowser_window_id);
     assertRegistrationEligible(account.fields ?? {});
     if (account.bitbrowser_window_id)
         locks.bind(task.token, id, account.bitbrowser_window_id);
@@ -1109,6 +1143,7 @@ countryHandler('workbench:add', async (country, ids) => {
     const requested = new Set(ids.map(String));
     const accounts = await readWorkbenchAccounts(country);
     const accepted = accounts.filter(a => requested.has(String(a.id)) && a.enabled && registrationEligibility(a.fields) === 'eligible'
+        && (!a.bitbrowser_window_id || a.bitbrowser_device_id === deviceId)
         && !locks.busy(country, a.id, a.bitbrowser_window_id));
     const pending = new Set(workbenchPending.get(country));
     let added = 0;
@@ -1192,6 +1227,7 @@ countryHandler('workbench:start', async (country, concurrency) => {
         let ids = workbenchPending.get(country) ?? [];
         if (!ids.length) {
             ids = (await readWorkbenchAccounts(country)).filter(a => a.enabled && registrationEligibility(a.fields) === 'eligible'
+                && (!a.bitbrowser_window_id || a.bitbrowser_device_id === deviceId)
                 && !locks.busy(country, a.id, a.bitbrowser_window_id)).map(a => String(a.id));
             // An explicit selection made while the inventory was being read takes precedence.
             ids = (workbenchPending.get(country)?.length ? workbenchPending.get(country) : ids);
@@ -1213,11 +1249,12 @@ countryHandler('appeal:start', async (country, id) => {
     if (country !== 'GB')
         throw new Error('该国家尚未配置申诉流程');
     return withTask(country, [{ row: id }], 'appeal', async (task) => {
-        const result = await database.query(`SELECT id, bitbrowser_window_id, bitbrowser_window_seq, fields->'appeal_attempt' AS pending
+        const result = await database.query(`SELECT id, bitbrowser_window_id, bitbrowser_window_seq, bitbrowser_device_id, fields->'appeal_attempt' AS pending
     FROM email_accounts WHERE id=$1 AND country_code=$2 AND fields->'shop_status'->>'value'='已封禁'`, [id, country]);
         const account = result.rows[0];
         if (!account?.bitbrowser_window_id)
             throw new Error('申诉需要已封禁且已绑定窗口的邮箱账号');
+        assertDeviceOwner(account.bitbrowser_device_id, account.bitbrowser_window_id);
         return dispatch(country, 'appeal', { type: 'appeal', account }, undefined, task);
     });
 });
@@ -1227,10 +1264,11 @@ countryHandler('registration:start', async (country, requested) => {
     if (!Number.isSafeInteger(rowId) || rowId < 1)
         throw new Error('邮箱账号行无效');
     return withTask(country, [{ row: rowId }], 'registration', async (task) => {
-        const result = await database.query(`SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq
+        const result = await database.query(`SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq, bitbrowser_device_id
     FROM email_accounts WHERE id=$1 AND country_code=$2 AND enabled`, [rowId, country]);
         if (!result.rowCount)
             throw new Error('邮箱账号不存在');
+        assertDeviceOwner(result.rows[0].bitbrowser_device_id, result.rows[0].bitbrowser_window_id);
         const account = accountForRegistration(requested, result.rows[0]);
         if (account.windowId)
             locks.bind(task.token, rowId, account.windowId);
@@ -1253,7 +1291,7 @@ countryHandler('email-accounts:open-window', async (country, id) => {
         throw new Error('邮箱账号行无效');
     return withTask(country, [{ row: rowId }], 'open', async (task) => {
         await ensureDatabase();
-        const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename,
+        const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.bitbrowser_device_id, i.filename,
       jsonb_typeof(e.fields->'appeal_attempt')='object' AND EXISTS (
         SELECT 1 FROM desktop_auto_appeals a WHERE (a.country_code,a.account_id,a.window_id)=(e.country_code,e.id,e.bitbrowser_window_id)
           AND a.state='done'
@@ -1263,6 +1301,7 @@ countryHandler('email-accounts:open-window', async (country, id) => {
         const windowId = result.rows[0]?.bitbrowser_window_id?.trim();
         if (!windowId)
             throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
+        assertDeviceOwner(result.rows[0].bitbrowser_device_id, windowId);
         locks.bind(task.token, rowId, windowId);
         const api = new BitBrowserApi();
         await ensureBitBrowser(api);
@@ -1303,7 +1342,7 @@ countryHandler('email-accounts:open-window', async (country, id) => {
     });
 });
 countryHandler('bitbrowser:close', async (country, windowId) => {
-    const result = await database.query('SELECT id FROM email_accounts WHERE country_code=$1 AND bitbrowser_window_id=$2', [country, windowId]);
+    const result = await database.query('SELECT id FROM email_accounts WHERE country_code=$1 AND bitbrowser_window_id=$2 AND bitbrowser_device_id=$3', [country, windowId, deviceId]);
     if (!result.rowCount || !worker?.connected)
         throw new Error('窗口不存在或 Worker 不可用');
     return withTask(country, result.rows.map(r => ({ row: r.id, windowId })), 'close', async () => {

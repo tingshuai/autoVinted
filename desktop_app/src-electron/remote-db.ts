@@ -1,0 +1,119 @@
+import { Buffer } from 'node:buffer';
+
+type QueryResult<Row = Record<string, unknown>> = { rows: Row[]; rowCount: number | null };
+type QueryValue = unknown;
+
+function encode(value: QueryValue): QueryValue {
+  if (Buffer.isBuffer(value)) return { __autovintedType: 'bytea', base64: value.toString('base64') };
+  if (value instanceof Date) return { __autovintedType: 'date', value: value.toISOString() };
+  if (Array.isArray(value)) return value.map(encode);
+  return value;
+}
+
+function decode(value: QueryValue): QueryValue {
+  if (Array.isArray(value)) return value.map(decode);
+  if (value && typeof value === 'object') {
+    const item = value as Record<string, unknown>;
+    if (item.__autovintedType === 'bytea' && typeof item.base64 === 'string') return Buffer.from(item.base64, 'base64');
+    if (item.__autovintedType === 'date' && typeof item.value === 'string') return new Date(item.value);
+    return Object.fromEntries(Object.entries(item).map(([key, nested]) => [key, decode(nested)]));
+  }
+  return value;
+}
+
+export class RemotePool {
+  private token = '';
+  private tokenExpiresAt = 0;
+  private renewing: Promise<void> | null = null;
+  private readonly baseUrl: string;
+
+  constructor(baseUrl: string) {
+    if (!baseUrl.startsWith('https://')) throw new Error('线上数据接口必须使用 HTTPS');
+    this.baseUrl = baseUrl.replace(/\/$/, '');
+  }
+
+  get authenticated(): boolean { return Boolean(this.token); }
+
+  private async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers: {
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      const payload = await response.json() as Record<string, unknown>;
+      if (!response.ok) {
+        if (response.status === 401) { this.token = ''; this.tokenExpiresAt = 0; }
+        const message = typeof payload.error === 'string' ? payload.error : `线上数据服务返回 ${response.status}`;
+        const error = new Error(message) as Error & { code?: string };
+        if (typeof payload.code === 'string') error.code = payload.code;
+        throw error;
+      }
+      return payload as T;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw new Error('线上数据服务连接超时');
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async login(username: string, password: string): Promise<void> {
+    if (!username || !password) throw new Error('请输入线上账号和密码');
+    this.token = '';
+    const result = await this.request<{ token: string; expiresAt: string }>('/sessions', 'POST', { username, password });
+    if (!result.token) throw new Error('线上数据服务未返回登录凭据');
+    this.token = result.token;
+    this.tokenExpiresAt = Date.parse(result.expiresAt) || Date.now() + 14 * 60_000;
+    await this.query('SELECT 1 AS ready');
+  }
+
+  private async ensureSession(): Promise<void> {
+    if (!this.token) throw new Error('请先登录线上数据服务');
+    if (Date.now() < this.tokenExpiresAt - 60_000) return;
+    this.renewing ??= (async () => {
+      const result = await this.request<{ token: string; expiresAt: string }>('/sessions/refresh', 'POST', {});
+      if (!result.token) throw new Error('线上登录续期失败');
+      this.token = result.token;
+      this.tokenExpiresAt = Date.parse(result.expiresAt) || Date.now() + 14 * 60_000;
+    })().finally(() => { this.renewing = null; });
+    await this.renewing;
+  }
+
+  async ping(): Promise<void> {
+    if (!this.token) throw new Error('请先登录线上数据服务');
+    await this.query('SELECT 1 AS ready');
+  }
+
+  async query<Row = Record<string, unknown>>(sql: string, values: QueryValue[] = []): Promise<QueryResult<Row>> {
+    await this.ensureSession();
+    const result = await this.request<{ rows: Row[]; rowCount: number | null }>('/sql/query', 'POST',
+      { sql, values: values.map(encode) });
+    return { rows: result.rows.map(row => decode(row) as Row), rowCount: result.rowCount };
+  }
+
+  async connect() {
+    await this.ensureSession();
+    const { connectionId } = await this.request<{ connectionId: string }>('/sql/connections', 'POST', {});
+    let released = false;
+    return {
+      query: async <Row = Record<string, unknown>>(sql: string, values: QueryValue[] = []): Promise<QueryResult<Row>> => {
+        if (released) throw new Error('线上数据库连接已释放');
+        await this.ensureSession();
+        const result = await this.request<{ rows: Row[]; rowCount: number | null }>('/sql/query', 'POST',
+          { sql, values: values.map(encode), connectionId });
+        return { rows: result.rows.map(row => decode(row) as Row), rowCount: result.rowCount };
+      },
+      release: () => { released = true; void this.request(`/sql/connections/${encodeURIComponent(connectionId)}`, 'DELETE').catch(() => {}); },
+    };
+  }
+
+  async end(): Promise<void> { this.token = ''; this.tokenExpiresAt = 0; }
+}

@@ -1,14 +1,9 @@
 import { pendingVerificationFromSettings } from './verification-status.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { verifyVintedPage } from './registration.js';
-import { clickRegistrationControl } from './human-input.js';
+import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 import { enrichWalletProvider } from './wallet-enrichment.js';
 import { collectWalletPaymentProvider } from './wallet-provider.js';
-export async function acceptPrivacy(page) {
-    const button = page.getByRole('button', { name: /^(Accept all|Accetta tutt[oi])$/i }).filter({ visible: true });
-    if (await button.count() === 1)
-        await clickRegistrationControl(button);
-}
 const authenticationPath = /^\/member\/(?:login|register|signup)(?:\/|$)/;
 const loginEntry = (page) => page.getByTestId('header--login-button').filter({ visible: true });
 async function visiblyBanned(page, platformUrl) {
@@ -73,7 +68,7 @@ export async function enrichBoundLoginWallet(page, platformUrl, result, step, sa
     const enriched = await enrichWalletProvider(page, platformUrl, result, step, save, async () => {
         const probe = await page.context().newPage();
         try {
-            return await collectWalletPaymentProvider(probe, platformUrl);
+            return await collectWalletPaymentProvider(probe, platformUrl, step);
         }
         finally {
             try {
@@ -112,6 +107,7 @@ export async function inspectAccountSession(page, platformUrl, email, step) {
         let redirectedToVerification = '';
         while (Date.now() < deadline) {
             const path = verifyVintedPage(probe.url(), platformUrl).pathname;
+            await acceptVintedPrivacy(probe, step, 'login');
             const ban = await inspectBoundWindowBan(page, platformUrl, step);
             if (ban)
                 return ban;
@@ -159,9 +155,13 @@ export async function inspectAccountSession(page, platformUrl, email, step) {
         await page.bringToFront();
     }
 }
-export async function loginBoundAccount(page, options, step) {
+export function loginBoundAccount(page, options, step) {
+    return withVintedPrivacy(page, options.platformUrl, step, 'login', () => runLogin(page, options, step));
+}
+async function runLogin(page, options, step) {
     verifyVintedPage(page.url(), options.platformUrl);
-    await step('接受隐私弹窗', () => acceptPrivacy(page));
+    const consent = () => acceptVintedPrivacy(page, step, 'login');
+    await consent();
     const inspect = async () => {
         try {
             const observed = await inspectOpenAccountSession(page, options.platformUrl, options.email, step);
@@ -191,7 +191,7 @@ export async function loginBoundAccount(page, options, step) {
         await step('从官网入口切换到登录', async () => {
             await page.goto(new URL('/', options.platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
             verifyVintedPage(page.url(), options.platformUrl);
-            await acceptPrivacy(page);
+            await consent();
             await loginEntry(page).click({ timeout: 15000 });
             const switchToLogin = page.getByTestId('auth-select-type--register-switch').filter({ visible: true });
             await switchToLogin.waitFor({ timeout: 15000 });
@@ -248,6 +248,7 @@ export async function loginBoundAccount(page, options, step) {
         const pendingWait = started + 60000;
         while (Date.now() < pendingWait) {
             const path = verifyVintedPage(page.url(), options.platformUrl).pathname;
+            await consent();
             if (await page.locator('iframe[title*="captcha" i]:visible, iframe[title*="Verification system" i]:visible').count())
                 return unconfirmed('Vinted 登录需要安全验证，保留原状态');
             if (await form.locator('[role="alert"]:visible, [aria-invalid="true"]:visible').count())

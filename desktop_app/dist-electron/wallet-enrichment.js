@@ -7,7 +7,7 @@ export async function enrichWalletProvider(page, platformUrl, result, step, save
         return result;
     await step('先保存已核实账号状态，再尝试采集支付方式', () => save(result));
     try {
-        const paymentMethod = await step('采集钱包设置页支付方式', () => collect(page, platformUrl));
+        const paymentMethod = await step('采集钱包设置页支付方式', () => collect(page, platformUrl, step));
         return { ...result, paymentMethod };
     }
     catch (error) {

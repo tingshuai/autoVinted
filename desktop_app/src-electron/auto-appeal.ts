@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { LEGACY_DEVICE_ID } from './network-config.js';
 type Database = Pick<Pool | PoolClient, 'query'>;
 export type AutoAppeal = { id: string; country_code: string; account_id: string; window_id: string; source: string };
 
@@ -31,19 +32,27 @@ export async function scheduleAutoAppeal(db: Database, country: string, row: str
         THEN NULL ELSE desktop_auto_appeals.finished_at END`, [country,row,window,source]);
 }
 
-export async function recoverAutoAppeals(db: Database) {
-  await db.query(`UPDATE desktop_auto_appeals SET state='pending',last_error='应用中断，恢复时先核对已有提交尝试' WHERE state='running'`);
+export async function recoverAutoAppeals(db: Database, deviceId = LEGACY_DEVICE_ID) {
+  await db.query(`UPDATE desktop_auto_appeals j SET state='pending',last_error='应用中断，恢复时先核对已有提交尝试'
+    FROM email_accounts a WHERE (a.country_code,a.id)=(j.country_code,j.account_id)
+      AND j.state='running' AND a.bitbrowser_window_id=j.window_id
+      AND (a.bitbrowser_device_id=$1 OR ($1='legacy-local' AND a.bitbrowser_device_id IS NULL))`, [deviceId]);
 }
 
-export async function claimAutoAppeal(db: Database, busy: { accounts: string[]; windows: string[] } = {accounts:[],windows:[]}): Promise<AutoAppeal | undefined> {
+export async function claimAutoAppeal(db: Database, busy: { accounts: string[]; windows: string[] } = {accounts:[],windows:[]},
+  deviceId = LEGACY_DEVICE_ID): Promise<AutoAppeal | undefined> {
   await db.query(`UPDATE desktop_auto_appeals j SET state=CASE WHEN a.fields->'shop_status'->>'value'='已申诉' THEN 'done' ELSE 'cancelled' END,
       finished_at=now() FROM email_accounts a WHERE (a.country_code,a.id)=(j.country_code,j.account_id)
       AND j.state='pending' AND (a.bitbrowser_window_id IS DISTINCT FROM j.window_id
         OR a.fields->'shop_status'->>'value' IS DISTINCT FROM '已封禁')`);
   const result = await db.query(`WITH candidate AS (
-    SELECT id FROM desktop_auto_appeals WHERE state='pending'
-      AND NOT ((country_code || ':' || account_id::text)=ANY($1::text[])) AND NOT (window_id=ANY($2::text[])) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
-  ) UPDATE desktop_auto_appeals j SET state='running',last_error=NULL FROM candidate c WHERE j.id=c.id RETURNING j.*`,[busy.accounts,busy.windows]);
+    SELECT j.id FROM desktop_auto_appeals j JOIN email_accounts a
+      ON (a.country_code,a.id,a.bitbrowser_window_id)=(j.country_code,j.account_id,j.window_id)
+    WHERE j.state='pending'
+      AND (a.bitbrowser_device_id=$3 OR ($3='legacy-local' AND a.bitbrowser_device_id IS NULL))
+      AND NOT ((j.country_code || ':' || j.account_id::text)=ANY($1::text[]))
+      AND NOT (j.window_id=ANY($2::text[])) ORDER BY j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1
+  ) UPDATE desktop_auto_appeals j SET state='running',last_error=NULL FROM candidate c WHERE j.id=c.id RETURNING j.*`,[busy.accounts,busy.windows,deviceId]);
   return result.rows[0];
 }
 

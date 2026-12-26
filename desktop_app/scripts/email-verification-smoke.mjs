@@ -30,6 +30,28 @@ try {
   let submissions = 0;
   let mailCalls = 0;
   let settingsConfirmed = false;
+  const lateConsent = `<script>
+    const showPrivacy = () => {
+      const cover = document.createElement('div');
+      cover.id = 'onetrust-consent-sdk';
+      cover.style = 'position:fixed;inset:0;background:white;z-index:9999';
+      cover.innerHTML = '<button id="onetrust-accept-btn-handler">Accept all</button>';
+      cover.querySelector('button').onclick = () => {
+        sessionStorage.consents = String(Number(sessionStorage.consents || 0) + 1);
+        cover.remove();
+      };
+      document.body.append(cover);
+      cover.querySelector('button').focus();
+    };
+    const code = document.querySelector('input');
+    const duringInput = () => {
+      if (code.value.length !== 2) return;
+      code.removeEventListener('input', duringInput);
+      showPrivacy();
+    };
+    code.addEventListener('input', duringInput);
+    document.querySelector('button').addEventListener('pointerover', showPrivacy, {once:true});
+  </script>`;
   globalThis.fetch = async (url) => {
     mailCalls++;
     assert.match(String(url), /checkMail/);
@@ -54,7 +76,7 @@ try {
         body:`<p>${email}</p><iframe srcdoc="Your session has been blocked"></iframe><input name="code">`});
       return route.fulfill({
         contentType: 'text/html; charset=utf-8',
-        body: `<p>${email}</p>${['settings','settings-link'].includes(scenario) ? '<header><input name="search_text"></header><main><input name="code" autocomplete="one-time-code"></main><a href="/users/verification/email_code?view=notReceiveEmail">Didn’t receive our email?</a>' : scenario === 'ambiguous' ? '<input name="code"><input name="code">' : '<input>'}<button onclick="location.href='/users/verification/phone'">Verify</button>`,
+        body: `<p>${email}</p>${['settings','settings-link'].includes(scenario) ? '<header><input name="search_text"></header><main><input name="code" autocomplete="one-time-code"></main><a href="/users/verification/email_code?view=notReceiveEmail">Didn’t receive our email?</a>' : scenario === 'ambiguous' ? '<input name="code"><input name="code">' : '<input>'}<button onclick="location.href='/users/verification/phone'">Verify</button>${scenario === 'valid' ? lateConsent : ''}`,
       });
     }
     return route.abort();
@@ -86,6 +108,7 @@ try {
   console.log('Verify valid code fixture');
   await run();
   assert.equal(submissions, 1);
+  assert.equal(await page.evaluate(() => Number(sessionStorage.consents)), 2, 'Accept consent both during code typing and before Verify receives the click');
   assert.equal(new URL(page.url()).pathname, '/users/verification/phone');
   assert.ok(mailCalls >= 1);
   scenario='settings';

@@ -10,7 +10,7 @@ import { sortRemarkEntriesNewestFirst } from './remark-order';
 import { Activity, CircleCheck, CircleX, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import {
   AppShell, Badge, Button, Checkbox, FileButton, Group, NavLink, Notification, Paper, Switch,
-  Modal, ScrollArea, Select, SimpleGrid, Stack, Table, Text, Title, Tooltip,
+  Modal, PasswordInput, ScrollArea, Select, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip,
 } from '@mantine/core';
 
 type Row = { row: number; fields: Record<string, string | null>; refreshUrl: string; status: string; detail?: string; launchAccount?: boolean; windowId?: string; windowSeq?: number };
@@ -45,6 +45,8 @@ const shopStatusColors: Readonly<Record<string, string>> = {
 declare global {
   interface Window {
     desktop: {
+      onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
+      onlineLogin: (username:string,password:string) => Promise<{required:boolean;authenticated:boolean}>;
       listCountries: () => Promise<{code:string;name:string}[]>;
       getCountryEvents: (country:string) => Promise<any[]>;
       getSystemConfig: (country?:string) => Promise<{refreshUrl:string;socks5:string}>;
@@ -89,6 +91,11 @@ const copyableMailFields = new Set([
 ]);
 
 export default function App() {
+  const [onlineStatus, setOnlineStatus] = useState<{required:boolean;authenticated:boolean}|null>(null);
+  const [onlineUsername, setOnlineUsername] = useState('');
+  const [onlinePassword, setOnlinePassword] = useState('');
+  const [onlineError, setOnlineError] = useState('');
+  const [onlineBusy, setOnlineBusy] = useState(false);
   const [country, setCountry] = useState('GB');
   const [countries, setCountries] = useState([{ code: 'GB', name: '英国' }]);
   const [messages, setMessages] = useState<(SystemMessage & { country: string })[]>([]);
@@ -99,7 +106,9 @@ export default function App() {
   const [importingMail, setImportingMail] = useState(false);
   const [importRevision, setImportRevision] = useState<Record<string, number>>({});
   const activeImport = useRef<string | null>(null);
+  useEffect(() => { void window.desktop.onlineStatus().then(setOnlineStatus).catch(error => setOnlineError(String(error))); }, []);
   useEffect(() => {
+    if (!onlineStatus?.authenticated) return;
     void window.desktop.listCountries().then(setCountries).catch(() => {});
     return window.desktop.onImportProgress(progress => {
       setMessages(current => current.map(message => message.id === progress.id ? {
@@ -107,13 +116,14 @@ export default function App() {
         steps: message.steps.map(step => step.id === progress.step ? { ...step, status: progress.status, detail: progress.detail } : step),
       } : message));
     });
-  }, []);
+  }, [onlineStatus?.authenticated]);
 
   useEffect(() => window.desktop.onEvent(event => {
     if (event.type === 'ip-refresh') setRefreshMessages(current => ({ ...current, [event.id]: event }));
   }), []);
 
   useEffect(() => {
+    if (!onlineStatus?.authenticated) return;
     let active = true;
     void window.desktop.getCountryEvents(country).then(events => {
       if (!active) return;
@@ -121,7 +131,20 @@ export default function App() {
       setRefreshMessages(current => ({ ...history, ...current }));
     }).catch(() => {});
     return () => { active = false; };
-  }, [country]);
+  }, [country, onlineStatus?.authenticated]);
+
+  async function loginOnline(event: React.FormEvent) {
+    event.preventDefault();
+    if (onlineBusy) return;
+    setOnlineBusy(true);
+    setOnlineError('');
+    try {
+      setOnlineStatus(await window.desktop.onlineLogin(onlineUsername.trim(), onlinePassword));
+      setOnlinePassword('');
+    } catch (error) {
+      setOnlineError(error instanceof Error ? error.message : '线上数据服务登录失败');
+    } finally { setOnlineBusy(false); }
+  }
 
   async function importEmail(file: File | null) {
     if (!file || activeImport.current) return;
@@ -162,7 +185,21 @@ export default function App() {
     }
   }
 
-  return <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry}
+  if (!onlineStatus?.authenticated) return <main style={{ height: '100vh', display: 'grid', placeItems: 'center', background: '#f3f6f4', padding: 24 }}>
+    <Paper withBorder shadow="sm" radius="lg" p="xl" style={{ width: 'min(100%, 440px)' }}>
+      <form onSubmit={event => void loginOnline(event)}>
+        <Stack gap="md">
+          <Title order={2}>连接线上数据</Title>
+          <Text size="sm" c="dimmed">登录后才能读取和保存 AutoVinted 数据。</Text>
+          <TextInput label="账号" value={onlineUsername} onChange={event => setOnlineUsername(event.currentTarget.value)} autoComplete="username" required styles={{ input: { fontSize: 14 }, label: { fontSize: 14 } }} />
+          <PasswordInput label="密码" value={onlinePassword} onChange={event => setOnlinePassword(event.currentTarget.value)} autoComplete="current-password" required styles={{ input: { fontSize: 14 }, label: { fontSize: 14 } }} />
+          {onlineError && <Text c="red" size="sm">{onlineError}</Text>}
+          <Button type="submit" loading={onlineBusy} disabled={!onlineStatus?.required}>登录</Button>
+        </Stack>
+      </form>
+    </Paper>
+  </main>;
+  return <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry} online={onlineStatus.required}
     importingMail={importingMail} importEmail={importEmail} importRevision={importRevision[country] ?? 0}
     messagePanel={{
       dock, expanded, content: <MessageBar messages={messages.filter(message => message.country === country)}
@@ -172,10 +209,11 @@ export default function App() {
     }} />;
 }
 
-function CountryWorkspace({ country, countries, setCountry, importingMail, importEmail, importRevision, messagePanel }: {
+function CountryWorkspace({ country, countries, setCountry, online, importingMail, importEmail, importRevision, messagePanel }: {
   country: string;
   countries: { code: string; name: string }[];
   setCountry: (country: string) => void;
+  online: boolean;
   importingMail: boolean;
   importEmail: (file: File | null) => Promise<void>;
   importRevision: number;
@@ -457,7 +495,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
       <NavLink className="rail-link" active={page === 'status'} aria-label="工作台" label="工作台" leftSection={<Activity size={19} strokeWidth={1.9} />} onClick={() => setPage('status')} />
       <NavLink className="rail-link" active={page === 'mail'} aria-label="邮箱账号" label="邮箱账号" leftSection={<Mail size={19} strokeWidth={1.9} />} onClick={() => setPage('mail')} />
       <div className="rail-spacer" />
-      <Text className="rail-footnote">LOCAL WORKSPACE</Text>
+      <Text className="rail-footnote">{online ? 'ONLINE DATA' : 'LOCAL WORKSPACE'}</Text>
     </AppShell.Navbar>
     <AppShell.Main className="main-area">
       <div className="message-layout" data-dock={messagePanel.dock} data-expanded={messagePanel.expanded}>

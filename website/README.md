@@ -1,5 +1,7 @@
 # AutoVinted 下载站
 
+AutoVinted-bit v0.1.0 通过线上数据服务保存桌面业务数据。安装后须使用已授权的线上账号登录；安装包不包含数据库凭据。官网静态下载仍通过 HTTP 提供，业务 API 经同一公网 80 端口上的 TLS 加密连接访问。
+
 静态站点入口为 `index.html`。页面及资源可直接打开，也可发布到静态站点。工作台示意只使用虚构数据。
 
 AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windows 上的比特浏览器环境。iOS 版计划推出，发布前只展示版本信息。后续发布各平台版本时单独配置对应下载入口。
@@ -10,16 +12,18 @@ AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windo
 
 | 文件名 | 平台 | 字节数 |
 | --- | --- | ---: |
-| `AutoVinted-bit-Setup.exe` | Windows x64 | 131429156 |
+| `AutoVinted-bit-Setup.exe` | Windows x64 | 131576000 |
 
-当前 AutoVinted-bit 预览使用本机已有的 `D:/CodexData/CodexDownloads/autovinted-desktop-release/AutoVinted Setup 0.0.0.exe`。该文件的 SHA-256 为 `A61FD8320DBDF3F62B95B76A7D0641AB746A8A2AD7C4604FC387B82A2BB0599D`。
+当前 AutoVinted-bit v0.1.0 使用 `D:/CodexData/CodexDownloads/autovinted-online-release/AutoVinted Setup 0.1.0.exe`。该文件的 SHA-256 为 `1BFD3E7A9FCDD9D9AFDE18192C342F95A749B87BA92D46E324BDA0D25F758554`。
 
 更换安装包时，保持上述下载地址不变。在新发布目录中放入新版安装包，命名为 `downloads/AutoVinted-bit-Setup.exe`，核对 SHA-256 后切换 `current`。同时更新 `index.html` 中两处版本和大小，安装指南中的文件名保持固定。切换后从公开地址实测文件大小、哈希及分段下载。下载响应配置 `Cache-Control: no-store`，避免固定地址被浏览器或中间缓存留存旧版。若改用独立下载服务，也应保持一个稳定的 HTTPS 下载地址并设置相同的缓存策略。
 
 ## 当前 VPS 部署
 
 - SSH 别名：`company-vps`（`43.139.54.101`）。ChatGPT 桌面端的 SSH 别名只接受英文、数字、下划线和连字符。
-- 当前对外可访问地址：`http://43.139.54.101/`，尚未绑定域名。部分应用内浏览器会自动改用 HTTPS，需在普通浏览器中明确输入 `http://`。
-- Nginx 配置：`/etc/nginx/conf.d/autovinted.conf`，站点根目录为 `/var/www/autovinted/current`，当前指向 `/var/www/autovinted/releases/20261226-175550`。服务器已监听 443，Let's Encrypt IP 证书和自动续期均已验证，但云侧外网 443 连接超时，故 HTTPS 暂不可从公网访问；需在云服务器安全组放行 TCP 443 后重新验收。
-- 当前下载文件为上述 v0.0.0 预览安装包，固定地址为 `/downloads/AutoVinted-bit-Setup.exe`。本次发布的固定文件名是指向原版安装包的软链接，原有版本地址仍可访问。公开下载已核对大小、SHA-256、`Cache-Control: no-store` 和分段下载。
+- 当前对外可访问地址：官网为 `http://43.139.54.101/`，同一公网 80 端口的 TLS 地址为 `https://43.139.54.101:80/`，尚未绑定域名。应用内浏览器可能自动将官网 HTTP 改用默认 443 端口；访问官网时应明确输入 `http://`。
+- Nginx 通过 `/etc/nginx/stream.d/autovinted.conf` 的 `ssl_preread` 在公网 80 端口区分明文 HTTP 与 TLS，使用 PROXY protocol 向仅监听本机的 `127.0.0.1:18081`（HTTP）和 `127.0.0.1:18443`（TLS）转发并保留真实客户端 IP。原有本机 `8080` 和 `443` 监听仍可用。站点配置为 `/etc/nginx/conf.d/autovinted.conf`，站点根目录为 `/var/www/autovinted/current`。Let's Encrypt IP 证书由 Nginx 终止 TLS，证书不依赖端口；80 端口的 HTTP-01 续期路线仍可用。公网默认 443 端口仍被上游网络阻断。
+- 站点配置分开处理明文与 TLS：明文 `/api/` 返回 426；TLS `/api/v1/` 反向代理到本机 `127.0.0.1:17875`，传递真实客户端 IP、`X-Forwarded-Proto: https`，限制请求体 16 MiB，响应禁用缓存。公网 `https://43.139.54.101:80/api/v1/health` 返回 200，明文同路径返回 426。
+- 切换前已备份 `/etc/nginx/nginx.conf`、站点配置和默认站点配置为同目录的 `.autovinted-pre-stream-20261226` 文件；后续 PROXY 与 API 改动也在同目录保留 `.pre-proxy-20261226` 和 `.pre-api-20261226` 备份。切换后公网 HTTP 官网、HTTP 安装包和 `https://43.139.54.101:80/` 均返回 200；API 接入后 `certbot renew --dry-run` 再次通过。
+- 当前下载文件为上述 v0.1.0 线上数据版，固定地址为 `/downloads/AutoVinted-bit-Setup.exe`。原 v0.0.0 预览安装包在旧发布目录保留。公开下载须核对大小、SHA-256、`Cache-Control: no-store`、分段下载，以及从公开安装包启动后的线上写入和读回。
 - 后续更新时新建独立发布目录，先传输并核对全部文件，再切换 `current` 链接，执行 `nginx -t` 和重载，最后从公开地址验收。

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { scenarioScreenshot } from './registration-evidence.js';
+import { withVintedPrivacy } from './privacy-consent.js';
 /** Public member search needs no account session or bound BitBrowser window. */
 export async function reviewPublicMember(page, platformUrl, username, step) {
     const name = username.trim();
@@ -10,7 +11,7 @@ export async function reviewPublicMember(page, platformUrl, username, step) {
         throw new Error('Vinted 官方站点地址无效');
     const target = new URL('/member/general/search', site);
     target.searchParams.set('search_text', name);
-    return step('无需登录打开对应国家的 Members 公开搜索并核对结果', async () => {
+    return withVintedPrivacy(page, platformUrl, step, 'ban-review', () => step('无需登录打开对应国家的 Members 公开搜索并核对结果', async () => {
         let searchedInUi = false;
         try {
             await page.goto(site.href, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -49,5 +50,5 @@ export async function reviewPublicMember(page, platformUrl, username, step) {
         if (!screenshot.screenshot)
             throw new Error('公开会员搜索现场截图未保存');
         return { found, username: name, url: page.url(), screenshot: screenshot.screenshot };
-    });
+    }));
 }

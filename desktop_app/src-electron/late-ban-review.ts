@@ -3,7 +3,7 @@ import { verifyVintedPage, type RegistrationResult, type RegistrationStepRunner 
 import { banInterval, collectBanTiming } from './ban-timing.js';
 import { inspectAccountSession } from './login.js';
 import { scenarioScreenshot } from './registration-evidence.js';
-import { acceptVintedPrivacy } from './privacy-consent.js';
+import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 
 // GET-only inspection in a temporary tab. It classifies protected pending states
 // and confirmed bans; it never submits login, verification, registration, wallet,
@@ -12,7 +12,7 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
   step: RegistrationStepRunner, saveBan: (result: RegistrationResult) => Promise<void>) {
   const probe = await page.context().newPage();
   try {
-    const outcome = await step('读取账号收件箱及受保护待验证状态', async () => {
+    const outcome = await withVintedPrivacy(probe, platformUrl, step, 'ban-review', () => step('读取账号收件箱及受保护待验证状态', async () => {
       // The bound tab can reach the ban page after registration's short
       // observation window. Its route or visible heading is direct evidence;
       // check it before navigating the separate inbox probe.
@@ -30,18 +30,13 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
         const current = verifyVintedPage(probe.url(), platformUrl).pathname;
         if (/^\/main\/banned\/?$/.test(current)) return { banned: true };
         if (/^\/member\/(login|register|signup)/.test(current)) throw new Error('定时复查会话已退出，保留原状态并重试');
+        await acceptVintedPrivacy(probe, step, 'ban-review');
         const heading = probe.getByRole('heading', { name: /^(Your account is blocked|Il tuo account è (stato )?bloccato)$/i }).filter({ visible: true });
         if (await heading.count()) return { banned: true };
         const notices = probe.getByTestId('inbox-list-item-description');
         const notice = notices.filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
         if (!fields.ban_detected_at && !['已封禁', '已申诉'].includes(fields.shop_status ?? '') && await notice.count()) {
-          await acceptVintedPrivacy(probe, step, 'ban-review');
-          try { await notice.first().click({ timeout: 3000 }); }
-          catch (error) {
-            if (!(error instanceof Error) || error.name !== 'TimeoutError'
-                || !await acceptVintedPrivacy(probe, step, 'ban-review')) throw error;
-            await notice.first().click({ timeout: 3000 });
-          }
+          await notice.first().click({ timeout: 8000 });
           const content = probe.getByTestId('conversation-content');
           await content.waitFor({ timeout: 12000 });
           await content.getByText(/permanently ban|account.*bloccato/i).first().waitFor({ timeout: 8000 });
@@ -64,7 +59,7 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
         await new Promise(resolve => setTimeout(resolve, 200));
       }
       throw new Error('未能确认收件箱已加载，保留原状态并重试');
-    });
+    }));
     if (!outcome.banned) {
       if (outcome.result) await step('保存已核实待验证或正常状态', () => saveBan(outcome.result!));
       return;

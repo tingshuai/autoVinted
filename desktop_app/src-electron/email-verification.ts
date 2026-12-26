@@ -2,7 +2,7 @@ import type { Page, Request, Response } from 'playwright';
 import type { RegistrationResult, RegistrationStepRunner } from './registration.js';
 import { XinlanMailbox, parseMailboxOAuth } from './adapters.js';
 import { createHmac } from 'node:crypto';
-import { acceptPrivacy } from './login.js';
+import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 import { pendingVerificationFromSettings } from './verification-status.js';
 import { inspectAccountSession } from './login.js';
 import {scenarioScreenshot} from './registration-evidence.js';
@@ -44,7 +44,11 @@ export async function confirmVerifiedEmail(page: Page, email: string, platformUr
 }
 
 /** Request a numeric code once through Vinted's visible resend flow. Never registers or submits a code. */
-export async function requestVintedEmailCode(page: Page, email: string, platformUrl: string, step: RegistrationStepRunner = async (_name, operation) => operation(), skipSlider = false): Promise<number> {
+export function requestVintedEmailCode(page: Page, email: string, platformUrl: string, step: RegistrationStepRunner = async (_name, operation) => operation(), skipSlider = false) {
+  return withVintedPrivacy(page, platformUrl, step, 'registration', () => requestEmailCode(page, email, platformUrl, step, skipSlider));
+}
+
+async function requestEmailCode(page: Page, email: string, platformUrl: string, step: RegistrationStepRunner, skipSlider: boolean): Promise<number> {
   const origin = new URL(platformUrl).origin;
   if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname.startsWith('/main/banned')) throw new Error('账号站点不匹配或已封禁，停止请求验证码');
   if (!new URL(page.url()).pathname.startsWith('/users/verification/email')) {
@@ -78,6 +82,8 @@ export async function requestVintedEmailCode(page: Page, email: string, platform
   const resend = page.getByRole('button', { name: /^Resend verification code$/i });
   await resend.click({ trial: true, timeout: 5000 });
   await pauseBeforeRegistrationClick();
+  await acceptVintedPrivacy(page, step, 'registration');
+  await throwIfSessionBlocked(page, step);
   const requestedAfter = Date.now();
   await resend.click({ timeout: 5000 });
   if (skipSlider) await throwIfSessionBlocked(page, step);
@@ -90,7 +96,11 @@ export async function requestVintedEmailCode(page: Page, email: string, platform
 }
 
 /** Fetch the Vinted mailbox code from BHMailer and submit it on the current verification page. */
-export async function verifyRegistrationEmail(
+export function verifyRegistrationEmail(page: Page, options: MailboxCredentials, step: RegistrationStepRunner) {
+  return withVintedPrivacy(page, options.platformUrl, step, 'registration', () => verifyEmail(page, options, step));
+}
+
+async function verifyEmail(
   page: Page,
   options: MailboxCredentials,
   step: RegistrationStepRunner,
@@ -103,7 +113,7 @@ export async function verifyRegistrationEmail(
     await step('打开已核实账号的邮箱确认入口', async () => {
       if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname.startsWith('/main/banned')) throw new Error('账号站点不匹配或已封禁，停止邮箱确认');
       await page.goto(new URL('/settings/account', origin).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
-      await acceptPrivacy(page);
+      await acceptVintedPrivacy(page, step, 'registration');
       await page.getByText(options.email, {exact:false}).first().waitFor({timeout:15000});
       const text = await page.locator('body').innerText();
       if (!text.toLowerCase().includes(options.email.toLowerCase())) throw new Error('账号设置邮箱不匹配，停止邮箱确认');
@@ -142,6 +152,7 @@ export async function verifyRegistrationEmail(
       if (new URL(page.url()).origin !== origin || !new URL(page.url()).pathname.startsWith('/users/verification/email')) {
         throw new Error('取码期间页面已离开邮箱验证');
       }
+      await acceptVintedPrivacy(page, step, 'registration');
       try {
         requests++;
         return await mailbox.codeFor(options.email, {
@@ -186,7 +197,7 @@ export async function verifyRegistrationEmail(
     page.on('request', onRequest);
     page.on('response', onResponse);
     try {
-      await enterRegistrationText(input, code);
+      await enterRegistrationText(input, code, () => acceptVintedPrivacy(page, step, 'registration'));
       if (await input.inputValue() !== code) throw new Error('邮箱验证码回读不一致');
       const submit = page.getByRole('button', { name: /^(Verify|Confirm|Verify email|Confirm email)$/i });
       await page.waitForTimeout(800);
@@ -197,6 +208,8 @@ export async function verifyRegistrationEmail(
       if (!submitRequests.length && !busy) {
         await submit.click({ trial: true, timeout: 5000 });
         await pauseBeforeRegistrationClick();
+        await acceptVintedPrivacy(page, step, 'registration');
+        await throwIfSessionBlocked(page, step);
         if (!submitRequests.length && await submit.getAttribute('aria-busy') !== 'true') {
           await submit.click({ timeout: 5000 });
           clicked = true;

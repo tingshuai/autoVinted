@@ -1,0 +1,37 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { RemotePool } from '../dist-electron/remote-db.js';
+
+test('packaged transport rejects plaintext and preserves auth, bytea, transactions, and token refresh', async () => {
+  assert.throws(() => new RemotePool('http://example.test/api/v1'), /HTTPS/);
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ path, method: init.method, auth: init.headers.Authorization, body });
+    if (path === '/api/v1/sessions') return Response.json({ token: 'first', expiresAt: new Date(Date.now() + 1000).toISOString() });
+    if (path === '/api/v1/sessions/refresh') return Response.json({ token: 'second', expiresAt: new Date(Date.now() + 600000).toISOString() });
+    if (path === '/api/v1/sql/connections') return Response.json({ connectionId: 'connection-1' });
+    if (path === '/api/v1/sql/query') return Response.json({ rows: [{ bytes: { __autovintedType: 'bytea', base64: 'AQID' } }], rowCount: 1 });
+    if (path === '/api/v1/sql/connections/connection-1') return Response.json({ ok: true });
+    throw new Error(`Unexpected ${path}`);
+  };
+  try {
+    const db = new RemotePool('https://example.test/api/v1');
+    await db.login('operator', 'private-password');
+    const client = await db.connect();
+    const result = await client.query('SELECT $1::bytea', [Buffer.from([4, 5])]);
+    assert.deepEqual(result.rows[0].bytes, Buffer.from([1, 2, 3]));
+    assert.equal(result.rowCount, 1);
+    assert.equal(calls.filter(call => call.path === '/api/v1/sessions/refresh').length, 1);
+    assert.equal(calls.at(-1).body.connectionId, 'connection-1');
+    assert.equal(calls.at(-1).body.values[0].base64, 'BAU=');
+    assert.equal(calls.at(-1).auth, 'Bearer second');
+    client.release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(calls.some(call => call.path === '/api/v1/sql/connections/connection-1' && call.method === 'DELETE'));
+    await db.end();
+    assert.equal(db.authenticated, false);
+  } finally { globalThis.fetch = originalFetch; }
+});
