@@ -60,7 +60,7 @@ export async function verifyXinlanDesktopGroup(group, members) {
     await writeFile(requestPath, JSON.stringify({ group, members }), { flag: 'wx', mode: 0o600 });
     try {
         const receipt = await runXinlanUi(resultPath, ['-VerifyGroupRequest', requestPath]);
-        if (receipt.ok !== true || receipt.source !== 'live-group-controls' || receipt.group !== group
+        if (receipt.ok !== true || receipt.source !== 'live-group-controls' || receipt.actionMethod !== 'win32-background' || receipt.group !== group
             || receipt.displayPreferenceRestored !== true || receipt.matched !== true
             || receipt.groupCount !== members.length || receipt.listCount !== members.length) {
             throw new Error('心蓝桌面分组或邮箱列表回读未通过');

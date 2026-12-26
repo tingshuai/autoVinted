@@ -112,8 +112,8 @@ def open_plugin_manager(app, main, result):
     raise RuntimeError('无法唯一识别插件管理入口')
 
 
-def connect_client(client, result):
-    from pywinauto import Application, Desktop
+def find_client_window(client, result):
+    from pywinauto import Desktop
     import win32api
     import win32process
     deadline = time.monotonic() + 35
@@ -125,8 +125,6 @@ def connect_client(client, result):
             raise RuntimeError('心蓝主窗口未就绪或不唯一')
         time.sleep(.3)
     window = candidates[0]
-    if not window.is_visible() or window.is_minimized():
-        window.restore()
     process = win32api.OpenProcess(0x1000 | 0x10, False, window.process_id())
     try:
         actual = win32process.GetModuleFileNameEx(process, 0)
@@ -135,6 +133,14 @@ def connect_client(client, result):
     if Path(actual).resolve() != Path(client).resolve():
         raise RuntimeError('窗口所属程序与指定心蓝客户端不一致')
     result['pid'] = window.process_id()
+    return window
+
+
+def connect_client(client, result):
+    from pywinauto import Application
+    window = find_client_window(client, result)
+    if not window.is_visible() or window.is_minimized():
+        window.restore()
     app = Application(backend='uia').connect(handle=window.handle)
     return app, app.window(handle=window.handle)
 
@@ -219,7 +225,10 @@ def verify(client, result, group=None):
 def verify_group_members(client, request, result):
     from pywinauto import Desktop
     from pywinauto.controls.common_controls import ListViewWrapper, TreeViewWrapper
+    from pywinauto import win32defines
     import win32api
+    import win32con
+    import win32gui
 
     name = request['group']
     members = request['members']
@@ -228,22 +237,45 @@ def verify_group_members(client, request, result):
     expected = {email.strip().lower() for email in members}
     if not expected or len(expected) != len(members) or any('@' not in email for email in expected):
         raise RuntimeError('心蓝 API 成员清单无效')
-    _, main = connect_client(client, result)
+    window = find_client_window(client, result)
+    hwnd = window.handle
     version = win32api.GetFileVersionInfo(client, '\\')
     if (version['FileVersionMS'], version['FileVersionLS']) != (1 << 16, 636):
         raise RuntimeError('当前心蓝版本的分组刷新菜单尚未验证')
-    main.set_focus()
-    main.type_keys('{ESC}')
     pattern = re.compile(re.escape(name) + r' \[(\d+)\]')
-    result.update(source='live-group-controls', group=name, expectedCount=len(expected))
+    result.update(source='live-group-controls', actionMethod='win32-background', group=name, expectedCount=len(expected))
+
+    def send(target, message, wparam=0, lparam=0):
+        return win32gui.SendMessageTimeout(target, message, wparam, lparam,
+            win32con.SMTO_BLOCK | win32con.SMTO_ABORTIFHUNG, 1500)[1]
+
+    def point_parameter(x, y):
+        return (x & 0xffff) | ((y & 0xffff) << 16)
+
+    def child_controls(class_name):
+        handles = []
+        def append_control(child, unused):
+            if class_name in win32gui.GetClassName(child):
+                handles.append(child)
+            return True
+        win32gui.EnumChildWindows(hwnd, append_control, None)
+        return handles
 
     def find_group():
-        tree = main.child_window(auto_id='tvItems', control_type='Tree')
-        native = TreeViewWrapper(tree.handle)
-        candidates = [item for item in native.roots() if pattern.fullmatch(item.text())]
-        if len(candidates) != 1:
-            raise RuntimeError('无法唯一识别心蓝桌面来源分组')
-        return tree, candidates[0]
+        # UIA can omit children when WinForms is minimized. The native controls
+        # remain queryable, including while the tree is being repopulated.
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            candidates = []
+            for handle in child_controls('SysTreeView32'):
+                tree = TreeViewWrapper(handle)
+                candidates.extend((tree, item) for item in tree.roots() if pattern.fullmatch(item.text()))
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) > 1:
+                break
+            time.sleep(.04)
+        raise RuntimeError('无法唯一识别心蓝桌面来源分组')
 
     def show_status_groups():
         _, item = find_group()
@@ -254,31 +286,52 @@ def verify_group_members(client, request, result):
             return True
         raise RuntimeError('无法确认心蓝状态分组显示选项')
 
-    def visible_group():
+    def select_group():
         tree, item = find_group()
-        item.ensure_visible()
-        node = tree.child_window(title=item.text(), control_type='TreeItem')
-        node.wait('visible', timeout=8)
-        return node, int(pattern.fullmatch(item.text())[1])
+        send(tree.handle, win32defines.TVM_SELECTITEM, win32defines.TVGN_CARET, item.elem)
+        if send(tree.handle, win32defines.TVM_GETNEXTITEM, win32defines.TVGN_CARET) != item.elem:
+            raise RuntimeError('心蓝桌面来源分组未选中')
+        return tree, item
+
+    def group_menus():
+        return Desktop(backend='win32').windows(process=result['pid'],
+            class_name_re='WindowsForms10.Window.20808.*', visible_only=True)
 
     def toggle_status_groups():
-        node, _ = visible_group()
-        node.click_input(button='right')
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            menus = Desktop(backend='win32').windows(process=result['pid'],
-                class_name_re='WindowsForms10.Window.20808.*', visible_only=True)
-            if len(menus) == 1:
-                rect = menus[0].rectangle()
-                # BHMailer 1.0.0.636 has an owner-drawn menu. This row is
-                # 显示状态分组 in the verified 213 × 286 layout.
-                if (rect.width(), rect.height()) == (213, 286):
-                    menus[0].click_input(coords=(65, 221))
+        if group_menus():
+            raise RuntimeError('心蓝已有菜单打开，无法后台刷新分组')
+        tree, item = select_group()
+        item.ensure_visible()  # Only scrolls the native tree, even if its window is minimized.
+        bounds = item.client_rect()
+        if not bounds:
+            raise RuntimeError('无法获取心蓝来源分组的实际位置')
+        x, y = win32gui.ClientToScreen(tree.handle, (bounds.left + 4, (bounds.top + bounds.bottom) // 2))
+        win32gui.PostMessage(tree.handle, win32con.WM_CONTEXTMENU, tree.handle, point_parameter(x, y))
+        menu = None
+        try:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                menus = group_menus()
+                if len(menus) > 1:
+                    break
+                if len(menus) == 1:
+                    menu = menus[0]
+                    rect = menu.rectangle()
+                    # The owner-drawn 显示状态分组 row is verified for this version and layout.
+                    if (rect.width(), rect.height()) != (213, 286):
+                        break
+                    win32gui.SetWindowPos(menu.handle, win32con.HWND_BOTTOM, 0, 0, 0, 0,
+                        win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+                    point = point_parameter(65, 221)
+                    send(menu.handle, win32con.WM_MOUSEMOVE, 0, point)
+                    send(menu.handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, point)
+                    send(menu.handle, win32con.WM_LBUTTONUP, 0, point)
                     return
-                break
-            time.sleep(.15)
-        main.type_keys('{ESC}')
-        raise RuntimeError('无法确认心蓝分组刷新菜单')
+                time.sleep(.02)
+            raise RuntimeError('无法确认心蓝分组刷新菜单')
+        finally:
+            if menu and win32gui.IsWindowVisible(menu.handle):
+                win32gui.PostMessage(menu.handle, win32con.WM_KEYDOWN, win32con.VK_ESCAPE, 0)
 
     def wait_for_status(value):
         deadline = time.monotonic() + 6
@@ -288,7 +341,8 @@ def verify_group_members(client, request, result):
             time.sleep(.2)
         raise RuntimeError('心蓝状态分组显示设置回读不一致')
 
-    _, result['beforeCount'] = visible_group()
+    _, item = find_group()
+    result['beforeCount'] = int(pattern.fullmatch(item.text())[1])
     original = show_status_groups()
     try:
         toggle_status_groups()
@@ -298,24 +352,24 @@ def verify_group_members(client, request, result):
             toggle_status_groups()
             wait_for_status(original)
     result['displayPreferenceRestored'] = True
-    node, group_count = visible_group()
-    node.click_input()
+    tree, item = select_group()
+    group_count = int(pattern.fullmatch(item.text())[1])
     result['groupCount'] = group_count
     if group_count != len(expected):
         raise RuntimeError('心蓝分组刷新后的计数与 API 不一致')
 
-    control = main.child_window(auto_id='lvAccounts', control_type='List')
-    control.wait('visible', timeout=8)
-    accounts = ListViewWrapper(control.handle)
-    email_columns = [i for i in range(accounts.column_count()) if accounts.get_column(i)['text'] == '邮箱']
-    if len(email_columns) != 1:
-        raise RuntimeError('无法唯一识别心蓝桌面邮箱列')
+    lists = [ListViewWrapper(handle) for handle in child_controls('SysListView32')]
+    candidates = [view for view in lists if view.column_count() >= 3
+                  and [view.get_column(i)['text'] for i in range(3)] == ['序号', '分组', '邮箱']]
+    if len(candidates) != 1:
+        raise RuntimeError('无法唯一识别心蓝桌面邮箱列表')
+    accounts = candidates[0]
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         count = accounts.item_count()
         result['listCount'] = count
-        if node.is_selected() and count == len(expected):
-            actual = {accounts.get_item(i, email_columns[0]).text().strip().lower() for i in range(count)}
+        if send(tree.handle, win32defines.TVM_GETNEXTITEM, win32defines.TVGN_CARET) == item.elem and count == len(expected):
+            actual = {accounts.get_item(i, 2).text().strip().lower() for i in range(count)}
             if actual == expected:
                 result.update(ok=True, matched=True)
                 return
