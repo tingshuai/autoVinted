@@ -1,0 +1,17 @@
+# AutoVinted 下载站
+
+静态站点入口为 `index.html`。页面及资源可直接打开，也可发布到静态站点。工作台示意只使用虚构数据。
+
+AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windows 上的比特浏览器环境。iOS 版计划推出，发布前只展示版本信息。后续发布各平台版本时单独配置对应下载入口。
+
+## 准备分发目录
+
+将本目录的 `index.html`、`styles.css` 和 `assets/` 放入分发目录。在同一目录下创建 `downloads/`，放入以下安装包。页面的两个下载按钮共用这个文件。
+
+| 文件名 | 平台 | 字节数 |
+| --- | --- | ---: |
+| `AutoVinted-bit-Setup-0.0.0.exe` | Windows x64 | 131429156 |
+
+当前 AutoVinted-bit 预览使用本机已有的 `D:/CodexData/CodexDownloads/autovinted-desktop-release/AutoVinted Setup 0.0.0.exe`。该文件的 SHA-256 为 `A61FD8320DBDF3F62B95B76A7D0641AB746A8A2AD7C4604FC387B82A2BB0599D`。
+
+更换安装包时，同时更新 `index.html` 中的文件名、版本及大小，并从部署地址实测下载。若文件存储在独立下载服务，将两个按钮的链接替换为同一 HTTPS 地址。
