@@ -1,0 +1,7 @@
+export const importSteps = [
+    { id: 'prepare', label: '准备心蓝' },
+    { id: 'sourceGroup', label: '确认来源分组' },
+    { id: 'archive', label: '保存文件与账号' },
+    { id: 'inventory', label: '同步心蓝' },
+    { id: 'membership', label: '核对账号与分组' },
+];

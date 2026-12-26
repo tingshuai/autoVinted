@@ -15,7 +15,13 @@ async function readInventory(api: BhMailerApi) {
   }
 }
 
-export async function syncStoredXinlanAccounts(database: Pool, country: string, accounts: StructuredAccount[], sourceGroup?: { name: string; importId: number }) {
+export async function syncStoredXinlanAccounts(
+  database: Pool,
+  country: string,
+  accounts: StructuredAccount[],
+  sourceGroup?: { name: string; importId: number },
+  onInventory?: (receipt: Awaited<ReturnType<typeof syncXinlanInventory>>) => void,
+) {
   const verifier = await database.connect();
   try {
     await verifier.query('SELECT pg_advisory_lock(631292702)');
@@ -25,6 +31,7 @@ export async function syncStoredXinlanAccounts(database: Pool, country: string, 
         WHERE country_code=$1 AND lower(trim(email))=ANY($3::text[])`,
         [country, receipt.confirmed, [...receipt.confirmed, ...receipt.absent]]);
     }
+    onInventory?.(receipt);
     let groupVerified = 0;
     let groupError: string | undefined;
     if (sourceGroup && receipt.confirmed.length) {

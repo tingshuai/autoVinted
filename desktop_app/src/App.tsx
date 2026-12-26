@@ -1,9 +1,11 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
 import type { RefreshStatus } from '../src-electron/ip-refresh';
 import type { NetworkPair } from '../src-electron/network-pair-types';
 import { registrationEligibility } from '../src-electron/registration-eligibility';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
+import { importSteps, type ImportProgress, type ImportResult } from '../src-electron/import-progress';
+import { MessageBar, type Dock, type SystemMessage } from './MessageBar';
 import { Activity, CircleCheck, CircleX, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import {
   AppShell, Badge, Button, Checkbox, FileButton, Group, NavLink, Notification, Paper, Switch,
@@ -50,7 +52,8 @@ declare global {
       deleteEmailAccount: (id:number,country?:string) => Promise<{ok:boolean}>;
       listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;xinlan_imported:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;network_config_row:number|'missing'|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
       getHistoricalNetworkRows: (ids: string[], country?:string) => Promise<Record<string, number>>;
-      importEmailFile: (filename:string, contents:string | ArrayBuffer,country?:string) => Promise<{imported:number;verified:number;inventoryError?:string;groupVerified:number;groupError?:string}>;
+      importEmailFile: (filename:string, contents:string | ArrayBuffer, country?:string, id?:string) => Promise<ImportResult>;
+      onImportProgress: (callback: (progress: ImportProgress) => void) => () => void;
       addToWorkbenchQueue: (ids: string[],country:string) => Promise<{added:number;skipped:number}>;
       clearWorkbenchQueue: (country:string) => Promise<{cleared:boolean}>;
       startWorkbenchQueue: (concurrency:number,country:string) => Promise<unknown>;
@@ -82,16 +85,73 @@ const copyableMailFields = new Set([
 export default function App() {
   const [country, setCountry] = useState('GB');
   const [countries, setCountries] = useState([{ code: 'GB', name: '英国' }]);
+  const [messages, setMessages] = useState<(SystemMessage & { country: string })[]>([]);
+  const [dock, setDock] = useState<Dock>('right');
+  const [expanded, setExpanded] = useState(false);
+  const [importingMail, setImportingMail] = useState(false);
+  const [importRevision, setImportRevision] = useState<Record<string, number>>({});
+  const activeImport = useRef<string | null>(null);
   useEffect(() => {
     void window.desktop.listCountries().then(setCountries).catch(() => {});
+    return window.desktop.onImportProgress(progress => {
+      setMessages(current => current.map(message => message.id === progress.id ? {
+        ...message,
+        steps: message.steps.map(step => step.id === progress.step ? { ...step, status: progress.status, detail: progress.detail } : step),
+      } : message));
+    });
   }, []);
-  return <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry} />;
+
+  async function importEmail(file: File | null) {
+    if (!file || activeImport.current) return;
+    const id = crypto.randomUUID();
+    activeImport.current = id;
+    setImportingMail(true);
+    setExpanded(true);
+    setMessages(current => [{
+      id, country, kind: 'email-import', title: '导入邮箱', subject: file.name,
+      context: countries.find(item => item.code === country)?.name ?? country,
+      time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      status: 'running',
+      steps: importSteps.map(step => ({ ...step, status: step.id === 'prepare' ? 'running' : 'waiting' })),
+    }, ...current]);
+    try {
+      const result = await window.desktop.importEmailFile(file.name, await file.arrayBuffer(), country, id);
+      setMessages(current => current.map(message => message.id === id ? {
+        ...message,
+        status: result.inventoryError || result.groupError ? 'partial' : 'done',
+        summary: `已存档 ${result.imported} 个邮箱，心蓝已核实 ${result.verified} 个，分组已核实 ${result.groupVerified} 个。`,
+      } : message));
+      setImportRevision(current => ({ ...current, [country]: (current[country] ?? 0) + 1 }));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : '导入失败';
+      setMessages(current => current.map(message => message.id === id ? {
+        ...message,
+        status: 'failed',
+        summary: reason,
+        steps: message.steps.map(step => step.status === 'running' ? { ...step, status: 'failed', detail: reason } : step),
+      } : message));
+    } finally {
+      activeImport.current = null;
+      setImportingMail(false);
+    }
+  }
+
+  return <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry}
+    importingMail={importingMail} importEmail={importEmail} importRevision={importRevision[country] ?? 0}
+    messagePanel={{
+      dock, expanded, content: <MessageBar messages={messages.filter(message => message.country === country)}
+        dock={dock} expanded={expanded} onDock={setDock} onToggle={() => setExpanded(value => !value)} />,
+    }} />;
 }
 
-function CountryWorkspace({ country, countries, setCountry }: {
+function CountryWorkspace({ country, countries, setCountry, importingMail, importEmail, importRevision, messagePanel }: {
   country: string;
   countries: { code: string; name: string }[];
   setCountry: (country: string) => void;
+  importingMail: boolean;
+  importEmail: (file: File | null) => Promise<void>;
+  importRevision: number;
+  messagePanel: { dock: Dock; expanded: boolean; content: React.ReactNode };
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [ipRefresh, setIpRefresh] = useState<RefreshStatus | null>(null);
@@ -129,7 +189,7 @@ function CountryWorkspace({ country, countries, setCountry }: {
   const [mailPage, setMailPage] = useState(1);
   const [dbStatus, setDbStatus] = useState('连接中');
   const [refreshingMail, setRefreshingMail] = useState(false);
-  const [importingMail, setImportingMail] = useState(false);
+  const importPickerReset = useRef<() => void>(null);
   const [toast, setToast] = useState<{ message: string; success: boolean; duration?: number } | null>(null);
   useEffect(() => {
     if (!toast) return;
@@ -141,7 +201,17 @@ function CountryWorkspace({ country, countries, setCountry }: {
     const timer = window.setTimeout(() => setNotice(''), 4500);
     return () => window.clearTimeout(timer);
   }, [notice]);
-  useEffect(() => { void window.desktop.listEmailAccounts(country).then(value => {setMail(value);setSelectedImport('');setDbStatus('已连接');}).catch(() => setDbStatus('连接失败')); }, []);
+  useEffect(() => {
+    let current = true;
+    void window.desktop.listEmailAccounts(country).then(value => {
+      if (!current) return;
+      setMail(value);
+      setSelectedImport('');
+      setMailPage(1);
+      setDbStatus('已连接');
+    }).catch(() => { if (current) setDbStatus('连接失败'); });
+    return () => { current = false; };
+  }, [country, importRevision]);
   useEffect(() => {
     let active = true;
     const refresh = () => void window.desktop.getNetworkAvailability(country).then(state => {
@@ -377,6 +447,7 @@ function CountryWorkspace({ country, countries, setCountry }: {
       <Text className="rail-footnote">LOCAL WORKSPACE</Text>
     </AppShell.Navbar>
     <AppShell.Main className="main-area">
+      <div className="message-layout" data-dock={messagePanel.dock} data-expanded={messagePanel.expanded}>
       <Stack className="dashboard" gap="md">
         <Modal opened={configOpen} onClose={() => { if (!savingConfig) setConfigOpen(false); }} title="系统配置" centered size="min(880px, 95vw)">
           <Stack>
@@ -412,7 +483,7 @@ function CountryWorkspace({ country, countries, setCountry }: {
 
         {page === 'status' && <Text size="sm" c="dimmed">全部国家统计 · 待接入</Text>}
         {page === 'mail' ? <>
-          <Group className="toolbar mail-toolbar" justify="space-between" align="end"><div><Title order={2}>邮箱账号</Title><Text role="status" c="dimmed">{Object.keys(rowActions).length>0 ? `${Object.keys(rowActions).length} 个账号任务正在执行或排队；仅这些账号暂不可重复操作，其他账号可正常操作。` : 'TXT、CSV 文件中的账号会按来源分别保存。'}</Text></div><Group gap="md" align="end"><Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group><Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button><FileButton accept=".txt,.csv,.log,text/plain,text/csv" onChange={async file => { if (!file || importingMail) return; setImportingMail(true); try { const result=await window.desktop.importEmailFile(file.name, await file.arrayBuffer(), country); const fresh=await window.desktop.listEmailAccounts(country); setMail(fresh); setSelectedImport('');setMailPage(1); setDbStatus('已连接'); setNotice(`已存档 ${result.imported} 个邮箱，心蓝已核实 ${result.verified} 个，分组已核实 ${result.groupVerified} 个。${result.inventoryError ?? ""}${result.groupError ?? ""}`); } catch(error) {setNotice(error instanceof Error ? error.message : '导入失败');} finally {setImportingMail(false);} }}>{props=><Button variant="default" loading={importingMail} {...props}>导入 TXT</Button>}</FileButton></Group></Group>
+          <Group className="toolbar mail-toolbar" justify="space-between" align="end"><div><Title order={2}>邮箱账号</Title><Text role="status" c="dimmed">{Object.keys(rowActions).length>0 ? `${Object.keys(rowActions).length} 个账号任务正在执行或排队；仅这些账号暂不可重复操作，其他账号可正常操作。` : 'TXT、CSV 文件中的账号会按来源分别保存。'}</Text></div><Group gap="md" align="end"><Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group><Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button><FileButton accept=".txt,.csv,.log,text/plain,text/csv" resetRef={importPickerReset} onChange={file => { void importEmail(file); importPickerReset.current?.(); }}>{props=><Button variant="default" loading={importingMail} {...props}>导入 TXT</Button>}</FileButton></Group></Group>
           <Modal opened={schemaHelpOpen} onClose={() => setSchemaHelpOpen(false)} title="结构化 JSON 格式说明" size="xl" centered>
             <Text mb="sm">最外层对象以来源文件名为键，每个文件对应一个账号数组。每个账号包含以下固定字段；字段值统一使用 label 和 value。导入文件未提供的值为 null。</Text>
             <ScrollArea className="json-scroll" h="55vh" type="auto" scrollbarSize={10}><pre className="json">{JSON.stringify({ 'accounts-a.txt': [Object.fromEntries(fields.map(field => [field.key, { label: field.label, value: field.key === 'country' ? country : field.key === 'shop_email' ? 'account-a@example.com' : field.key === 'shop_email_password' ? 'example-password' : field.key === 'two_factor_auth' ? 'example-2fa' : null }]))] }, null, 2)}</pre></ScrollArea>
@@ -503,6 +574,8 @@ function CountryWorkspace({ country, countries, setCountry }: {
 
         </>}
       </Stack>
+        {messagePanel.content}
+      </div>
     </AppShell.Main>
   </AppShell>;
 }

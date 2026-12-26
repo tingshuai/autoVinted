@@ -16,7 +16,7 @@ async function readInventory(api) {
         throw error;
     }
 }
-export async function syncStoredXinlanAccounts(database, country, accounts, sourceGroup) {
+export async function syncStoredXinlanAccounts(database, country, accounts, sourceGroup, onInventory) {
     const verifier = await database.connect();
     try {
         await verifier.query('SELECT pg_advisory_lock(631292702)');
@@ -25,6 +25,7 @@ export async function syncStoredXinlanAccounts(database, country, accounts, sour
             await verifier.query(`UPDATE email_accounts SET xinlan_inventory_confirmed=lower(trim(email))=ANY($2::text[])
         WHERE country_code=$1 AND lower(trim(email))=ANY($3::text[])`, [country, receipt.confirmed, [...receipt.confirmed, ...receipt.absent]]);
         }
+        onInventory?.(receipt);
         let groupVerified = 0;
         let groupError;
         if (sourceGroup && receipt.confirmed.length) {

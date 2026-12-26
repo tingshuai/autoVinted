@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { ImportProgress } from './import-progress.js';
 contextBridge.exposeInMainWorld('desktop', {
   listCountries: () => ipcRenderer.invoke('countries:list'),
   getCountryEvents: (country = 'GB') => ipcRenderer.invoke('country:events', country),
@@ -16,7 +17,13 @@ contextBridge.exposeInMainWorld('desktop', {
   setShopStatus: (id: number, shopStatus: string, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
   updateRefreshUrl: (id: number, refreshUrl: string, country = 'GB') => ipcRenderer.invoke('email-accounts:update-refresh-url', country, id, refreshUrl),
   deleteEmailAccount: (id: number, country = 'GB') => ipcRenderer.invoke('email-accounts:delete', country, id),
-  importEmailFile: (filename: string, contents: string | ArrayBuffer, country = 'GB') => ipcRenderer.invoke('email-accounts:import', country, filename, contents),
+  importEmailFile: (filename: string, contents: string | ArrayBuffer, country = 'GB', id?: string) =>
+    ipcRenderer.invoke('email-accounts:import', country, filename, contents, id),
+  onImportProgress: (callback: (progress: ImportProgress) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, progress: ImportProgress) => callback(progress);
+    ipcRenderer.on('email-accounts:import-progress', listener);
+    return () => ipcRenderer.removeListener('email-accounts:import-progress', listener);
+  },
   start: (accounts: unknown[], concurrency: number, country = 'GB', launchAccount = false, source?: 'account-row') => ipcRenderer.invoke('queue:start', country, accounts, concurrency, launchAccount, source),
   addToWorkbenchQueue: (ids: (number|string)[], country = 'GB') => ipcRenderer.invoke('workbench:add', country, ids),
   clearWorkbenchQueue: (country = 'GB') => ipcRenderer.invoke('workbench:clear', country),

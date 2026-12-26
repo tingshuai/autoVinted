@@ -8,6 +8,23 @@ import time
 import traceback
 import os
 import threading
+import re
+
+
+def reveal_group_root(main, result):
+    from pywinauto.controls.common_controls import TreeViewWrapper
+    tree = main.child_window(auto_id='tvItems', control_type='Tree')
+    tree.wait('visible', timeout=10)
+    native_root = TreeViewWrapper(tree.handle).tree_root()
+    if not native_root or not re.fullmatch(r'所有分组 \[\d+\]', native_root.text()):
+        raise RuntimeError('无法确认心蓝来源分组树的根节点')
+    root = tree.child_window(title_re=r'^所有分组 \[\d+\]$', control_type='TreeItem', visible_only=False)
+    result['groupRootInitiallyVisible'] = root.exists(timeout=0) and root.is_visible()
+    # An earlier group selection can leave the root scrolled off screen. UIA
+    # only finds the visible root, so bring the verified native node into view.
+    native_root.ensure_visible()
+    root.wait('visible', timeout=8)
+    return root
 
 
 def ensure_group(app, main, name, result):
@@ -17,8 +34,7 @@ def ensure_group(app, main, name, result):
         raise RuntimeError('无效的来源分组名称')
     main.set_focus()
     main.type_keys('{ESC}')
-    root = main.child_window(title_re=r'^所有分组 \[\d+\]$', control_type='TreeItem')
-    root.ensure_visible()
+    root = reveal_group_root(main, result)
     # Called only after the main process confirms absence using official groupList.
     root.click_input(button='right')
     time.sleep(.2)
@@ -69,6 +85,31 @@ CHECKS = {
     'chkOpenPOPIMAP': ('自动开启POP和IMAP', 0),
     'chkGetProfile': ('获取用户信息', 0),
 }
+
+
+def open_plugin_manager(app, main, result):
+    plugin = app.window(title='插件管理')
+    for attempt in range(3):
+        main.set_focus()
+        main.type_keys('{ESC}')
+        file_menu = main.child_window(title='文件', control_type='MenuItem')
+        file_menu.click_input()
+        # The WinForms popup is populated asynchronously and is rebuilt on each open.
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            items = [item for item in file_menu.descendants(control_type='MenuItem') if item.is_visible()]
+            names = [(item, item.window_text().strip().rstrip('.…')) for item in items]
+            explicit = [item for item, name in names if name == '插件管理']
+            # BHMailer 1.0.0.636 also exposes the legacy label for this command.
+            matches = explicit or [item for item, name in names if name == '查找邮箱']
+            result['pluginMenuMatches'] = {'attempt': attempt + 1, 'visible': len(items), 'matching': len(matches)}
+            if len(matches) == 1:
+                matches[0].click_input()
+                plugin.wait('visible', timeout=10)
+                return plugin
+            time.sleep(.2)
+    main.type_keys('{ESC}')
+    raise RuntimeError('无法唯一识别插件管理入口')
 
 
 def verify(client, result, group=None):
@@ -150,17 +191,7 @@ def verify(client, result, group=None):
         if options.child_window(auto_id=row['id'], control_type='CheckBox').get_toggle_state() != row['expected']:
             raise RuntimeError('设置在最终复核时发生变化')
     result['steps'].append({'action':'逐项确认实际勾选状态','checked':3,'unchecked':6})
-    main.type_keys('{ESC}')
-    file_menu = main.child_window(title='文件', control_type='MenuItem')
-    file_menu.click_input()
-    # BHMailer 1.0.0.636 paints 插件管理 but reports the legacy 查找邮箱 label via UIA.
-    entries = [c for c in file_menu.descendants(control_type='MenuItem')
-               if c.is_visible() and c.window_text() in ('插件管理...', '插件管理', '查找邮箱...')]
-    if len(entries) != 1:
-        raise RuntimeError('无法唯一识别插件管理入口')
-    entries[0].click_input()
-    plugin = app.window(title='插件管理')
-    plugin.wait('visible', timeout=10)
+    plugin = open_plugin_manager(app, main, result)
     http_items = [c for c in plugin.descendants(control_type='TreeItem') if c.window_text().startswith('HTTP API插件')]
     if len(http_items) != 1:
         raise RuntimeError('无法唯一识别 HTTP API 插件')

@@ -16,7 +16,12 @@ contextBridge.exposeInMainWorld('desktop', {
     setShopStatus: (id, shopStatus, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
     updateRefreshUrl: (id, refreshUrl, country = 'GB') => ipcRenderer.invoke('email-accounts:update-refresh-url', country, id, refreshUrl),
     deleteEmailAccount: (id, country = 'GB') => ipcRenderer.invoke('email-accounts:delete', country, id),
-    importEmailFile: (filename, contents, country = 'GB') => ipcRenderer.invoke('email-accounts:import', country, filename, contents),
+    importEmailFile: (filename, contents, country = 'GB', id) => ipcRenderer.invoke('email-accounts:import', country, filename, contents, id),
+    onImportProgress: (callback) => {
+        const listener = (_event, progress) => callback(progress);
+        ipcRenderer.on('email-accounts:import-progress', listener);
+        return () => ipcRenderer.removeListener('email-accounts:import-progress', listener);
+    },
     start: (accounts, concurrency, country = 'GB', launchAccount = false, source) => ipcRenderer.invoke('queue:start', country, accounts, concurrency, launchAccount, source),
     addToWorkbenchQueue: (ids, country = 'GB') => ipcRenderer.invoke('workbench:add', country, ids),
     clearWorkbenchQueue: (country = 'GB') => ipcRenderer.invoke('workbench:clear', country),

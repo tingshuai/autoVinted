@@ -1,6 +1,7 @@
 import { syncStoredXinlanAccounts } from './xinlan-inventory.js';
 import { prepareXinlanImport } from './xinlan-client.js';
 import { xinlanSourceGroup } from './xinlan-groups.js';
+import type { ImportProgress, ImportStep } from './import-progress.js';
 import { app, BrowserWindow, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -298,12 +299,16 @@ async function getConfig(country: string) {
   return (await getNetworkPairs(database, country))[0];
 }
 
+async function requireCountry(country: string) {
+  await ensureDatabase();
+  if (typeof country !== 'string' || !(await database.query('SELECT 1 FROM countries WHERE code=$1', [country])).rowCount) {
+    throw new Error('国家无效');
+  }
+}
+
 function countryHandler<T extends unknown[]>(channel: string, handler: (country: string, ...args: T) => unknown) {
   ipcMain.handle(channel, async (_event, country: string, ...args: T) => {
-    await ensureDatabase();
-    if (typeof country !== 'string' || !(await database.query('SELECT 1 FROM countries WHERE code=$1', [country])).rowCount) {
-      throw new Error('国家无效');
-    }
+    await requireCountry(country);
     return await handler(country, ...args);
   });
 }
@@ -758,11 +763,7 @@ countryHandler('email-accounts:delete', async (country, id: number) => {
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
 });
-countryHandler('email-accounts:import', async (country, filename: string, input: string | ArrayBuffer) => {
-  const sourceFilename = path.basename(filename);
-  const groupName = xinlanSourceGroup(country, sourceFilename);
-  const preflight = await prepareXinlanImport(groupName);
-  await ensureDatabase();
+async function archiveEmailImport(country: string, sourceFilename: string, input: string | ArrayBuffer) {
   const source = typeof input === 'string' ? Buffer.from(input) : Buffer.from(new Uint8Array(input));
   const contents = source.toString('utf8');
   const parsed = parseTxt(contents);
@@ -794,9 +795,57 @@ countryHandler('email-accounts:import', async (country, filename: string, input:
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
 
-  const receipt = await syncStoredXinlanAccounts(database, country, accounts, { name: groupName, importId });
-  return { imported: accounts.length, verified: receipt.confirmed.length, inventoryError: receipt.error,
-    groupName, groupVerified: receipt.groupVerified, groupError: receipt.groupError, preflight };
+  return { accounts, importId };
+}
+
+ipcMain.handle('email-accounts:import', async (event, country: string, filename: string, input: string | ArrayBuffer, id?: string) => {
+  let step: ImportStep = 'prepare';
+  const report = (status: ImportProgress['status'], detail?: string) => {
+    if (!id || event.sender.isDestroyed()) return;
+    event.sender.send('email-accounts:import-progress', { id, step, status, detail } satisfies ImportProgress);
+  };
+  const advance = (next: ImportStep) => {
+    step = next;
+    report('running');
+  };
+  let imported = 0;
+  let verified = 0;
+  let inventoryError: string | undefined;
+  try {
+    report('running');
+    await requireCountry(country);
+    const sourceFilename = path.basename(filename);
+    const groupName = xinlanSourceGroup(country, sourceFilename);
+    const preflight = await prepareXinlanImport(groupName, () => {
+      report('done', '辅助邮箱设置和 HTTP API 已确认');
+      advance('sourceGroup');
+    });
+    report('done', groupName);
+    advance('archive');
+    const { accounts, importId } = await archiveEmailImport(country, sourceFilename, input);
+    imported = accounts.length;
+    report('done', `已存档 ${imported} 个邮箱，并确认比特浏览器来源分组`);
+    advance('inventory');
+    const receipt = await syncStoredXinlanAccounts(database, country, accounts, { name: groupName, importId }, inventory => {
+      verified = inventory.confirmed.length;
+      inventoryError = inventory.error;
+      report(inventoryError ? (verified ? 'partial' : 'failed') : 'done',
+        [`心蓝已核实 ${verified} 个邮箱`, inventoryError].filter(Boolean).join('。'));
+      if (verified) advance('membership');
+    });
+    if (verified) {
+      report(receipt.groupError ? 'failed' : 'done', receipt.groupError ?? `分组已核实 ${receipt.groupVerified} 个邮箱`);
+    } else {
+      step = 'membership';
+      report('skipped', '没有已核实的邮箱可归组');
+    }
+    return { imported, verified, inventoryError, groupName, groupVerified: receipt.groupVerified, groupError: receipt.groupError, preflight };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : '导入失败';
+    report('failed', reason);
+    if (!imported) throw error;
+    return { imported, verified, inventoryError, groupVerified: 0, groupError: reason };
+  }
 });
 
 countryHandler('worker:restart', () => {

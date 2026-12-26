@@ -9,7 +9,7 @@ import { BhMailerApi } from './bhmailer-api.js';
 
 const execute = promisify(execFile);
 let preparing = false;
-export async function prepareXinlanImport(groupName: string) {
+export async function prepareXinlanImport(groupName: string, onSettingsReady?: () => void) {
   if (preparing) throw new Error('正在确认心蓝设置，请等待当前导入完成。');
   preparing = true;
   try {
@@ -26,6 +26,7 @@ export async function prepareXinlanImport(groupName: string) {
     let settings = await verifyXinlanLiveSettings();
     const api = BhMailerApi.fromEnv();
     if (!api) throw new Error('未配置心蓝 API，未执行导入。');
+    onSettingsReady?.();
     let groups = await api.groups();
     // The native tree can lag or omit rows. API inventory decides whether creation is needed.
     if (!groups.some(group => group.name === groupName)) {
