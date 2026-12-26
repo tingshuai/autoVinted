@@ -7,7 +7,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { xinlanExecutablePath } from './xinlan-settings.js';
 const execute = promisify(execFile);
-const receiptDirectory = 'D:/CodexData/CodexDownloads/desktop-automation/xinlan-settings-receipts';
+const receiptDirectory = process.env.VINTED_XINLAN_UI_RECEIPT_DIR
+    ?? 'D:/CodexData/CodexDownloads/desktop-automation/xinlan-settings-receipts';
 const expected = {
     chkAutoSetAux: 1, chkAutoVerifyEmail: 1, chkAutoFindAuxEmail: 1,
     chkSkipSetProofEmail: 0, chkAutoSetPhone: 0, chkAutoVerifySMS: 0,

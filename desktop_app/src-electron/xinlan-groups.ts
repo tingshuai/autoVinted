@@ -5,6 +5,18 @@ export function xinlanSourceGroup(country: string, filename: string) {
   return `[${country}] ${filename}`;
 }
 
+export async function readXinlanSourceMembers(emails: string[], name: string, api = BhMailerApi.fromEnv()) {
+  if (!api) throw new Error('未配置心蓝 API');
+  const matches = (await api.groups()).filter(group => group.name === name);
+  if (matches.length !== 1 || matches[0].parentId !== 0) throw new Error('心蓝来源分组无法唯一核实');
+  const records = await api.accountRecords();
+  const members = [...records].filter(([, record]) =>
+    Array.isArray(record.groups) && record.groups.includes(matches[0].id)).map(([address]) => address);
+  const found = new Set(members);
+  if (!emails.every(email => found.has(email.trim().toLowerCase()))) throw new Error('心蓝分组成员已变化，无法继续桌面核对');
+  return members;
+}
+
 export async function assignXinlanSourceGroup(emails: string[], name: string, api = BhMailerApi.fromEnv()) {
   if (!api) throw new Error('未配置心蓝 API');
   const groups = await api.groups();

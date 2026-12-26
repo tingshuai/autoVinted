@@ -1,10 +1,7 @@
-export async function ensureImportGroup(client, api, country, filename, verifyRemote = false) {
+async function ensureImportGroup(client, api, country, filename) {
     // Serialize find-or-create across desktop instances using the same business database.
     const groupName = `[${country}] ${filename}`;
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [groupName]);
-    const saved = await client.query('SELECT group_id FROM email_import_groups WHERE country_code=$1 AND filename=$2', [country, filename]);
-    if (saved.rows[0] && !verifyRemote)
-        return saved.rows[0].group_id;
     let groupId;
     for (let page = 0;; page++) {
         const { data } = await api.post('/group/list', { page, pageSize: 100 });

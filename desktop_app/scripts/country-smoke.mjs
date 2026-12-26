@@ -6,6 +6,8 @@ import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
 import pg from 'pg';
 import { workflowStages, migrateCountries } from '../dist-electron/countries.js';
+import { resolveImportGroup } from '../dist-electron/import-groups.js';
+import { BitBrowserApi } from '../dist-electron/adapters.js';
 
 const name = 'autovinted_country_acceptance_' + process.pid;
 const connection = { host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 54329), user: 'autovinted' };
@@ -138,6 +140,13 @@ try {
     await window.desktop.setSystemConfig({ refreshUrl: '', socks5: '' }, 'GB');
     await window.desktop.setSystemConfig({ refreshUrl: 'https://italy.invalid', socks5: 'italy.invalid:1080' }, 'IT');
   });
+  assert.equal((await database.query("SELECT 1 FROM email_import_groups WHERE filename='shared.txt'")).rowCount, 0);
+  assert.deepEqual(groups, []);
+  const api = new BitBrowserApi('http://127.0.0.1:' + bitBrowser.address().port);
+  const itGroup = await resolveImportGroup(database, api, 'IT', 'shared.txt');
+  const gbGroup = await resolveImportGroup(database, api, 'GB', 'shared.txt');
+  assert.equal(await resolveImportGroup(database, api, 'GB', 'shared.txt'), gbGroup);
+  assert.notEqual(itGroup,gbGroup);
   const importGroups = (await database.query("SELECT * FROM email_import_groups WHERE filename='shared.txt' ORDER BY country_code")).rows;
   assert.deepEqual(importGroups, [
     { country_code: 'GB', filename: 'shared.txt', group_id: 'group-2' },

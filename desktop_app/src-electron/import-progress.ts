@@ -18,6 +18,11 @@ export type ImportProgress = {
 
 export type ImportResult = {
   imported: number;
+  skipped: number;
+  resumed: number;
+  importId?: number;
+  groupName?: string;
+  preflight?: unknown;
   verified: number;
   inventoryError?: string;
   groupVerified: number;

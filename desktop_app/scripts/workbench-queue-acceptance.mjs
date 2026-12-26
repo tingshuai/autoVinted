@@ -16,7 +16,10 @@ const directory=await mkdtemp('D:/CodexData/CodexDownloads/vinted-test-evidence/
 const chrome='D:/CodexData/CodexDownloads/playwright-browsers/chromium-1259/chrome-win64/chrome.exe';
 const emit=(action,data={})=>console.log('EVIDENCE '+JSON.stringify({action,fixture:true,country:'GB',...data}));
 const profiles=new Map(), browsers=new Map(), submissions=[], opened=[];
+const groups=[], windowActions=[];
 const waitForConfig=process.env.VINTED_FIXTURE_WAITING_PAIR==='1';
+const delayedBan=process.env.VINTED_FIXTURE_DELAYED_BAN==='1';
+const appealSubmissions=[], acceptedPrivacy=[];
 const heldId='fixture-manually-held';
 let holdSecondPair=waitForConfig;
 let app, db, created=false, releaseSubmit;
@@ -30,9 +33,20 @@ const api=createServer(async (request,response)=>{
     const payload=JSON.parse(raw||'{}');
     let data={};
     switch(request.url){
+    case '/group/list': data={list:groups,totalNum:groups.length};break;
+    case '/group/add': {
+      assert.equal(payload.groupName,'[GB] queue-fixture.txt');
+      assert.equal(groups.length,0,'The next window must reuse the first group');
+      data={id:'fixture-group',groupName:payload.groupName};
+      groups.push(data);
+      windowActions.push('group-add');
+      break;
+    }
     case '/browser/list': data={list:[{id:'baseline',name:'VintedDesktop-Profile-001'},...profiles.values()]};break;
     case '/browser/fingerprint/random': data={webGLManufacturer:'AMD',webGLRender:'AMD fixture'};break;
     case '/browser/update': {
+      assert.equal(payload.groupId,'fixture-group');
+      windowActions.push('profile-create');
       const id='fixture-'+(++sequence);
       data={id}; profiles.set(id,{...payload,id,seq:sequence});break;
     }
@@ -46,23 +60,48 @@ const api=createServer(async (request,response)=>{
       browsers.set(id,context);
       opened.push(id);
       let email='';
+      let showBan=false, appealBody='';
+      if (delayedBan) await context.exposeBinding('acceptFixturePrivacy', () => acceptedPrivacy.push(email));
       await context.route(/^https?:\/\//,route=>route.abort());
       await context.route('https://www.vinted.co.uk/**',async route=>{
         const url=new URL(route.request().url());
         let body='';
         if (route.request().method()==='POST'){
+          if (delayedBan && url.pathname==='/inbox/ban') {
+            appealBody=new URLSearchParams(route.request().postData()).get('message');
+            appealSubmissions.push(email);
+            return route.fulfill({contentType:'text/html',body:`<html lang="en"><p>${appealBody}</p><p>Our team has received your appeal.</p></html>`});
+          }
           assert.equal(url.pathname,'/submit');
           email=new URLSearchParams(route.request().postData()).get('email');
           submissions.push(email);
           if(email==='manual-first@example.invalid')await holdSubmit;
-          body='<script>location.replace("/users/verification/phone")</script>';
+          if (delayedBan) {
+            setTimeout(()=>{showBan=true;}, 40_000).unref();
+            body='<h1>Registration is processing</h1><script>setTimeout(() => location.replace("/main/banned"), 40000)</script>';
+          } else body='<script>location.replace("/users/verification/phone")</script>';
         }else if (url.pathname==='/')body='<header><a href="/member/register/select_type">Sign up | Log in</a></header>';
         else if(url.pathname==='/member/register/select_type')body='<a data-testid="auth-select-type--register-email" href="/member/register/email">email</a>';
-        else if(url.pathname==='/member/register/email')body='<form action="/submit" method="post"><input name="login"><input type="email" name="email"><input type="password" name="password" minlength="8"><label><input type="checkbox">I accept terms</label><button>Continue</button></form>';
+        else if(url.pathname==='/member/register/email')body='<form action="/submit" method="post"><input name="login"><input type="email" name="email"><input type="password" name="password" minlength="8"><label for="queue-fixture-terms"><input id="queue-fixture-terms" type="checkbox">I accept terms</label><button>Continue</button></form>';
         else if(url.pathname==='/users/verification/phone')body='<h1>Add a phone number to secure your account</h1>';
         else if(url.pathname==='/wallet/setup')body='<p>Your Vinted Balance is managed by VintedPay, a licensed payment service provider.</p>';
-        else if(url.pathname==='/settings/account')body='<p>'+email+'</p><p>Add a phone number</p>';
-        else if(url.pathname==='/inbox')body='<h1>Inbox</h1>';
+        else if(url.pathname==='/settings/account')body=delayedBan
+          ? '<script>location.replace("/member/register/select_type")</script>' : '<p>'+email+'</p><p>Add a phone number</p>';
+        else if(url.pathname==='/main/banned'&&delayedBan) {
+          body='<h1>Your account is blocked</h1><a href="/inbox">Go to Inbox</a>';
+          if(email==='manual-first@example.invalid') body+=`
+            <div id="onetrust-consent-sdk" hidden style="position:fixed;inset:0;background:#ddd;z-index:10">
+              <h2>Your privacy preferences</h2><button id="onetrust-accept-btn-handler"
+                onclick="document.querySelector('#onetrust-consent-sdk').hidden=true;acceptFixturePrivacy()">Accept all</button>
+            </div><script>setTimeout(() => document.querySelector('#onetrust-consent-sdk').hidden=false, 250)</script>`;
+        }
+        else if(url.pathname==='/inbox')body=delayedBan && showBan
+          ? '<a data-testid="inbox-list-item-description" href="/inbox/ban">Account banned</a>' : '<h1>Inbox</h1>';
+        else if(url.pathname==='/inbox/ban'&&delayedBan)body='<div data-testid="conversation-content"><div><p>Your account has been permanently banned</p></div></div><a href="/dsa/appeal_education?conversation_id=ban">appeal</a>';
+        else if(url.pathname==='/dsa/appeal_education'&&delayedBan)body=url.searchParams.has('view')
+          ? '<form action="/dsa/notice_appeal"><label><input type="checkbox" required>I acknowledge and wish to continue</label><button>Continue</button></form>'
+          : '<form action="/dsa/appeal_education"><input type="hidden" name="view" value="conditions"><label><input type="checkbox" required>None of the above apply to my case</label><button>Continue</button></form>';
+        else if(url.pathname==='/dsa/notice_appeal'&&delayedBan)body='<h1>Appeal a decision</h1><form method="post" action="/inbox/ban"><textarea name="message" maxlength="2000"></textarea><button>Submit appeal</button></form>';
         else throw Error('Unexpected fixture request '+url.pathname);
         await route.fulfill({contentType:'text/html',body:'<html lang="en"><title>Vinted | queue fixture</title><body>'+body+'</body></html>'});
       });
@@ -75,7 +114,7 @@ const api=createServer(async (request,response)=>{
       break;
     }
     case '/r/queue-fixture-a':
-    case '/r/queue-fixture-b': response.end(JSON.stringify({status:'ok'}));return;
+    case '/r/queue-fixture-b': windowActions.push('refresh');response.end(JSON.stringify({status:'ok'}));return;
     default: throw Error('Unexpected fixture API request: '+request.url);
     }
     response.end(JSON.stringify({success:true,data}));
@@ -115,13 +154,19 @@ try {
   await page.evaluate(()=>window.desktop.listEmailAccounts('GB'));
   const source='queue-fixture.txt';
   const batch=(await db.query("INSERT INTO email_imports(filename,country_code) VALUES($1,'GB') RETURNING id",[source])).rows[0].id;
-  await db.query("INSERT INTO email_import_groups(country_code,filename,group_id) VALUES('GB',$1,'fixture-group')",[source]);
   const ids={};
   for(const [label,eligible] of [['manual-first',true],['manual-next',true],['automatic',true],['already',false]]){
     const email=`${label}@example.invalid`;
     const fields={shop_email:{value:email},shop_status:{value:eligible?'未注册':'已注册'}};
     const row=(await db.query("INSERT INTO email_accounts(import_id,email,country_code,fields) VALUES($1,$2,'GB',$3) RETURNING id",[batch,email,fields])).rows[0];
     ids[label]=row.id;
+  }
+  if (delayedBan) {
+    const other=(await db.query("INSERT INTO email_imports(filename,country_code) VALUES('queue-other.txt','GB') RETURNING id")).rows[0].id;
+    for (const label of ['manual-first','manual-next']) {
+      await assert.rejects(db.query("INSERT INTO email_accounts(import_id,email,country_code) VALUES($1,$2,'GB')",
+        [other,` ${label.toUpperCase()}@EXAMPLE.INVALID `]),{code:'23505',constraint:'email_accounts_country_email_unique'});
+    }
   }
   await db.query(`INSERT INTO email_accounts(import_id,email,country_code,fields)
     SELECT $1,'registered-'||n||'@example.invalid','GB','{"shop_status":{"value":"已注册"}}'::jsonb
@@ -159,7 +204,32 @@ try {
   await expect(tasks).toHaveCount(2);
   await expect(tasks.nth(0).locator('td').first()).toHaveText(ids['manual-first']);
   await expect(tasks.nth(1).locator('td').first()).toHaveText(ids['manual-next']);
+  assert.equal(groups.length,0,'Enqueuing accounts must not create a window group');
   emit('Actual sticky checkbox, page selection, eligibility gate and manual enqueue order',{ids,screenshot});
+  if (delayedBan) {
+    await page.getByRole('combobox',{name:'并发上限'}).click();
+    await page.getByRole('option',{name:'2',exact:true}).click();
+    await start.click();
+    await expect.poll(()=>submissions.length,{timeout:45_000}).toBe(2);
+    releaseSubmit();
+    await expect.poll(async()=> (await db.query("SELECT count(*)::int n FROM desktop_auto_appeals WHERE state='done'")).rows[0].n,{timeout:160_000}).toBe(2);
+    await expect.poll(()=>browsers.size,{timeout:20_000}).toBe(0);
+    const readRuns=async()=> (await db.query("SELECT stage,status FROM country_workflow_runs ORDER BY id")).rows;
+    await expect.poll(readRuns).toEqual([{stage:'launch',status:'completed'},{stage:'launch',status:'completed'}]);
+    const runs=await readRuns();
+    assert.deepEqual(runs,[{stage:'launch',status:'completed'},{stage:'launch',status:'completed'}]);
+    for(const actions of [submissions,appealSubmissions]) assert.deepEqual(actions.sort(),['manual-first@example.invalid','manual-next@example.invalid']);
+    assert.deepEqual(acceptedPrivacy,['manual-first@example.invalid']);
+    assert.deepEqual(recordFailure,[]);
+    const latest=(await db.query(`SELECT id, fields->'shop_status'->>'value' AS status, bitbrowser_window_id,
+      fields->'shop_name'->>'value' IS NOT NULL AS username_saved FROM email_accounts WHERE id=ANY($1::bigint[]) ORDER BY id`,
+    [[ids['manual-first'],ids['manual-next']]])).rows;
+    assert.deepEqual(latest.map(row=>[row.status,!!row.bitbrowser_window_id,row.username_saved]),
+      [['已申诉',true,true],['已申诉',true,true]]);
+    await expect.poll(async()=> (await db.query('SELECT count(*)::int n FROM desktop_network_windows')).rows[0].n).toBe(0);
+    emit('Late bans resumed appeals in the original Workers; the database rejected duplicate emails before dispatch',
+      {ids,submissions,appealSubmissions,acceptedPrivacy,runs,fixtureDirectory:directory});
+  } else {
   const heldToken=randomUUID();
   if (waitForConfig) {
     // Reserve both in order and release the first. The second represents an
@@ -174,6 +244,9 @@ try {
   await page.getByRole('option',{name:waitForConfig?'2':'1',exact:true}).click();
   await start.click();
   await expect.poll(()=>submissions.slice(),{timeout:35_000}).toEqual(['manual-first@example.invalid']);
+  assert.deepEqual(windowActions.slice(0,3),['refresh','group-add','profile-create']);
+  assert.equal((await db.query("SELECT group_id FROM email_import_groups WHERE country_code='GB' AND filename=$1",[source])).rows[0]?.group_id,'fixture-group');
+  emit('Network preparation preceded source group creation and window creation',{actions:windowActions.slice(0,3)});
   if (waitForConfig) {
     await expect.poll(()=>page.evaluate(async id=>(await window.desktop.getCountryEvents('GB'))
       .some(e=>e.type==='task-state'&&String(e.row)===id&&e.active),ids['manual-next'])).toBe(true);
@@ -212,6 +285,7 @@ try {
   await expect(start).toBeDisabled();
   assert.deepEqual(submissions,['manual-first@example.invalid','manual-next@example.invalid','automatic@example.invalid']);
   assert.deepEqual(recordFailure,[]);
+  assert.equal(groups.length,1,'All windows from the same file must reuse its group');
   for(const label of ['manual-first','manual-next','automatic']){
     const fields=await read(label);
     assert.equal(fields.registration_confirmed.value,'true');
@@ -219,6 +293,7 @@ try {
     assert.equal(fields.payment_method.value,'VintedPay');
   }
   emit('Empty queue discovered the remaining eligible account and ran the same real Worker through registration, readback and cleanup',{ids,submitted:submissions.length,leases:0});
+  }
 } finally {
   releaseSubmit();
   await app?.close().catch(()=>{});

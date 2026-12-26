@@ -9,8 +9,10 @@ export async function clickRegistrationControl(target, options) {
     await target.click(options);
 }
 /** The appeal flow pauses before every actual link, button and checkbox action. */
-export async function clickAppealControl(target, options) {
+export async function clickAppealControl(target, options, beforeClick) {
     await wait(500, 1100);
+    if (beforeClick)
+        await beforeClick();
     await target.click(options);
 }
 export async function pressAppealCheckbox(target) {
@@ -18,8 +20,10 @@ export async function pressAppealCheckbox(target) {
     await target.press('Space', { timeout: 10000 });
 }
 /** Focus after a pause, settle, then produce one keyboard event per character. */
-export async function enterAppealText(input, value) {
+export async function enterAppealText(input, value, beforeFocus) {
     await wait(450, 850);
+    if (beforeFocus)
+        await beforeFocus();
     await input.click({ timeout: 10000 });
     await wait(250, 500);
     await input.fill('');

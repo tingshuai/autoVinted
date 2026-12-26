@@ -2,6 +2,7 @@ import { inspectAccountSession } from './login.js';
 import { registrationFormRejection } from './registration-result.js';
 import {scenarioScreenshot} from './registration-evidence.js';
 import { clickRegistrationControl, enterRegistrationText } from './human-input.js';
+import { acceptVintedPrivacy, hasSecurityChallenge } from './privacy-consent.js';
 export type RegistrationPreparation = {
   stage: 'email-form' | 'waiting-user-input';
   emailEntered: boolean;
@@ -87,8 +88,8 @@ const commonPaths = {
 
 const countryPages = { GB: commonPaths, IT: commonPaths };
 const languages = {
-  en: { consent: /^Accept all$/i, entry: /^Sign up\s*\|\s*Log in$/i, email: /^email$/i, submit: /^Continue$/i, blocked: /^Your account is blocked$/i, verify: /^(?:Verify|Confirm) your (?:email|phone)|^Check your (?:email|inbox)/i },
-  it: { consent: /^Accetta tutt[oi]$/i, entry: /^(?:Iscriviti|Registrati)\s*\|\s*Accedi$/i, email: /^e-?mail$/i, submit: /^Continua$/i, blocked: /^Il tuo account è (?:stato )?bloccato$/i, verify: /^(?:Verifica|Conferma) (?:la tua email|il tuo numero)|^Controlla la tua email/i },
+  en: { entry: /^Sign up\s*\|\s*Log in$/i, email: /^email$/i, submit: /^Continue$/i, blocked: /^Your account is blocked$/i, verify: /^(?:Verify|Confirm) your (?:email|phone)|^Check your (?:email|inbox)/i },
+  it: { entry: /^(?:Iscriviti|Registrati)\s*\|\s*Accedi$/i, email: /^e-?mail$/i, submit: /^Continua$/i, blocked: /^Il tuo account è (?:stato )?bloccato$/i, verify: /^(?:Verifica|Conferma) (?:la tua email|il tuo numero)|^Controlla la tua email/i },
 };
 
 async function uniqueVisible(locator: Locator) {
@@ -127,7 +128,7 @@ export async function registerEmail(
     observedCases.add(key);
     await step(name,async()=>{},await scenarioScreenshot(page,{email:options.email,action:name},key));
   };
-  const securityChallenge = () => page.locator('[data-testid="captcha"], iframe[title*="captcha" i], iframe[title="Verification system"], iframe[src*="captcha-delivery.com/"]').filter({visible:true}).count();
+  const securityChallenge = () => hasSecurityChallenge(page);
   const inspect = async (): Promise<RegistrationResult> => {
     let end = Date.now() + deadlineMs + 8000;
     let current = '';
@@ -239,20 +240,8 @@ export async function registerEmail(
     return lang?.toLowerCase().startsWith('it') || (!lang && options.country === 'IT') ? languages.it : languages.en;
   }
   async function consent() {
-    if (await securityChallenge()) return false;
-    const button = await uniqueVisible(page.locator('#onetrust-accept-btn-handler, #didomi-notice-agree-button'))
-      ?? await uniqueVisible(page.getByRole('button', { name: (await labels()).consent }));
-    if (!button) return false;
-    await observeScenario('记录隐私弹窗场景','cookie-consent');
-    await step('接受隐私弹窗', async () => {
-      try { await clickRegistrationControl(button, { timeout: 2000 }); }
-      catch (error) {
-        if (await securityChallenge()) return;
-        throw error;
-      }
-      await button.waitFor({ state: 'hidden', timeout: 3000 });
-    });
-    return true;
+    location();
+    return acceptVintedPrivacy(page, step, 'registration');
   }
   async function locate(action: () => Promise<Locator | null>, pointerAction = true) {
     const end = Date.now() + deadlineMs;

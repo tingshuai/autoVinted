@@ -1,15 +1,10 @@
 import type { Pool, PoolClient } from 'pg';
 import { BitBrowserApi } from './adapters.js';
 
-export async function ensureImportGroup(client: PoolClient, api: BitBrowserApi, country: string, filename: string, verifyRemote = false) {
+async function ensureImportGroup(client: PoolClient, api: BitBrowserApi, country: string, filename: string) {
   // Serialize find-or-create across desktop instances using the same business database.
   const groupName = `[${country}] ${filename}`;
   await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [groupName]);
-  const saved = await client.query<{ group_id: string }>(
-    'SELECT group_id FROM email_import_groups WHERE country_code=$1 AND filename=$2', [country, filename],
-  );
-  if (saved.rows[0] && !verifyRemote) return saved.rows[0].group_id;
-
   let groupId: string | undefined;
   for (let page = 0; ; page++) {
     const { data } = await api.post('/group/list', { page, pageSize: 100 });

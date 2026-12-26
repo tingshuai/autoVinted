@@ -1,3 +1,5 @@
+import { verifyVintedPage } from './registration.js';
+import { acceptVintedPrivacy } from './privacy-consent.js';
 export function banInterval(submittedAt, bannedAt, estimated = false) {
     const start = Date.parse(submittedAt ?? ''), end = Date.parse(bannedAt ?? '');
     if (!Number.isFinite(start))
@@ -27,7 +29,7 @@ export function messageTimestamp(title, timeZone) {
     }
     return new Date(utc).toISOString();
 }
-export async function collectBanTiming(page, platformUrl, fields, result, restoreFocus = true) {
+export async function collectBanTiming(page, platformUrl, fields, result, restoreFocus = true, step) {
     if (result.status !== '已封禁')
         return result;
     const submittedAt = result.registrationSubmittedAt ?? fields.registration_submitted_at ?? undefined;
@@ -39,9 +41,19 @@ export async function collectBanTiming(page, platformUrl, fields, result, restor
         try {
             probe = await page.context().newPage();
             await probe.goto(new URL('/inbox', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 15000 });
+            verifyVintedPage(probe.url(), platformUrl);
             const notice = probe.getByTestId('inbox-list-item-description').filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
             await notice.first().waitFor({ timeout: 12000 });
-            await notice.first().click({ timeout: 3000 });
+            const consent = () => acceptVintedPrivacy(probe, step ?? ((_name, operation) => operation()), 'ban-review');
+            await consent();
+            try {
+                await notice.first().click({ timeout: 3000 });
+            }
+            catch (error) {
+                if (!(error instanceof Error) || error.name !== 'TimeoutError' || !await consent())
+                    throw error;
+                await notice.first().click({ timeout: 3000 });
+            }
             const content = probe.getByTestId('conversation-content');
             await content.waitFor({ timeout: 12000 });
             await content.getByText(/permanently ban|account.*bloccato/i).first().waitFor({ timeout: 8000 });

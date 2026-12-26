@@ -1,8 +1,9 @@
 import { syncStoredXinlanAccounts } from './xinlan-inventory.js';
 import { prepareXinlanImport } from './xinlan-client.js';
 import { verifyXinlanDesktopGroup } from './xinlan-settings-ui.js';
-import { xinlanSourceGroup } from './xinlan-groups.js';
-import type { ImportProgress, ImportStep } from './import-progress.js';
+import { readXinlanSourceMembers, xinlanSourceGroup } from './xinlan-groups.js';
+import type { ImportProgress, ImportResult, ImportStep } from './import-progress.js';
+import { archiveNewEmails, initializeEmailImportIdentity, planEmailImport, prepareEmailSource, withEmailImportLock } from './email-import.js';
 import { app, BrowserWindow, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -14,10 +15,10 @@ import pg from 'pg';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
-import { accountForRegistration, parseTxt, toStructuredAccount } from './shared.js';
+import { accountForRegistration, parseTxt } from './shared.js';
 import { IpRefresh } from './ip-refresh.js';
 import { AccountLocks, type AccountResource } from './account-locks.js';
-import { ensureImportGroup, resolveImportGroup } from './import-groups.js';
+import { resolveImportGroup } from './import-groups.js';
 import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
@@ -53,6 +54,11 @@ function publishWorkbench(country: string) {
 const openingApi = new BitBrowserApi();
 function hasHistoricalRegistration(fields: NonNullable<Parameters<typeof registrationEligibility>[0]>) {
   return registrationEligibility(fields) === 'registered' || Boolean(fieldValue(fields, 'registration_submitted_at'));
+}
+async function assertWindowOwner(country: string, row: string | number, windowId: string) {
+  const conflict = await database.query(`SELECT 1 FROM email_accounts WHERE bitbrowser_window_id=$3
+    AND (country_code,id) IS DISTINCT FROM ($1::text,$2::bigint) LIMIT 1`, [country,row,windowId]);
+  if (conflict.rowCount) throw new Error('比特浏览器窗口已绑定其他账号，请先核对窗口归属');
 }
 let reconcilingNetwork = false;
 let legacyOwnership: Promise<void> | undefined;
@@ -112,6 +118,7 @@ async function reconcileNetworkWindows() {
 
 async function assignNetwork(run: TaskRun, resource: AccountResource, keepOpen: boolean, wait = false) {
   if (run.network) return;
+  if (resource.windowId) await assertWindowOwner(run.country, resource.row, resource.windowId);
   await ensureBitBrowser(openingApi);
   await recoverOpenNetworkWindows();
   while (!shuttingDown && !run.finishing && !run.stopped) {
@@ -269,6 +276,7 @@ async function initializeDatabase() {
     await migrateRegistrationFacts(client);
     await initializeBanReviews(client);
     await initializeAutoAppeals(client);
+    await initializeEmailImportIdentity(client);
     await recoverAutoAppeals(client);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('payment_method', jsonb_build_object('label','支付方式','value',NULL::text)) WHERE NOT fields ? 'payment_method'`);
     await client.query(`UPDATE email_accounts SET fields=fields || jsonb_build_object('ban_interval', jsonb_build_object('label','封禁间隔','value',NULL::text)) WHERE NOT fields ? 'ban_interval'`);
@@ -489,7 +497,7 @@ async function runDueAutoAppeal() {
       await finishRun(task,'cancelled');
       return;
     }
-    const result=await database.query(`SELECT id,bitbrowser_window_id,fields->'appeal_attempt' AS pending
+    const result=await database.query(`SELECT id,bitbrowser_window_id,bitbrowser_window_seq,fields->'appeal_attempt' AS pending
       FROM email_accounts WHERE country_code=$1 AND id=$2 AND bitbrowser_window_id=$3
       AND fields->'shop_status'->>'value'='已封禁'`,[job.country_code,job.account_id,job.window_id]);
     if(!result.rows[0])throw new Error('自动申诉账号状态或绑定窗口已变化');
@@ -530,12 +538,32 @@ function launchWorker(run?:TaskRun) {
       const respond=(error?:string, retainUntil?:number)=>sendWorkerReply(child,{type:'ip-refresh-result',requestId:message.requestId,error,retainUntil});
       void Promise.resolve().then(()=>refreshForRun(run)).then(until=>respond(undefined,until),(error:Error)=>respond(error.message));return;
     }
+    if (message.type === 'window-group-request') {
+      const respond = (groupId?: string, error?: string) => sendWorkerReply(child, {
+        type: 'window-group-result', requestId: message.requestId, groupId, error,
+      });
+      void (async () => {
+        if (!run.network || run.stopped || !locks.owns(run.token, message.row)) {
+          throw new Error('分组请求不属于本次窗口任务');
+        }
+        const { rows: [account] } = await database.query<{ filename: string }>(`
+          SELECT i.filename FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
+          WHERE e.id=$1 AND e.country_code=$2`, [message.row, country]);
+        if (run.finishing || run.stopped || !account) throw new Error('窗口任务已停止或找不到来源文件');
+        return resolveImportGroup(database, openingApi, country, account.filename);
+      })().then(groupId => respond(groupId), error => respond(undefined, error instanceof Error ? error.message : String(error)));
+      return;
+    }
     if (message.type === 'network-window-bind') {
-      void database.query('UPDATE desktop_network_windows SET window_id=$2 WHERE run_token=$1 RETURNING pair_key',
-        [run.token, message.windowId]).then(result => {
+      void (async () => {
+        if (!locks.owns(run.token,message.row)) throw new Error('窗口绑定不属于本次账号任务');
+        await assertWindowOwner(country,message.row,message.windowId);
+        locks.bind(run.token,message.row,message.windowId);
+        const result = await database.query('UPDATE desktop_network_windows SET window_id=$2 WHERE run_token=$1 AND account_id=$3 RETURNING pair_key',
+          [run.token, message.windowId, message.row]);
         if (!result.rowCount) throw new Error('窗口没有有效的网络配置占用');
         sendWorkerReply(child,{type:'binding-result',requestId:message.requestId,ok:true});
-      }).catch(() => sendWorkerReply(child,{type:'binding-result',requestId:message.requestId,ok:false,error:'无法保存网络配置与窗口绑定'}));
+      })().catch(error => sendWorkerReply(child,{type:'binding-result',requestId:message.requestId,ok:false,error:error instanceof Error ? error.message : String(error)}));
       return;
     }
     if(message.type==='account-task-finished') return;
@@ -631,6 +659,7 @@ function launchWorker(run?:TaskRun) {
         const number = String(message.adPhoneNumber ?? '').trim();
         const windowId = String(message.windowId ?? '').trim();
         if (!number || !windowId) throw new Error('BitBrowser 窗口绑定信息不完整');
+      await assertWindowOwner(country,message.row,windowId);
         locks.bind(run.token,message.row,windowId);
         const result = await database.query(`UPDATE email_accounts SET fields=jsonb_set(COALESCE(fields,'{}'::jsonb),'{ad_phone_number}',jsonb_build_object('label','AD/手机编号','value',$2::text),true), bitbrowser_window_id=$3, bitbrowser_window_seq=$4 WHERE id=$1 AND country_code=$5 RETURNING id, bitbrowser_window_id, bitbrowser_window_seq`, [message.row, number, windowId, message.windowSeq || null, country]);
         if (!result.rowCount) throw new Error('邮箱账号不存在');
@@ -764,42 +793,7 @@ countryHandler('email-accounts:delete', async (country, id: number) => {
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
 });
-async function archiveEmailImport(country: string, sourceFilename: string, input: string | ArrayBuffer) {
-  const source = typeof input === 'string' ? Buffer.from(input) : Buffer.from(new Uint8Array(input));
-  const contents = source.toString('utf8');
-  const parsed = parseTxt(contents);
-  const parsedAccounts = parsed.rows.map(row => toStructuredAccount({ ...row.fields, country }));
-  if (!parsedAccounts.length) {
-    const emails = [...new Set((contents.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? []).map(value => value.toLowerCase()))];
-    parsedAccounts.push(...emails.map(email => toStructuredAccount({ shop_email: email, country })));
-  }
-  const seen = new Set<string>();
-  const accounts = parsedAccounts.filter(account => {
-    const address = account.shop_email.value?.trim().toLowerCase();
-    if (!address || seen.has(address)) return false;
-    seen.add(address);
-    return true;
-  });
-  if (!accounts.length) throw new Error('文件中没有找到有效邮箱地址');
-  const client = await database.connect();
-  let importId: number;
-  try {
-    await client.query('BEGIN');
-    const batch = await client.query('INSERT INTO email_imports(filename,email_count,country_code,source_contents) VALUES($1,$2,$3,$4) RETURNING id', [sourceFilename, accounts.length, country, source]);
-    importId = Number(batch.rows[0].id);
-    for (const account of accounts) {
-      const email = account.shop_email.value;
-      if (email) await client.query('INSERT INTO email_accounts(import_id,email,fields,country_code) VALUES($1,$2,$3::jsonb,$4)', [batch.rows[0].id, email, JSON.stringify(account), country]);
-    }
-    await ensureImportGroup(client, new BitBrowserApi(), country, sourceFilename, true);
-    await client.query('COMMIT');
-  } catch (error) { await client.query('ROLLBACK'); throw error; }
-  finally { client.release(); }
-
-  return { accounts, importId };
-}
-
-ipcMain.handle('email-accounts:import', async (event, country: string, filename: string, input: string | ArrayBuffer, id?: string) => {
+ipcMain.handle('email-accounts:import', async (event, country: string, filename: string, input: string | ArrayBuffer, id?: string): Promise<ImportResult> => {
   let step: ImportStep = 'prepare';
   const report = (status: ImportProgress['status'], detail?: string) => {
     if (!id || event.sender.isDestroyed()) return;
@@ -809,61 +803,104 @@ ipcMain.handle('email-accounts:import', async (event, country: string, filename:
     step = next;
     report('running');
   };
-  let imported = 0;
-  let verified = 0;
-  let inventoryError: string | undefined;
-  try {
-    report('running');
-    await requireCountry(country);
-    const sourceFilename = path.basename(filename);
-    const groupName = xinlanSourceGroup(country, sourceFilename);
-    const preflight = await prepareXinlanImport(groupName, () => {
-      report('done', '辅助邮箱设置和 HTTP API 已确认');
-      advance('sourceGroup');
-    });
-    report('done', groupName);
-    advance('archive');
-    const { accounts, importId } = await archiveEmailImport(country, sourceFilename, input);
-    imported = accounts.length;
-    report('done', `已存档 ${imported} 个邮箱，并确认比特浏览器来源分组`);
-    advance('inventory');
-    const receipt = await syncStoredXinlanAccounts(database, country, accounts, { name: groupName, importId }, inventory => {
-      verified = inventory.confirmed.length;
-      inventoryError = inventory.error;
-      report(inventoryError ? (verified ? 'partial' : 'failed') : 'done',
-        [`心蓝已核实 ${verified} 个邮箱`, inventoryError].filter(Boolean).join('。'));
-      if (verified) advance('membership');
-    });
-    if (verified) {
-      report(receipt.groupError ? 'failed' : 'done', receipt.groupError ?? `分组已核实 ${receipt.groupVerified} 个邮箱`);
-    } else {
-      step = 'membership';
-      report('skipped', '没有已核实的邮箱可归组');
-    }
-    let desktopVerified = 0;
-    let desktopError: string | undefined;
-    if (receipt.groupMembers) {
-      advance('desktopGroup');
-      try {
-        const desktop = await verifyXinlanDesktopGroup(groupName, receipt.groupMembers);
-        desktopVerified = desktop.count;
-        report('done', `桌面分组与 API 一致，已核对 ${desktopVerified} 个邮箱`);
-      } catch (error) {
-        desktopError = error instanceof Error ? error.message : '心蓝桌面分组核对失败';
-        report('failed', desktopError);
+  report('running');
+  await requireCountry(country);
+  const source = prepareEmailSource(country,input);
+  return withEmailImportLock(database, async client => {
+    const plan = await planEmailImport(client,country,source);
+    const result: ImportResult = { imported:0, skipped:plan.skipped, resumed:0, verified:0, groupVerified:0, desktopVerified:0 };
+    if (plan.kind === 'skip') {
+      if (plan.batch) result.importId = Number(plan.batch.id);
+      for (const phase of ['prepare','sourceGroup','archive','inventory','membership','desktopGroup'] as const) {
+        step = phase;
+        report('skipped', phase === 'archive' && plan.batch ? `复用原批次 #${plan.batch.id}` : '没有新增邮箱或待同步步骤');
       }
-    } else {
-      step = 'desktopGroup';
-      report('skipped', '心蓝 API 分组尚未核实');
+      return result;
     }
-    return { imported, verified, inventoryError, groupName, groupVerified: receipt.groupVerified,
-      groupError: receipt.groupError, preflight, desktopVerified, desktopError };
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : '导入失败';
-    report('failed', reason);
-    if (!imported) throw error;
-    return { imported, verified, inventoryError, groupVerified: 0, groupError: reason, desktopVerified: 0 };
-  }
+
+    let importId = plan.batch ? Number(plan.batch.id) : undefined;
+    if (importId) {
+      result.importId = importId;
+      result.resumed = plan.accounts.length;
+      result.skipped -= result.resumed;
+    }
+    try {
+      const sourceFilename = plan.batch?.filename ?? path.basename(filename);
+      const groupName = xinlanSourceGroup(country,sourceFilename);
+      result.groupName = groupName;
+      let members: string[] | undefined;
+      if (plan.kind === 'desktop') {
+        for (const phase of ['prepare','sourceGroup','archive','inventory','membership'] as const) {
+          step = phase;
+          report('skipped', phase === 'archive' ? `复用原批次 #${importId}` : '本批次已完成心蓝 API 核对');
+        }
+        advance('desktopGroup');
+        members = await readXinlanSourceMembers(plan.accounts.map(account => account.shop_email.value!), groupName);
+        result.verified = result.groupVerified = plan.accounts.length;
+      } else {
+        result.preflight = await prepareXinlanImport(groupName, () => {
+          report('done','辅助邮箱设置和 HTTP API 已确认');
+          advance('sourceGroup');
+        });
+        report('done',groupName);
+        if (!importId) {
+          advance('archive');
+          importId = await archiveNewEmails(client,country,sourceFilename,source.source,plan.accounts);
+          result.importId = importId;
+          result.imported = plan.accounts.length;
+          report('done', `已存档原文件和 ${result.imported} 个新增邮箱，跳过 ${result.skipped} 条重复记录`);
+        } else {
+          step = 'archive';
+          report('skipped', `复用原批次 #${importId}，继续同步 ${result.resumed} 个邮箱`);
+        }
+        advance('inventory');
+        const receipt = await syncStoredXinlanAccounts(database,country,plan.accounts,{name:groupName,importId},inventory => {
+          result.verified = inventory.confirmed.length;
+          result.inventoryError = inventory.error;
+          report(inventory.error ? inventory.confirmed.length ? 'partial' : 'failed' : 'done',
+            [`心蓝已核实 ${result.verified} 个邮箱`,inventory.error].filter(Boolean).join('。'));
+          if (result.verified) advance('membership');
+        });
+        result.groupError = receipt.groupError;
+        result.groupVerified = receipt.groupVerified;
+        if (result.verified) {
+          report(receipt.groupError ? 'failed' : 'done', receipt.groupError ?? `分组已核实 ${receipt.groupVerified} 个邮箱`);
+        } else {
+          step = 'membership';
+          report('skipped','没有已核实的邮箱可归组');
+        }
+        if (!result.inventoryError && !result.groupError && receipt.groupVerified === plan.accounts.length) {
+          await client.query("UPDATE email_imports SET xinlan_sync_state='api-verified' WHERE country_code=$1 AND id=$2",[country,importId]);
+        }
+        members = receipt.groupMembers;
+      }
+      if (members) {
+        try {
+          if (step !== 'desktopGroup') advance('desktopGroup');
+          const desktop = await verifyXinlanDesktopGroup(groupName,members);
+          result.desktopVerified = desktop.count;
+          if (!result.inventoryError && !result.groupError && result.groupVerified === plan.accounts.length) {
+            await client.query("UPDATE email_imports SET xinlan_sync_state='done' WHERE country_code=$1 AND id=$2",[country,importId]);
+          }
+          report('done', `桌面分组与 API 一致，已核对 ${desktop.count} 个邮箱`);
+        } catch (error) {
+          result.desktopError = error instanceof Error ? error.message : '心蓝桌面分组核对失败';
+          report('failed',result.desktopError);
+        }
+      } else {
+        step = 'desktopGroup';
+        report('skipped','心蓝 API 分组尚未核实');
+      }
+      return result;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '导入失败';
+      report('failed',reason);
+      if (!importId) throw error;
+      if (step === 'desktopGroup') result.desktopError = reason;
+      else result.inventoryError = reason;
+      return result;
+    }
+  });
 });
 
 countryHandler('worker:restart', () => {
@@ -878,16 +915,14 @@ async function readWorkbenchAccounts(country: string) {
 }
 
 async function launchAccountTask(country: string, id: string, task: TaskRun, manual: boolean) {
-  const {rows:[account]}=await database.query(`SELECT e.id,e.fields,e.bitbrowser_window_id,i.filename
-    FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
-    WHERE e.country_code=$1 AND e.id=$2 AND e.enabled`,[country,id]);
+  const {rows:[account]}=await database.query(`SELECT id,fields,bitbrowser_window_id
+    FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled`,[country,id]);
   if (!account) throw new Error('邮箱账号不存在或已停用');
   assertRegistrationEligible(account.fields ?? {});
   if (account.bitbrowser_window_id) locks.bind(task.token,id,account.bitbrowser_window_id);
-  const groupId=await resolveImportGroup(database,new BitBrowserApi(),country,account.filename);
   if (task.stopped) throw new Error('窗口任务已停止');
   return dispatch(country,'launch',{type:'start',launchAccount:true,keepWindowOpen:manual,waitForNetwork:!manual,concurrency:1,
-    accounts:[{row:id,groupId,windowId:account.bitbrowser_window_id,
+    accounts:[{row:id,windowId:account.bitbrowser_window_id,
       fields:Object.fromEntries(Object.entries(account.fields as Record<string,{value:unknown}>).map(([key,field])=>[key,field.value]))}]},undefined,task);
 }
 
@@ -988,7 +1023,7 @@ countryHandler('workbench:start', async (country, concurrency:number) => {
 countryHandler('appeal:start', async (country, id: number) => {
   if (country !== 'GB') throw new Error('该国家尚未配置申诉流程');
   return withTask(country,[{row:id}],'appeal',async task=>{
-  const result = await database.query(`SELECT id, bitbrowser_window_id, fields->'appeal_attempt' AS pending
+  const result = await database.query(`SELECT id, bitbrowser_window_id, bitbrowser_window_seq, fields->'appeal_attempt' AS pending
     FROM email_accounts WHERE id=$1 AND country_code=$2 AND fields->'shop_status'->>'value'='已封禁'`, [id, country]);
   const account = result.rows[0];
   if (!account?.bitbrowser_window_id) throw new Error('申诉需要已封禁且已绑定窗口的邮箱账号');
@@ -1000,14 +1035,12 @@ countryHandler('registration:start', async (country, requested: {row?: unknown})
   const rowId = Number(requested?.row);
   if (!Number.isSafeInteger(rowId) || rowId < 1) throw new Error('邮箱账号行无效');
   return withTask(country,[{row:rowId}],'registration',async task=>{
-  const result = await database.query(`SELECT e.id, e.fields, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename
-    FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
-    WHERE e.id=$1 AND e.country_code=$2 AND e.enabled`, [rowId, country]);
+  const result = await database.query(`SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq
+    FROM email_accounts WHERE id=$1 AND country_code=$2 AND enabled`, [rowId, country]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
   const account = accountForRegistration(requested, result.rows[0]);
   if(account.windowId)locks.bind(task.token,rowId,account.windowId);
-  const groupId = await resolveImportGroup(database, new BitBrowserApi(), country, result.rows[0].filename);
-  return dispatch(country, 'registration', { type: 'registration', account: { ...account, groupId } },undefined,task);
+  return dispatch(country, 'registration', { type: 'registration', account },undefined,task);
   });
 });
 countryHandler('queue:stop', country => {

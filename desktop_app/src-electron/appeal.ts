@@ -3,6 +3,7 @@ import type { Locator, Page } from 'playwright';
 import { verifyVintedPage, type RegistrationStepRunner } from './registration.js';
 import {scenarioScreenshot} from './registration-evidence.js';
 import { clickAppealControl, enterAppealText, pressAppealCheckbox } from './human-input.js';
+import { acceptVintedPrivacy } from './privacy-consent.js';
 
 const openings = [
   'I am appealing the permanent restriction on this Vinted account.',
@@ -60,6 +61,18 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
   const language = (await page.locator('html').getAttribute('lang'))?.toLowerCase().split('-')[0];
   if (country !== 'GB' || (language && language !== 'en')) throw new Error('该国家或页面语言尚未配置申诉流程');
   const labels = locales.en;
+  const consent = async () => {
+    location();
+    return acceptVintedPrivacy(page, step, 'appeal');
+  };
+  const clickNavigation = async (target: Locator) => {
+    const options = { timeout: 3000 };
+    try { await clickAppealControl(target, options, consent); }
+    catch (error) {
+      if (!(error instanceof Error) || error.name !== 'TimeoutError' || !await consent()) throw error;
+      await clickAppealControl(target, options, consent);
+    }
+  };
   const capture=async(key:string)=>step('记录申诉页面场景',async()=>{},await scenarioScreenshot(page,{action:key},key));
   const isThread = (url: URL) => /^\/inbox\/[^/]+\/?$/.test(url.pathname);
   const appealLink = () => page.getByRole('link', { name: labels.appeal });
@@ -67,6 +80,7 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
   const receipt = async (attempt: Pending) => {
     await page.waitForURL(isThread, { waitUntil: 'commit', timeout: 12000 });
     location();
+    await consent();
     // Vinted now acknowledges appeals in the original moderation conversation.
     // Match the saved decision and exact outgoing body before accepting a receipt.
     const sameDecision = location().pathname === attempt.decision;
@@ -104,7 +118,11 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
       return;
     }
     if (/^\/inbox(?:\/|$)/.test(current.pathname)) return;
-    await clickAppealControl(await one(inbox(), '找不到唯一的收件箱入口'), { timeout: 10000 });
+    await consent();
+    const banInbox = page.getByRole('button', { name: /^Go to Inbox$/i })
+      .or(page.getByRole('link', { name: /^Go to Inbox$/i })).filter({ visible: true });
+    const entry = await banInbox.count() === 1 ? banInbox : await one(inbox(), '找不到唯一的收件箱入口');
+    await clickNavigation(entry);
     await page.waitForURL(url => /^\/inbox(?:\/|$)/.test(url.pathname), { waitUntil: 'commit', timeout: 10000 });
     location();
   });
@@ -118,7 +136,7 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
       if (!isThread(location()) && !selected) {
         const notices = page.getByText(labels.notice, { exact: true }).filter({ visible: true });
         if (await notices.count() === 1) {
-          await clickAppealControl(notices, { timeout: 10000 });
+          await clickNavigation(notices);
           selected = true;
         }
       }
@@ -131,18 +149,19 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
     verifyVintedPage(target.href, platformUrl);
     if (!appealPath.test(target.pathname) ||
       target.searchParams.get('conversation_id') !== thread.split('/')[2]) throw new Error('申诉入口与封禁通知不匹配');
-    await clickAppealControl(link, { timeout: 10000 });
+    await clickNavigation(link);
     await page.waitForURL(url => url.pathname === target.pathname, { waitUntil: 'commit', timeout: 10000 });
     location();
     return thread;
   });
   const acknowledge = async (name: RegExp) => {
     location();
+    await consent();
     const checkbox = await one(page.getByRole('checkbox', { name }), '找不到唯一的申诉复选框');
     if (!await checkbox.isEnabled()) throw new Error('申诉复选框不可用');
     if (!await checkbox.isChecked()) await pressAppealCheckbox(checkbox);
     if (!await checkbox.isChecked()) throw new Error('申诉复选框未勾选成功');
-    await clickAppealControl(await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮'), { timeout: 10000 });
+    await clickNavigation(await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮'));
   };
   await one(page.getByRole('checkbox',{name:labels.eligibility}),'找不到唯一的申诉复选框');
   await capture('appeal-eligibility');
@@ -162,15 +181,17 @@ export async function appealAccount(page: Page, platformUrl: string, country: st
     if (body.length < 100 || body.length > (max > 0 ? Math.min(1900, max) : 1900) || /[\[\]{}]/.test(body)) {
       throw new Error('申诉正文长度或格式无效');
     }
-    await enterAppealText(input, body);
+    await enterAppealText(input, body, consent);
     if (await input.inputValue() !== body) throw new Error('申诉正文回读不一致');
   });
   await step('提交申诉', async () => {
     const submit = await one(page.getByRole('button', { name: labels.submit }), '找不到唯一的提交按钮');
     if (!await submit.isEnabled()) throw new Error('申诉表单禁止提交');
     await capture('appeal-form');
+    await consent();
+    await submit.click({ trial: true, timeout: 3000 });
     await persist(attempt, false);
-    await clickAppealControl(submit);
+    await clickAppealControl(submit, { timeout: 3000 }, consent);
   });
   await step('核对客服回执', async () => {
     await receipt(attempt);

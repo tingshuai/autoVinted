@@ -3,6 +3,7 @@ import { verifyVintedPage, type RegistrationResult, type RegistrationStepRunner 
 import { banInterval, collectBanTiming } from './ban-timing.js';
 import { pendingVerificationFromSettings } from './verification-status.js';
 import { scenarioScreenshot } from './registration-evidence.js';
+import { acceptVintedPrivacy } from './privacy-consent.js';
 
 // GET-only inspection in a temporary tab. It classifies protected pending states
 // and confirmed bans; it never submits login, verification, registration, wallet,
@@ -34,7 +35,13 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
         const notices = probe.getByTestId('inbox-list-item-description');
         const notice = notices.filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
         if (!fields.ban_detected_at && !['已封禁', '已申诉'].includes(fields.shop_status ?? '') && await notice.count()) {
-          await notice.first().click({ timeout: 3000 });
+          await acceptVintedPrivacy(probe, step, 'ban-review');
+          try { await notice.first().click({ timeout: 3000 }); }
+          catch (error) {
+            if (!(error instanceof Error) || error.name !== 'TimeoutError'
+                || !await acceptVintedPrivacy(probe, step, 'ban-review')) throw error;
+            await notice.first().click({ timeout: 3000 });
+          }
           const content = probe.getByTestId('conversation-content');
           await content.waitFor({ timeout: 12000 });
           await content.getByText(/permanently ban|account.*bloccato/i).first().waitFor({ timeout: 8000 });
@@ -79,7 +86,7 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
       banInterval: banInterval(fields.registration_submitted_at, fields.banned_at ?? detectedAt, fields.ban_time_source !== 'official-message'),
     };
     await step('先保存封禁状态与首次检测间隔', () => saveBan(confirmed));
-    const timed = await step('读取原始通知绝对时间并更新封禁间隔', () => collectBanTiming(probe, platformUrl, fields, confirmed, false));
+    const timed = await step('读取原始通知绝对时间并更新封禁间隔', () => collectBanTiming(probe, platformUrl, fields, confirmed, false, step));
     await step('保存原始通知时间和封禁间隔', () => saveBan(timed));
     return timed;
   } finally { await probe.close().catch(() => {}); }

@@ -15,8 +15,9 @@ export async function clickRegistrationControl(target: Locator, options?: Parame
 }
 
 /** The appeal flow pauses before every actual link, button and checkbox action. */
-export async function clickAppealControl(target: Locator, options?: Parameters<Locator['click']>[0]) {
+export async function clickAppealControl(target: Locator, options?: Parameters<Locator['click']>[0], beforeClick?: () => Promise<boolean>) {
   await wait(500, 1100);
+  if (beforeClick) await beforeClick();
   await target.click(options);
 }
 
@@ -26,8 +27,9 @@ export async function pressAppealCheckbox(target: Locator) {
 }
 
 /** Focus after a pause, settle, then produce one keyboard event per character. */
-export async function enterAppealText(input: Locator, value: string) {
+export async function enterAppealText(input: Locator, value: string, beforeFocus?: () => Promise<boolean>) {
   await wait(450, 850);
+  if (beforeFocus) await beforeFocus();
   await input.click({ timeout: 10000 });
   await wait(250, 500);
   await input.fill('');
