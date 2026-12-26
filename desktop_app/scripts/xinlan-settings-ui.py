@@ -1,5 +1,6 @@
 """Prepare the client for API imports and verify the resulting desktop group."""
 import argparse
+import ctypes
 import json
 import platform
 from pathlib import Path
@@ -145,25 +146,80 @@ def connect_client(client, result):
     return app, app.window(handle=window.handle)
 
 
+def window_layout(window):
+    bounds = window.rectangle()
+    return {
+        'bounds': [bounds.left, bounds.top, bounds.right, bounds.bottom],
+        'maximized': bool(ctypes.windll.user32.IsZoomed(window.handle)),
+    }
+
+
+def open_ms_helper(main, result):
+    import win32gui
+    import win32process
+    from pywinauto.timings import TimeoutError
+
+    name = 'MS邮箱辅助插件'
+    navigation_deadline = time.monotonic() + 35
+    while time.monotonic() < navigation_deadline:
+        try:
+            main.wait('ready', timeout=5)
+        except TimeoutError:
+            continue
+        main.set_focus()
+        main.type_keys('{ESC}')
+
+        # The main window owns the account toolbar. The open helper tab can
+        # contain another toolStrip1 with a separate 导入 button.
+        toolbars = [bar for bar in main.children(control_type='ToolBar')
+                    if bar.element_info.automation_id == 'toolStrip1'
+                    and any(item.window_text() == '导入' for item in bar.children())]
+        if len(toolbars) == 1:
+            toolbar = toolbars[0]
+            buttons = [item for item in toolbar.children(control_type='Button')
+                       if item.window_text() == name and item.is_visible() and item.is_enabled()]
+            if len(buttons) == 1:
+                buttons[0].click_input()
+                return 'toolbar'
+
+            overflow = [item for item in toolbar.children(control_type='MenuItem')
+                        if item.window_text() == '工具栏选项' and item.is_visible() and item.is_enabled()]
+            if not buttons and len(overflow) == 1:
+                overflow[0].click_input()
+                opened = False
+                try:
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        # WinForms exposes overflow items as offscreen in UIA even
+                        # when the popup is open. Verify the native window at the hit point.
+                        items = [item for item in toolbar.descendants(control_type='Button')
+                                 if item.window_text() == name and item.is_enabled()]
+                        if len(items) == 1:
+                            point = items[0].rectangle().mid_point()
+                            hit = win32gui.WindowFromPoint((point.x, point.y))
+                            if (hit and win32gui.GetClassName(hit).startswith('WindowsForms10.Window.20808.')
+                                    and win32process.GetWindowThreadProcessId(hit)[1] == result['pid']):
+                                items[0].click_input()
+                                opened = True
+                                return 'toolbar-overflow'
+                        time.sleep(.1)
+                finally:
+                    if not opened:
+                        main.type_keys('{ESC}')
+        time.sleep(.3)
+    raise RuntimeError('无法从心蓝账号工具栏或其折叠菜单打开 MS 邮箱辅助插件')
+
+
 def verify(client, result, group=None):
     import pywinauto
     from pywinauto.controls.win32_controls import ComboBoxWrapper
     result['versions'] = {'os': platform.platform(), 'python': platform.python_version(), 'pywinauto': pywinauto.__version__}
     app, main = connect_client(client, result)
-    # Authorization and mailbox loading can briefly re-disable the window after it appears.
-    navigation_deadline = time.monotonic() + 35
-    while True:
-        try:
-            main.wait('ready', timeout=5)
-            main.set_focus()
-            main.type_keys('{ESC}')
-            main.child_window(title='MS邮箱辅助插件', control_type='Button').wait('ready', timeout=5).click_input()
-            break
-        except Exception:
-            if time.monotonic() >= navigation_deadline:
-                raise
-            time.sleep(.5)
-    result['steps'].append({'action': '打开 MS 邮箱辅助插件'})
+    result['windowBefore'] = window_layout(main)
+    result['stage'] = '打开 MS 邮箱辅助插件'
+    entry = open_ms_helper(main, result)
+    result['steps'].append({'action': result['stage'], 'entry': entry})
+    result['stage'] = '读取 MS 邮箱辅助插件设置'
     main.child_window(title='设置', control_type='TabItem').wait('visible', timeout=15).select()
     result['steps'].append({'action': '进入插件设置页'})
     options = main.child_window(title='选项', auto_id='groupBox2', control_type='Group')
@@ -201,6 +257,7 @@ def verify(client, result, group=None):
         if options.child_window(auto_id=row['id'], control_type='CheckBox').get_toggle_state() != row['expected']:
             raise RuntimeError('设置在最终复核时发生变化')
     result['steps'].append({'action':'逐项确认实际勾选状态','checked':3,'unchecked':6})
+    result['stage'] = '确认 HTTP API 插件'
     plugin = open_plugin_manager(app, main, result)
     http_items = [c for c in plugin.descendants(control_type='TreeItem') if c.window_text().startswith('HTTP API插件')]
     if len(http_items) != 1:
@@ -218,7 +275,10 @@ def verify(client, result, group=None):
     result.update(source='live-controls', checklist=rows, forwarding='不处理',
                   keepForward={'enabled':False,'checked':keep.get_toggle_state()})
     if group:
+        result['stage'] = '创建心蓝来源分组'
         ensure_group(app, main, group, result)
+    result['windowAfter'] = window_layout(main)
+    result.pop('stage')
     result['ok'] = True
 
 
@@ -397,7 +457,10 @@ if __name__ == '__main__':
         else:
             verify(args.client, report, args.group)
     except Exception as error:
-        report.update(error=str(error) or type(error).__name__, traceback=traceback.format_exc())
+        reason = str(error) or type(error).__name__
+        if report.get('stage'):
+            reason = f"{report['stage']}：{reason}"
+        report.update(error=reason, traceback=traceback.format_exc())
     Path(args.result).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     watchdog.cancel()
     sys.exit(0 if report['ok'] else 1)
