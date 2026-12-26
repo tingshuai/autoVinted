@@ -21,8 +21,8 @@ import { verifyVintedPage, registerEmail } from './registration.js';
 import { banInterval, collectBanTiming } from './ban-timing.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
 import { reviewBanPage } from './late-ban-review.js';
+import { loadVintedHomepage } from './vinted-page-wait.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
-const vintedHomepageTimeoutMs = 60_000;
 const mailbox = XinlanMailbox.fromEnv()
     ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
         ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs)
@@ -30,7 +30,7 @@ const mailbox = XinlanMailbox.fromEnv()
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map();
-const flowHashes = Object.fromEntries(['registration.js', 'email-verification.js', 'login.js', 'appeal.js', 'registration-result.js', 'registration-evidence.js', 'privacy-consent.js', 'human-input.js', 'wallet-provider.js', 'ban-review-page.js', 'ban-timing.js', 'late-ban-review.js', 'window-cleanup.js', 'worker.js'].map(name => [name, createHash('sha256').update(fs.readFileSync(new URL(name, import.meta.url))).digest('hex')]));
+const flowHashes = Object.fromEntries(['registration.js', 'email-verification.js', 'login.js', 'appeal.js', 'registration-result.js', 'registration-evidence.js', 'privacy-consent.js', 'human-input.js', 'wallet-provider.js', 'ban-review-page.js', 'ban-timing.js', 'late-ban-review.js', 'vinted-page-wait.js', 'window-cleanup.js', 'worker.js'].map(name => [name, createHash('sha256').update(fs.readFileSync(new URL(name, import.meta.url))).digest('hex')]));
 const emit = (event) => { if (process.connected)
     process.send?.(event, () => { }); };
 const execFileAsync = promisify(execFile);
@@ -244,13 +244,15 @@ async function checkSocks5(raw, platformUrl) {
     if (proxy.proxyUserName) {
         options.push(`proxy-user = ${JSON.stringify(`${proxy.proxyUserName}:${proxy.proxyPassword}`)}`);
     }
-    await new Promise((resolve, reject) => {
+    return new Promise((resolve, reject) => {
         const check = spawn('curl.exe', ['-q', '--config', '-', '--noproxy', '', '--head',
             '--silent', '--output', 'NUL', '--max-time', '15', platformUrl], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
         check.once('error', () => reject(new Error('无法运行 Windows curl.exe 检查 SOCKS5')));
         check.once('close', code => {
             if (code === 0)
-                resolve();
+                resolve('reachable');
+            else if (code === 28)
+                resolve('unconfirmed');
             else if (code === 97)
                 reject(new Error('SOCKS5 握手或连接请求失败，请检查工作台配置的代理节点及认证信息'));
             else
@@ -316,7 +318,10 @@ async function runOne(account, systemConfig, workflow, prepareOnly, reuseOpen) {
             retainUntil = await step('Refresh IP in the background and verify the new address', refreshInBackground);
         }
         status('SOCKS5 检查中');
-        await step('Verify SOCKS5 access to Vinted before opening the window', () => checkSocks5(systemConfig.socks5, workflow.browserProfile.platformUrl));
+        const proxyProbe = await step('Verify SOCKS5 access to Vinted before opening the window', () => checkSocks5(systemConfig.socks5, workflow.browserProfile.platformUrl));
+        if (proxyProbe === 'unconfirmed') {
+            await step('SOCKS5 预检在 15 秒内未返回，继续在绑定窗口核验首页', async () => { }, { curlExitCode: 28 });
+        }
         status('IP 刷新完成');
         status(reuseOpen ? '复用已有窗口' : '窗口创建中');
         const groupId = await step('创建或复用比特浏览器来源分组', () => requestWindowGroup(account.row));
@@ -349,15 +354,7 @@ async function runOne(account, systemConfig, workflow, prepareOnly, reuseOpen) {
             } }, 10000).unref();
         }), { ad_phone_number: adPhoneNumber, window_seq: windowSeq });
         status('网页加载中', undefined, { windowId: account.windowId, windowSeq: windowSeq || account.windowSeq, pid });
-        const { title, loginVisible } = await step('Load and verify the Vinted public homepage', async () => {
-            await page.goto(workflow.browserProfile.platformUrl, { waitUntil: 'domcontentloaded', timeout: vintedHomepageTimeoutMs });
-            verifyVintedPage(page.url(), workflow.browserProfile.platformUrl);
-            const title = await page.title();
-            const loginVisible = await page.getByRole('link', { name: /log in|sign in/i }).first().isVisible().catch(() => false);
-            if (!/vinted/i.test(title))
-                throw new Error(`Unexpected website title: ${title}`);
-            return { title, loginVisible };
-        }, { expected_origin: new URL(workflow.browserProfile.platformUrl).origin });
+        const { loginVisible } = await step('Load and verify the Vinted public homepage', () => loadVintedHomepage(page, workflow.browserProfile.platformUrl), { expected_origin: new URL(workflow.browserProfile.platformUrl).origin, proxyProbe });
         unlock();
         unlock = undefined;
         status('网页已打开', `已绑定独立 CDP 会话；登录入口可见：${loginVisible}`, { windowId: account.windowId, windowSeq: account.windowSeq, url: new URL(page.url()).origin });
@@ -445,39 +442,36 @@ async function observeRetainedWindow(account, workflow, registered, onBan) {
     if (!account.windowId || !sessions.has(account.windowId))
         return false;
     const page = sessions.get(account.windowId).page;
-    let confirmedBan = false;
-    while (!page.isClosed() && Date.now() < retainUntil) {
-        await new Promise(resolve => setTimeout(resolve, Math.min(10_000, retainUntil - Date.now())));
-        if (!registered || page.isClosed())
-            continue;
+    if (registered && !page.isClosed() && Date.now() < retainUntil) {
         const outcome = await recordRegistration(account, workflow, async (step) => {
-            const result = await reviewBanPage(page, workflow.browserProfile.platformUrl, account.fields, step, result => {
-                if (result.status !== '已封禁')
-                    return Promise.resolve();
-                return new Promise((resolve, reject) => {
-                    const requestId = randomUUID();
-                    bindingWaiters.set(requestId, { resolve, reject });
-                    emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId,
-                        result: recoverAcceptedRegistration(result, account.fields) });
-                    setTimeout(() => { if (bindingWaiters.delete(requestId))
-                        reject(new Error('保留窗口封禁结果保存超时')); }, 10000).unref();
-                });
-            });
-            return result ?? { status: '正常', remark: '保留窗口只读复核完成，未观察到封禁' };
+            const result = await reviewBanPage(page, workflow.browserProfile.platformUrl, account.fields, step, result => new Promise((resolve, reject) => {
+                const requestId = randomUUID();
+                bindingWaiters.set(requestId, { resolve, reject });
+                emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId,
+                    result: recoverAcceptedRegistration(result, account.fields) });
+                setTimeout(() => { if (bindingWaiters.delete(requestId))
+                    reject(new Error('保留窗口封禁结果保存超时')); }, 10000).unref();
+            }), retainUntil);
+            return result ?? { status: '未知', remark: '保留期结束，未观察到明确封禁证据；原账号状态保留' };
         }).catch(() => undefined);
         if (outcome?.status === '已封禁') {
-            registered = false;
-            confirmedBan = true;
             try {
                 await onBan();
             }
             catch (error) {
-                // The saved ban already queued durable recovery. Keep the refresh retention.
                 emit({ type: 'account', account: { row: account.row, status: '失败', detail: error instanceof Error ? error.message : String(error) } });
             }
+            await waitForRetention();
+            return true;
         }
     }
-    return confirmedBan;
+    await waitForRetention();
+    return false;
+    async function waitForRetention() {
+        while (!page.isClosed() && Date.now() < retainUntil) {
+            await new Promise(resolve => setTimeout(resolve, Math.min(1000, retainUntil - Date.now())));
+        }
+    }
 }
 async function recorderRequest(method, route, payload) {
     const base = (process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765').replace(/\/$/, '');
@@ -682,7 +676,9 @@ async function startAppeal(row, windowId, workflow, pending, recheck = false, wi
             await reconcileWindowGroup(bitbrowser, windowId, await requestWindowGroup(row));
             const { page: opened } = await openCdp(windowId);
             if (opened.url() === 'about:blank') {
-                await opened.goto(workflow.browserProfile.platformUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
+                const response = await opened.goto(workflow.browserProfile.platformUrl, { waitUntil: 'commit', timeout: 0 });
+                if (response && !response.ok())
+                    throw new Error(`Vinted 页面请求失败（HTTP ${response.status()}）`);
             }
             return opened;
         });

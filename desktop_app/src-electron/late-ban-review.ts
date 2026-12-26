@@ -1,80 +1,111 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Page } from 'playwright';
 import { verifyVintedPage, type RegistrationResult, type RegistrationStepRunner } from './registration.js';
 import { banInterval, collectBanTiming } from './ban-timing.js';
-import { inspectAccountSession } from './login.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
+import { vintedPageLoad } from './vinted-page-wait.js';
 
-// GET-only inspection in a temporary tab. It classifies protected pending states
-// and confirmed bans; it never submits login, verification, registration, wallet,
-// or appeal actions.
+const bannedHeading = /^(Your account is blocked|Il tuo account è (?:stato )?bloccato)$/i;
+const banNotice = /^(Account banned|Account blocked|Account bloccato)$/i;
+const banMessage = /permanently ban|account.*bloccato/i;
+
+async function showsBan(page: Page, origin: string) {
+  const url = new URL(page.url());
+  return url.origin === origin && (/^\/main\/banned\/?$/.test(url.pathname)
+    || await page.getByRole('heading', { name: bannedHeading }).first().isVisible());
+}
+
 export async function reviewBanPage(page: Page, platformUrl: string, fields: Record<string, string | null>,
-  step: RegistrationStepRunner, saveBan: (result: RegistrationResult) => Promise<void>) {
-  const probe = await page.context().newPage();
+  step: RegistrationStepRunner, saveBan: (result: RegistrationResult) => Promise<void>, retainUntil: number) {
+  const origin = new URL(platformUrl).origin;
+  let probe: Page | undefined;
+  let load: ReturnType<typeof vintedPageLoad> | undefined;
+  let committed = false;
+  let probeError: unknown;
+  let selected = false;
+  let inboxReady = false;
+  let noticeContext: Page | undefined;
+  let banPage = page;
   try {
-    const outcome = await withVintedPrivacy(probe, platformUrl, step, 'ban-review', () => step('读取账号收件箱及受保护待验证状态', async () => {
-      // The bound tab can reach the ban page after registration's short
-      // observation window. Its route or visible heading is direct evidence;
-      // check it before navigating the separate inbox probe.
-      const boundUrl = new URL(page.url());
-      const boundOnSite = boundUrl.origin === new URL(platformUrl).origin;
-      if (boundOnSite && (/^\/main\/banned\/?$/.test(verifyVintedPage(page.url(), platformUrl).pathname) || await page.getByRole('heading', {
-        name: /^(Your account is blocked|Il tuo account è (?:stato )?bloccato)$/i,
-      }).filter({ visible: true }).count())) {
-        await step('记录绑定窗口延迟出现的封禁页', async () => {}, await scenarioScreenshot(page, { action: 'late-bound-window-ban' }, 'banned'));
-        return { banned: true };
+    const banned = await step('保留期内持续核对绑定页面和同一收件箱标签', async () => {
+      try {
+        while (!page.isClosed() && Date.now() < retainUntil) {
+          if (await showsBan(page, origin)) return true;
+          if (!probe) {
+            probe = await page.context().newPage();
+            load = vintedPageLoad(probe);
+            void probe.goto(new URL('/inbox', platformUrl).href, { waitUntil: 'commit', timeout: 0 })
+              .then(() => { committed = true; }, error => { probeError = error; });
+          }
+          if (probeError) throw probeError;
+          await load?.check();
+          if (committed) {
+            const path = verifyVintedPage(probe.url(), platformUrl).pathname;
+            if (await showsBan(probe, origin)) {
+              banPage = probe;
+              return true;
+            }
+            if (/^\/member\/(?:login|register|signup)/.test(path)) throw new Error('收件箱会话已退出，保留原状态');
+            await acceptVintedPrivacy(probe, step, 'ban-review');
+            const entries = probe.getByTestId('inbox-list-item-description');
+            inboxReady ||= !!await entries.count() || await probe.getByText(/^(?:No messages yet|Nessun messaggio)\.?$/i).first().isVisible();
+            const notice = entries.filter({ hasText: banNotice, visible: true });
+            if (!selected && await notice.count() === 1) {
+              const inbox = probe;
+              await withVintedPrivacy(inbox, platformUrl, step, 'ban-review', () => notice.click({ timeout: 8000 }));
+              selected = true;
+            }
+            if (selected) {
+              const content = probe.getByTestId('conversation-content');
+              if (await content.getByText(banMessage).first().isVisible()) {
+                const username = fields.shop_name ?? fields.registration_attempt;
+                if (username && !(await content.innerText()).toLowerCase().includes(username.toLowerCase())) {
+                  throw new Error('封禁通知与绑定用户名不一致');
+                }
+                noticeContext = probe;
+                banPage = probe;
+                return true;
+              }
+            }
+          }
+          await delay(Math.max(0, Math.min(250, retainUntil - Date.now())));
+        }
+        await step('记录保留期结束时的收件箱现场', async () => {}, {
+          inboxReady, ...await scenarioScreenshot(probe ?? page, { action: 'retained-inbox-end' }),
+        });
+        return false;
+      } catch (error) {
+        // Stop the failed inbox observation, but continue checking the bound tab.
+        await step('记录收件箱明确失败及现场', async () => {}, {
+          reason: String(error), ...await scenarioScreenshot(probe ?? page, { action: 'retained-inbox-error' }),
+        });
+        await probe?.close().catch(() => {});
+        while (!page.isClosed() && Date.now() < retainUntil) {
+          if (await showsBan(page, origin)) return true;
+          await delay(Math.max(0, Math.min(250, retainUntil - Date.now())));
+        }
+        throw error;
       }
-      await probe.goto(new URL('/inbox', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 20000 });
-      const deadline = Date.now() + 12000;
-      while (Date.now() < deadline) {
-        const current = verifyVintedPage(probe.url(), platformUrl).pathname;
-        if (/^\/main\/banned\/?$/.test(current)) return { banned: true };
-        if (/^\/member\/(login|register|signup)/.test(current)) throw new Error('定时复查会话已退出，保留原状态并重试');
-        await acceptVintedPrivacy(probe, step, 'ban-review');
-        const heading = probe.getByRole('heading', { name: /^(Your account is blocked|Il tuo account è (stato )?bloccato)$/i }).filter({ visible: true });
-        if (await heading.count()) return { banned: true };
-        const notices = probe.getByTestId('inbox-list-item-description');
-        const notice = notices.filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
-        if (!fields.ban_detected_at && !['已封禁', '已申诉'].includes(fields.shop_status ?? '') && await notice.count()) {
-          await notice.first().click({ timeout: 8000 });
-          const content = probe.getByTestId('conversation-content');
-          await content.waitFor({ timeout: 12000 });
-          await content.getByText(/permanently ban|account.*bloccato/i).first().waitFor({ timeout: 8000 });
-          const text = await content.innerText();
-          const username = fields.shop_name ?? fields.registration_attempt;
-          if (username && !text.toLowerCase().includes(username.toLowerCase())) throw new Error('封禁通知与绑定用户名不一致');
-          return { banned: true };
-        }
-        if (/^\/users\/verification\//.test(current)) {
-          const evidence = { url: probe.url(), ...(await scenarioScreenshot(probe, { action: 'scheduled-review-verification-redirect' }, 'scheduled-verification-redirect')) };
-          return { banned: false, evidence };
-        }
-        if (current.startsWith('/inbox') && (await notices.count() || /No messages yet|Nessun messaggio/i.test(await probe.locator('body').innerText()))) {
-          const email = fields.shop_email;
-          if (!email) throw new Error('缺少绑定邮箱，保留原状态并重试');
-          const result = await inspectAccountSession(page, platformUrl, email, step);
-          if (!result) throw new Error('受保护设置无法核实绑定邮箱归属，保留原状态并重试');
-          return { banned: false, result, evidence: { email, url: probe.url() } };
-        }
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
-      throw new Error('未能确认收件箱已加载，保留原状态并重试');
-    }));
-    if (!outcome.banned) {
-      if (outcome.result) await step('保存已核实待验证或正常状态', () => saveBan(outcome.result!));
-      return;
-    }
+    });
+    if (!banned) return;
     const detectedAt = fields.ban_detected_at ?? new Date().toISOString();
     const confirmed: RegistrationResult = {
-      status: '已封禁', remark: '只读复查确认封禁；再次申诉须核实官方资格',
+      status: '已封禁', remark: '保留期只读复核确认封禁',
       registrationSubmittedAt: fields.registration_submitted_at ?? undefined,
       banDetectedAt: detectedAt, bannedAt: fields.banned_at ?? detectedAt,
       banTimeSource: fields.ban_time_source ?? 'first-detected',
       banInterval: banInterval(fields.registration_submitted_at, fields.banned_at ?? detectedAt, fields.ban_time_source !== 'official-message'),
     };
+    await step('记录保留期封禁现场', async () => {}, await scenarioScreenshot(banPage,
+      { action: 'late-bound-window-ban' }, 'banned'));
     await step('先保存封禁状态与首次检测间隔', () => saveBan(confirmed));
-    const timed = await step('读取原始通知绝对时间并更新封禁间隔', () => collectBanTiming(probe, platformUrl, fields, confirmed, false, step));
+    const timed = await step('读取原始通知绝对时间并更新封禁间隔',
+      () => collectBanTiming(page, platformUrl, fields, confirmed, false, step, noticeContext));
     await step('保存原始通知时间和封禁间隔', () => saveBan(timed));
     return timed;
-  } finally { await probe.close().catch(() => {}); }
+  } finally {
+    load?.dispose();
+    await probe?.close().catch(() => {});
+  }
 }

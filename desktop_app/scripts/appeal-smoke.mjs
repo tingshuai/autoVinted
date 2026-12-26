@@ -46,6 +46,7 @@ try {
   const page = await pagePromise;
   const site = 'https://www.vinted.co.uk';
   let submissions = 0;
+  let firstForm = true;
   let body;
   const privacyScript = `<script>
     const showPrivacy = () => {
@@ -86,6 +87,16 @@ try {
       '/inbox/support': '<h1>Vinted support</h1><p>Our team has received your appeal and is currently reviewing the details.</p>',
     };
     if (url.pathname === '/slow-notice-image') return;
+    if (url.pathname === '/dsa/notice_appeal' && firstForm) {
+      firstForm = false;
+      const body = JSON.stringify(fixtures[url.pathname]).replaceAll('<', '\\u003c');
+      await route.fulfill({ contentType: 'text/html', body:
+        `<html lang="en"><body><div role="status">Loading</div><script>setTimeout(() => {
+          document.body.innerHTML = ${body};
+          ${privacyScript.replace(/^<script>|<\/script>$/g, '')}
+        }, 11000)</script></body></html>` });
+      return;
+    }
     if (route.request().method() === 'POST') {
       submissions++;
       body = new URLSearchParams(route.request().postData()).get('message');
@@ -95,7 +106,11 @@ try {
   await page.goto(`${site}/main/banned`);
   const writes = [];
   const steps = [];
-  const step = async (name, operation) => { steps.push(name); return operation(); };
+  const step = async (name, operation) => {
+    steps.push(name);
+    if (process.env.VINTED_FIXTURE_TRACE) console.log(name, new URL(page.url()).pathname);
+    return operation();
+  };
   const persist = async (attempt, confirmed) => { writes.push({ attempt, confirmed }); };
   await appealAccount(page, site, 'GB', step, undefined, persist);
   assert.deepEqual(writes.map(write => write.confirmed), [false, true]);

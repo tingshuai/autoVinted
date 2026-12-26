@@ -29,7 +29,7 @@ export function messageTimestamp(title, timeZone) {
     }
     return new Date(utc).toISOString();
 }
-export async function collectBanTiming(page, platformUrl, fields, result, restoreFocus = true, step) {
+export async function collectBanTiming(page, platformUrl, fields, result, restoreFocus = true, step, openedNotice) {
     if (result.status !== '已封禁')
         return result;
     const submittedAt = result.registrationSubmittedAt ?? fields.registration_submitted_at ?? undefined;
@@ -39,12 +39,14 @@ export async function collectBanTiming(page, platformUrl, fields, result, restor
     if (!bannedAt || source !== 'official-message') {
         let probe;
         try {
-            probe = await page.context().newPage();
-            await probe.goto(new URL('/inbox', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 15000 });
-            verifyVintedPage(probe.url(), platformUrl);
-            const notice = probe.getByTestId('inbox-list-item-description').filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
-            await notice.first().waitFor({ timeout: 12000 });
-            await withVintedPrivacy(probe, platformUrl, step, 'ban-review', () => notice.first().click({ timeout: 8000 }));
+            probe = openedNotice ?? await page.context().newPage();
+            if (!openedNotice) {
+                await probe.goto(new URL('/inbox', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 15000 });
+                verifyVintedPage(probe.url(), platformUrl);
+                const notice = probe.getByTestId('inbox-list-item-description').filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
+                await notice.first().waitFor({ timeout: 12000 });
+                await withVintedPrivacy(probe, platformUrl, step, 'ban-review', () => notice.first().click({ timeout: 8000 }));
+            }
             const content = probe.getByTestId('conversation-content');
             await content.waitFor({ timeout: 12000 });
             await content.getByText(/permanently ban|account.*bloccato/i).first().waitFor({ timeout: 8000 });
@@ -61,7 +63,8 @@ export async function collectBanTiming(page, platformUrl, fields, result, restor
         }
         catch { /* A missing inbox must not discard confirmed ban evidence. */ }
         finally {
-            await probe?.close().catch(() => { });
+            if (!openedNotice)
+                await probe?.close().catch(() => { });
             if (restoreFocus)
                 await page.bringToFront().catch(() => { });
         }

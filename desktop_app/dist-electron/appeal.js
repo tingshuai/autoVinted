@@ -3,6 +3,7 @@ import { verifyVintedPage } from './registration.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickAppealControl, enterAppealText, pressAppealCheckbox } from './human-input.js';
 import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
+import { vintedPageLoad, waitForVintedContent } from './vinted-page-wait.js';
 const openings = [
     'I am appealing the permanent restriction on this Vinted account.',
     'Please review the decision to permanently block my account.',
@@ -36,17 +37,16 @@ export function isAppealAcknowledgement(text) {
             && /you don.t need to create another ticket for this issue/i.test(value)
             && /team vinted/i.test(value));
 }
-async function one(locator, error) {
-    const visible = locator.filter({ visible: true });
-    await visible.first().waitFor({ timeout: 10000 }).catch(() => { throw new Error(error); });
-    if (await visible.count() !== 1)
-        throw new Error(error);
-    return visible;
+export async function appealAccount(page, platformUrl, country, step, pending, persist) {
+    const load = vintedPageLoad(page);
+    try {
+        return await withVintedPrivacy(page, platformUrl, step, 'appeal', () => runAppeal(page, platformUrl, country, step, pending, persist, load));
+    }
+    finally {
+        load.dispose();
+    }
 }
-export function appealAccount(page, platformUrl, country, step, pending, persist) {
-    return withVintedPrivacy(page, platformUrl, step, 'appeal', () => runAppeal(page, platformUrl, country, step, pending, persist));
-}
-async function runAppeal(page, platformUrl, country, step, pending, persist) {
+async function runAppeal(page, platformUrl, country, step, pending, persist, load) {
     const location = () => verifyVintedPage(page.url(), platformUrl);
     location();
     const language = (await page.locator('html').getAttribute('lang'))?.toLowerCase().split('-')[0];
@@ -60,6 +60,25 @@ async function runAppeal(page, platformUrl, country, step, pending, persist) {
     const clickNavigation = (target) => clickAppealControl(target, { timeout: 8000 }, consent);
     const capture = async (key) => step('记录申诉页面场景', async () => { }, await scenarioScreenshot(page, { action: key }, key));
     const isThread = (url) => /^\/inbox\/[^/]+\/?$/.test(url.pathname);
+    const waitForPage = (read) => waitForVintedContent(load, async () => {
+        const { pathname } = location();
+        if (/^\/(?:member\/(?:login|register|signup)|users\/verification)(?:\/|$)/.test(pathname)) {
+            throw new Error('申诉页面要求重新登录或验证，保留封禁及已有申诉记录');
+        }
+        if (await page.getByText(/^(?:This decision can.t be appealed|You have already appealed this decision)\.?$/i).first().isVisible()) {
+            throw new Error('Vinted 表示此决定不可再次申诉');
+        }
+        await consent();
+        return read();
+    });
+    const one = (locator, error) => waitForPage(async () => {
+        const visible = locator.filter({ visible: true });
+        const count = await visible.count();
+        if (count > 1)
+            throw new Error(error);
+        return count === 1 ? visible : undefined;
+    });
+    const waitForPath = (match) => waitForPage(async () => match(location()) ? true : undefined);
     const appealLink = () => page.getByRole('link', { name: labels.appeal });
     const inbox = () => page.locator('header a[href="/inbox"]').or(page.getByRole('link', { name: labels.inbox }));
     const receipt = async (attempt) => {
@@ -88,7 +107,7 @@ async function runAppeal(page, platformUrl, country, step, pending, persist) {
                 const target = saved.decision;
                 if (!/^\/inbox\/[a-z0-9-]+\/?$/i.test(target))
                     throw new Error('保存的申诉通知无效');
-                await page.goto(new URL(target, platformUrl).href, { waitUntil: 'commit', timeout: 15000 });
+                await page.goto(new URL(target, platformUrl).href, { waitUntil: 'commit', timeout: 0 });
             }
             await receipt(saved);
             await persist(saved, true);
@@ -101,7 +120,7 @@ async function runAppeal(page, platformUrl, country, step, pending, persist) {
             const conversation = current.searchParams.get('conversation_id');
             if (!conversation || !/^[a-z0-9-]+$/i.test(conversation))
                 throw new Error('无法识别当前申诉对应的封禁通知');
-            await page.goto(new URL(`/inbox/${conversation}`, current).href, { waitUntil: 'commit', timeout: 10000 });
+            await page.goto(new URL(`/inbox/${conversation}`, current).href, { waitUntil: 'commit', timeout: 0 });
             location();
             return;
         }
@@ -110,29 +129,40 @@ async function runAppeal(page, platformUrl, country, step, pending, persist) {
         await consent();
         const banInbox = page.getByRole('button', { name: /^Go to Inbox$/i })
             .or(page.getByRole('link', { name: /^Go to Inbox$/i })).filter({ visible: true });
-        const entry = await banInbox.count() === 1 ? banInbox : await one(inbox(), '找不到唯一的收件箱入口');
+        const entry = await waitForPage(async () => {
+            const preferred = await banInbox.count();
+            const fallback = inbox().filter({ visible: true });
+            const count = preferred || await fallback.count();
+            if (count > 1)
+                throw new Error('找不到唯一的收件箱入口');
+            if (count === 1)
+                return preferred ? banInbox : fallback;
+        });
         await clickNavigation(entry);
-        await page.waitForURL(url => /^\/inbox(?:\/|$)/.test(url.pathname), { waitUntil: 'commit', timeout: 10000 });
+        await waitForPath(url => /^\/inbox(?:\/|$)/.test(url.pathname));
         location();
     });
     const decision = await step('定位官方封禁通知', async () => {
         // The route announcer and conversation title can repeat the sidebar label.
         // Scope the click to the notice row even if they render during the delay.
         const notices = page.getByTestId('inbox-list-item-description').filter({ hasText: labels.notice, visible: true });
-        const deadline = Date.now() + 15000;
         let selected = false;
-        while (Date.now() < deadline) {
-            if (isThread(location()) && await appealLink().filter({ visible: true }).count() === 1)
-                break;
-            if (!isThread(location()) && !selected) {
-                if (await notices.count() === 1) {
+        await waitForPage(async () => {
+            if (isThread(location()))
+                return true;
+            if (!selected) {
+                const count = await notices.count();
+                if (count > 1)
+                    throw new Error('找不到唯一的封禁通知');
+                if (count === 1) {
                     await clickNavigation(notices);
                     selected = true;
                 }
+                else if (await page.getByText(/^No messages yet\.?$/i).first().isVisible()) {
+                    throw new Error('收件箱明确显示没有消息，未找到封禁通知');
+                }
             }
-            await new Promise(resolve => setTimeout(resolve, 150));
-        }
-        await page.waitForURL(isThread, { waitUntil: 'commit', timeout: 10000 });
+        });
         const link = await one(appealLink(), '找不到唯一的官方申诉链接');
         const thread = location().pathname;
         const target = new URL(await link.getAttribute('href') ?? '', page.url());
@@ -141,7 +171,7 @@ async function runAppeal(page, platformUrl, country, step, pending, persist) {
             target.searchParams.get('conversation_id') !== thread.split('/')[2])
             throw new Error('申诉入口与封禁通知不匹配');
         await clickNavigation(link);
-        await page.waitForURL(url => url.pathname === target.pathname, { waitUntil: 'commit', timeout: 10000 });
+        await waitForPath(url => url.pathname === target.pathname);
         location();
         return thread;
     });
@@ -157,12 +187,16 @@ async function runAppeal(page, platformUrl, country, step, pending, persist) {
             throw new Error('申诉复选框未勾选成功');
         await clickNavigation(await one(page.getByRole('button', { name: labels.continue }), '找不到唯一的继续按钮'));
     };
-    await one(page.getByRole('checkbox', { name: labels.eligibility }), '找不到唯一的申诉复选框');
-    await capture('appeal-eligibility');
-    await step('确认申诉资格', () => acknowledge(labels.eligibility));
-    await one(page.getByRole('checkbox', { name: labels.acknowledgement }), '找不到唯一的申诉复选框');
-    await capture('appeal-conditions');
-    await step('确认申诉条件', () => acknowledge(labels.acknowledgement));
+    await step('确认申诉资格', async () => {
+        await one(page.getByRole('checkbox', { name: labels.eligibility }), '找不到唯一的申诉复选框');
+        await capture('appeal-eligibility');
+        await acknowledge(labels.eligibility);
+    });
+    await step('确认申诉条件', async () => {
+        await one(page.getByRole('checkbox', { name: labels.acknowledgement }), '找不到唯一的申诉复选框');
+        await capture('appeal-conditions');
+        await acknowledge(labels.acknowledgement);
+    });
     const template = randomInt(labels.templates.length);
     const body = labels.templates[template];
     const attempt = { decision, body, template: template + 1 };
