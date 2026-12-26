@@ -118,8 +118,8 @@ export default function App() {
       const result = await window.desktop.importEmailFile(file.name, await file.arrayBuffer(), country, id);
       setMessages(current => current.map(message => message.id === id ? {
         ...message,
-        status: result.inventoryError || result.groupError ? 'partial' : 'done',
-        summary: `已存档 ${result.imported} 个邮箱，心蓝已核实 ${result.verified} 个，分组已核实 ${result.groupVerified} 个。`,
+        status: result.inventoryError || result.groupError || result.desktopError ? 'partial' : 'done',
+        summary: `已存档 ${result.imported} 个邮箱，心蓝已核实 ${result.verified} 个，分组已核实 ${result.groupVerified} 个。桌面分组已核对 ${result.desktopVerified} 个。`,
       } : message));
       setImportRevision(current => ({ ...current, [country]: (current[country] ?? 0) + 1 }));
     } catch (error) {

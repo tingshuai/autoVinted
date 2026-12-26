@@ -47,6 +47,7 @@ try {
     const result=await syncStoredXinlanAccounts(db,country,accounts,{name,importId});
     assert.equal(result.confirmed.length,2);assert.equal(result.absent.length,1);
     assert.equal(result.groupVerified,2);assert.equal(result.groupError,undefined);
+    assert.deepEqual([...result.groupMembers].sort(), [existing, fresh].sort());
     const rows=(await db.query('SELECT * FROM email_accounts WHERE import_id=$1',[importId])).rows;
     assert.equal(rows.filter(r=>r.xinlan_inventory_confirmed).length,2);
     assert.equal(rows.filter(r=>r.xinlan_verified_group===name).length,2);

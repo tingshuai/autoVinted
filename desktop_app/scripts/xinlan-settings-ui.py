@@ -1,4 +1,4 @@
-"""Verify/correct only the MS helper option group, before API mailbox import."""
+"""Prepare the client for API imports and verify the resulting desktop group."""
 import argparse
 import json
 import platform
@@ -112,13 +112,10 @@ def open_plugin_manager(app, main, result):
     raise RuntimeError('无法唯一识别插件管理入口')
 
 
-def verify(client, result, group=None):
-    import pywinauto
+def connect_client(client, result):
     from pywinauto import Application, Desktop
-    from pywinauto.controls.win32_controls import ComboBoxWrapper
     import win32api
     import win32process
-    result['versions'] = {'os': platform.platform(), 'python': platform.python_version(), 'pywinauto': pywinauto.__version__}
     deadline = time.monotonic() + 35
     while True:
         candidates = Desktop(backend='win32').windows(title='心蓝邮箱批量管理助手', class_name_re='WindowsForms.*', visible_only=False)
@@ -139,7 +136,14 @@ def verify(client, result, group=None):
         raise RuntimeError('窗口所属程序与指定心蓝客户端不一致')
     result['pid'] = window.process_id()
     app = Application(backend='uia').connect(handle=window.handle)
-    main = app.window(handle=window.handle)
+    return app, app.window(handle=window.handle)
+
+
+def verify(client, result, group=None):
+    import pywinauto
+    from pywinauto.controls.win32_controls import ComboBoxWrapper
+    result['versions'] = {'os': platform.platform(), 'python': platform.python_version(), 'pywinauto': pywinauto.__version__}
+    app, main = connect_client(client, result)
     # Authorization and mailbox loading can briefly re-disable the window after it appears.
     navigation_deadline = time.monotonic() + 35
     while True:
@@ -212,11 +216,119 @@ def verify(client, result, group=None):
     result['ok'] = True
 
 
+def verify_group_members(client, request, result):
+    from pywinauto import Desktop
+    from pywinauto.controls.common_controls import ListViewWrapper, TreeViewWrapper
+    import win32api
+
+    name = request['group']
+    members = request['members']
+    if not re.fullmatch(r'\[[A-Z]{2}\] [^|\r\n]+', name) or not isinstance(members, list):
+        raise RuntimeError('心蓝分组核对参数无效')
+    expected = {email.strip().lower() for email in members}
+    if not expected or len(expected) != len(members) or any('@' not in email for email in expected):
+        raise RuntimeError('心蓝 API 成员清单无效')
+    _, main = connect_client(client, result)
+    version = win32api.GetFileVersionInfo(client, '\\')
+    if (version['FileVersionMS'], version['FileVersionLS']) != (1 << 16, 636):
+        raise RuntimeError('当前心蓝版本的分组刷新菜单尚未验证')
+    main.set_focus()
+    main.type_keys('{ESC}')
+    pattern = re.compile(re.escape(name) + r' \[(\d+)\]')
+    result.update(source='live-group-controls', group=name, expectedCount=len(expected))
+
+    def find_group():
+        tree = main.child_window(auto_id='tvItems', control_type='Tree')
+        native = TreeViewWrapper(tree.handle)
+        candidates = [item for item in native.roots() if pattern.fullmatch(item.text())]
+        if len(candidates) != 1:
+            raise RuntimeError('无法唯一识别心蓝桌面来源分组')
+        return tree, candidates[0]
+
+    def show_status_groups():
+        _, item = find_group()
+        labels = [re.sub(r' \(\d+\)$', '', child.text()) for child in item.children()]
+        if not labels:
+            return False
+        if set(labels) == {'未检测', '连接失败', '登录失败', '登录成功', '发现匹配邮件'}:
+            return True
+        raise RuntimeError('无法确认心蓝状态分组显示选项')
+
+    def visible_group():
+        tree, item = find_group()
+        item.ensure_visible()
+        node = tree.child_window(title=item.text(), control_type='TreeItem')
+        node.wait('visible', timeout=8)
+        return node, int(pattern.fullmatch(item.text())[1])
+
+    def toggle_status_groups():
+        node, _ = visible_group()
+        node.click_input(button='right')
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            menus = Desktop(backend='win32').windows(process=result['pid'],
+                class_name_re='WindowsForms10.Window.20808.*', visible_only=True)
+            if len(menus) == 1:
+                rect = menus[0].rectangle()
+                # BHMailer 1.0.0.636 has an owner-drawn menu. This row is
+                # 显示状态分组 in the verified 213 × 286 layout.
+                if (rect.width(), rect.height()) == (213, 286):
+                    menus[0].click_input(coords=(65, 221))
+                    return
+                break
+            time.sleep(.15)
+        main.type_keys('{ESC}')
+        raise RuntimeError('无法确认心蓝分组刷新菜单')
+
+    def wait_for_status(value):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if show_status_groups() == value:
+                return
+            time.sleep(.2)
+        raise RuntimeError('心蓝状态分组显示设置回读不一致')
+
+    _, result['beforeCount'] = visible_group()
+    original = show_status_groups()
+    try:
+        toggle_status_groups()
+        wait_for_status(not original)
+    finally:
+        if show_status_groups() != original:
+            toggle_status_groups()
+            wait_for_status(original)
+    result['displayPreferenceRestored'] = True
+    node, group_count = visible_group()
+    node.click_input()
+    result['groupCount'] = group_count
+    if group_count != len(expected):
+        raise RuntimeError('心蓝分组刷新后的计数与 API 不一致')
+
+    control = main.child_window(auto_id='lvAccounts', control_type='List')
+    control.wait('visible', timeout=8)
+    accounts = ListViewWrapper(control.handle)
+    email_columns = [i for i in range(accounts.column_count()) if accounts.get_column(i)['text'] == '邮箱']
+    if len(email_columns) != 1:
+        raise RuntimeError('无法唯一识别心蓝桌面邮箱列')
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        count = accounts.item_count()
+        result['listCount'] = count
+        if node.is_selected() and count == len(expected):
+            actual = {accounts.get_item(i, email_columns[0]).text().strip().lower() for i in range(count)}
+            if actual == expected:
+                result.update(ok=True, matched=True)
+                return
+        time.sleep(.25)
+    raise RuntimeError('心蓝桌面邮箱列表成员与 API 不一致')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--client', required=True)
     parser.add_argument('--result', required=True)
     parser.add_argument('--group')
+    parser.add_argument('--verify-group-request', type=Path)
     args = parser.parse_args()
     report = {'ok':False, 'steps':[]}
     def expired():
@@ -226,7 +338,10 @@ if __name__ == '__main__':
     watchdog.daemon = True
     watchdog.start()
     try:
-        verify(args.client, report, args.group)
+        if args.verify_group_request:
+            verify_group_members(args.client, json.loads(args.verify_group_request.read_text(encoding='utf-8')), report)
+        else:
+            verify(args.client, report, args.group)
     except Exception as error:
         report.update(error=str(error) or type(error).__name__, traceback=traceback.format_exc())
     Path(args.result).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')

@@ -28,18 +28,20 @@ export async function syncStoredXinlanAccounts(database, country, accounts, sour
         onInventory?.(receipt);
         let groupVerified = 0;
         let groupError;
+        let groupMembers;
         if (sourceGroup && receipt.confirmed.length) {
             try {
                 const group = await assignXinlanSourceGroup(receipt.confirmed, sourceGroup.name);
                 await verifier.query(`UPDATE email_accounts SET xinlan_verified_group=$1
           WHERE country_code=$2 AND import_id=$3 AND lower(trim(email))=ANY($4::text[])`, [group.name, country, sourceGroup.importId, receipt.confirmed]);
                 groupVerified = group.verified;
+                groupMembers = group.members;
             }
             catch (error) {
                 groupError = error instanceof Error ? error.message : '心蓝分组同步失败';
             }
         }
-        return { ...receipt, groupVerified, groupError };
+        return { ...receipt, groupVerified, groupError, groupMembers };
     }
     finally {
         try {

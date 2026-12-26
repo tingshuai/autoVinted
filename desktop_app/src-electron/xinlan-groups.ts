@@ -43,5 +43,5 @@ export async function assignXinlanSourceGroup(emails: string[], name: string, ap
   const expected = new Set([...before].filter(([,r]) => members(r).includes(target.id)).map(([email]) => email).concat(addresses));
   const actual = [...after].filter(([,r]) => members(r).includes(target.id)).map(([email]) => email);
   if (actual.length !== expected.size || actual.some(email => !expected.has(email))) throw new Error('心蓝分组成员与本次来源不一致');
-  return { name, id: target.id, verified: addresses.length, writes };
+  return { name, id: target.id, verified: addresses.length, writes, members: actual };
 }

@@ -1,5 +1,6 @@
 import { syncStoredXinlanAccounts } from './xinlan-inventory.js';
 import { prepareXinlanImport } from './xinlan-client.js';
+import { verifyXinlanDesktopGroup } from './xinlan-settings-ui.js';
 import { xinlanSourceGroup } from './xinlan-groups.js';
 import type { ImportProgress, ImportStep } from './import-progress.js';
 import { app, BrowserWindow, ipcMain, Tray } from 'electron';
@@ -839,12 +840,29 @@ ipcMain.handle('email-accounts:import', async (event, country: string, filename:
       step = 'membership';
       report('skipped', '没有已核实的邮箱可归组');
     }
-    return { imported, verified, inventoryError, groupName, groupVerified: receipt.groupVerified, groupError: receipt.groupError, preflight };
+    let desktopVerified = 0;
+    let desktopError: string | undefined;
+    if (receipt.groupMembers) {
+      advance('desktopGroup');
+      try {
+        const desktop = await verifyXinlanDesktopGroup(groupName, receipt.groupMembers);
+        desktopVerified = desktop.count;
+        report('done', `桌面分组与 API 一致，已核对 ${desktopVerified} 个邮箱`);
+      } catch (error) {
+        desktopError = error instanceof Error ? error.message : '心蓝桌面分组核对失败';
+        report('failed', desktopError);
+      }
+    } else {
+      step = 'desktopGroup';
+      report('skipped', '心蓝 API 分组尚未核实');
+    }
+    return { imported, verified, inventoryError, groupName, groupVerified: receipt.groupVerified,
+      groupError: receipt.groupError, preflight, desktopVerified, desktopError };
   } catch (error) {
     const reason = error instanceof Error ? error.message : '导入失败';
     report('failed', reason);
     if (!imported) throw error;
-    return { imported, verified, inventoryError, groupVerified: 0, groupError: reason };
+    return { imported, verified, inventoryError, groupVerified: 0, groupError: reason, desktopVerified: 0 };
   }
 });
 

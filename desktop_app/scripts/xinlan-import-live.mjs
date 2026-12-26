@@ -43,16 +43,20 @@ try {
   if (!verifyOnly) {
   evidence('Select the specified 20-mailbox file from the real import page',{count:20,clientInitiallyClosed:true});
   await page.locator('input[type=file]').setInputFiles(file);
-  const notice=page.getByText(/已存档 20 个邮箱|心蓝设置确认失败|未找到心蓝设置检查/).first();
+  const notice=page.locator('.message-summary').filter({hasText:/已存档 20 个邮箱|心蓝设置确认失败/});
   await notice.waitFor({timeout:180000});
   const message=await notice.innerText();
   assert.match(message,/心蓝已核实 20 个/);
   assert.match(message,/分组已核实 20 个/);
+  assert.match(message,/桌面分组已核对 20 个/);
+  assert.equal(await page.locator('.message-steps [data-step="desktopGroup"]').getAttribute('data-status'),'done');
   const receiptDir='D:/CodexData/CodexDownloads/desktop-automation/xinlan-settings-receipts';
   const receipts=[];
   for(const name of await readdir(receiptDir)) {
     const full=path.join(receiptDir,name); const info=await stat(full);
-    if(info.mtimeMs>=started)receipts.push({full,time:info.mtimeMs,body:JSON.parse(await readFile(full,'utf8'))});
+    if(info.mtimeMs<started || !name.endsWith('.json')) continue;
+    const body=JSON.parse(await readFile(full,'utf8'));
+    if(body.source==='live-controls') receipts.push({full,time:info.mtimeMs,body});
   }
   assert.ok(receipts.length>=1 && receipts.length<=2,'Settings preflight and optional missing-group creation');
   assert.ok(receipts.every(r=>r.body.ok===true));

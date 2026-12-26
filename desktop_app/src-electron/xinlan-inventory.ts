@@ -34,6 +34,7 @@ export async function syncStoredXinlanAccounts(
     onInventory?.(receipt);
     let groupVerified = 0;
     let groupError: string | undefined;
+    let groupMembers: string[] | undefined;
     if (sourceGroup && receipt.confirmed.length) {
       try {
         const group = await assignXinlanSourceGroup(receipt.confirmed, sourceGroup.name);
@@ -41,11 +42,12 @@ export async function syncStoredXinlanAccounts(
           WHERE country_code=$2 AND import_id=$3 AND lower(trim(email))=ANY($4::text[])`,
           [group.name, country, sourceGroup.importId, receipt.confirmed]);
         groupVerified = group.verified;
+        groupMembers = group.members;
       } catch (error) {
         groupError = error instanceof Error ? error.message : '心蓝分组同步失败';
       }
     }
-    return { ...receipt, groupVerified, groupError };
+    return { ...receipt, groupVerified, groupError, groupMembers };
   } finally {
     try { await verifier.query('SELECT pg_advisory_unlock(631292702)'); }
     finally { verifier.release(); }

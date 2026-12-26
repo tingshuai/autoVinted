@@ -4,4 +4,5 @@ export const importSteps = [
     { id: 'archive', label: '保存文件与账号' },
     { id: 'inventory', label: '同步心蓝' },
     { id: 'membership', label: '核对账号与分组' },
+    { id: 'desktopGroup', label: '刷新并核对心蓝桌面分组' },
 ];
