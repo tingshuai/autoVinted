@@ -13,9 +13,11 @@ export function authorizedRefreshUrl(value) {
     return url;
 }
 export function readRefreshStatus(text, now) {
-    const valid = /链接有效/.test(text) && !/链接无效/.test(text);
-    if (/链接无效|更换失败|刷新失败/.test(text))
-        return { phase: 'failed', valid, detail: '刷新服务返回失败状态' };
+    if (/链接无效/.test(text))
+        return { phase: 'failed', valid: false, detail: '刷新服务返回失败状态' };
+    const valid = /链接有效/.test(text);
+    if (/更换失败|刷新失败/.test(text))
+        return { phase: 'failed', valid: valid || undefined, detail: '刷新服务返回失败状态' };
     if (!valid)
         return;
     const [before, after] = [...new Set(text.match(/[\da-f:.]+/gi)?.filter(value => isIP(value)) ?? [])];

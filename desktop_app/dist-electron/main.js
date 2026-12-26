@@ -177,29 +177,40 @@ async function networkAvailability(country) {
     };
 }
 const refreshers = new Map();
-function refreshForRun(run) {
+function refreshForRun(run, requestId) {
     if (!run.network)
         throw new Error('账号没有本次运行的网络配置');
-    const { pair, key } = run.network;
+    const { pair, key, pairRow } = run.network;
+    let record = {
+        type: 'ip-refresh', id: requestId, country: run.country, runId: run.token,
+        row: run.resources[0].row, pairRow, startedAt: Date.now(), status: { phase: 'waiting' },
+    };
+    function report(status) {
+        if (record.finishedAt || JSON.stringify(record.status) === JSON.stringify(status))
+            return;
+        const finishedAt = status.phase === 'changed' || status.phase === 'failed' ? Date.now() : undefined;
+        record = { ...record, status, finishedAt };
+        publish(run.country, record);
+    }
+    const interrupt = (detail) => report({ ...record.status, phase: 'failed', readyAt: undefined, detail });
+    run.interruptRefresh = interrupt;
+    publish(run.country, record);
     let entry = refreshers.get(key);
     if (!entry) {
-        const created = { client: new IpRefresh(status => {
-                if (created.run)
-                    publish(created.run.country, { type: 'ip-refresh', status, runId: created.run.token });
-            }), tail: Promise.resolve() };
+        const created = { client: new IpRefresh(status => created.report?.(status)), tail: Promise.resolve() };
         refreshers.set(key, created);
         entry = created;
     }
     const current = entry;
     const task = current.tail.catch(() => { }).then(async () => {
-        if (shuttingDown || run.finishing)
-            throw new Error('账号任务已结束');
-        current.run = run;
+        current.report = report;
         try {
+            if (shuttingDown || run.finishing || run.stopped)
+                throw new Error('账号任务已结束');
             const { rows } = await database.query('SELECT ready_at FROM desktop_network_refreshes WHERE pair_key=$1', [key]);
             const readyAt = rows[0] ? +new Date(rows[0].ready_at) : 0;
             if (Date.now() < readyAt) {
-                publish(run.country, { type: 'ip-refresh', status: { phase: 'cooldown', readyAt }, runId: run.token });
+                report({ phase: 'cooldown', readyAt });
                 while (Date.now() < readyAt && !run.stopped && !run.finishing && !shuttingDown)
                     await delay(Math.min(1000, readyAt - Date.now()));
             }
@@ -213,8 +224,14 @@ function refreshForRun(run) {
         ) UPDATE desktop_network_windows SET retain_until=refreshed.ready_at FROM refreshed WHERE run_token=$3`, [key, new Date(run.retainUntil), run.token]);
             return run.retainUntil;
         }
+        catch (error) {
+            interrupt(run.finishing || run.stopped || shuttingDown ? '账号任务已结束' : '无法读取或保存刷新间隔');
+            throw error;
+        }
         finally {
-            current.run = undefined;
+            current.report = undefined;
+            if (run.interruptRefresh === interrupt)
+                run.interruptRefresh = undefined;
         }
     });
     current.tail = task.then(() => { }, () => { });
@@ -339,7 +356,8 @@ const eventsByCountry = new Map();
 function publish(country, message) {
     const events = eventsByCountry.get(country) ?? new Map();
     const key = message.type === 'account' ? 'account:' + message.account.row
-        : message.type === 'task-state' ? 'task:' + message.row : message.type;
+        : message.type === 'task-state' ? 'task:' + message.row
+            : message.type === 'ip-refresh' ? 'ip-refresh:' + message.id : message.type;
     events.set(key, message);
     eventsByCountry.set(country, events);
     if (!shuttingDown)
@@ -370,6 +388,7 @@ async function finishRun(run, status, error) {
     if (run.finishing)
         return run.completion;
     run.finishing = true;
+    run.interruptRefresh?.(status === 'failed' ? '账号任务中断，刷新结果未确认' : '账号任务已结束');
     run.child?.kill();
     try {
         if (run.id)
@@ -627,7 +646,7 @@ function launchWorker(run) {
             return;
         if (message?.type === 'ip-refresh-request') {
             const respond = (error, retainUntil) => sendWorkerReply(child, { type: 'ip-refresh-result', requestId: message.requestId, error, retainUntil });
-            void Promise.resolve().then(() => refreshForRun(run)).then(until => respond(undefined, until), (error) => respond(error.message));
+            void Promise.resolve().then(() => refreshForRun(run, message.requestId)).then(until => respond(undefined, until), (error) => respond(error.message));
             return;
         }
         if (message.type === 'window-group-request') {
@@ -731,20 +750,20 @@ function launchWorker(run) {
                     const remark = fields.registration_remark?.value ?? null;
                     delete fields.registration_remark;
                     const result = await client.query(`UPDATE email_accounts SET fields = fields || $1::jsonb || CASE WHEN $5::text IS NULL THEN '{}'::jsonb ELSE
-              jsonb_build_object('registration_remark', jsonb_build_object('label','备注','value', concat_ws(E'\\n', NULLIF(fields->'registration_remark'->>'value',''), $5))) END
+              jsonb_build_object('registration_remark', jsonb_build_object('label','备注','value', concat_ws(E'\\n', NULLIF(fields->'registration_remark'->>'value',''), $5::text))) END
               WHERE id=$2 AND country_code=$3 AND bitbrowser_window_id=$4
               RETURNING fields->'registration_submitted_at'->>'value' AS submitted_at,
                 fields->'payment_method'->>'value' AS payment_method`, [JSON.stringify(fields), message.row, country, message.windowId, remark]);
                     if (!result.rowCount)
                         throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
                     const { submitted_at, payment_method } = result.rows[0];
-                    if (['MangoPay', 'VintedPay'].includes(payment_method) && submitted_at) {
+                    if (!message.result.preserveStatus && ['MangoPay', 'VintedPay'].includes(payment_method) && submitted_at) {
                         const definition = await client.query('SELECT version FROM country_workflow_runs WHERE id=$1 AND country_code=$2', [run.id, country]);
                         if (!definition.rows[0])
                             throw new Error('注册运行版本不存在');
                         await scheduleBanReviews(client, country, message.row, message.windowId, submitted_at, definition.rows[0].version, (await getBrowserProfilePolicy(country)).platformUrl);
                     }
-                    if (status === '已封禁') {
+                    if (!message.result.preserveStatus && status === '已封禁') {
                         await scheduleAutoAppeal(client, country, message.row, message.windowId, 'registration-or-open');
                     }
                     await client.query('COMMIT');
@@ -815,7 +834,6 @@ ipcMain.handle('countries:list', async () => {
     return (await database.query('SELECT code, name FROM countries ORDER BY code')).rows;
 });
 countryHandler('country:events', country => [...(eventsByCountry.get(country)?.values() ?? [])]);
-countryHandler('ip-refresh:get', country => eventsByCountry.get(country)?.get('ip-refresh')?.status ?? null);
 countryHandler('system-config:get', getConfig);
 countryHandler('system-config:set', async (country, config) => {
     const [first, ...others] = await getNetworkPairs(database, country);
@@ -886,7 +904,7 @@ countryHandler('email-accounts:set-shop-status', async (country, id, shopStatus)
     if (locks.busy(country, id))
         throw new Error('该账号正在执行任务，请等待该账号完成');
     await ensureDatabase();
-    if (!['已注册', '未注册', '已封禁', '正常', '复查正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(shopStatus))
+    if (!['已注册', '未注册', '已封禁', '正常', '复查正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID'].includes(shopStatus))
         throw new Error('店铺状态无效');
     const fact = registrationEligibility({ shop_status: shopStatus }) === 'registered' ? { registration_confirmed: { value: 'true' } } : {};
     const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) || $4::jsonb WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country, JSON.stringify(fact)]);
@@ -1235,7 +1253,11 @@ countryHandler('email-accounts:open-window', async (country, id) => {
         throw new Error('邮箱账号行无效');
     return withTask(country, [{ row: rowId }], 'open', async (task) => {
         await ensureDatabase();
-        const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.fields->'shop_status'->>'value' AS shop_status, i.filename
+        const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.bitbrowser_window_seq, i.filename,
+      jsonb_typeof(e.fields->'appeal_attempt')='object' AND EXISTS (
+        SELECT 1 FROM desktop_auto_appeals a WHERE (a.country_code,a.account_id,a.window_id)=(e.country_code,e.id,e.bitbrowser_window_id)
+          AND a.state='done'
+      ) AS confirmed_appeal_receipt
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.id=$1 AND e.country_code=$2`, [rowId, country]);
         const windowId = result.rows[0]?.bitbrowser_window_id?.trim();
@@ -1272,6 +1294,7 @@ countryHandler('email-accounts:open-window', async (country, id) => {
         }
         await dispatch(country, 'registration', { type: 'login', account: {
                 row: Number(rowId), windowId, windowSeq: result.rows[0].bitbrowser_window_seq,
+                confirmedAppealReceipt: result.rows[0].confirmed_appeal_receipt === true,
                 fields: Object.fromEntries(Object.entries(result.rows[0].fields ?? {}).map(([key, value]) => [key, value?.value ?? null])),
             } }, undefined, task);
         // Completion belongs to this child only; another account cannot resolve it.

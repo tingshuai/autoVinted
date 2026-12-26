@@ -54,6 +54,7 @@ export async function prepareEmailRegistration(page, email, platformUrl, recordS
 }
 import { randomBytes } from 'node:crypto';
 import { generateRegistrationPassword } from './registration-credentials.js';
+import { EmailVerificationBlockedError, emailVerificationSessionBlocked } from './slider-challenge.js';
 const commonPaths = {
     choice: /^\/member\/(?:register|signup)\/select_type\/?$/,
     form: /^\/member\/register\/email\/?$/,
@@ -104,6 +105,10 @@ export async function registerEmail(page, options, step, save) {
             if (paths.blocked.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.blocked }))) {
                 return accepted({ status: '已封禁', remark: '' });
             }
+            if (current.startsWith('/users/verification/email') && await emailVerificationSessionBlocked(page)) {
+                await observeScenario('记录邮箱验证会话被站点阻断', 'email-verification-session-blocked');
+                return accepted({ status: '验证邮箱失败', remark: new EmailVerificationBlockedError().message });
+            }
             // A service challenge can cover a late consent popup after submission.
             // Wait passively within the existing observation window; never click
             // through it or retry the registration submission.
@@ -117,7 +122,22 @@ export async function registerEmail(page, options, step, save) {
                 return accepted({ status: '待验证身份ID', remark: '账号要求身份ID验证' });
             if (paths.verification.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.verify }))) {
                 if (current.startsWith('/users/verification/phone')) {
-                    return accepted({ status: '待验证手机号', remark: '邮箱注册已提交，等待手机验证' });
+                    await save(accepted({ status: '未知', remark: '注册提交已接受，手机验证页出现；正在核实绑定邮箱' }));
+                    try {
+                        const verified = await inspectAccountSession(page, options.platformUrl, options.email, step);
+                        if (verified?.status === '待验证邮箱' && options.verifyEmail && !verificationTried) {
+                            verificationTried = true;
+                            await step('验证已核实账号的待验证邮箱', () => options.verifyEmail(true));
+                            const afterVerification = await inspectAccountSession(page, options.platformUrl, options.email, step);
+                            return afterVerification ? accepted(afterVerification) : accepted({ status: '未知', remark: '邮箱验证后未能核实账号设置' });
+                        }
+                        return verified ? accepted(verified) : accepted({ status: '未知', remark: '手机验证页出现，但未能核实绑定邮箱已验证' });
+                    }
+                    catch (error) {
+                        if (error instanceof EmailVerificationBlockedError)
+                            return accepted({ status: '验证邮箱失败', remark: error.message });
+                        return accepted({ status: '未知', remark: `手机验证页出现，绑定邮箱验证结果未核实：${error instanceof Error ? error.message : String(error)}` });
+                    }
                 }
                 if (current.startsWith('/users/verification/email') && options.verifyEmail && !verificationTried) {
                     verificationTried = true;
@@ -127,7 +147,9 @@ export async function registerEmail(page, options, step, save) {
                     try {
                         await step('执行当前账号邮箱验证', () => options.verifyEmail());
                     }
-                    catch {
+                    catch (error) {
+                        if (error instanceof EmailVerificationBlockedError)
+                            return accepted({ status: '验证邮箱失败', remark: error.message });
                         // The service can ban or finish verification between detection and
                         // mailbox setup. Reclassify the live page before declaring failure.
                         if (!location().startsWith('/users/verification/email')) {
@@ -174,7 +196,9 @@ export async function registerEmail(page, options, step, save) {
                         try {
                             await step('验证已核实账号的待验证邮箱', () => options.verifyEmail(true));
                         }
-                        catch {
+                        catch (error) {
+                            if (error instanceof EmailVerificationBlockedError)
+                                return accepted({ status: '验证邮箱失败', remark: error.message });
                             if (paths.blocked.test(location()) || await uniqueVisible(page.getByRole('heading', { name: (await labels()).blocked }))) {
                                 return accepted({ status: '已封禁', remark: '邮箱确认期间检测到封禁' });
                             }

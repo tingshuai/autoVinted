@@ -1,9 +1,10 @@
 import { XinlanMailbox, parseMailboxOAuth } from './adapters.js';
 import { createHmac } from 'node:crypto';
 import { acceptPrivacy } from './login.js';
-import { pendingVerificationFromSettings } from './verification-status.js';
+import { inspectAccountSession } from './login.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickRegistrationControl, enterRegistrationText, pauseBeforeRegistrationClick } from './human-input.js';
+import { resolveVisibleSlider, throwIfSessionBlocked } from './slider-challenge.js';
 export function authenticatorCode(secret, now = Date.now()) {
     const normalized = secret.replace(/\s/g, '').toUpperCase();
     if (!/^[A-Z2-7]{16,}=*$/.test(normalized))
@@ -16,37 +17,22 @@ export function authenticatorCode(secret, now = Date.now()) {
     return ((digest.readUInt32BE(digest[digest.length - 1] & 15) & 0x7fffffff) % 1000000).toString().padStart(6, '0');
 }
 /** A redirect alone is not proof: read the bound email from protected settings. */
-export async function confirmVerifiedEmail(page, email, platformUrl) {
+export async function confirmVerifiedEmail(page, email, platformUrl, step) {
     const origin = new URL(platformUrl).origin;
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname.startsWith('/main/banned'))
         throw new Error('邮箱提交后发现封禁或站点变化');
-    const probe = await page.context().newPage();
-    try {
-        await probe.goto(new URL('/settings/account', origin).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
-        await probe.getByText(email, { exact: false }).first().waitFor({ timeout: 15000 });
-        if (new URL(probe.url()).origin !== origin || new URL(probe.url()).pathname !== '/settings/account'
-            || new URL(page.url()).pathname.startsWith('/main/banned'))
-            throw new Error('无法从受保护账号设置确认邮箱验证');
-        const text = await probe.locator('body').innerText();
-        const emails = text.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
-        if (!emails.some(value => value.toLowerCase() === email.toLowerCase()))
-            throw new Error('验证后的账号设置邮箱不匹配');
-        const pending = pendingVerificationFromSettings(text);
-        if (pending?.status === '待验证邮箱' || await probe.getByRole('button', { name: /^(Confirm email|Conferma email)$/i }).filter({ visible: true }).count())
-            throw new Error('账号设置仍要求邮箱验证');
-        return { email, status: pending?.status ?? '正常', evidence: text, ...await scenarioScreenshot(probe, { email, action: 'email-verification-complete' }, 'email-verified-settings') };
-    }
-    finally {
-        await probe.close();
-        await page.bringToFront();
-    }
+    const result = await inspectAccountSession(page, platformUrl, email, step);
+    if (!result || result.status === '待验证邮箱' || result.status === '已封禁')
+        throw new Error('受保护账号设置未确认邮箱验证完成');
+    return { email, status: result.status, evidence: result.remark };
 }
 /** Request a numeric code once through Vinted's visible resend flow. Never registers or submits a code. */
-export async function requestVintedEmailCode(page, email, platformUrl) {
+export async function requestVintedEmailCode(page, email, platformUrl, step = async (_name, operation) => operation()) {
     const origin = new URL(platformUrl).origin;
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname.startsWith('/main/banned'))
         throw new Error('账号站点不匹配或已封禁，停止请求验证码');
     await page.goto(new URL('/users/verification/email', origin).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await resolveVisibleSlider(page, step);
     await page.locator('input[name="code"]').waitFor({ timeout: 15000 });
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname !== '/users/verification/email'
         || !(await page.locator('body').innerText()).toLowerCase().includes(email.toLowerCase()))
@@ -62,6 +48,7 @@ export async function requestVintedEmailCode(page, email, platformUrl) {
     await pauseBeforeRegistrationClick();
     const requestedAfter = Date.now();
     await resend.click({ timeout: 5000 });
+    await resolveVisibleSlider(page, step);
     await page.waitForURL(url => url.origin === origin && (url.pathname === '/users/verification/email'
         || (url.pathname === '/users/verification/email_code' && url.searchParams.get('view') === 'enterCode')), { timeout: 15000, waitUntil: 'domcontentloaded' });
     await page.locator('input[name="code"]').waitFor({ timeout: 15000 });
@@ -85,12 +72,13 @@ export async function verifyRegistrationEmail(page, options, step) {
             if (await confirm.count() !== 1)
                 throw new Error('邮箱确认入口无法唯一识别');
             // Confirm email sends a link, not a numeric code. Use the verified resend flow.
-            requestedAfter = await requestVintedEmailCode(page, options.email, options.platformUrl);
+            requestedAfter = await requestVintedEmailCode(page, options.email, options.platformUrl, step);
         });
     }
     if (new URL(page.url()).origin !== origin || !new URL(page.url()).pathname.startsWith('/users/verification/email')) {
         throw new Error('当前不是账号所属站点的邮箱验证页');
     }
+    await resolveVisibleSlider(page, step);
     await page.locator('input[name="code"], input[autocomplete="one-time-code"], main input, input').filter({ visible: true }).first().waitFor({ timeout: 15000 });
     if (!(await page.locator('body').innerText()).toLowerCase().includes(options.email.toLowerCase())) {
         throw new Error('邮箱验证页面账号不匹配');
@@ -107,7 +95,7 @@ export async function verifyRegistrationEmail(page, options, step) {
     // A recovered page has no reliable request time. Request one fresh code instead
     // of accepting an unrelated code from the default mailbox lookback window.
     if (!Number.isFinite(requestedAfter))
-        requestedAfter = await step('请求当前邮箱的新验证码', () => requestVintedEmailCode(page, options.email, options.platformUrl));
+        requestedAfter = await step('请求当前邮箱的新验证码', () => requestVintedEmailCode(page, options.email, options.platformUrl, step));
     const oauth = parseMailboxOAuth(options.loginCredentials);
     const code = await step('从心蓝读取当前账号 Vinted 验证码', async () => {
         const deadline = Date.now() + (options.timeoutMs ?? 180000);
@@ -116,6 +104,7 @@ export async function verifyRegistrationEmail(page, options, step) {
         let requests = 0;
         let lastError;
         while (Date.now() < deadline && requests < maxRequests) {
+            await throwIfSessionBlocked(page, step);
             if (new URL(page.url()).origin !== origin || !new URL(page.url()).pathname.startsWith('/users/verification/email')) {
                 throw new Error('取码期间页面已离开邮箱验证');
             }
@@ -134,12 +123,13 @@ export async function verifyRegistrationEmail(page, options, step) {
             catch (error) {
                 lastError = error instanceof Error ? error : new Error(String(error));
                 if (requests < maxRequests)
-                    await page.waitForTimeout(3000);
+                    await page.waitForTimeout(20000);
             }
         }
         throw lastError ?? new Error('未收到当前邮箱可唯一核验的有效验证码');
     });
     await step('填写并提交当前账号邮箱验证码', async () => {
+        await throwIfSessionBlocked(page, step);
         if (new URL(page.url()).origin !== origin
             || !new URL(page.url()).pathname.startsWith('/users/verification/email')
             || !(await page.locator('body').innerText()).toLowerCase().includes(options.email.toLowerCase())) {
@@ -153,6 +143,6 @@ export async function verifyRegistrationEmail(page, options, step) {
         await clickRegistrationControl(page.getByRole('button', { name: /^(Verify|Confirm|Verify email|Confirm email)$/i }), { timeout: 5000 });
         await page.waitForURL(url => url.origin === origin && !url.pathname.startsWith('/users/verification/email'), { timeout: 25000, waitUntil: 'domcontentloaded' });
     });
-    const confirmed = await step('从受保护设置核实邮箱验证结果', () => confirmVerifiedEmail(page, options.email, options.platformUrl));
+    const confirmed = await step('从受保护设置核实邮箱验证结果', () => confirmVerifiedEmail(page, options.email, options.platformUrl, step));
     await step('记录邮箱验证完成及后续待验证状态', async () => { }, confirmed);
 }

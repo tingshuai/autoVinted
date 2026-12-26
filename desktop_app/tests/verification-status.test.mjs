@@ -23,3 +23,9 @@ test('pending verification states persist accepted credentials and username with
     assert.equal(patch.shop_password.value, 'Fixture-123!');
   }
 });
+
+test('an inconclusive protected-settings check appends a reason without changing status', () => {
+  const patch = registrationFieldPatch({ status: '未知', preserveStatus: true, remark: '绑定邮箱未核实' });
+  assert.equal(patch.shop_status, undefined);
+  assert.match(patch.registration_remark.value, /^\[\d{4}-\d{2}-\d{2} .* UTC\] 绑定邮箱未核实$/);
+});

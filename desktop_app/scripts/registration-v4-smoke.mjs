@@ -33,14 +33,14 @@ try {
       submittedPassword = new URLSearchParams(route.request().postData()).get('password');
       if (url.pathname === '/activate') activations++;
       const result = url.searchParams.get('scenario');
-      const target = ['home','home-email','challenge-home','skeleton-home-email'].includes(result) ? '/' : ['ban','ban-challenge'].includes(result) ? '/main/banned' : result === 'reject' ? '/member/register/email?invalid=1' : result === 'other-page' ? '/unexpected/step' : ['phone','late-consent'].includes(result) ? '/users/verification/phone' : '/users/verification/email';
+      const target = ['home','home-email','challenge-home','skeleton-home-email'].includes(result) ? '/' : ['ban','ban-challenge'].includes(result) ? '/main/banned' : result === 'reject' ? '/member/register/email?invalid=1' : result === 'other-page' ? '/unexpected/step' : result === 'block-direct' ? '/users/verification/email_code?view=enterCode' : ['phone','late-consent'].includes(result) ? '/users/verification/phone' : '/users/verification/email';
       await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body><script>location.replace(${JSON.stringify(target)})</script></body></html>` });
       return;
     }
     if (url.pathname === '/slow-page-script' || url.pathname === '/slow-page-image') return;
     if (url.pathname === '/challenge-frame') return route.fulfill({contentType:'text/html',body:'<p>Verification system</p>'});
     let html;
-    if (url.pathname === '/settings/account') html = `<p>fixture@outlook.com</p><p>Account settings</p>${scenario === 'unverified' || ['home-email','skeleton-home-email'].includes(scenario) && !settingsEmailVerified ? "<p>You haven't confirmed your email address. Confirm email.</p>" : ['home-email','skeleton-home-email'].includes(scenario) && settingsEmailVerified ? '<p>Add your phone number for extra security</p>' : ''}`;
+    if (url.pathname === '/settings/account') html = `<p>fixture@outlook.com</p><p>Account settings</p><p>Phone number</p>${scenario === 'unverified' || ['home-email','skeleton-home-email'].includes(scenario) && !settingsEmailVerified ? "<p>You haven't confirmed your email address. Confirm email.</p>" : ['home-email','skeleton-home-email','phone','late-consent'].includes(scenario) && settingsEmailVerified || ['phone','late-consent'].includes(scenario) ? '<p>Add your phone number for extra security</p>' : ''}`;
     else if (url.pathname === '/member/register/email') html = url.searchParams.has('invalid') ? '<form><p role="alert">Password rejected</p></form>' : `<form method="POST" action="/submit?scenario=${scenario}">
       <label for="login">Username</label><input id="login" name="login" autocomplete="username" required>
       <label for="email">Email</label><input id="email" name="email" type="email" required>
@@ -63,6 +63,7 @@ try {
     else if (url.pathname === '/member/register/select_type') html = '<a data-testid="auth-select-type--register-email" href="/member/register/email">Or register with email</a><img src="/slow-page-image">';
     else if (url.pathname === '/') html = (scenario==='navigation-pending-load'?'<header><a data-testid="header--login-button-fallback" href="/member/register/select_type">Sign up | Log in</a></header>':scenario==='skeleton-home-email'?'<header>Loading profile</header>':'<header><button data-testid="user-menu-button">Profile</button></header>') + (scenario === 'challenge-home' ? '<button id="onetrust-accept-btn-handler" onclick="this.remove()">Accept all</button><iframe title="Verification system" src="/challenge-frame" style="position:fixed;inset:0;width:100%;height:100%;z-index:9999"></iframe><script>setTimeout(()=>document.querySelector("iframe").remove(),6000)</script>' : scenario === 'navigation-pending-load' ? '' : '<script src="/slow-page-script"></script>');
     else if (url.pathname === '/users/verification/email') html = '<h1>Email verification</h1><p>fixture@outlook.com</p><input><button>Verify</button>';
+    else if (url.pathname === '/users/verification/email_code' && scenario === 'block-direct') html = '<h1>Your session has been blocked</h1><p>We have noticed unusual or automated activity coming from your internet connection.</p>';
     else if (url.pathname === '/users/verification/phone') html = '<h1>Add a phone number to secure your account</h1>';
     else if (url.pathname === '/wallet/setup') html = '<form method="POST" action="/activate"><input name="first_name"><p>Your Vinted Balance is managed by VintedPay, a licensed payment service provider (PSP).</p><button>Activate Balance</button></form>';
     else if (url.pathname === '/unexpected/step') html = '<h1>Account processing</h1><p>Continue in your account</p>';
@@ -70,7 +71,7 @@ try {
     await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body>${style}${html}</body></html>` });
   });
   let settingsVerificationCalls=0;
-  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent','styled-checkbox','navigation-pending-load'];
+  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'block-direct', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent','styled-checkbox','navigation-pending-load'];
   for (scenario of scenarios) {
     settingsEmailVerified=false;
     let walletStarted = false;
@@ -150,7 +151,7 @@ try {
       }
       assert.equal(result.shopPassword, submittedPassword);
       assert.equal(writes.at(-1).shop_password.value, submittedPassword);
-      assert.equal(result.status, ['ban','ban-challenge'].includes(scenario) ? '已封禁' : ['home','challenge-home','other-page'].includes(scenario) ? '正常' : ['phone','home-email','skeleton-home-email','late-consent'].includes(scenario) ? '待验证手机号' : '待验证邮箱');
+      assert.equal(result.status, ['ban','ban-challenge'].includes(scenario) ? '已封禁' : scenario === 'block-direct' ? '验证邮箱失败' : ['home','challenge-home','other-page'].includes(scenario) ? '正常' : ['phone','home-email','skeleton-home-email','late-consent'].includes(scenario) ? '待验证手机号' : '待验证邮箱');
     }
     if (scenario === 'email-pending') {
       assert.equal(new URL(page.url()).pathname, '/users/verification/email');

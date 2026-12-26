@@ -1,4 +1,4 @@
-import { loginBoundAccount } from './login.js';
+import { enrichBoundLoginWallet, loginBoundAccount } from './login.js';
 import { closeEmptyStartupTabs } from './browser-tabs.js';
 import { launchAccount } from './account-launch.js';
 import { recoverAcceptedRegistration, preserveAppealUntilReinstated } from './registration-result.js';
@@ -464,7 +464,7 @@ async function startRegistration(account: WindowAccount, workflow: WorkflowRun) 
   const status = (value: string, detail?: string) => emit({ type: 'account', account: { row: account.row, status: value, detail, windowId: account.windowId, windowSeq: account.windowSeq } });
   try {
     if (!account.windowId) throw new Error('阶段二必须接收阶段一已绑定的 BitBrowser 窗口');
-    if (['已注册', '已封禁', '正常', '已申诉', '未核实'].includes(account.fields.shop_status ?? '')) throw new Error('该账号已标记为已注册');
+    if (['已注册', '已封禁', '正常', '已申诉', '未核实', '验证邮箱失败'].includes(account.fields.shop_status ?? '')) throw new Error('该账号已标记为已注册');
     status('注册处理中', '复用阶段一已打开的 BitBrowser 窗口；不刷新 IP、不新建窗口');
     const result = await recordRegistration(account, workflow, async step => {
       let session = sessions.get(account.windowId!);
@@ -635,17 +635,31 @@ process.on('message', async (message: any) => {
         let result = await loginBoundAccount(page, {
           platformUrl: workflow.browserProfile.platformUrl, email: account.fields.shop_email ?? '',
           password: account.fields.shop_password ?? undefined,
+          previousStatus: ['已封禁','已申诉','正常','待验证邮箱','验证邮箱失败','待验证手机号','待验证身份ID','注册失败','未知'].includes(account.fields.shop_status ?? '')
+            ? account.fields.shop_status as RegistrationResult['status'] : undefined,
         }, step);
-        if (result.status === '未知') return result;
-        result = recoverAcceptedRegistration(result, account.fields);
-        result = preserveAppealUntilReinstated(result, account.fields.shop_status);
         const save = (result: RegistrationResult) => new Promise<void>((resolve, reject) => {
           const requestId = randomUUID();
           bindingWaiters.set(requestId, { resolve, reject });
           emit({ type: 'registration-result', requestId, row: account.row, windowId: account.windowId, result });
           setTimeout(() => { if (bindingWaiters.delete(requestId)) reject(new Error('登录结果保存超时')); }, 10000).unref();
         });
-        result = await enrichWalletProvider(page, workflow.browserProfile.platformUrl, result, step, save);
+        if (result.preserveStatus) {
+          await step('记录账号设置未核实原因并保留原状态', () => save(result));
+          return result;
+        }
+        if (result.status === '未知') return result;
+        result = recoverAcceptedRegistration(result, account.fields);
+        const preserveAppeal = (observed: RegistrationResult) =>
+          preserveAppealUntilReinstated(observed, account.fields.shop_status, account.confirmedAppealReceipt);
+        result = preserveAppeal(result);
+        const statusBeforeWallet = result.status;
+        result = await enrichBoundLoginWallet(page, workflow.browserProfile.platformUrl, result, step, save);
+        const verifiedBan = result.status === '已封禁';
+        result = preserveAppeal(result);
+        if (verifiedBan && statusBeforeWallet !== result.status) {
+          await step('立即保存钱包采集期间核实的封禁或已申诉状态', () => save(result));
+        }
         const needsOriginalBanTime = account.fields.ban_detected_at && account.fields.ban_time_source !== 'official-message';
         if (result.status === '已封禁' || needsOriginalBanTime) {
           const observedStatus = result.status;
@@ -654,7 +668,6 @@ process.on('message', async (message: any) => {
           ));
           result = { ...timing, status: observedStatus };
         }
-        result = preserveAppealUntilReinstated(result, account.fields.shop_status);
         await step('保存核实后的登录状态', () => save(result));
         return result;
       }, false, true);
@@ -704,7 +717,7 @@ process.on('message', async (message: any) => {
           // A submitted registration can remain on a challenge or loading page
           // until the initial observation ends. Keep reviewing its bound window
           // during the existing refresh retention period without submitting again.
-          registered = ['正常','待验证邮箱','待验证手机号','待验证身份ID'].includes(result ?? '')
+          registered = ['正常','待验证邮箱','验证邮箱失败','待验证手机号','待验证身份ID'].includes(result ?? '')
             || ((!result || result === '未知') && !!account.fields.registration_submitted_at);
           return result;
         },

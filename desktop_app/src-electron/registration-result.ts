@@ -13,8 +13,10 @@ export function recoverAcceptedRegistration(result: RegistrationResult, fields: 
     registrationSubmittedAt:fields.registration_submitted_at};
 }
 
-export function preserveAppealUntilReinstated(result: RegistrationResult, previousStatus?: string | null): RegistrationResult {
-  if (previousStatus !== '已申诉' || result.status === '未知' || result.status === '已申诉') return result;
+export function preserveAppealUntilReinstated(result: RegistrationResult, previousStatus?: string | null,
+  confirmedAppealReceipt = false): RegistrationResult {
+  const restoreAppealedStatus = confirmedAppealReceipt && result.status === '已封禁' && previousStatus !== '复查正常';
+  if ((previousStatus !== '已申诉' && !restoreAppealedStatus) || result.status === '未知' || result.status === '已申诉') return result;
   return { ...result, status: '已申诉', remark: [result.remark, '复核未确认解封，保留已核对的申诉回执状态'].filter(Boolean).join('；') };
 }
 
@@ -34,9 +36,9 @@ export function formatRemarkEntry(remark: string, at = new Date()): string | nul
 }
 
 export function registrationFieldPatch(result: RegistrationResult) {
-  if (!['已封禁', '已申诉', '正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
+  if (!['已封禁', '已申诉', '正常', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
   const fields: Record<string, { label?: string; value: string | null }> = {
-    shop_status: { label: '店铺状态', value: result.status },
+    ...(result.preserveStatus ? {} : { shop_status: { label: '店铺状态', value: result.status } }),
     ...(result.remark?.trim() ? { registration_remark: { label: '备注', value: formatRemarkEntry(result.remark)! } } : {}),
   };
   // The shop-status field is authoritative; do not leave an earlier pending

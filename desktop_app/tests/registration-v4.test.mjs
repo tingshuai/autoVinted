@@ -21,7 +21,7 @@ test('candidate persistence is separate from accepted store-password persistence
   const pending = registrationFieldPatch({ status: '未知', remark: '提交前', attemptedUsername: 'fixture', passwordCandidate: candidate });
   assert.equal(pending.registration_password_attempt.value, candidate);
   assert.ok(!('shop_password' in pending));
-  for (const status of ['已封禁', '待验证手机号', '注册失败', '正常']) {
+  for (const status of ['已封禁', '待验证手机号', '验证邮箱失败', '注册失败', '正常']) {
     const accepted = registrationFieldPatch({ status, remark: '', submitted: true, shopPassword: candidate, username: 'fixture' });
     assert.equal(accepted.shop_password.value, candidate);
     assert.equal(accepted.shop_name.value, 'fixture');
@@ -47,6 +47,15 @@ test('opening an appealed account keeps its appeal status until reinstatement is
     assert.match(result.remark, /未确认解封/);
   }
   assert.equal(preserveAppealUntilReinstated({ status: '待验证邮箱', remark: '' }, '正常').status, '待验证邮箱');
+});
+
+test('a verified ban restores a confirmed appeal receipt after settings overwrote the row status', () => {
+  const banned = { status: '已封禁', remark: '官网首页显示账号封禁' };
+  assert.equal(preserveAppealUntilReinstated(banned, '待验证邮箱', true).status, '已申诉');
+  assert.equal(preserveAppealUntilReinstated(banned, '已封禁', true).status, '已申诉');
+  assert.equal(preserveAppealUntilReinstated(banned, '待验证邮箱', false).status, '已封禁');
+  assert.equal(preserveAppealUntilReinstated(banned, '复查正常', true).status, '已封禁');
+  assert.equal(preserveAppealUntilReinstated({ status: '待验证邮箱', remark: '' }, '待验证邮箱', true).status, '待验证邮箱');
 });
 
 test('payment provider comes only from an unambiguous rendered legal disclosure', () => {

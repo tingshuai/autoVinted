@@ -2,7 +2,6 @@ import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('desktop', {
     listCountries: () => ipcRenderer.invoke('countries:list'),
     getCountryEvents: (country = 'GB') => ipcRenderer.invoke('country:events', country),
-    getRefreshStatus: (country = 'GB') => ipcRenderer.invoke('ip-refresh:get', country),
     getSystemConfig: (country = 'GB') => ipcRenderer.invoke('system-config:get', country),
     setSystemConfig: (config, country = 'GB') => ipcRenderer.invoke('system-config:set', country, config),
     getNetworkPairs: (country = 'GB') => ipcRenderer.invoke('network-pairs:get', country),

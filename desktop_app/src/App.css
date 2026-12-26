@@ -23,7 +23,7 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .rail-footnote { margin: 0 10px 3px; color: #87968a; font-size: 13px; letter-spacing: .55px; }
 .main-area { height: 100%; min-height: 0; overflow: hidden; }
 .dashboard { width: 100%; height: 100%; min-height: 0; margin: 0; padding: 24px 24px 16px; }
-.workbench-header { display: grid; grid-template-columns: 360px minmax(0, 1fr); align-items: center; gap: 16px; flex: 0 0 auto; }
+.workbench-header { flex: 0 0 auto; }
 .workbench-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px 16px; --workbench-control-height: 36px; }
 .workbench-actions { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .workbench-actions .mantine-Button-root,
@@ -32,12 +32,6 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .concurrency-control { display: flex; align-items: center; gap: 8px; }
 .concurrency-control .mantine-Select-label { color: #58665e; font-size: 13px; }
 .concurrency-control .mantine-Select-wrapper { width: 60px; }
-.ip-refresh-card { min-width: 0; background: #f8faf7; }
-.ip-refresh-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.ip-refresh-heading h2 { font-size: 16px; }
-.ip-refresh-heading .mantine-Badge-root { font-size: 13px; }
-.ip-addresses { display: grid; grid-template-columns: 4ch minmax(0, 1fr); gap: 2px 8px; margin: 6px 0; font: 13px/1.5 Consolas, monospace; overflow-wrap: anywhere; }
-.ip-before { color: #647068; }
 .worker-pill { display: flex; align-items: center; gap: 7px; padding-inline: 4px; }
 .worker-pill p { font-size: 13px; }
 .worker-dot { width: 8px; height: 8px; border-radius: 50%; background: #62b578; }

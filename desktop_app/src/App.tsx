@@ -1,11 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
-import type { RefreshStatus } from '../src-electron/ip-refresh';
+import type { RefreshEvent } from '../src-electron/ip-refresh';
 import type { NetworkPair } from '../src-electron/network-pair-types';
 import { registrationEligibility } from '../src-electron/registration-eligibility';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { importSteps, type ImportProgress, type ImportResult } from '../src-electron/import-progress';
-import { MessageBar, type Dock, type SystemMessage } from './MessageBar';
+import { MessageBar, type Dock, type MessageTab, type SystemMessage } from './MessageBar';
+import { sortRemarkEntriesNewestFirst } from './remark-order';
 import { Activity, CircleCheck, CircleX, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import {
   AppShell, Badge, Button, Checkbox, FileButton, Group, NavLink, Notification, Paper, Switch,
@@ -20,6 +21,11 @@ function formatRemarkLines(value: string) {
     return <span className="remark-line" key={index}>{match ? <><strong className="remark-timestamp">{match[1]}</strong>{match[2]}</> : line}</span>;
   });
 }
+function RemarkCell({ value }: { value?: string | null }) {
+  if (!value?.trim()) return '—';
+  const ordered = sortRemarkEntriesNewestFirst(value);
+  return <Tooltip label={formatRemarkLines(ordered)} multiline maw={480} withArrow withinPortal interactive closeDelay={250} events={{ hover: true, focus: true, touch: false }} classNames={{ tooltip: 'remark-tooltip' }} styles={{ tooltip: { fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 'min(60vh, 480px)', overflowY: 'auto' } }}><span className="mail-remark" tabIndex={0}>{ordered}</span></Tooltip>;
+}
 const shopStatusColors: Readonly<Record<string, string>> = {
   '未注册': 'gray',
   '已注册': 'cyan',
@@ -29,6 +35,7 @@ const shopStatusColors: Readonly<Record<string, string>> = {
   '已申诉': 'blue',
   '注册失败': 'orange',
   '待验证邮箱': 'yellow',
+  '验证邮箱失败': 'red',
   '待验证手机号': 'teal',
   '待验证身份ID': 'grape',
   '未核实': 'yellow',
@@ -40,7 +47,6 @@ declare global {
     desktop: {
       listCountries: () => Promise<{code:string;name:string}[]>;
       getCountryEvents: (country:string) => Promise<any[]>;
-      getRefreshStatus: (country?:string) => Promise<RefreshStatus | null>;
       getSystemConfig: (country?:string) => Promise<{refreshUrl:string;socks5:string}>;
       getNetworkPairs: (country?:string) => Promise<NetworkPair[]>;
       getNetworkAvailability: (country?:string) => Promise<{total:number;free:number;occupiedAccounts:number[];blockedAccounts:number[]}>;
@@ -86,6 +92,8 @@ export default function App() {
   const [country, setCountry] = useState('GB');
   const [countries, setCountries] = useState([{ code: 'GB', name: '英国' }]);
   const [messages, setMessages] = useState<(SystemMessage & { country: string })[]>([]);
+  const [refreshMessages, setRefreshMessages] = useState<Record<string, RefreshEvent>>({});
+  const [messageTab, setMessageTab] = useState<MessageTab>('email-import');
   const [dock, setDock] = useState<Dock>('right');
   const [expanded, setExpanded] = useState(false);
   const [importingMail, setImportingMail] = useState(false);
@@ -100,6 +108,20 @@ export default function App() {
       } : message));
     });
   }, []);
+
+  useEffect(() => window.desktop.onEvent(event => {
+    if (event.type === 'ip-refresh') setRefreshMessages(current => ({ ...current, [event.id]: event }));
+  }), []);
+
+  useEffect(() => {
+    let active = true;
+    void window.desktop.getCountryEvents(country).then(events => {
+      if (!active) return;
+      const history = Object.fromEntries(events.filter(event => event.type === 'ip-refresh').map(event => [event.id, { ...event, country }]));
+      setRefreshMessages(current => ({ ...history, ...current }));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [country]);
 
   async function importEmail(file: File | null) {
     if (!file || activeImport.current) return;
@@ -144,6 +166,8 @@ export default function App() {
     importingMail={importingMail} importEmail={importEmail} importRevision={importRevision[country] ?? 0}
     messagePanel={{
       dock, expanded, content: <MessageBar messages={messages.filter(message => message.country === country)}
+        refreshMessages={Object.values(refreshMessages).filter(message => message.country === country)}
+        tab={messageTab} onTab={setMessageTab}
         dock={dock} expanded={expanded} onDock={setDock} onToggle={() => setExpanded(value => !value)} />,
     }} />;
 }
@@ -158,7 +182,6 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   messagePanel: { dock: Dock; expanded: boolean; content: React.ReactNode };
 }) {
   const [rows, setRows] = useState<Row[]>([]);
-  const [ipRefresh, setIpRefresh] = useState<RefreshStatus | null>(null);
   const [queue, setQueue] = useState('idle');
   const [workbench, setWorkbench] = useState<{status:'idle'|'running'|'stopping';pending:string[]}>({status:'idle',pending:[]});
   const [checkedAccounts, setCheckedAccounts] = useState<string[]>([]);
@@ -241,26 +264,12 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
     return () => { active = false; };
   }, [configOpen, configLoadState, country]);
   useEffect(() => {
-    let received = false;
-    let active = true;
-    const unsubscribe = window.desktop.onEvent(event => {
-      if (event.country !== country) return;
-      if (event.type === 'ip-refresh') {
-        received = true;
-        setIpRefresh(event.status);
-      }
-    });
-    void window.desktop.getRefreshStatus(country).then(status => {
-      if (active && !received) setIpRefresh(status);
-    }).catch(() => {});
-    return () => { active = false; unsubscribe(); };
-  }, []);
-  useEffect(() => {
     let active = true;
     let latestAccountReload = 0;
     const seen=new Set<string>();
     const eventKey=(event:any)=>event.type==='task-state'?'task:'+event.row:event.type==='account'?'account:'+event.account.row:event.type;
     const applyEvent = (event: any) => {
+      if (event.type === 'ip-refresh') return;
       if(event.type==='task-state')setAccountTasks(current=>{
         const next={...current};
         if(event.active)next[String(event.row)]={runId:event.runId,action:event.action};
@@ -500,7 +509,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
             checked={canSelect(item) && checkedAccounts.includes(String(item.id))}
             onChange={event=>{const id=String(item.id), checked=event.currentTarget.checked;setCheckedAccounts(current=>checked?[...new Set([...current,id])]:current.filter(value=>value!==id));}} /></Table.Td><Table.Td className="mail-id">{item.id}</Table.Td>
             <Table.Td className="shop-status-column"><Badge aria-label={`${item.email} 店铺状态`} className="shop-status-badge" color={shopStatusColors[item.fields?.shop_status?.value ?? '未注册'] ?? 'violet'} variant="light">{item.fields?.shop_status?.value ?? '未注册'}</Badge></Table.Td>
-            <Table.Td>{item.fields?.registration_remark?.value?.trim() ? <Tooltip label={formatRemarkLines(item.fields.registration_remark.value)} multiline maw={480} withArrow withinPortal interactive closeDelay={250} events={{ hover: true, focus: true, touch: false }} classNames={{ tooltip: 'remark-tooltip' }} styles={{ tooltip: { fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 'min(60vh, 480px)', overflowY: 'auto' } }}><span className="mail-remark" tabIndex={0}>{item.fields.registration_remark.value}</span></Tooltip> : '—'}</Table.Td>
+            <Table.Td><RemarkCell value={item.fields?.registration_remark?.value} /></Table.Td>
             {['ad_phone_number','shop_name','shop_password','shop_email','shop_email_password','payment_method'].map(key => { const field = fields.find(entry => entry.key === key); if (!field) return null;
             const storedValue = item.fields?.[field.key]?.value;
             const displayValue = field.key === 'ad_phone_number' ? storedValue || undefined : storedValue;
@@ -528,7 +537,6 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
         </> : <>
 
         <div className="workbench-header">
-          <IpRefreshCard status={ipRefresh} />
           <div className="workbench-controls">
             <div className="workbench-actions" role="group" aria-label="系统与 Worker">
               <div className="worker-pill"><span className={`worker-dot ${queue === 'running' ? 'pulse' : ''}`} /><Text fw={600}>Worker {queue === 'running' ? '运行中' : '就绪'}</Text></div>
@@ -585,37 +593,4 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
 
 function Metric({ label, value, tone = '' }: { label: string; value: number; tone?: string }) {
   return <Paper className={`metric ${tone}`} withBorder radius="md"><Text c="dimmed">{label}</Text><Text className="metric-value">{value}</Text></Paper>;
-}
-
-function IpRefreshCard({ status }: { status: RefreshStatus | null }) {
-  const readyAt = status?.readyAt;
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!readyAt) return;
-    const tick = () => setNow(Date.now());
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
-  }, [readyAt]);
-  const seconds = readyAt ? Math.max(0, Math.ceil((readyAt - now) / 1000)) : 0;
-  const phase = status?.phase;
-  const title = phase === 'changed' ? 'IP 已更换' : phase === 'running' ? '正在更换 IP…' :
-    phase === 'cooldown' ? '等待刷新冷却' : phase === 'failed' ? 'IP 更换失败' : '等待刷新 IP';
-  return <Paper className="ip-refresh-card" withBorder radius="md" p="sm" aria-label="IP 刷新状态">
-    <div role="status">
-      <div className="ip-refresh-heading">
-        <Title order={2} c={phase === 'changed' ? 'green.8' : phase === 'failed' ? 'red.8' : undefined}>{title}</Title>
-        {status?.valid && <Badge variant="light" color="green">链接有效</Badge>}
-      </div>
-      {status?.before && <div className="ip-addresses">
-        <span>{status.before.includes(':') ? 'IPv6' : 'IPv4'}</span>
-        <span className="ip-before">{status.before}</span>
-        <span aria-hidden="true">↳</span>
-        <span>{status.after ?? (phase === 'running' ? '等待中' : '—')}</span>
-      </div>}
-      {(status?.detail || status?.elapsed !== undefined) &&
-        <Text size="sm" c="dimmed">{status.detail ?? `用时 ${status.elapsed} 秒`}</Text>}
-    </div>
-    {readyAt && <Text size="sm" c="dimmed">{seconds ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒后可再次更换` : '可再次更换'}</Text>}
-  </Paper>;
 }

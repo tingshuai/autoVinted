@@ -1,6 +1,6 @@
 import { verifyVintedPage } from './registration.js';
 import { banInterval, collectBanTiming } from './ban-timing.js';
-import { pendingVerificationFromSettings } from './verification-status.js';
+import { inspectAccountSession } from './login.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { acceptVintedPrivacy } from './privacy-consent.js';
 // GET-only inspection in a temporary tab. It classifies protected pending states
@@ -55,24 +55,17 @@ export async function reviewBanPage(page, platformUrl, fields, step, saveBan) {
                     return { banned: true };
                 }
                 if (/^\/users\/verification\//.test(current)) {
-                    const result = { status: '待验证邮箱', remark: '定时只读复查发现邮箱验证页；未提交验证码' };
-                    return { banned: false, result, evidence: { url: probe.url(), ...(await scenarioScreenshot(probe, { action: 'scheduled-review-email-pending' }, 'scheduled-email-pending')) } };
+                    const evidence = { url: probe.url(), ...(await scenarioScreenshot(probe, { action: 'scheduled-review-verification-redirect' }, 'scheduled-verification-redirect')) };
+                    return { banned: false, evidence };
                 }
                 if (current.startsWith('/inbox') && (await notices.count() || /No messages yet|Nessun messaggio/i.test(await probe.locator('body').innerText()))) {
-                    await probe.goto(new URL('/settings/account', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 20000 });
                     const email = fields.shop_email;
-                    if (!email || !(await probe.locator('body').innerText()).toLowerCase().includes(email.toLowerCase()))
+                    if (!email)
+                        throw new Error('缺少绑定邮箱，保留原状态并重试');
+                    const result = await inspectAccountSession(page, platformUrl, email, step);
+                    if (!result)
                         throw new Error('受保护设置无法核实绑定邮箱归属，保留原状态并重试');
-                    const text = await probe.locator('body').innerText();
-                    const pending = pendingVerificationFromSettings(text);
-                    const result = pending
-                        ? { status: pending.status, remark: `定时只读复查：${pending.remark}` }
-                        : { status: fields.verification_email_completed === 'true'
-                                ? (fields.verification_phone_completed === 'true'
-                                    ? (fields.verification_identity_completed === 'true' ? '正常' : '待验证身份ID')
-                                    : '待验证手机号')
-                                : '待验证邮箱', remark: '受保护设置未显示待验证提示；仅依据已持久化的邮箱、手机号和身份验证完成事实选择状态' };
-                    return { banned: false, result, evidence: { email, settingsText: text, url: probe.url(), ...(await scenarioScreenshot(probe, { action: 'scheduled-review-account-status' }, pending ? 'scheduled-pending-status' : 'scheduled-account-status')) } };
+                    return { banned: false, result, evidence: { email, url: probe.url() } };
                 }
                 await new Promise(resolve => setTimeout(resolve, 200));
             }

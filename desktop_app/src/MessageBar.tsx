@@ -1,6 +1,8 @@
-import { useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useId, useRef, useState, type PointerEvent } from 'react';
+import { Tabs } from '@mantine/core';
 import { Activity, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Circle, Grip, LoaderCircle, Minus, PanelBottom, PanelLeft, PanelRight, TriangleAlert, X } from 'lucide-react';
 import type { ImportStepStatus } from '../src-electron/import-progress';
+import type { RefreshEvent } from '../src-electron/ip-refresh';
 import './MessageBar.css';
 
 export type SystemMessage = {
@@ -16,6 +18,7 @@ export type SystemMessage = {
 };
 
 export type Dock = 'left' | 'right' | 'bottom';
+export type MessageTab = 'ip-refresh' | 'email-import';
 const docks = [
   { id: 'left', label: '停靠到左侧', icon: PanelLeft },
   { id: 'right', label: '停靠到右侧', icon: PanelRight },
@@ -30,8 +33,11 @@ const stepVisuals = {
   skipped: { label: '已跳过', icon: Minus },
 };
 
-export function MessageBar({ messages, dock, expanded, onDock, onToggle }: {
+export function MessageBar({ messages, refreshMessages, tab, onTab, dock, expanded, onDock, onToggle }: {
   messages: SystemMessage[];
+  refreshMessages: RefreshEvent[];
+  tab: MessageTab;
+  onTab: (tab: MessageTab) => void;
   dock: Dock;
   expanded: boolean;
   onDock: (dock: Dock) => void;
@@ -40,11 +46,13 @@ export function MessageBar({ messages, dock, expanded, onDock, onToggle }: {
   const panel = useRef<HTMLElement>(null);
   const origin = useRef<{ x: number; y: number } | null>(null);
   const [drag, setDrag] = useState<{ target: Dock; x: number; y: number } | null>(null);
-  const [selection, setSelection] = useState<{ latest: string; id: string } | null>(null);
-  const latest = messages[0];
-  const active = (selection && selection.latest === latest?.id ? messages.find(message => message.id === selection.id) : undefined) ?? latest;
-  const count = messages.filter(message => message.status === 'running').length;
-  const latestVisual = latest ? stepVisuals[latest.status] : undefined;
+  const importCount = messages.filter(message => message.status === 'running').length;
+  const importFailed = messages.some(message => message.status === 'failed' || message.status === 'partial');
+  const refreshCount = refreshMessages.filter(message => !message.finishedAt).length;
+  const refreshFailed = refreshMessages.some(message => message.status.phase === 'failed');
+  const orderedRefreshes = refreshMessages.toSorted((a, b) =>
+    Number(Boolean(a.finishedAt)) - Number(Boolean(b.finishedAt)) ||
+    (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt));
   const CollapseIcon = dock === 'left' ? ChevronLeft : dock === 'right' ? ChevronRight : ChevronDown;
   const ExpandIcon = dock === 'left' ? ChevronRight : dock === 'right' ? ChevronLeft : ChevronUp;
 
@@ -97,9 +105,7 @@ export function MessageBar({ messages, dock, expanded, onDock, onToggle }: {
         aria-label={expanded ? '收起消息栏' : '展开消息栏'} onClick={onToggle}>
         <span className="message-bar-symbol"><Activity size={17} aria-hidden="true" /></span>
         <span className="message-bar-name">消息栏</span>
-        {count > 0 && <span className="message-count" aria-label={`${count} 项正在执行`}>{count}</span>}
-        {!expanded && count === 0 && latestVisual && <span className="message-step-icon"
-          data-status={latest.status} title={latestVisual.label} role="img" aria-label={latestVisual.label}><latestVisual.icon size={14} /></span>}
+        {!expanded && <TabIndicators count={importCount + refreshCount} failed={importFailed || refreshFailed} />}
         <span className="message-toggle-icon">{expanded ? <CollapseIcon size={16} /> : <ExpandIcon size={16} />}</span>
       </button>
       {expanded && <div className="message-docks">
@@ -108,6 +114,36 @@ export function MessageBar({ messages, dock, expanded, onDock, onToggle }: {
       </div>}
     </header>
     <div id="message-content" className="message-content" hidden={!expanded}>
+      <Tabs className="message-tabs" value={tab} onChange={value => { if (value === 'ip-refresh' || value === 'email-import') onTab(value); }}>
+        <Tabs.List className="message-tab-list" aria-label="消息类型">
+          <Tabs.Tab className="message-tab" value="ip-refresh">刷新 IP<TabIndicators count={refreshCount} failed={refreshFailed} /></Tabs.Tab>
+          <Tabs.Tab className="message-tab" value="email-import">导入邮箱<TabIndicators count={importCount} failed={importFailed} /></Tabs.Tab>
+        </Tabs.List>
+        <Tabs.Panel value="ip-refresh" className="message-tab-panel">
+          <div className="refresh-list" aria-label="刷新 IP 记录">
+            {orderedRefreshes.length ? orderedRefreshes.map(record => <RefreshEntry key={record.id} record={record} showDetails={expanded && tab === 'ip-refresh'} />)
+              : <p className="message-empty">暂无 IP 刷新记录</p>}
+          </div>
+        </Tabs.Panel>
+        <Tabs.Panel value="email-import" className="message-tab-panel">
+          <ImportMessages messages={messages} />
+        </Tabs.Panel>
+      </Tabs>
+    </div>
+    {drag && <>
+      <span className="message-dock-preview" data-target={drag.target} aria-hidden="true" />
+      <span className="message-drag-label" aria-hidden="true" style={{ left: drag.x, top: drag.y }}>
+        <Grip size={16} />{docks.find(candidate => candidate.id === drag.target)?.label}
+      </span>
+    </>}
+  </aside>;
+}
+
+function ImportMessages({ messages }: { messages: SystemMessage[] }) {
+  const [selection, setSelection] = useState<{ latest: string; id: string } | null>(null);
+  const latest = messages[0];
+  const active = (selection && selection.latest === latest?.id ? messages.find(message => message.id === selection.id) : undefined) ?? latest;
+  return <div className="message-import-panel">
       {active ? <>
         <div className="message-list" aria-label="执行记录">
           {messages.map(message => {
@@ -146,13 +182,72 @@ export function MessageBar({ messages, dock, expanded, onDock, onToggle }: {
             })}
           </ol>
         </section>
-      </> : <p className="message-empty">暂无执行记录</p>}
-    </div>
-    {drag && <>
-      <span className="message-dock-preview" data-target={drag.target} aria-hidden="true" />
-      <span className="message-drag-label" aria-hidden="true" style={{ left: drag.x, top: drag.y }}>
-        <Grip size={16} />{docks.find(candidate => candidate.id === drag.target)?.label}
+      </> : <p className="message-empty">暂无邮箱导入记录</p>}
+  </div>;
+}
+
+function TabIndicators({ count, failed }: { count: number; failed: boolean }) {
+  return <>
+    {count > 0 && <span className="message-count" role="img" aria-label={`${count} 项正在执行`}>{count}</span>}
+    {failed && <span className="message-failure-dot" role="img" aria-label="有异常记录" title="有异常记录" />}
+  </>;
+}
+
+const refreshLabels = {
+  waiting: '等待刷新', cooldown: '等待冷却', running: '刷新中', changed: '刷新成功', failed: '刷新失败',
+};
+
+function RefreshEntry({ record, showDetails }: { record: RefreshEvent; showDetails: boolean }) {
+  const [open, setOpen] = useState(false);
+  const detailsId = useId();
+  const { status, startedAt, finishedAt } = record;
+  const changed = status.phase === 'changed';
+  const label = changed && status.before && status.after ? 'IP 已更换' : refreshLabels[status.phase];
+  const tone = status.phase === 'changed' ? 'done' : status.phase === 'cooldown' ? 'waiting' : status.phase;
+  const Icon = stepVisuals[tone].icon;
+  const time = new Date(finishedAt ?? startedAt);
+  return <article className="refresh-entry">
+    <button className="message-choice" type="button" aria-expanded={open} aria-controls={detailsId} onClick={() => setOpen(value => !value)}>
+      <span className="refresh-entry-line">
+        <span className="message-step-icon" data-status={tone}><Icon size={13} aria-hidden="true" /></span>
+        <span className="refresh-subject">配置对 {record.pairRow} · 账号行 {record.row}</span>
+        <span className="message-status" data-status={tone}>{label}</span>
       </span>
-    </>}
-  </aside>;
+      <span className="refresh-entry-meta">
+        <time dateTime={time.toISOString()}>{time.toLocaleTimeString('zh-CN', { hour12: false })}</time>
+        {status.phase === 'failed' ? '失败' : finishedAt ? '完成' : '开始'}
+        {open ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
+      </span>
+    </button>
+    <div id={detailsId} hidden={!open}>
+      {showDetails && open && <RefreshDetails status={status} />}
+    </div>
+  </article>;
+}
+
+function RefreshDetails({ status }: { status: RefreshEvent['status'] }) {
+  if (status.phase === 'waiting') return <p className="refresh-details">等待配置对开始本次刷新。</p>;
+  const { before, after, valid, detail, elapsed, readyAt } = status;
+  return <div className="refresh-details">
+    {valid !== undefined && <div>{valid ? '链接有效' : '链接无效'}</div>}
+    {before && <div>刷新前 {before.includes(':') ? 'IPv6' : 'IPv4'} <code>{before}</code></div>}
+    {after && <div>刷新后 {after.includes(':') ? 'IPv6' : 'IPv4'} <code>{after}</code></div>}
+    {elapsed !== undefined && <div>用时 {elapsed} 秒</div>}
+    {readyAt && <RefreshCountdown readyAt={readyAt} />}
+    {detail && <div>{detail}</div>}
+    {status.phase === 'running' && !before && valid === undefined && <div>正在等待刷新服务响应。</div>}
+    {status.phase === 'changed' && !after && <div>服务已确认刷新成功，响应未提供刷新前后的 IP。</div>}
+  </div>;
+}
+
+function RefreshCountdown({ readyAt }: { readyAt: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [readyAt]);
+  const seconds = Math.max(0, Math.ceil((readyAt - now) / 1000));
+  return <div>{seconds ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒后可再次更换` : '可再次更换'}</div>;
 }

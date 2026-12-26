@@ -3,7 +3,6 @@ import type { ImportProgress } from './import-progress.js';
 contextBridge.exposeInMainWorld('desktop', {
   listCountries: () => ipcRenderer.invoke('countries:list'),
   getCountryEvents: (country = 'GB') => ipcRenderer.invoke('country:events', country),
-  getRefreshStatus: (country = 'GB') => ipcRenderer.invoke('ip-refresh:get', country),
   getSystemConfig: (country = 'GB') => ipcRenderer.invoke('system-config:get', country),
   setSystemConfig: (config: {refreshUrl:string;socks5:string}, country = 'GB') => ipcRenderer.invoke('system-config:set', country, config),
   getNetworkPairs: (country = 'GB') => ipcRenderer.invoke('network-pairs:get', country),

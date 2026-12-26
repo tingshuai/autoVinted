@@ -32,7 +32,7 @@ test('only clearly unregistered accounts without submission evidence are eligibl
     assert.equal(registrationEligibility({ shop_status: status }), 'eligible');
     assertRegistrationEligible({ shop_status: { value: status } });
   }
-  for (const status of ['已注册', '已封禁', '正常', '已申诉', '未核实', '待验证邮箱', '待验证手机号', '待验证身份ID', '待验手机']) {
+  for (const status of ['已注册', '已封禁', '正常', '已申诉', '未核实', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID', '待验手机']) {
     assert.equal(registrationEligibility({ shop_status: status }), 'registered');
   }
 });

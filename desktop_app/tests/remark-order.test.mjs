@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { sortRemarkEntriesNewestFirst } from '../src/remark-order.ts';
+
+test('remarks show newest entries first without separating multiline evidence', () => {
+  const stored = [
+    '历史备注',
+    '[2026-12-24 15:11:10 UTC] 连接失败',
+    'Call log:',
+    'net::ERR_SOCKS_CONNECTION_FAILED',
+    '[2026-12-24 15:21:29 UTC] 定时复查中断',
+    '稍后自动重试',
+    '[2026-12-24 15:16:13 UTC] 复查失败',
+  ].join('\n');
+  assert.equal(sortRemarkEntriesNewestFirst(stored), [
+    '[2026-12-24 15:21:29 UTC] 定时复查中断',
+    '稍后自动重试',
+    '[2026-12-24 15:16:13 UTC] 复查失败',
+    '[2026-12-24 15:11:10 UTC] 连接失败',
+    'Call log:',
+    'net::ERR_SOCKS_CONNECTION_FAILED',
+    '历史备注',
+  ].join('\n'));
+  assert.equal(sortRemarkEntriesNewestFirst('历史备注'), '历史备注');
+});

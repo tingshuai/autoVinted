@@ -101,7 +101,8 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(631292702)');
-        const pairs = (await getNetworkPairs(client, country)).filter(isCompletePair);
+        const configuredPairs = await getNetworkPairs(client, country);
+        const pairs = configuredPairs.filter(isCompletePair);
         const { rows: [account] } = await client.query('SELECT registration_network_pair_key FROM email_accounts WHERE country_code=$1 AND id=$2', [country, accountId]);
         const boundKey = account?.registration_network_pair_key;
         if (boundKey && !pairs.some(pair => networkPairKey(pair) === boundKey)) {
@@ -123,7 +124,7 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
       VALUES($1,$2,$3,$4,$5,$6,$7)
       ON CONFLICT(pair_key) DO UPDATE SET run_token=excluded.run_token,owner_pid=excluded.owner_pid,keep_open=excluded.keep_open`, [key, country, accountId, windowId ?? null, token, process.pid, keepOpen || !!own?.keep_open || !!existingPairKey]);
         await client.query('COMMIT');
-        return { pair, key, reusedOpenWindow: !!own || !!existingPairKey };
+        return { pair, key, pairRow: configuredPairs.indexOf(pair) + 1, reusedOpenWindow: !!own || !!existingPairKey };
     }
     catch (error) {
         await client.query('ROLLBACK');

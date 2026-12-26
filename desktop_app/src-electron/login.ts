@@ -3,6 +3,8 @@ import { pendingVerificationFromSettings } from './verification-status.js';
 import {scenarioScreenshot} from './registration-evidence.js';
 import { verifyVintedPage, type RegistrationResult, type RegistrationStepRunner } from './registration.js';
 import { clickRegistrationControl } from './human-input.js';
+import { enrichWalletProvider } from './wallet-enrichment.js';
+import { collectWalletPaymentProvider } from './wallet-provider.js';
 
 export async function acceptPrivacy(page: Page) {
   const button = page.getByRole('button', { name: /^(Accept all|Accetta tutt[oi])$/i }).filter({ visible: true });
@@ -12,65 +14,160 @@ export async function acceptPrivacy(page: Page) {
 const authenticationPath = /^\/member\/(?:login|register|signup)(?:\/|$)/;
 const loginEntry = (page: Page) => page.getByTestId('header--login-button').filter({ visible: true });
 
+async function visiblyBanned(page: Page, platformUrl: string) {
+  if (page.isClosed()) return false;
+  let path: string;
+  try { path = verifyVintedPage(page.url(), platformUrl).pathname; }
+  catch { return false; }
+  return /^\/main\/banned(?:\/|$)/.test(path) || await page.getByRole('heading', {
+    name: /^(Your account is blocked|Il tuo account è (?:stato )?bloccato)$/i,
+  }).filter({ visible: true }).first().isVisible().catch(() => false);
+}
+
+async function rememberAccountStatus(result: RegistrationResult, page: Page, step?: RegistrationStepRunner) {
+  if (step) await step('记录受保护页面的账号状态证据', async () => {}, {
+    outcome: result.status, ...await scenarioScreenshot(page, { action: 'protected-account-status', outcome: result.status }),
+  });
+  return result;
+}
+
+async function inspectBoundWindowBan(page: Page, platformUrl: string, step?: RegistrationStepRunner) {
+  // One CDP context is the bound BitBrowser profile. A wallet tab may still
+  // load even when another tab in that same profile shows the ban.
+  for (const candidate of page.context().pages()) {
+    if (await visiblyBanned(candidate, platformUrl)) {
+      return rememberAccountStatus({ status: '已封禁', remark: '绑定窗口显示明确封禁证据' }, candidate, step);
+    }
+  }
+  return null;
+}
+
+async function inspectOpenAccountSession(page: Page, platformUrl: string, email: string, step: RegistrationStepRunner) {
+  const settings = await inspectAccountSession(page, platformUrl, email, step);
+  if (!settings || settings.status === '已封禁') return settings;
+
+  // A blocked account can retain access to settings and the inbox. Check the
+  // live homepage before treating a setting such as unconfirmed email as current.
+  return step('访问官网首页复核当前封禁状态', async () => {
+    const probe = await page.context().newPage();
+    try {
+      await probe.goto(new URL('/', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 15000 });
+      const deadline = Date.now() + 4500;
+      do {
+        verifyVintedPage(probe.url(), platformUrl);
+        const ban = await inspectBoundWindowBan(page, platformUrl, step);
+        if (ban) return ban;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      } while (Date.now() < deadline);
+      return settings;
+    } finally {
+      await probe.close().catch(() => {});
+      await page.bringToFront().catch(() => {});
+    }
+  });
+}
+
+export async function enrichBoundLoginWallet(page: Page, platformUrl: string, result: RegistrationResult,
+  step: RegistrationStepRunner, save: (result: RegistrationResult) => Promise<void>) {
+  const observed: { ban?: RegistrationResult | null } = {};
+  const enriched = await enrichWalletProvider(page, platformUrl, result, step, save, async () => {
+    const probe = await page.context().newPage();
+    try { return await collectWalletPaymentProvider(probe, platformUrl); }
+    finally {
+      try {
+        if (result.status !== '已封禁' && result.status !== '已申诉') {
+          observed.ban = await inspectBoundWindowBan(page, platformUrl, step);
+        }
+      } finally {
+        await probe.close().catch(() => {});
+        await page.bringToFront().catch(() => {});
+      }
+    }
+  });
+  return observed.ban ? { ...enriched, ...observed.ban } : enriched;
+}
+
 // A public homepage or avatar alone cannot prove authentication or ownership.
 export async function inspectAccountSession(page: Page, platformUrl: string, email: string, step?: RegistrationStepRunner): Promise<RegistrationResult | null> {
-  const remember=async(result:RegistrationResult,candidate:Page)=>{
-    if(step)await step('记录受保护页面的账号状态证据',async()=>{}, {outcome:result.status,...await scenarioScreenshot(candidate,{email,action:'protected-account-status',outcome:result.status})});
-    return result;
-  };
-  const visiblyBanned = async (candidate: Page) => {
-    const path = verifyVintedPage(candidate.url(), platformUrl).pathname;
-    return /^\/main\/banned(?:\/|$)/.test(path) || await candidate.getByRole('heading', {
-      name: /^(Your account is blocked|Il tuo account è (?:stato )?bloccato)$/i,
-    }).filter({ visible: true }).count() > 0;
-  };
+  const remember = (result: RegistrationResult, candidate: Page) => rememberAccountStatus(result, candidate, step);
   // Restricted accounts can still expose their settings. Preserve the stronger
   // evidence in the bound window before opening a separate settings probe.
-  if (await visiblyBanned(page)) return await remember({ status: '已封禁', remark: '绑定窗口显示明确封禁证据' },page);
+  const existingBan = await inspectBoundWindowBan(page, platformUrl, step);
+  if (existingBan) return existingBan;
   const probe = await page.context().newPage();
   try {
-    await probe.goto(new URL('/settings/account', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    try {
+      await probe.goto(new URL('/settings/account', platformUrl).href, { waitUntil: 'commit', timeout: 120000 });
+    } catch (error) {
+      if (step) await step('记录账号设置导航失败现场', async () => {}, await scenarioScreenshot(probe, { action: 'account-settings-navigation-failed' }));
+      throw new Error(`受保护账号设置导航未成功，保留原状态：${error instanceof Error ? error.message : String(error)}`);
+    }
     await probe.locator('body').waitFor();
-    const deadline = Date.now() + 12000;
+    const deadline = Date.now() + 120000;
+    let redirectedToVerification = '';
     while (Date.now() < deadline) {
       const path = verifyVintedPage(probe.url(), platformUrl).pathname;
-      if (await visiblyBanned(page)) return await remember({ status: '已封禁', remark: '复核绑定窗口确认账号封禁' },page);
-      if (await visiblyBanned(probe)) return await remember({ status: '已封禁', remark: '复核绑定窗口确认账号封禁' },probe);
-      if (/^\/users\/verification\/phone/.test(path)) return await remember({ status: '待验证手机号', remark: '登录后要求手机验证' },probe);
-      if (/^\/users\/verification\/email/.test(path)) return await remember({ status: '待验证邮箱', remark: '账号已注册，邮箱验证尚未完成' },probe);
-      if (/^\/users\/verification\/(?:identity|id|kyc)(?:\/|$)/.test(path)) return await remember({ status: '待验证身份ID', remark: '账号要求身份ID验证' },probe);
+      const ban = await inspectBoundWindowBan(page, platformUrl, step);
+      if (ban) return ban;
+      if (/^\/users\/verification\//.test(path)) {
+        redirectedToVerification = path;
+        break;
+      }
       if (authenticationPath.test(path) || (path === '/' && await loginEntry(probe).count() === 1)) {
         if (step) await step('记录设置页跳转至未登录入口', async () => {}, await scenarioScreenshot(probe, { action: 'signed-out-settings' }));
         return null;
       }
       const text = await probe.locator('body').innerText();
       const emails = text.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
-      if (path === '/settings/account' && emails.length) {
+      if (path === '/settings/account' && emails.length && /account settings|impostazioni account|账号设置/i.test(text)) {
         if (!emails.some(value => value.toLowerCase() === email.trim().toLowerCase())) throw new Error('当前窗口登录邮箱与绑定账号不一致，停止操作');
-        if (/haven.t confirmed your email|confirm email\.|email.*non.*confermat/i.test(text)) return await remember({ status: '待验证邮箱', remark: '已注册且已登录，账号邮箱已核对；等待完成邮箱验证' },probe);
+        if (/haven.t confirmed your email|confirm email\.|email.*non.*confermat/i.test(text)
+            || await probe.getByRole('link', {name:/^(Confirm email|Conferma email)$/i}).filter({visible:true}).count())
+          return await remember({ status: '待验证邮箱', remark: '已注册且已登录，账号邮箱已核对；等待完成邮箱验证' },probe);
+        if (!/phone number|numero di telefono|手机号/i.test(text)) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          continue;
+        }
         const pending = pendingVerificationFromSettings(text);
         if (pending) return await remember(pending,probe);
         return await remember({ status: '正常', remark: '已通过账号设置核对登录邮箱及验证提示' },probe);
       }
-      await new Promise(resolve => setTimeout(resolve, 200));
+      await new Promise(resolve => setTimeout(resolve, 500));
     }
     if (authenticationPath.test(verifyVintedPage(page.url(), platformUrl).pathname) && await loginEntry(page).count() === 1) {
       if (step) await step('记录绑定窗口显示未登录入口', async () => {}, await scenarioScreenshot(page, { action: 'signed-out-bound-window' }));
       return null;
     }
     if (step) await step('记录未能核实账号的设置页面', async () => {}, await scenarioScreenshot(probe, { action: 'unconfirmed-account-settings' }));
-    throw new Error('未能从受保护的账号设置核实登录状态');
+    throw new Error(redirectedToVerification
+      ? `受保护设置跳转至 ${redirectedToVerification}，未能核实绑定邮箱已验证，保留原状态`
+      : '受保护账号设置未明确加载成功，邮箱验证结果未核实，保留原状态');
   } finally { await probe.close(); await page.bringToFront(); }
 }
 
-export async function loginBoundAccount(page: Page, options: { platformUrl: string; email: string; password?: string }, step: RegistrationStepRunner): Promise<RegistrationResult> {
+export async function loginBoundAccount(page: Page, options: { platformUrl: string; email: string; password?: string; previousStatus?: RegistrationResult['status'] }, step: RegistrationStepRunner): Promise<RegistrationResult> {
   verifyVintedPage(page.url(), options.platformUrl);
   await step('接受隐私弹窗', () => acceptPrivacy(page));
-  const existing = await step('核查受保护页面和账号邮箱', () => inspectAccountSession(page, options.platformUrl, options.email,step));
+  const inspect = async () => {
+    try {
+      const observed = await inspectOpenAccountSession(page, options.platformUrl, options.email, step);
+      if (options.previousStatus === '验证邮箱失败' && observed?.status === '待验证邮箱') {
+        return { status: '验证邮箱失败', preserveStatus: true,
+          remark: '受保护设置仍提示邮箱未验证，保留已记录的验证邮箱失败状态；须完成邮箱验证后再更新' } as RegistrationResult;
+      }
+      return observed;
+    }
+    catch (error) {
+      return { status: options.previousStatus ?? '未知',
+        preserveStatus: true, remark: `账号设置核查未完成，保留原状态：${error instanceof Error ? error.message : String(error)}` } as RegistrationResult;
+    }
+  };
+  const unconfirmed = (remark: string): RegistrationResult => ({ status: options.previousStatus ?? '未知', preserveStatus: true, remark });
+  const existing = await step('核查受保护页面和账号邮箱', inspect);
   if (existing) return existing;
   const email = options.email.trim();
   const passwordValue = options.password;
-  if (!email || !passwordValue) return { status: '未知', remark: '当前未登录，且缺少已保存的店铺邮箱或店铺密码' };
+  if (!email || !passwordValue) return unconfirmed('当前未登录，且缺少已保存的店铺邮箱或店铺密码，保留原状态');
   const emailChoice = page.getByTestId('auth-select-type--login-email').filter({ visible: true });
   const form = page.locator('form').filter({ has: page.locator('input[name="password"]:visible') }).filter({ visible: true });
   const submit = form.getByRole('button', { name: /^(Log in|Sign in|Continue|Accedi|Continua)$/i }).filter({ visible: true });
@@ -125,10 +222,10 @@ export async function loginBoundAccount(page: Page, options: { platformUrl: stri
     const pendingWait = started + 60000;
     while (Date.now() < pendingWait) {
       const path = verifyVintedPage(page.url(), options.platformUrl).pathname;
-      if (await page.locator('iframe[title*="captcha" i]:visible, iframe[title*="Verification system" i]:visible').count()) return { status: '未知', remark: 'Vinted 登录需要安全验证' };
-      if (await form.locator('[role="alert"]:visible, [aria-invalid="true"]:visible').count()) return { status: '未知', remark: 'Vinted 登录表单报告错误，请检查店铺凭据' };
+      if (await page.locator('iframe[title*="captcha" i]:visible, iframe[title*="Verification system" i]:visible').count()) return unconfirmed('Vinted 登录需要安全验证，保留原状态');
+      if (await form.locator('[role="alert"]:visible, [aria-invalid="true"]:visible').count()) return unconfirmed('Vinted 登录表单报告错误，保留原状态并检查店铺凭据');
       if (!authenticationPath.test(path) || await form.count() === 0) {
-        const verified = await inspectAccountSession(page, options.platformUrl, email, step);
+        const verified = await inspect();
         if (verified) return verified;
       }
       if (Date.now() >= standardWait) {
@@ -138,6 +235,6 @@ export async function loginBoundAccount(page: Page, options: { platformUrl: stri
       }
       await new Promise(resolve => setTimeout(resolve, 500));
     }
-    return { status: '未知', remark: '已提交店铺登录，Vinted 未返回可核实的登录结果' };
+    return unconfirmed('已提交店铺登录，Vinted 未返回可核实的登录结果，保留原状态');
   });
 }

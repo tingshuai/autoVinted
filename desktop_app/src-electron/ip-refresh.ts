@@ -25,9 +25,22 @@ export type RefreshStatus = {
   detail?: string;
 };
 
+export type RefreshEvent = {
+  type: 'ip-refresh';
+  id: string;
+  country: string;
+  runId: string;
+  row: string | number;
+  pairRow: number;
+  startedAt: number;
+  finishedAt?: number;
+  status: RefreshStatus | { phase: 'waiting' };
+};
+
 export function readRefreshStatus(text: string, now: number): RefreshStatus | undefined {
-  const valid = /链接有效/.test(text) && !/链接无效/.test(text);
-  if (/链接无效|更换失败|刷新失败/.test(text)) return { phase: 'failed', valid, detail: '刷新服务返回失败状态' };
+  if (/链接无效/.test(text)) return { phase: 'failed', valid: false, detail: '刷新服务返回失败状态' };
+  const valid = /链接有效/.test(text);
+  if (/更换失败|刷新失败/.test(text)) return { phase: 'failed', valid: valid || undefined, detail: '刷新服务返回失败状态' };
   if (!valid) return;
   const [before, after] = [...new Set(text.match(/[\da-f:.]+/gi)?.filter(value => isIP(value)) ?? [])];
   const elapsed = text.match(/用时\s*(\d+)\s*秒/)?.[1];

@@ -5,7 +5,7 @@ import electronPath from 'electron';
 const app = await electron.launch({ executablePath: electronPath, args: ['.'], cwd: process.cwd(), timeout: 30000 });
 try {
   const page = await app.firstWindow();
-  await page.getByRole('heading', { name: '等待刷新 IP' }).waitFor({ timeout: 20000 });
+  await page.getByRole('heading', { name: '账号任务' }).waitFor({ timeout: 20000 });
   assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.getTitle()), 'AutoVinted');
   assert.ok(await page.getByText('AutoVinted', { exact: true }).count() >= 1);
   assert.equal(await page.locator('img.brand-mark').evaluate(image => image.complete && image.naturalWidth > 0), true);
@@ -13,48 +13,46 @@ try {
   assert.equal(await page.getByRole('button', { name: '停止调度' }).count(), 1);
   assert.equal(await page.getByRole('button', { name: '导入任务 TXT' }).count(), 0);
   assert.equal(await page.getByText('BITBROWSER DESKTOP / ACCOUNT OPERATIONS').count(), 0);
-  await app.evaluate(({ BrowserWindow }) => {
-    BrowserWindow.getAllWindows()[0].webContents.send('worker:event', {
-      country: 'GB', type: 'ip-refresh', status: { phase: 'running', valid: true, before: '2001:db8::1' },
-    });
-  });
-  const refresh = page.getByLabel('IP 刷新状态');
-  await refresh.getByText('正在更换 IP…').waitFor();
-  await refresh.getByText('2001:db8::1').waitFor();
-  await app.evaluate(({ BrowserWindow }) => {
-    BrowserWindow.getAllWindows()[0].webContents.send('worker:event', {
-      country: 'GB', type: 'ip-refresh',
-      status: { phase: 'changed', valid: true, before: '2001:db8::1', after: '2001:db8::2', elapsed: 16, readyAt: Date.now() + 285000 },
-    });
-  });
-  await refresh.getByText('IP 已更换').waitFor();
-  await refresh.getByText('2001:db8::2').waitFor();
-  await refresh.getByText('用时 16 秒').waitFor();
+  assert.equal(await page.locator('.ip-refresh-card').count(), 0);
+  await page.getByRole('button', { name: '展开消息栏' }).click();
+  await page.getByRole('tab', { name: '刷新 IP', exact: true }).click();
+  const startedAt = Date.now();
+  const publishRefresh = (status, finishedAt) => app.evaluate(({ BrowserWindow }, event) => {
+    BrowserWindow.getAllWindows()[0].webContents.send('worker:event', event);
+  }, { country: 'GB', type: 'ip-refresh', id: 'ui-smoke-refresh', runId: 'ui-smoke', row: 174, pairRow: 1, startedAt, status, finishedAt });
+  await publishRefresh({ phase: 'running', valid: true, before: '2001:db8::1' });
+  const refresh = page.getByRole('tabpanel', { name: /^刷新 IP/ });
+  const entry = refresh.getByRole('button', { name: /^配置对 1 · 账号行 174/ });
+  await entry.getByText('刷新中', { exact: true }).waitFor();
+  await entry.click();
+  await refresh.getByText('2001:db8::1', { exact: true }).waitFor();
+  await publishRefresh({ phase: 'changed', valid: true, before: '2001:db8::1', after: '2001:db8::2', elapsed: 16, readyAt: Date.now() + 285000 }, Date.now());
+  await entry.getByText('IP 已更换', { exact: true }).waitFor();
+  assert.equal(await entry.count(), 1);
+  assert.equal(await entry.getAttribute('aria-expanded'), 'true');
+  await refresh.getByText('2001:db8::2', { exact: true }).waitFor();
+  await refresh.getByText('用时 16 秒', { exact: true }).waitFor();
   const countdown = refresh.getByText(/后可再次更换/);
   const initial = await countdown.innerText();
-  await page.waitForFunction(text => !document.querySelector('.ip-refresh-card')?.textContent.includes(text), initial);
+  await page.waitForFunction(text => !document.querySelector('.refresh-details')?.textContent.includes(text), initial);
   for (const width of [1100, 1460]) {
     await page.setViewportSize({ width, height: 740 });
     const layout = await page.locator('.workbench-header').evaluate(header => {
-      const card = header.querySelector('.ip-refresh-card').getBoundingClientRect();
       const actionRows = [...header.querySelectorAll('.workbench-actions')].map(group =>
         [...group.querySelectorAll('button, input:not([type="hidden"])')].map(control => control.getBoundingClientRect()));
       const controls = actionRows.flat();
       const table = document.querySelector('.accounts-table');
       return {
-        cardWidth: card.width,
         heights: controls.map(control => control.height),
         aligned: actionRows.every(row => row.every(control => Math.abs(control.top - row[0].top) < 1)),
         controlsFit: controls.every(control => control.right <= header.getBoundingClientRect().right),
-        overlap: controls.some(control => control.left < card.right),
         documentFits: document.documentElement.scrollWidth === document.documentElement.clientWidth &&
           document.documentElement.scrollHeight === document.documentElement.clientHeight,
         stickyHeaders: [...table.querySelectorAll('th')].every(cell => getComputedStyle(cell).position === 'sticky'),
       };
     });
-    assert.equal(layout.cardWidth, 360);
-    assert.deepEqual(layout.heights, [36, 36, 36, 36, 36]);
-    assert.equal(layout.aligned && layout.controlsFit && !layout.overlap && layout.documentFits && layout.stickyHeaders, true, JSON.stringify(layout));
+    assert.deepEqual(layout.heights, [36, 36, 36, 36, 36, 36]);
+    assert.equal(layout.aligned && layout.controlsFit && layout.documentFits && layout.stickyHeaders, true, JSON.stringify(layout));
   }
   assert.equal(await page.getByLabel('工作台').count(), 1);
   assert.equal(await page.getByLabel('邮箱账号').count(), 1);
@@ -99,7 +97,7 @@ try {
         if (route === '/browser/detail') return Response.json({ success: true, data: { id: body.id, ...profile } });
         if (route === '/browser/group/update') profile.groupId = body.groupId;
         if (route === '/browser/update/partial') {
-          const { ids, ...fields } = body;
+          const { ids: _ids, ...fields } = body;
           profile = { ...profile, ...fields };
         }
         return Response.json({ success: true });
