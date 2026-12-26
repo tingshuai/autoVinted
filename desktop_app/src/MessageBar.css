@@ -145,9 +145,9 @@
 .refresh-entry-line { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .refresh-subject { font-weight: 650; overflow-wrap: anywhere; }
 .refresh-entry-line .message-status { margin-inline-start: auto; }
-.refresh-entry-meta { display: flex; gap: 6px; align-items: center; padding-inline-start: 23px; color: #51685a; }
-.refresh-entry-meta time { font-variant-numeric: tabular-nums; }
-.refresh-entry-meta svg { margin-inline-start: auto; }
+.refresh-entry-meta { display: flex; flex-wrap: wrap; gap: 3px 6px; align-items: center; padding-inline-start: 23px; color: #51685a; font-variant-numeric: tabular-nums; }
+.refresh-window { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.refresh-entry-meta svg { flex: 0 0 auto; margin-inline-start: auto; }
 .refresh-details { display: grid; gap: 4px; margin: 0; padding: 7px 9px 9px 31px; color: #425d4e; overflow-wrap: anywhere; }
 .refresh-details code { font: 13px/1.5 Consolas, monospace; }
 .message-layout[data-dock="bottom"] .message-import-panel { flex-direction: row; }
@@ -164,7 +164,6 @@
   .workbench-controls { justify-content: flex-start; }
   .workbench-actions { flex-wrap: wrap; }
   .mail-toolbar > div:first-child { flex-basis: 100%; }
-  .file-picker-row .mantine-Select-root { max-width: 100%; }
   .mail-accounts-table .mail-actions { right: auto; box-shadow: none; }
   .mail-accounts-table tbody .mail-actions { position: static; }
 }

@@ -3,8 +3,45 @@ import type { BhMailerResponse } from './bhmailer-api.js';
 export const VINTED_MAIL_FIELDS = '$EMAIL$||$FROMEMAIL$||$TO$||$RECEIVED$||$TITLE$||$BODYTEXT$';
 const addresses = (text: string) => [...new Set(text.toLowerCase().match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? [])];
 
+export async function pollVintedCodeMail(options: {
+  read: () => Promise<string>;
+  checkPage: () => Promise<void>;
+  wait: (milliseconds: number) => Promise<void>;
+  timeoutMs?: number;
+  maxRequests?: number;
+}) {
+  const deadline = Date.now() + (options.timeoutMs ?? 300000);
+  const configuredRequests = Number(options.maxRequests ?? process.env.XINLAN_BHMAILER_MAX_ATTEMPTS ?? 5);
+  const maxRequests = Number.isFinite(configuredRequests) ? Math.max(1, Math.min(30, Math.floor(configuredRequests))) : 5;
+  let retryDelay = 20000;
+  let nextRead = Date.now();
+  let requests = 0;
+  let lastError: unknown;
+
+  while (requests < maxRequests && Date.now() < deadline) {
+    await options.checkPage();
+    const now = Date.now();
+    if (now >= deadline) break;
+    if (now < nextRead) {
+      await options.wait(Math.min(nextRead - now, deadline - now, 5000));
+      continue;
+    }
+    requests++;
+    try {
+      return await options.read();
+    } catch (error) {
+      lastError = error;
+      nextRead = now + retryDelay;
+      retryDelay = Math.min(retryDelay * 2, 120000);
+    }
+  }
+  throw lastError ?? new Error('未收到当前邮箱可唯一核验的有效验证码');
+}
+
 export function parseVintedCodeMail(response: BhMailerResponse, email: string, sender: string, since: number, now = Date.now()) {
-  if (response.code !== 0) throw new Error(`心蓝未收到匹配的 Vinted 验证邮件（业务码 ${response.code}）`);
+  if (response.code === 7) throw new Error('心蓝查询时尚未找到匹配的 Vinted 验证邮件（业务码 7）');
+  if (response.code === 5) throw new Error('心蓝查收任务尚未返回结果（业务码 5）');
+  if (response.code !== 0) throw new Error(`心蓝查收任务失败（业务码 ${response.code}）`);
   const parts = String(response.data?.result ?? '').split('||');
   if (parts.length < 6) throw new Error('心蓝验证邮件缺少完整回执');
   const [mailbox, from, to, received, title, ...bodyParts] = parts;

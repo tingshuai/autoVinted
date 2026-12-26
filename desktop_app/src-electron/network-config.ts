@@ -68,6 +68,10 @@ export async function initializeNetworkConfig(db: Database) {
       ON desktop_network_windows(device_id,window_id) WHERE window_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS desktop_network_refreshes (
       pair_key TEXT PRIMARY KEY, ready_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS desktop_network_refresh_results (
+      country_code TEXT NOT NULL REFERENCES countries(code), pair_key TEXT NOT NULL,
+      event JSONB NOT NULL, PRIMARY KEY (country_code,pair_key)
     )`);
 }
 

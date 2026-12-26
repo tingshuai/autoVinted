@@ -15,26 +15,11 @@ try {
   assert.equal(await page.getByText('BITBROWSER DESKTOP / ACCOUNT OPERATIONS').count(), 0);
   assert.equal(await page.locator('.ip-refresh-card').count(), 0);
   await page.getByRole('button', { name: '展开消息栏' }).click();
-  await page.getByRole('tab', { name: '刷新 IP', exact: true }).click();
-  const startedAt = Date.now();
-  const publishRefresh = (status, finishedAt) => app.evaluate(({ BrowserWindow }, event) => {
-    BrowserWindow.getAllWindows()[0].webContents.send('worker:event', event);
-  }, { country: 'GB', type: 'ip-refresh', id: 'ui-smoke-refresh', runId: 'ui-smoke', row: 174, pairRow: 1, startedAt, status, finishedAt });
-  await publishRefresh({ phase: 'running', valid: true, before: '2001:db8::1' });
+  await page.getByRole('tab', { name: /^刷新 IP/ }).click();
   const refresh = page.getByRole('tabpanel', { name: /^刷新 IP/ });
-  const entry = refresh.getByRole('button', { name: /^配置对 1 · 账号行 174/ });
-  await entry.getByText('刷新中', { exact: true }).waitFor();
-  await entry.click();
-  await refresh.getByText('2001:db8::1', { exact: true }).waitFor();
-  await publishRefresh({ phase: 'changed', valid: true, before: '2001:db8::1', after: '2001:db8::2', elapsed: 16, readyAt: Date.now() + 285000 }, Date.now());
-  await entry.getByText('IP 已更换', { exact: true }).waitFor();
-  assert.equal(await entry.count(), 1);
-  assert.equal(await entry.getAttribute('aria-expanded'), 'true');
-  await refresh.getByText('2001:db8::2', { exact: true }).waitFor();
-  await refresh.getByText('用时 16 秒', { exact: true }).waitFor();
-  const countdown = refresh.getByText(/后可再次更换/);
-  const initial = await countdown.innerText();
-  await page.waitForFunction(text => !document.querySelector('.refresh-details')?.textContent.includes(text), initial);
+  const savedCount = await page.evaluate(async () => (await window.desktop.getNetworkPairs('GB')).filter(pair => pair.refreshUrl).length);
+  await page.waitForFunction(count => !document.querySelector('.refresh-list')?.textContent.includes('正在读取刷新链接') &&
+    document.querySelectorAll('.refresh-list article').length === count, savedCount);
   for (const width of [1100, 1460]) {
     await page.setViewportSize({ width, height: 740 });
     const layout = await page.locator('.workbench-header').evaluate(header => {
@@ -66,8 +51,15 @@ try {
   await page.getByLabel('邮箱账号').click();
   await page.getByRole('heading', { name: '邮箱账号' }).waitFor();
   await page.getByText('数据库', { exact: false }).waitFor();
-  assert.equal(await page.getByLabel(/店铺状态/).first().innerText(), '未注册');
-  assert.equal(await page.getByRole('combobox', { name: /店铺状态/ }).count(), 0);
+  const mailTable = page.locator('.mail-accounts-table');
+  await mailTable.getByRole('columnheader', { name: '窗口编号', exact: true }).waitFor();
+  assert.equal(await mailTable.getByRole('columnheader', { name: 'AD/手机编号', exact: true }).count(), 0);
+  await page.getByRole('textbox', { name: '窗口编号', exact: true }).waitFor();
+  await page.getByRole('button', { name: '导入日期范围', exact: true }).waitFor();
+  assert.equal(await mailTable.getByLabel(/店铺状态/).first().innerText(), '未注册');
+  assert.equal(await mailTable.getByRole('combobox', { name: /店铺状态/ }).count(), 0);
+  await page.getByRole('combobox', { name: '按店铺状态筛选' }).waitFor();
+  await page.getByRole('combobox', { name: '按支付方式筛选' }).waitFor();
   const bindings = await page.evaluate(async () => (await window.desktop.listEmailAccounts()).emails
     .slice(0, 20).map(account => account.bitbrowser_window_id?.trim() || null));
   const openButtons = page.getByRole('button', { name: '打开', exact: true });
@@ -118,13 +110,13 @@ try {
       { route: '/browser/open', body: { id: bindings[boundIndex] } },
     ]);
   }
-  assert.equal(await page.getByRole('button', { name: '启动', exact: true }).count(), await page.getByLabel(/店铺状态/).count());
+  assert.equal(await page.getByRole('button', { name: '启动', exact: true }).count(), await mailTable.getByLabel(/店铺状态/).count());
   assert.equal(await page.getByRole('button', { name: '导入 TXT' }).count(), 1);
   const fileSelector = page.getByRole('combobox', { name: '选择导入文件' });
   await fileSelector.click();
   assert.equal(await page.getByRole('option', { name: '全部' }).count(), 1);
   await page.getByRole('option', { name: '全部' }).click();
-  assert.equal(await page.getByText('选择“全部”查看所有文件中的邮箱；选择具体文件只显示该文件记录。').count(), 1);
+  assert.equal(await page.getByRole('heading', { name: '已导入文件' }).count(), 0);
   await page.getByRole('button', { name: '查看完整 JSON 映射' }).click();
   await page.getByRole('heading', { name: '结构化 JSON 格式说明' }).waitFor();
   const example = await page.locator('pre.json').innerText();

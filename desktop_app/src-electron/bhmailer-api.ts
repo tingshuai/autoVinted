@@ -159,6 +159,10 @@ export class BhMailerApi {
     return result;
   }
 
+  async findMail(email: string, options: { title: string; from: string; sent: string; fields: string }) {
+    return this.call('mailFind', { email, ...options });
+  }
+
   async checkMail(email: string, options: {
     title?: string;
     from?: string;

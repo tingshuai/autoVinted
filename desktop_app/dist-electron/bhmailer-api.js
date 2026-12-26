@@ -148,6 +148,9 @@ export class BhMailerApi {
             result = await this.call('setAccount', params);
         return result;
     }
+    async findMail(email, options) {
+        return this.call('mailFind', { email, ...options });
+    }
     async checkMail(email, options = {}) {
         const params = {
             email,

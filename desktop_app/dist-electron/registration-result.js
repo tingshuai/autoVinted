@@ -12,6 +12,9 @@ export function recoverAcceptedRegistration(result, fields) {
         registrationSubmittedAt: fields.registration_submitted_at };
 }
 export function preserveAppealUntilReinstated(result, previousStatus, confirmedAppealReceipt = false) {
+    // Protected settings have confirmed the email and identified the next verification step.
+    if (result.status === '待验证手机号')
+        return result;
     const restoreAppealedStatus = confirmedAppealReceipt && result.status === '已封禁' && previousStatus !== '复查正常';
     if ((previousStatus !== '已申诉' && !restoreAppealedStatus) || result.status === '未知' || result.status === '已申诉')
         return result;

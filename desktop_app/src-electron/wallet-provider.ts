@@ -2,8 +2,11 @@ import type { Page } from 'playwright';
 import { verifyVintedPage, type RegistrationStepRunner } from './registration.js';
 import { withVintedPrivacy } from './privacy-consent.js';
 
+const currentProviderDisclosure = /(?:\bVinted\s+Balance\s+(?:is\s+(?:being\s+)?)?managed\s+by|\bsaldo\s+Vinted\s+[èe]\s+gestito\s+da)/i;
+const providerName = /(vinted\s*pay\b|mango\s*pay\b|mongo\s*pay\b|[^,;\n]+(?=[,;]|\n|$))/;
+
 export function paymentProviderFromDisclosure(text: string) {
-  const statements = [...text.matchAll(/(?:Vinted\s+Balance\s+(?:is\s+)?managed\s+by|saldo\s+Vinted\s+[èe]\s+gestito\s+da)\s+(vinted\s*pay\b|mango\s*pay\b|mongo\s*pay\b|[^,;\n]+(?=[,;]|\n|$))/gi)];
+  const statements = [...text.matchAll(new RegExp(`${currentProviderDisclosure.source}\\s+${providerName.source}`, 'gi'))];
   const providers = [...new Set(statements.map(match => {
     const provider = match[1].replace(/\s+/g, ' ').trim();
     if (/^vinted\s*pay$/i.test(provider)) return 'VintedPay';
@@ -26,11 +29,11 @@ async function readPaymentProvider(page: Page, platformUrl: string) {
   await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
   const location = verifyVintedPage(page.url(), platformUrl);
   if (location.pathname !== '/wallet/setup') throw new Error('钱包设置页发生重定向，未采集支付方式');
-  const disclosure = page.getByText(/(?:Vinted\s+Balance\s+is\s+managed\s+by|saldo\s+Vinted\s+[èe]\s+gestito\s+da)/i).filter({ visible: true });
+  const disclosure = page.getByText(currentProviderDisclosure).filter({ visible: true });
   await disclosure.first().waitFor({ state: 'visible', timeout: 20000 });
   // Read the rendered provider disclosure, never infer a provider from country or
   // hidden source strings. Do not fill or activate the balance form.
-  const texts = await disclosure.allTextContents();
+  const texts = await disclosure.allInnerTexts();
   const provider = paymentProviderFromDisclosure(texts.join('\n'));
   await disclosure.first().scrollIntoViewIfNeeded();
   return provider;

@@ -41,12 +41,20 @@ test('new remarks have a UTC timestamp prefix and empty remarks create no entry'
 });
 
 test('opening an appealed account keeps its appeal status until reinstatement is confirmed', () => {
-  for (const status of ['已封禁', '待验证邮箱', '待验证手机号', '正常']) {
+  for (const status of ['已封禁', '待验证邮箱', '正常', '待验证身份ID']) {
     const result = preserveAppealUntilReinstated({ status, remark: '' }, '已申诉');
     assert.equal(result.status, '已申诉');
     assert.match(result.remark, /未确认解封/);
   }
   assert.equal(preserveAppealUntilReinstated({ status: '待验证邮箱', remark: '' }, '正常').status, '待验证邮箱');
+});
+
+test('verified email and a pending phone update an appealed account without replacing appeal history', () => {
+  const observed = { status: '待验证手机号', remark: '账号手机号尚未添加或验证' };
+  const patch = registrationFieldPatch(preserveAppealUntilReinstated(observed, '已申诉', true));
+  assert.equal(patch.shop_status.value, '待验证手机号');
+  assert.equal(patch.verification_email_completed.value, 'true');
+  assert.equal(patch.appeal_attempt, undefined);
 });
 
 test('a verified ban restores a confirmed appeal receipt after settings overwrote the row status', () => {
@@ -62,10 +70,18 @@ test('payment provider comes only from an unambiguous rendered legal disclosure'
   for (const [text, expected] of [
     ['Your Vinted Balance is managed by VintedPay, a licensed payment service provider (PSP).', 'VintedPay'],
     ['Your Vinted Balance is managed by MANGOPAY, a licensed payment service provider.', 'MangoPay'],
+    ['Your Vinted Balance is being managed by Mangopay SA (Mangopay), a licensed payment service provider. Your Vinted Balance will be managed by Vinted Pay.', 'MangoPay'],
     ['Your Vinted Balance is managed by Adyen, a licensed payment service provider.', 'Adyen'],
   ]) assert.equal(paymentProviderFromDisclosure(text), expected);
   assert.throws(() => paymentProviderFromDisclosure('Privacy Policy VintedPay MangoPay'));
+  assert.throws(() => paymentProviderFromDisclosure('Your Vinted Balance will be managed by Vinted Pay.'));
   assert.throws(() => paymentProviderFromDisclosure('Your Vinted Balance is managed by VintedPay, licensed. Your Vinted Balance is managed by MangoPay, licensed.'));
+});
+
+test('payment collected before email verification can be saved without updating shop status', () => {
+  const fields = registrationFieldPatch({ status: '待验证邮箱', remark: '', paymentMethod: 'MangoPay', preserveStatus: true });
+  assert.equal(fields.payment_method.value, 'MangoPay');
+  assert.equal(fields.shop_status, undefined);
 });
 
 test('bound-session recovery saves an existing submission candidate only after acceptance', () => {

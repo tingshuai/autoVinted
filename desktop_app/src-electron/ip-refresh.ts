@@ -34,6 +34,7 @@ export type RefreshEvent = {
   pairRow: number;
   startedAt: number;
   finishedAt?: number;
+  resultSaveFailed?: boolean;
   status: RefreshStatus | { phase: 'waiting' };
 };
 

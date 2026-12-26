@@ -1,7 +1,7 @@
 {
   "name": "autovinted",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"npm:dev:compile\" \"npm:dev:electron\"",
@@ -16,7 +16,9 @@
   },
   "dependencies": {
     "@mantine/core": "^9.9.1",
+    "@mantine/dates": "9.9.1",
     "@mantine/hooks": "^9.9.1",
+    "dayjs": "1.11.23",
     "lucide-react": "^1.94.0",
     "pg": "^8.23.1",
     "playwright": "^1.66.1",

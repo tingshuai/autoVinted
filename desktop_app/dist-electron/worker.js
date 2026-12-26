@@ -30,7 +30,7 @@ const mailbox = XinlanMailbox.fromEnv()
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map();
-const flowHashes = Object.fromEntries(['registration.js', 'email-verification.js', 'login.js', 'appeal.js', 'registration-result.js', 'registration-evidence.js', 'privacy-consent.js', 'human-input.js', 'wallet-provider.js', 'ban-review-page.js', 'ban-timing.js', 'late-ban-review.js', 'vinted-page-wait.js', 'window-cleanup.js', 'worker.js'].map(name => [name, createHash('sha256').update(fs.readFileSync(new URL(name, import.meta.url))).digest('hex')]));
+const flowHashes = Object.fromEntries(['registration.js', 'email-verification.js', 'login.js', 'appeal.js', 'registration-result.js', 'registration-evidence.js', 'privacy-consent.js', 'human-input.js', 'wallet-provider.js', 'wallet-enrichment.js', 'ban-review-page.js', 'ban-timing.js', 'late-ban-review.js', 'vinted-page-wait.js', 'window-cleanup.js', 'worker.js'].map(name => [name, createHash('sha256').update(fs.readFileSync(new URL(name, import.meta.url))).digest('hex')]));
 const emit = (event) => { if (process.connected)
     process.send?.(event, () => { }); };
 const execFileAsync = promisify(execFile);
@@ -773,9 +773,20 @@ process.on('message', async (message) => {
                     setTimeout(() => { if (bindingWaiters.delete(requestId))
                         reject(new Error('登录结果保存超时')); }, 10000).unref();
                 });
+                // Email verification can stop without reaching the later wallet step.
+                // Confirmed settings already establish ownership of this wallet.
+                if (!account.fields.payment_method && ((!result.preserveStatus && result.status === '待验证邮箱') || result.emailPendingObserved)) {
+                    const wallet = await enrichBoundLoginWallet(page, workflow.browserProfile.platformUrl, { status: '待验证邮箱', remark: '' }, step);
+                    if (wallet.status === '已封禁') {
+                        result = { ...wallet, remark: [result.remark, wallet.remark].filter(Boolean).join('；') };
+                    }
+                    else {
+                        await step('在继续验证邮箱前保存支付方式采集结果', () => save({ ...wallet, preserveStatus: true }));
+                    }
+                }
                 const beforeEmailVerification = result;
                 const keepAppealAfterEmail = (observed) => account.fields.shop_status === '已申诉'
-                    && ['正常', '待验证手机号', '待验证身份ID'].includes(observed.status);
+                    && ['正常', '待验证身份ID'].includes(observed.status);
                 result = await continueBoundEmailVerification(page, result, {
                     email: account.fields.shop_email ?? '',
                     mailPassword: account.fields.shop_email_password ?? undefined,
@@ -804,7 +815,8 @@ process.on('message', async (message) => {
                 const preserveAppeal = (observed) => preserveAppealUntilReinstated(observed, account.fields.shop_status, account.confirmedAppealReceipt);
                 result = preserveAppeal(result);
                 const statusBeforeWallet = result.status;
-                result = await enrichBoundLoginWallet(page, workflow.browserProfile.platformUrl, result, step, save);
+                if (!result.paymentMethod)
+                    result = await enrichBoundLoginWallet(page, workflow.browserProfile.platformUrl, result, step, save);
                 const verifiedBan = result.status === '已封禁';
                 result = preserveAppeal(result);
                 if (verifiedBan && statusBeforeWallet !== result.status) {

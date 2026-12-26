@@ -22,6 +22,8 @@ Set `ONLINE_MIGRATION_DATABASE_URL` only for `npm run migrate` and `npm run crea
 
 Create the two runtime roles as database administrator, migrate the auth schema, then apply [`scripts/grant-roles.example.sql`](scripts/grant-roles.example.sql) after reviewing the role names. Reapply grants after business-schema migrations. The migration role URL is never present in the service environment. The service will fail startup if runtime roles are privileged, share the same identity, can create objects in `public`, or can read each other's data.
 
+Before releasing a desktop build with one IP refresh row per configured pair, apply [`migrations/003_network_refresh_results.sql`](migrations/003_network_refresh_results.sql) to the business database and reapply the business role grants. This table stores the latest result for each country and pair.
+
 The reverse proxy must terminate valid public TLS, overwrite `X-Forwarded-Proto` with `https`, restrict request bodies to at most 16 MiB, and expose only `/api/v1/`. PostgreSQL must listen on loopback or a private network and reject public connections.
 
 ## Current deployment

@@ -7,7 +7,7 @@ import { _electron as electron } from 'playwright';
 import { expect } from 'playwright/test';
 import electronPath from 'electron';
 import pg from 'pg';
-import { bindRegistrationNetwork, getNetworkPairs, networkPairKey, reserveNetworkPair, saveNetworkPairs, NoNetworkPair } from '../dist-electron/network-config.js';
+import { bindRegistrationNetwork, getNetworkPairs, networkPairKey, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID, NoNetworkPair } from '../dist-electron/network-config.js';
 import { scheduleBanReviews, claimBanReview, finishBanReview } from '../dist-electron/ban-review.js';
 import { paymentProviderFromDisclosure } from '../dist-electron/wallet-provider.js';
 
@@ -51,6 +51,8 @@ try {
   db = new pg.Pool({ ...connection, database: name });
   app = await launch();
   const page = await app.firstWindow();
+  const reserve = (id, windowId, token, keepOpen) =>
+    reserveNetworkPair(db, 'GB', id, windowId, token, keepOpen);
   const settings = page.getByRole('button', { name: '系统配置' });
   await settings.click();
   await expect(page.getByRole('button', { name: '删除第 1 行配置' })).toBeDisabled();
@@ -79,25 +81,25 @@ try {
   evidence('Electron settings add, save, reload and derive concurrency', { screenshot });
 
   await saveNetworkPairs(db, 'GB', [first]);
-  const one = await Promise.allSettled([1, 2].map(row => reserveNetworkPair(db, 'GB', row, `window-${row}`, randomUUID(), false)));
+  const one = await Promise.allSettled([1, 2].map(row => reserve(row, `window-${row}`, randomUUID(), false)));
   assert.equal(one.filter(entry => entry.status === 'fulfilled').length, 1);
   assert.ok(one.find(entry => entry.status === 'rejected').reason instanceof NoNetworkPair);
   await saveNetworkPairs(db, 'GB', pairs);
-  const two = await Promise.allSettled([3, 4].map(row => reserveNetworkPair(db, 'GB', row, `window-${row}`, randomUUID(), false)));
+  const two = await Promise.allSettled([3, 4].map(row => reserve(row, `window-${row}`, randomUUID(), false)));
   assert.equal(two.filter(entry => entry.status === 'fulfilled').length, 1);
   await assert.rejects(saveNetworkPairs(db, 'GB', [first]), /关闭正在使用/);
   assert.equal((await db.query('SELECT count(DISTINCT pair_key)::int n FROM desktop_network_windows')).rows[0].n, 2);
   evidence('Atomic PostgreSQL reservations cap one and two simultaneous windows and protect occupied pairs');
 
   const { rows: [source] } = await db.query("INSERT INTO email_imports(filename,country_code) VALUES('fixture.txt','GB') RETURNING id");
-  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields)
-    VALUES (50,$1,'spare@example.invalid','GB','spare-window',$2)`, [source.id, {
+  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields,bitbrowser_device_id)
+    VALUES (50,$1,'spare@example.invalid','GB','spare-window',$2,$3)`, [source.id, {
       shop_email:{value:'spare@example.invalid'}, shop_status:{value:'未注册'},
-    }]);
-  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields)
-    VALUES (51,$1,'banned@example.invalid','GB','banned-window',$2)`, [source.id, {
+    }, LEGACY_DEVICE_ID]);
+  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields,bitbrowser_device_id)
+    VALUES (51,$1,'banned@example.invalid','GB','banned-window',$2,$3)`, [source.id, {
       shop_email:{value:'banned@example.invalid'}, shop_status:{value:'已封禁'},
-    }]);
+    }, LEGACY_DEVICE_ID]);
   await page.keyboard.press('Escape');
   await page.getByLabel('邮箱账号', {exact:true}).click();
   await page.getByRole('button',{name:'刷新',exact:true}).click();
@@ -129,9 +131,9 @@ try {
   evidence('Historical SOCKS5 lookup displays unique saved-profile matches, hides ambiguous and missing matches, and leaves the registration binding unchanged');
   const originalKey = networkPairKey(pairs[1]);
   const otherToken = randomUUID();
-  await reserveNetworkPair(db, 'GB', 51, 'banned-window', otherToken, false);
+  await reserve(51, 'banned-window', otherToken, false);
   const registrationToken = randomUUID();
-  const registeredPair = await reserveNetworkPair(db, 'GB', 50, 'spare-window', registrationToken, false);
+  const registeredPair = await reserve(50, 'spare-window', registrationToken, false);
   assert.equal(registeredPair.key, originalKey);
   await bindRegistrationNetwork(db, 'GB', 50, 'spare-window', registrationToken);
   await page.getByRole('button', { name: '刷新', exact: true }).click();
@@ -145,14 +147,14 @@ try {
   await assert.rejects(bindRegistrationNetwork(db, 'GB', 50, 'spare-window', otherToken), /停止提交/);
   await db.query('DELETE FROM desktop_network_windows');
   assert.equal((await db.query('SELECT registration_network_pair_key FROM email_accounts WHERE id=50')).rows[0].registration_network_pair_key, originalKey);
-  const reopened = await reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), true);
+  const reopened = await reserve(50, 'spare-window', randomUUID(), true);
   assert.equal(reopened.key, originalKey);
   assert.equal(reopened.reusedOpenWindow, false);
   await db.query('DELETE FROM desktop_network_windows');
   await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[1], pairs[0]]);
   await expect(spare.getByRole('cell', { name: '第 1 行', exact: true })).toBeVisible();
-  await reserveNetworkPair(db, 'GB', 51, 'banned-window', randomUUID(), false);
-  await assert.rejects(reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false),
+  await reserve(51, 'banned-window', randomUUID(), false);
+  await assert.rejects(reserve(50, 'spare-window', randomUUID(), false),
     error => error instanceof NoNetworkPair && /原有/.test(error.message));
   for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeDisabled();
   const blockedScreenshot = path.join(profile, 'bound-pair-busy.png');
@@ -161,11 +163,11 @@ try {
   await expect(spare.getByRole('button',{name:'打开',exact:true})).toBeEnabled();
   await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[0]]);
   await expect(spare.getByRole('cell', { name: '原配置已移除', exact: true })).toBeVisible();
-  await assert.rejects(reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false), /请恢复原配置对/);
+  await assert.rejects(reserve(50, 'spare-window', randomUUID(), false), /请恢复原配置对/);
   await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[0], { ...pairs[1], intervalMinutes: 11 }]);
   await expect(spare.getByRole('cell', { name: '第 2 行', exact: true })).toBeVisible();
   evidence('Account network column shows current system row, missing and unbound states without disclosing configuration secrets');
-  assert.equal((await reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false)).pair.intervalMinutes, 11);
+  assert.equal((await reserve(50, 'spare-window', randomUUID(), false)).pair.intervalMinutes, 11);
   await db.query('DELETE FROM desktop_network_windows');
   evidence('Registration pair survives window release, blocks fallback when occupied or deleted, and restores with the original pair', { screenshot: blockedScreenshot });
 
@@ -181,24 +183,23 @@ try {
     await scheduleBanReviews(db, 'GB', account.id, payment, at, 1, 'https://www.vinted.co.uk/');
     await scheduleBanReviews(db, 'GB', account.id, payment, at, 1, 'https://www.vinted.co.uk/');
   }
-  const { rows: reviews } = await db.query('SELECT id,account_id,due_at FROM desktop_ban_reviews ORDER BY due_at');
+  const { rows: reviews } = await db.query('SELECT id,account_id,due_at FROM desktop_ban_reviews ORDER BY due_at,id');
   assert.deepEqual(reviews.map(row => [row.account_id, row.due_at.toISOString()]), [
-    [ids[0], '2040-02-01T12:00:00.000Z'], [ids[0], '2040-02-07T12:00:00.000Z'],
-    [ids[0], '2040-02-29T12:00:00.000Z'], [ids[0], '2040-06-30T12:00:00.000Z'],
+    [ids[0], '2040-02-03T12:00:00.000Z'], [ids[1], '2040-02-03T12:00:00.000Z'],
+    [ids[0], '2040-02-29T12:00:00.000Z'],
   ]);
   await db.query("UPDATE desktop_ban_reviews SET next_attempt_at=now()-interval '1 second' WHERE id=$1", [reviews[0].id]);
-  assert.equal(await claimBanReview(db, {accounts:[`GB:${ids[0]}`],windows:[]}), undefined);
   const due = await claimBanReview(db);
   assert.equal(due.id, reviews[0].id);
   await finishBanReview(db, due);
   assert.equal(await claimBanReview(db), undefined);
-  evidence('MangoPay-only review schedule uses UTC calendar months, skips occupied accounts and finishes once');
+  evidence('Both providers schedule day three and MangoPay adds the UTC calendar month review');
 
   await db.query('DELETE FROM desktop_network_windows');
   const retained = randomUUID();
   const closed = randomUUID();
-  await reserveNetworkPair(db,'GB',100,'retained-window',retained,false);
-  await reserveNetworkPair(db,'GB',101,'closed-window',closed,false);
+  await reserve(100,'retained-window',retained,false);
+  await reserve(101,'closed-window',closed,false);
   await db.query(`UPDATE desktop_network_windows SET owner_pid=0,retain_until=now()+interval '1 minute'
     WHERE run_token=ANY($1::uuid[])`, [[retained,closed]]);
   await app.close();
@@ -206,10 +207,16 @@ try {
   const restored = await app.firstWindow();
   const availability = () => restored.evaluate(() => window.desktop.getNetworkAvailability('GB'));
   await expect.poll(availability).toMatchObject({total:2,free:1,occupiedAccounts:[100]});
+  await restored.getByRole('button', { name: '展开消息栏' }).click();
+  await restored.getByRole('tab', { name: /^刷新 IP/ }).click();
+  const refreshRows = restored.getByRole('tabpanel', { name: /^刷新 IP/ }).locator('article');
+  await expect(refreshRows).toHaveCount(2);
+  await expect(refreshRows.first()).toContainText('账号行 100');
+  await expect(refreshRows.first()).toContainText('占用中');
   assert.ok(openWindows.has('retained-window'));
   const expiredOrphan = randomUUID();
   openWindows.add('expired-orphan');
-  await reserveNetworkPair(db,'GB',102,'expired-orphan',expiredOrphan,false);
+  await reserve(102,'expired-orphan',expiredOrphan,false);
   await db.query(`UPDATE desktop_network_windows SET retain_until=now()-interval '1 second',
     owner_pid=CASE WHEN run_token=$1 THEN $3 ELSE 0 END WHERE run_token IN ($1,$2)`,
     [retained,expiredOrphan,process.pid]);
@@ -222,11 +229,12 @@ try {
   await db.query("UPDATE desktop_network_windows SET owner_pid=0 WHERE run_token=$1",[retained]);
   await expect.poll(() => closeAttempts.has('retained-window'),{timeout:10_000}).toBe(true);
   assert.ok(openWindows.has('retained-window'));
-  assert.deepEqual(await availability(),{total:2,free:1,occupiedAccounts:[100],blockedAccounts:[]});
+  await expect.poll(availability).toMatchObject({total:2,free:1,occupiedAccounts:[100],blockedAccounts:[]});
   holdRetainedProcess = false;
   await expect.poll(availability,{timeout:10_000}).toMatchObject({total:2,free:2,occupiedAccounts:[]});
+  await expect(refreshRows.first()).toContainText('空闲');
   assert.equal(openWindows.size,0);
-  assert.equal((await reserveNetworkPair(db, 'GB', 50, 'spare-window', randomUUID(), false)).key, originalKey);
+  assert.equal((await reserve(50, 'spare-window', randomUUID(), false)).key, originalKey);
   evidence('Application restart reconciles closed windows and preserves a live lease until retention expires');
 } finally {
   await app?.close();

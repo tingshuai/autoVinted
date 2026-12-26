@@ -63,7 +63,7 @@ async function inspectOpenAccountSession(page: Page, platformUrl: string, email:
 }
 
 export async function enrichBoundLoginWallet(page: Page, platformUrl: string, result: RegistrationResult,
-  step: RegistrationStepRunner, save: (result: RegistrationResult) => Promise<void>) {
+  step: RegistrationStepRunner, save?: (result: RegistrationResult) => Promise<void>) {
   const observed: { ban?: RegistrationResult | null } = {};
   const enriched = await enrichWalletProvider(page, platformUrl, result, step, save, async () => {
     const probe = await page.context().newPage();

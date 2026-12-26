@@ -3,6 +3,7 @@ import { Tabs } from '@mantine/core';
 import { Activity, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Circle, Grip, LoaderCircle, Minus, PanelBottom, PanelLeft, PanelRight, TriangleAlert, X } from 'lucide-react';
 import type { ImportStepStatus } from '../src-electron/import-progress';
 import type { RefreshEvent } from '../src-electron/ip-refresh';
+import type { RefreshPair } from '../src-electron/network-pair-types';
 import './MessageBar.css';
 
 export type SystemMessage = {
@@ -33,9 +34,10 @@ const stepVisuals = {
   skipped: { label: '已跳过', icon: Minus },
 };
 
-export function MessageBar({ messages, refreshMessages, tab, onTab, dock, expanded, onDock, onToggle }: {
+export function MessageBar({ messages, refreshPairs, refreshError, tab, onTab, dock, expanded, onDock, onToggle }: {
   messages: SystemMessage[];
-  refreshMessages: RefreshEvent[];
+  refreshPairs?: RefreshPair[];
+  refreshError?: string;
   tab: MessageTab;
   onTab: (tab: MessageTab) => void;
   dock: Dock;
@@ -48,11 +50,11 @@ export function MessageBar({ messages, refreshMessages, tab, onTab, dock, expand
   const [drag, setDrag] = useState<{ target: Dock; x: number; y: number } | null>(null);
   const importCount = messages.filter(message => message.status === 'running').length;
   const importFailed = messages.some(message => message.status === 'failed' || message.status === 'partial');
-  const refreshCount = refreshMessages.filter(message => !message.finishedAt).length;
-  const refreshFailed = refreshMessages.some(message => message.status.phase === 'failed');
-  const orderedRefreshes = refreshMessages.toSorted((a, b) =>
-    Number(Boolean(a.finishedAt)) - Number(Boolean(b.finishedAt)) ||
-    (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt));
+  const pairs = refreshPairs ?? [];
+  const refreshCount = pairs.filter(pair => pair.refresh && !pair.refresh.finishedAt).length;
+  const refreshFailed = Boolean(refreshError) || pairs.some(({ refresh }) => refresh?.status.phase === 'failed' || refresh?.resultSaveFailed);
+  const orderedPairs = pairs.toSorted((a, b) => refreshPriority(b) - refreshPriority(a) ||
+    (b.refresh?.finishedAt ?? b.refresh?.startedAt ?? 0) - (a.refresh?.finishedAt ?? a.refresh?.startedAt ?? 0) || a.row - b.row);
   const CollapseIcon = dock === 'left' ? ChevronLeft : dock === 'right' ? ChevronRight : ChevronDown;
   const ExpandIcon = dock === 'left' ? ChevronRight : dock === 'right' ? ChevronLeft : ChevronUp;
 
@@ -120,9 +122,10 @@ export function MessageBar({ messages, refreshMessages, tab, onTab, dock, expand
           <Tabs.Tab className="message-tab" value="email-import">导入邮箱<TabIndicators count={importCount} failed={importFailed} /></Tabs.Tab>
         </Tabs.List>
         <Tabs.Panel value="ip-refresh" className="message-tab-panel">
-          <div className="refresh-list" aria-label="刷新 IP 记录">
-            {orderedRefreshes.length ? orderedRefreshes.map(record => <RefreshEntry key={record.id} record={record} showDetails={expanded && tab === 'ip-refresh'} />)
-              : <p className="message-empty">暂无 IP 刷新记录</p>}
+          <div className="refresh-list" aria-label="刷新 IP 配置列表">
+            {refreshError && <p className="message-empty" role="status">{refreshError}</p>}
+            {orderedPairs.map(pair => <RefreshEntry key={pair.key} pair={pair} showDetails={expanded && tab === 'ip-refresh'} />)}
+            {!refreshError && !orderedPairs.length && <p className="message-empty">{refreshPairs ? '暂无已配置的刷新链接' : '正在读取刷新链接'}</p>}
           </div>
         </Tabs.Panel>
         <Tabs.Panel value="email-import" className="message-tab-panel">
@@ -197,57 +200,78 @@ const refreshLabels = {
   waiting: '等待刷新', cooldown: '等待冷却', running: '刷新中', changed: '刷新成功', failed: '刷新失败',
 };
 
-function RefreshEntry({ record, showDetails }: { record: RefreshEvent; showDetails: boolean }) {
+function refreshPriority(pair: RefreshPair) {
+  if (pair.refresh && !pair.refresh.finishedAt) return 2;
+  return pair.occupancy ? 1 : 0;
+}
+
+function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: boolean }) {
   const [open, setOpen] = useState(false);
   const detailsId = useId();
-  const { status, startedAt, finishedAt } = record;
-  const changed = status.phase === 'changed';
-  const label = changed && status.before && status.after ? 'IP 已更换' : refreshLabels[status.phase];
-  const tone = status.phase === 'changed' ? 'done' : status.phase === 'cooldown' ? 'waiting' : status.phase;
+  const { occupancy, refresh } = pair;
+  const status = refresh?.status;
+  const inProgress = refresh && !refresh.finishedAt;
+  const changed = status?.phase === 'changed';
+  const verifiedChange = changed && status.before && status.after && status.before !== status.after;
+  const occupancyLabel = !pair.complete ? '待补全配置' : occupancy ? '占用中' : '空闲';
+  const accountRow = occupancy?.row ?? (inProgress ? refresh.row : undefined);
+  const label = status ? verifiedChange ? 'IP 已更换' : refreshLabels[status.phase] : occupancyLabel;
+  const tone = status?.phase === 'changed' ? 'done' : !status || status.phase === 'cooldown' ? 'waiting' : status.phase;
   const Icon = stepVisuals[tone].icon;
-  const time = new Date(finishedAt ?? startedAt);
-  return <article className="refresh-entry">
+  const time = refresh ? new Date(refresh.finishedAt ?? refresh.startedAt) : undefined;
+  const readyAt = Math.max(pair.readyAt ?? 0, status && 'readyAt' in status ? status.readyAt ?? 0 : 0);
+  return <article className="refresh-entry" data-pair-row={pair.row}>
     <button className="message-choice" type="button" aria-expanded={open} aria-controls={detailsId} onClick={() => setOpen(value => !value)}>
       <span className="refresh-entry-line">
         <span className="message-step-icon" data-status={tone}><Icon size={13} aria-hidden="true" /></span>
-        <span className="refresh-subject">配置对 {record.pairRow} · 账号行 {record.row}</span>
+        <span className="refresh-subject">配置对 {pair.row}{accountRow !== undefined && ` · 账号行 ${accountRow}`}</span>
         <span className="message-status" data-status={tone}>{label}</span>
       </span>
       <span className="refresh-entry-meta">
-        <time dateTime={time.toISOString()}>{time.toLocaleTimeString('zh-CN', { hour12: false })}</time>
-        {status.phase === 'failed' ? '失败' : finishedAt ? '完成' : '开始'}
+        {status && <span>{occupancyLabel}</span>}
+        {occupancy?.windowSeq && <span>窗口 #{occupancy.windowSeq}</span>}
+        {occupancy?.windowId && !occupancy.windowSeq && <span className="refresh-window" title={occupancy.windowId}>窗口 {occupancy.windowId}</span>}
+        {time && <time dateTime={time.toISOString()}>{time.toLocaleTimeString('zh-CN', { hour12: false })} {status?.phase === 'failed' ? '失败' : inProgress ? '开始' : '完成'}</time>}
+        {readyAt > 0 && <RefreshCountdown key={readyAt} readyAt={readyAt} />}
         {open ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
       </span>
     </button>
     <div id={detailsId} hidden={!open}>
-      {showDetails && open && <RefreshDetails status={status} />}
+      {showDetails && open && <div className="refresh-details">
+        {time && refresh ? <div>{refresh.finishedAt ? '最近一次刷新' : '本次刷新'} · 账号行 {refresh.row} · <time dateTime={time.toISOString()}>{time.toLocaleString('zh-CN', { hour12: false })}</time></div> :
+          <div>{pair.complete ? '暂无 IP 刷新结果' : '请在系统配置中补全 SOCKS5'}</div>}
+        {status && <RefreshDetails status={status} />}
+        {refresh?.resultSaveFailed && <div role="status">刷新结果未能保存</div>}
+      </div>}
     </div>
   </article>;
 }
 
 function RefreshDetails({ status }: { status: RefreshEvent['status'] }) {
-  if (status.phase === 'waiting') return <p className="refresh-details">等待配置对开始本次刷新。</p>;
-  const { before, after, valid, detail, elapsed, readyAt } = status;
-  return <div className="refresh-details">
+  if (status.phase === 'waiting') return <div>等待配置对开始本次刷新。</div>;
+  const { before, after, valid, detail, elapsed } = status;
+  return <>
     {valid !== undefined && <div>{valid ? '链接有效' : '链接无效'}</div>}
     {before && <div>刷新前 {before.includes(':') ? 'IPv6' : 'IPv4'} <code>{before}</code></div>}
     {after && <div>刷新后 {after.includes(':') ? 'IPv6' : 'IPv4'} <code>{after}</code></div>}
     {elapsed !== undefined && <div>用时 {elapsed} 秒</div>}
-    {readyAt && <RefreshCountdown readyAt={readyAt} />}
     {detail && <div>{detail}</div>}
     {status.phase === 'running' && !before && valid === undefined && <div>正在等待刷新服务响应。</div>}
     {status.phase === 'changed' && !after && <div>服务已确认刷新成功，响应未提供刷新前后的 IP。</div>}
-  </div>;
+  </>;
 }
 
 function RefreshCountdown({ readyAt }: { readyAt: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const tick = () => setNow(Date.now());
-    tick();
-    const timer = window.setInterval(tick, 1000);
+    if (readyAt <= Date.now()) return;
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= readyAt) window.clearInterval(timer);
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [readyAt]);
   const seconds = Math.max(0, Math.ceil((readyAt - now) / 1000));
-  return <div>{seconds ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒后可再次更换` : '可再次更换'}</div>;
+  return seconds > 0 ? <span>{Math.floor(seconds / 60)} 分 {seconds % 60} 秒后可再次更换</span> : null;
 }

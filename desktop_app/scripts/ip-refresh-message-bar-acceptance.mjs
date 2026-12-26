@@ -40,11 +40,12 @@ let app, page, created = false;
 try {
   await admin.query(`CREATE DATABASE ${databaseName}`);
   created = true;
-  app = await electron.launch({ executablePath: electronPath, args: [`--user-data-dir=${profile}`, '.'], env: {
+  const launch = () => electron.launch({ executablePath: electronPath, args: [`--user-data-dir=${profile}`, '.'], env: {
     ...process.env, VITE_DEV_SERVER_URL: '', VINTED_DESKTOP_DATABASE: databaseName,
     VINTED_DESKTOP_DB_PORT: String(connection.port), BITBROWSER_API_URL: origin,
     VINTED_SCENARIO_SCREENSHOT_DIR: path.join(profile, 'fixture-screenshots'),
   } });
+  app = await launch();
   page = await app.firstWindow();
   await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
   await database.query("INSERT INTO countries(code,name) VALUES('IT','意大利') ON CONFLICT DO NOTHING");
@@ -54,19 +55,30 @@ try {
     await database.query('INSERT INTO email_accounts(id,import_id,email,country_code,fields) VALUES($1,$2,$3,$4,$5)',
       [row, batch.id, email, 'GB', { shop_email: { value: email }, shop_status: { value: '未注册' } }]);
   }
-  await page.evaluate(pairs => window.desktop.setNetworkPairs(pairs, 'GB'), [
+  await page.reload();
+  await page.getByRole('heading', { name: '账号任务' }).waitFor();
+  const pairs = [
     { refreshUrl: '', socks5: '', intervalMinutes: 5 },
     { refreshUrl: `${origin}/r/retry`, socks5: `127.0.0.1:${port}`, intervalMinutes: 1 },
     { refreshUrl: `${origin}/r/failure`, socks5: `127.0.0.1:${port}`, intervalMinutes: 1 },
-  ]);
-  await page.reload();
+  ];
+  await page.evaluate(pairs => window.desktop.setNetworkPairs(pairs, 'GB'), pairs);
   const queue = page.getByRole('button', { name: '启动队列' });
   const refreshTab = page.getByRole('tab', { name: /^刷新 IP/ });
   const importTab = page.getByRole('tab', { name: /^导入邮箱/ });
   const refreshPanel = page.getByRole('tabpanel', { name: /^刷新 IP/ });
+  const entries = refreshPanel.locator('article');
+  const first = refreshPanel.locator('article[data-pair-row="2"] button');
+  const second = refreshPanel.locator('article[data-pair-row="3"] button');
   const expand = page.getByRole('button', { name: '展开消息栏' });
   await expand.click();
   await check(importTab).toHaveAttribute('aria-selected', 'true');
+  await refreshTab.click();
+  await check(entries).toHaveCount(2);
+  await check(first).toContainText('空闲');
+  await check(second).toContainText('空闲');
+  await check(entries.first()).toContainText('配置对 2');
+  await importTab.click();
   await check(queue).toBeEnabled();
   await queue.click();
   await check.poll(() => pending.size).toBe(2);
@@ -74,10 +86,10 @@ try {
   await check(importTab).toHaveAttribute('aria-selected', 'true');
 
   await refreshTab.click();
-  const first = refreshPanel.getByRole('button', { name: /^配置对 2 · 账号行 1/ });
-  const second = refreshPanel.getByRole('button', { name: /^配置对 3 · 账号行 2/ });
   await check(first).toContainText('刷新中');
+  await check(first).toContainText('账号行 1');
   await check(second).toContainText('刷新中');
+  await check(second).toContainText('账号行 2');
   const running = await page.evaluate(async () => (await window.desktop.getCountryEvents('GB')).filter(event => event.type === 'ip-refresh'));
   assert.equal(running.length, 2);
   assert.equal(new Set(running.map(event => event.runId)).size, 2);
@@ -87,7 +99,7 @@ try {
   respond(pending.get('/r/retry'), { status: 'cooldown' }, 429, { 'Retry-After': '4' });
   pending.delete('/r/retry');
   await check(first).toContainText('等待冷却');
-  await check(details).toContainText(/后可再次更换/);
+  await check(first).toContainText(/后可再次更换/);
   const cooldownScreenshot = path.join(profile, 'cooldown-and-running.png');
   await page.screenshot({ path: cooldownScreenshot });
   evidence('Concurrent refreshes stay separate during cooldown and while the import tab is selected', {
@@ -114,6 +126,8 @@ try {
   await check(refreshPanel.getByText(/HTTP 刷新服务不可达/)).toBeVisible();
   await check(refreshPanel.locator('article')).toHaveCount(2);
   await check(refreshTab.getByRole('img', { name: /项正在执行/ })).toHaveCount(0);
+  await check(first).toContainText('空闲');
+  await check(second).toContainText('空闲');
   const completed = await page.evaluate(async () => (await window.desktop.getCountryEvents('GB')).filter(event => event.type === 'ip-refresh'));
   assert.deepEqual(completed.map(event => event.id).sort(), running.map(event => event.id).sort());
   assert.deepEqual(requests.filter(route => route.startsWith('/r/')).sort(), ['/r/failure', '/r/retry', '/r/retry']);
@@ -142,15 +156,30 @@ try {
   const countries = page.getByRole('combobox', { name: '国家', exact: true });
   await countries.click();
   await page.getByRole('option', { name: '意大利' }).click();
-  await check(refreshPanel.getByText('暂无 IP 刷新记录')).toBeVisible();
+  await check(refreshPanel.getByText('暂无已配置的刷新链接')).toBeVisible();
+  await page.evaluate(pair => window.desktop.setNetworkPairs([pair], 'IT'), { ...pairs[1], refreshUrl: `${origin}/r/italy` });
+  await check(entries).toHaveCount(1);
+  await check(entries.first()).toContainText('空闲');
+  await check(refreshTab.getByRole('img', { name: '有异常记录' })).toHaveCount(0);
   await countries.click();
   await page.getByRole('option', { name: '英国' }).click();
-  await check(refreshPanel.locator('article')).toHaveCount(2);
-  await page.reload();
-  await expand.click();
-  await refreshTab.click();
-  await check(refreshPanel.locator('article')).toHaveCount(2);
-  evidence('Duplicate import stays in its own tab, docking and collapse work, and country switching and renderer reload preserve the refresh history', {
+  await check(entries).toHaveCount(2);
+  await app.close();
+  app = await launch();
+  page = await app.firstWindow();
+  await page.getByRole('button', { name: '展开消息栏' }).click();
+  await page.getByRole('tab', { name: /^刷新 IP/ }).click();
+  const restored = page.getByRole('tabpanel', { name: /^刷新 IP/ }).locator('article');
+  await check(restored).toHaveCount(2);
+  await check(restored.first()).toContainText('刷新成功');
+  await check(restored.nth(1)).toContainText('刷新失败');
+  await page.evaluate(pairs => window.desktop.setNetworkPairs([pairs[2], pairs[1]], 'GB'), pairs);
+  await check(restored.first()).toHaveAttribute('data-pair-row', '2');
+  await check(restored.first()).toContainText('刷新成功');
+  await page.evaluate(pair => window.desktop.setNetworkPairs([pair], 'GB'), pairs[2]);
+  await check(restored).toHaveCount(1);
+  await check(restored.first()).toContainText('刷新失败');
+  evidence('Country switching, desktop restart, reordering and deletion restore only the saved pairs and their latest results', {
     accounts: [1, 2], separateCountry: 'IT', windowCreated: false,
   });
 } catch (error) {

@@ -2,13 +2,13 @@
 
 AutoVinted-bit v0.1.0 通过线上数据服务保存桌面业务数据。安装后须使用已授权的线上账号登录；安装包不包含数据库凭据。官网静态下载仍通过 HTTP 提供，业务 API 经同一公网 80 端口上的 TLS 加密连接访问。
 
-静态站点入口为 `index.html`。页面及资源可直接打开，也可发布到静态站点。工作台示意只使用虚构数据。
+静态站点入口为 `index.html`。用 HTTP 服务从站点根目录预览页面和下载链接。工作台示意只使用虚构数据。
 
 AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windows 上的比特浏览器环境。iOS 版计划推出，发布前只展示版本信息。后续发布各平台版本时单独配置对应下载入口。
 
 ## 准备分发目录
 
-将本目录的 `index.html`、`styles.css` 和 `assets/` 放入分发目录。在同一目录下创建 `downloads/`，放入以下安装包。页面的两个下载按钮始终指向固定地址 `./downloads/AutoVinted-bit-Setup.exe`。
+将本目录的 `index.html`、`styles.css` 和 `assets/` 放入分发目录。在同一目录下创建 `downloads/`，放入以下安装包。页面的两个下载按钮始终指向固定地址 `/downloads/AutoVinted-bit-Setup.exe`。
 
 | 文件名 | 平台 | 字节数 |
 | --- | --- | ---: |
@@ -17,6 +17,12 @@ AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windo
 当前 AutoVinted-bit v0.1.0 使用 `D:/CodexData/CodexDownloads/autovinted-online-release/AutoVinted Setup 0.1.0.exe`。该文件的 SHA-256 为 `1BFD3E7A9FCDD9D9AFDE18192C342F95A749B87BA92D46E324BDA0D25F758554`。
 
 更换安装包时，保持上述下载地址不变。在新发布目录中放入新版安装包，命名为 `downloads/AutoVinted-bit-Setup.exe`，核对 SHA-256 后切换 `current`。同时更新 `index.html` 中两处版本和大小，安装指南中的文件名保持固定。切换后从公开地址实测文件大小、哈希及分段下载。下载响应配置 `Cache-Control: no-store`，避免固定地址被浏览器或中间缓存留存旧版。若改用独立下载服务，也应保持一个稳定的 HTTPS 下载地址并设置相同的缓存策略。
+
+## 配套软件
+
+- 心蓝邮箱助手链接使用[官方产品页](https://www.bhdata.com/soft/22372356.html)的「免费下载」入口，当前跳转到官方 `BHMailerSetup.zip`。
+- 比特浏览器链接指向[官方下载页](https://www.bitbrowser.cn/download)。选择 Windows（64 位）并按官方页面提示完成验证，官网会提供该次下载地址。
+- 官网说明以当前公开安装包为准。只更新页面时，沿用已发布的安装包，并核对公开下载的文件大小和分段响应。
 
 ## 当前 VPS 部署
 

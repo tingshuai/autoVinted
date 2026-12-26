@@ -19,6 +19,7 @@ const profiles=new Map(), browsers=new Map(), submissions=[], opened=[];
 const groups=[], windowActions=[];
 const waitForConfig=process.env.VINTED_FIXTURE_WAITING_PAIR==='1';
 const delayedBan=process.env.VINTED_FIXTURE_DELAYED_BAN==='1';
+const selectionOnly=process.argv.includes('--selection-only');
 const appealSubmissions=[], acceptedPrivacy=[];
 const heldId='fixture-manually-held';
 let holdSecondPair=waitForConfig;
@@ -86,7 +87,7 @@ const api=createServer(async (request,response)=>{
         else if(url.pathname==='/users/verification/phone')body='<h1>Add a phone number to secure your account</h1>';
         else if(url.pathname==='/wallet/setup')body='<p>Your Vinted Balance is managed by VintedPay, a licensed payment service provider.</p>';
         else if(url.pathname==='/settings/account')body=delayedBan
-          ? '<script>location.replace("/member/register/select_type")</script>' : '<p>'+email+'</p><p>Add a phone number</p>';
+          ? '<script>location.replace("/member/register/select_type")</script>' : '<h1>Account settings</h1><p>'+email+'</p><p>Add a phone number</p>';
         else if(url.pathname==='/main/banned'&&delayedBan) {
           body='<h1>Your account is blocked</h1><a href="/inbox">Go to Inbox</a>';
           if(email==='manual-first@example.invalid') body+=`
@@ -158,9 +159,12 @@ try {
   for(const [label,eligible] of [['manual-first',true],['manual-next',true],['automatic',true],['already',false]]){
     const email=`${label}@example.invalid`;
     const fields={shop_email:{value:email},shop_status:{value:eligible?'未注册':'已注册'}};
+    if (label === 'manual-first') fields.registration_remark = { value: '队列勾选测试备注' };
     const row=(await db.query("INSERT INTO email_accounts(import_id,email,country_code,fields) VALUES($1,$2,'GB',$3) RETURNING id",[batch,email,fields])).rows[0];
     ids[label]=row.id;
   }
+  await db.query('UPDATE email_accounts SET ip_refresh_url=$1 WHERE id=$2',
+    ['https://example.invalid/refresh', ids['manual-next']]);
   if (delayedBan) {
     const other=(await db.query("INSERT INTO email_imports(filename,country_code) VALUES('queue-other.txt','GB') RETURNING id")).rows[0].id;
     for (const label of ['manual-first','manual-next']) {
@@ -173,6 +177,12 @@ try {
     FROM generate_series(1,18) n`,[batch]);
   await page.evaluate(pairs=>window.desktop.setNetworkPairs(pairs,'GB'),['a','b'].map((suffix,i)=>({refreshUrl:base+'/r/queue-fixture-'+suffix,socks5:'127.0.0.1:'+(28080+i),intervalMinutes:1})));
   const start=page.getByRole('button',{name:'启动队列',exact:true}), stop=page.getByRole('button',{name:'停止调度',exact:true});
+  await page.getByRole('button', { name: '展开消息栏' }).click();
+  await page.getByRole('tab', { name: /^刷新 IP/ }).click();
+  const refreshRows = page.getByRole('tabpanel', { name: /^刷新 IP/ }).locator('article');
+  const firstPair = refreshRows.and(page.locator('[data-pair-row="1"]'));
+  await expect(refreshRows).toHaveCount(2);
+  await expect(firstPair).toContainText('空闲');
   const mail=()=>page.getByLabel('邮箱账号',{exact:true}).click();
   const dashboard=()=>page.getByLabel('工作台',{exact:true}).click();
   await expect(stop).toBeDisabled();
@@ -180,8 +190,43 @@ try {
   await page.getByRole('button',{name:'刷新',exact:true}).click();
   const add=page.getByRole('button',{name:'加入队列',exact:true});
   const check=label=>page.getByRole('checkbox',{name:'选择账号 '+ids[label],exact:true});
+  const accountRow=label=>page.locator('.mail-accounts-table tbody tr').filter({has:check(label)});
+  const firstRow=accountRow('manual-first');
   const all=page.getByRole('checkbox',{name:'选择当前页可入队账号'});
   await expect(add).toBeDisabled();
+  await accountRow('already').locator('.mail-id').click();
+  await expect(check('already')).not.toBeChecked();
+  await expect(add).toBeDisabled();
+  await firstRow.locator('.mail-id').click();
+  await expect(check('manual-first')).toBeChecked();
+  await expect(add).toBeEnabled();
+  await page.getByRole('button',{name:'下一页',exact:true}).click();
+  await page.getByRole('button',{name:'上一页',exact:true}).click();
+  await expect(check('manual-first')).toBeChecked();
+  await firstRow.locator('.shop-status-badge').click();
+  await expect(check('manual-first')).not.toBeChecked();
+  emit('Row cells toggle eligible accounts, preserve selection across pages, and ignore ineligible rows');
+
+  await firstRow.locator('.mail-remark').click();
+  await expect(check('manual-first')).not.toBeChecked();
+  await page.locator('.remark-tooltip').click();
+  await expect(check('manual-first')).not.toBeChecked();
+  await firstRow.getByRole('button',{name:'manual-first@example.invalid',exact:true}).click();
+  await expect(page.getByText('已复制',{exact:true})).toBeVisible();
+  await expect(check('manual-first')).not.toBeChecked();
+  await firstRow.getByRole('textbox',{name:'manual-first@example.invalid IP 刷新链接',exact:true}).click();
+  await expect(check('manual-first')).not.toBeChecked();
+  await accountRow('manual-next').getByRole('button',{name:/IP 刷新链接，点击复制/}).locator('svg').click();
+  await expect(page.getByText('IP 刷新链接已复制',{exact:true})).toBeVisible();
+  await expect(check('manual-next')).not.toBeChecked();
+  await firstRow.locator('.mail-enabled-switch label').click();
+  await expect(check('manual-first')).toBeDisabled();
+  await firstRow.locator('.mail-enabled-switch label').click();
+  await expect(check('manual-first')).toBeEnabled();
+  await expect(check('manual-first')).not.toBeChecked();
+  await expect(add).toBeDisabled();
+  emit('Remark trigger, portaled tooltip, copy button, refresh link and input, and switch preserve row selection');
+
   await all.check();
   for(const label of ['manual-first','manual-next','automatic'])await expect(check(label)).toBeChecked();
   await expect(check('already')).toBeDisabled();
@@ -206,7 +251,10 @@ try {
   await expect(tasks.nth(1).locator('td').first()).toHaveText(ids['manual-next']);
   assert.equal(groups.length,0,'Enqueuing accounts must not create a window group');
   emit('Actual sticky checkbox, page selection, eligibility gate and manual enqueue order',{ids,screenshot});
-  if (delayedBan) {
+  if (selectionOnly) {
+    assert.equal(opened.length,0);
+    emit('Selection and enqueue acceptance finished without opening an account window');
+  } else if (delayedBan) {
     await page.getByRole('combobox',{name:'并发上限'}).click();
     await page.getByRole('option',{name:'2',exact:true}).click();
     await start.click();
@@ -244,6 +292,11 @@ try {
   await page.getByRole('option',{name:waitForConfig?'2':'1',exact:true}).click();
   await start.click();
   await expect.poll(()=>submissions.slice(),{timeout:35_000}).toEqual(['manual-first@example.invalid']);
+  await expect(refreshRows).toHaveCount(2);
+  await expect(firstPair).toContainText(`账号行 ${ids['manual-first']}`);
+  await expect(firstPair).toContainText('占用中');
+  await expect(firstPair).toContainText('刷新成功');
+  await expect(refreshRows.first()).toHaveAttribute('data-pair-row', '1');
   assert.deepEqual(windowActions.slice(0,3),['refresh','group-add','profile-create']);
   assert.equal((await db.query("SELECT group_id FROM email_import_groups WHERE country_code='GB' AND filename=$1",[source])).rows[0]?.group_id,'fixture-group');
   emit('Network preparation preceded source group creation and window creation',{actions:windowActions.slice(0,3)});
@@ -266,6 +319,8 @@ try {
   const read=async label=>(await db.query('SELECT fields FROM email_accounts WHERE id=$1',[ids[label]])).rows[0].fields;
   await expect.poll(async()=> (await read('manual-first')).shop_status.value,{timeout:30_000}).toBe('待验证手机号');
   await expect(start).toBeEnabled({timeout:100_000});
+  await expect(firstPair).toContainText('空闲');
+  await expect(firstPair).not.toContainText(`账号行 ${ids['manual-first']}`);
   assert.equal(browsers.size,0);
   assert.equal(opened.length,1);
   assert.equal((await read('manual-next')).shop_status.value,'未注册');
@@ -274,6 +329,9 @@ try {
   holdSecondPair=false;
   await db.query('DELETE FROM desktop_network_windows WHERE run_token=$1',[heldToken]);
   await start.click();
+  await expect(firstPair).toContainText(`账号行 ${ids['manual-next']}`, {timeout:30_000});
+  await expect(firstPair).toContainText('占用中');
+  await expect(refreshRows).toHaveCount(2);
   await expect.poll(async()=> (await read('manual-next')).shop_status.value,{timeout:40_000}).toBe('待验证手机号');
   await expect(start).toBeEnabled({timeout:100_000});
   assert.deepEqual(submissions,['manual-first@example.invalid','manual-next@example.invalid']);
@@ -281,6 +339,13 @@ try {
   await expect.poll(async()=> (await read('automatic')).shop_status.value,{timeout:40_000}).toBe('待验证手机号');
   await expect.poll(()=>browsers.size,{timeout:100_000}).toBe(0);
   await expect.poll(async()=> (await db.query('SELECT count(*)::int n FROM desktop_network_windows')).rows[0].n).toBe(0);
+  await expect(refreshRows).toHaveCount(2);
+  await expect(firstPair).toContainText('空闲');
+  await firstPair.getByRole('button').click();
+  await expect(firstPair).toContainText(`最近一次刷新 · 账号行 ${ids['automatic']}`);
+  const refreshScreenshot = path.join(directory, 'refresh-pairs-after-release.png');
+  await page.screenshot({path:refreshScreenshot});
+  emit('Two saved rows remained fixed through three actual fixture browser lifecycles', {ids, screenshot:refreshScreenshot});
   await expect(stop).toBeDisabled();
   await expect(start).toBeDisabled();
   assert.deepEqual(submissions,['manual-first@example.invalid','manual-next@example.invalid','automatic@example.invalid']);

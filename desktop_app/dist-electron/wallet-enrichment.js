@@ -5,7 +5,8 @@ import { collectWalletPaymentProvider } from './wallet-provider.js';
 export async function enrichWalletProvider(page, platformUrl, result, step, save, collect = collectWalletPaymentProvider) {
     if (!['正常', '待验证邮箱', '待验证手机号', '待验证身份ID', '已封禁', '已申诉'].includes(result.status))
         return result;
-    await step('先保存已核实账号状态，再尝试采集支付方式', () => save(result));
+    if (save)
+        await step('先保存已核实账号状态，再尝试采集支付方式', () => save(result));
     try {
         const paymentMethod = await step('采集钱包设置页支付方式', () => collect(page, platformUrl, step));
         return { ...result, paymentMethod };

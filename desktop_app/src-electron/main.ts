@@ -27,7 +27,7 @@ import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicRev
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
-import type { NetworkPair } from './network-pair-types.js';
+import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -42,6 +42,7 @@ const locks = new AccountLocks();
 type TaskRun = { token: string; country: string; id: string; action: string; resources: AccountResource[];
   network?: Awaited<ReturnType<typeof reserveNetworkPair>>; retainUntil?: number;
   interruptRefresh?: (detail: string) => void;
+  refreshSaved?: Promise<void>;
   child?: ChildProcess; autoAppealId?: string; error?: string; hadError: boolean; finishing?: boolean; stopped?: boolean;
   recordingIds: Set<string>; completion: Promise<string>; complete: (status: string) => void };
 const activeRuns = new Map<string, TaskRun>();
@@ -168,19 +169,54 @@ async function assignNetwork(run: TaskRun, resource: AccountResource, keepOpen: 
   throw new Error('窗口任务已停止');
 }
 
-async function networkAvailability(country: string) {
-  const pairs = (await getNetworkPairs(database, country)).filter(isCompletePair);
-  const { rows } = await database.query('SELECT pair_key,country_code,account_id,device_id FROM desktop_network_windows');
+const latestRefreshes = new Map<string, Map<string, RefreshEvent>>();
+
+async function networkAvailability(country: string): Promise<NetworkAvailability> {
+  const [configured, { rows }, { rows: bound }, results] = await Promise.all([
+    getNetworkPairs(database, country),
+    database.query('SELECT pair_key,country_code,account_id,device_id,window_id,run_token,retain_until FROM desktop_network_windows'),
+    database.query('SELECT id,registration_network_pair_key,bitbrowser_window_id,bitbrowser_window_seq,bitbrowser_device_id FROM email_accounts WHERE country_code=$1', [country]),
+    database.query<{ pair_key: string; event: RefreshEvent; ready_at: Date | null }>(`SELECT r.pair_key,r.event,c.ready_at
+      FROM desktop_network_refresh_results r LEFT JOIN desktop_network_refreshes c USING(pair_key) WHERE r.country_code=$1`, [country]).catch(() => null),
+  ]);
+  const pairs = configured.filter(isCompletePair);
+  const occupancy = new Map(rows.map(row => [row.pair_key, row]));
+  const accounts = new Map(bound.map(row => [String(row.id), row]));
+  const saved = new Map(results?.rows.map(row => [row.pair_key, row]));
+  const refreshPairs = configured.flatMap((pair, index): RefreshPair[] => {
+    if (!pair.refreshUrl) return [];
+    const row = index + 1;
+    if (!isCompletePair(pair)) return [{ key: `incomplete-${row}`, row, complete: false }];
+    const key = networkPairKey(pair);
+    const occupied = occupancy.get(key);
+    const local = occupied?.country_code === country && occupied.device_id === deviceId;
+    let usage: RefreshPair['occupancy'];
+    if (occupied) {
+      usage = {};
+      if (local) {
+        const account = accounts.get(String(occupied.account_id));
+        usage = { row: String(occupied.account_id), windowId: occupied.window_id ?? undefined,
+          windowSeq: account?.bitbrowser_window_id === occupied.window_id ? account?.bitbrowser_window_seq ?? undefined : undefined };
+      }
+    }
+    const history = saved.get(key);
+    const live = latestRefreshes.get(country)?.get(key);
+    const current = live && (live.finishedAt ? live.startedAt >= (history?.event.startedAt ?? 0) : occupied?.run_token === live.runId);
+    return [{ key, row, complete: true, refresh: current ? live : history?.event,
+      occupancy: usage,
+      readyAt: occupied?.retain_until ? +new Date(occupied.retain_until) : history?.ready_at?.getTime(),
+    }];
+  });
   const keys = new Set(pairs.map(networkPairKey));
-  const { rows: bound } = await database.query(
-    'SELECT id,registration_network_pair_key,bitbrowser_window_id,bitbrowser_device_id FROM email_accounts WHERE country_code=$1', [country]);
   return {
     total: pairs.length,
-    free: pairs.filter(pair => !rows.some(row => row.pair_key === networkPairKey(pair))).length,
+    free: [...keys].filter(key => !occupancy.has(key)).length,
     occupiedAccounts: rows.filter(row => row.country_code === country && row.device_id === deviceId && keys.has(row.pair_key)).map(row => Number(row.account_id)),
     blockedAccounts: bound.filter(account => (account.bitbrowser_window_id && account.bitbrowser_device_id !== deviceId) ||
       rows.some(row => row.pair_key === account.registration_network_pair_key &&
       (row.country_code !== country || String(row.account_id) !== String(account.id) || row.device_id !== deviceId))).map(account => Number(account.id)),
+    refreshPairs,
+    refreshResultsUnavailable: !results || undefined,
   };
 }
 type RefreshEntry={client:IpRefresh;tail:Promise<void>;report?: (status: RefreshStatus) => void};
@@ -192,15 +228,30 @@ function refreshForRun(run: TaskRun, requestId: string) {
     type: 'ip-refresh', id: requestId, country: run.country, runId: run.token,
     row: run.resources[0].row, pairRow, startedAt: Date.now(), status: { phase: 'waiting' },
   };
+  const latest = latestRefreshes.get(run.country) ?? new Map<string, RefreshEvent>();
+  latestRefreshes.set(run.country, latest);
+  function publishRecord() {
+    latest.set(key, record);
+    publish(run.country, record);
+  }
   function report(status: RefreshStatus) {
     if (record.finishedAt || JSON.stringify(record.status) === JSON.stringify(status)) return;
     const finishedAt = status.phase === 'changed' || status.phase === 'failed' ? Date.now() : undefined;
     record = { ...record, status, finishedAt };
-    publish(run.country, record);
+    publishRecord();
+    if (finishedAt) {
+      run.refreshSaved = database.query(`INSERT INTO desktop_network_refresh_results(country_code,pair_key,event)
+        VALUES ($1,$2,$3) ON CONFLICT(country_code,pair_key) DO UPDATE SET event=excluded.event
+        WHERE (desktop_network_refresh_results.event->>'startedAt')::bigint <= (excluded.event->>'startedAt')::bigint`,
+      [run.country, key, JSON.stringify(record)]).then(() => {}, () => {
+        record = { ...record, resultSaveFailed: true };
+        if (latest.get(key)?.id === record.id) publishRecord();
+      });
+    }
   }
   const interrupt = (detail: string) => report({ ...record.status, phase: 'failed', readyAt: undefined, detail });
   run.interruptRefresh = interrupt;
-  publish(run.country, record);
+  publishRecord();
   let entry = refreshers.get(key);
   if (!entry) {
     const created: RefreshEntry = { client: new IpRefresh(status => created.report?.(status)), tail: Promise.resolve() };
@@ -230,6 +281,7 @@ function refreshForRun(run: TaskRun, requestId: string) {
       interrupt(run.finishing || run.stopped || shuttingDown ? '账号任务已结束' : '无法读取或保存刷新间隔');
       throw error;
     } finally {
+      await run.refreshSaved;
       current.report = undefined;
       if (run.interruptRefresh === interrupt) run.interruptRefresh = undefined;
     }
@@ -391,6 +443,7 @@ async function finishRun(run: TaskRun, status: string, error?: string) {
   run.interruptRefresh?.(status === 'failed' ? '账号任务中断，刷新结果未确认' : '账号任务已结束');
   run.child?.kill();
   try {
+    await run.refreshSaved;
     if(run.id) await database.query('UPDATE country_workflow_runs SET status=$2 WHERE id=$1',[run.id,status]);
     if(run.autoAppealId) await finishAutoAppeal(database,run.autoAppealId,status,error??run.error);
     if(run.recordingIds.size) {
@@ -670,7 +723,7 @@ function launchWorker(run?:TaskRun) {
           );
           if (!result.rowCount) throw new Error('注册结果对应的国家、账号或窗口绑定已变化');
           const { submitted_at, payment_method } = result.rows[0];
-          if (!message.result.preserveStatus && ['MangoPay','VintedPay'].includes(payment_method) && submitted_at) {
+          if ((!message.result.preserveStatus || message.result.paymentMethod) && ['MangoPay','VintedPay'].includes(payment_method) && submitted_at) {
             const definition = await client.query('SELECT version FROM country_workflow_runs WHERE id=$1 AND country_code=$2', [run.id, country]);
             if (!definition.rows[0]) throw new Error('注册运行版本不存在');
             await scheduleBanReviews(client, country, message.row, message.windowId, submitted_at,

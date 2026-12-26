@@ -1,6 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MantineProvider, createTheme } from '@mantine/core'
+import 'dayjs/locale/zh-cn'
 import './index.css'
 import App from './App.tsx'
 

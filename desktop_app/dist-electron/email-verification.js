@@ -5,6 +5,7 @@ import { inspectAccountSession } from './login.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickRegistrationControl, enterRegistrationText, pauseBeforeRegistrationClick } from './human-input.js';
 import { EmailVerificationBlockedError, emailVerificationSessionBlocked, resolveVisibleSlider, throwIfSessionBlocked } from './slider-challenge.js';
+import { pollVintedCodeMail } from './vinted-mail.js';
 export function authenticatorCode(secret, now = Date.now()) {
     const normalized = secret.replace(/\s/g, '').toUpperCase();
     if (!/^[A-Z2-7]{16,}=*$/.test(normalized))
@@ -133,38 +134,27 @@ async function verifyEmail(page, options, step) {
         throw new Error('邮箱验证码输入框不唯一');
     await step('保存邮箱验证码页场景截图', async () => { }, await scenarioScreenshot(page, { email: options.email, action: 'email-code-entry' }, 'email-code-entry'));
     const oauth = parseMailboxOAuth(options.loginCredentials);
-    const code = await step('从心蓝读取当前账号 Vinted 验证码', async () => {
-        const deadline = Date.now() + (options.timeoutMs ?? 180000);
-        const configuredRequests = Number(options.maxMailRequests ?? process.env.XINLAN_BHMAILER_MAX_ATTEMPTS ?? 3);
-        const maxRequests = Number.isFinite(configuredRequests) ? Math.max(1, Math.min(30, Math.floor(configuredRequests))) : 3;
-        let requests = 0;
-        let lastError;
-        while (Date.now() < deadline && requests < maxRequests) {
+    const code = await step('从心蓝读取当前账号 Vinted 验证码', () => pollVintedCodeMail({
+        timeoutMs: options.timeoutMs,
+        maxRequests: options.maxMailRequests,
+        wait: milliseconds => page.waitForTimeout(milliseconds),
+        checkPage: async () => {
             await throwIfSessionBlocked(page, step);
             if (new URL(page.url()).origin !== origin || !new URL(page.url()).pathname.startsWith('/users/verification/email')) {
                 throw new Error('取码期间页面已离开邮箱验证');
             }
             await acceptVintedPrivacy(page, step, 'registration');
-            try {
-                requests++;
-                return await mailbox.codeFor(options.email, {
-                    pass: options.mailPassword,
-                    tfakey: options.twoFactorAuth,
-                    proofemail: options.recoveryEmail,
-                    ...oauth,
-                }, { platformUrl: options.platformUrl, requestedAfter, onReceipt: async (receipt) => {
-                        const { code: _code, ...evidence } = receipt;
-                        await step('核对验证码邮件邮箱、发件人、收件人和本次请求时间', async () => { }, evidence);
-                    } });
-            }
-            catch (error) {
-                lastError = error instanceof Error ? error : new Error(String(error));
-                if (requests < maxRequests)
-                    await page.waitForTimeout(20000);
-            }
-        }
-        throw lastError ?? new Error('未收到当前邮箱可唯一核验的有效验证码');
-    });
+        },
+        read: () => mailbox.codeFor(options.email, {
+            pass: options.mailPassword,
+            tfakey: options.twoFactorAuth,
+            proofemail: options.recoveryEmail,
+            ...oauth,
+        }, { platformUrl: options.platformUrl, requestedAfter, onReceipt: async (receipt) => {
+                const { code: _code, ...evidence } = receipt;
+                await step('核对验证码邮件邮箱、发件人、收件人和本次请求时间', async () => { }, evidence);
+            } }),
+    }));
     await step('填写并提交当前账号邮箱验证码', async () => {
         await throwIfSessionBlocked(page, step);
         if (new URL(page.url()).origin !== origin

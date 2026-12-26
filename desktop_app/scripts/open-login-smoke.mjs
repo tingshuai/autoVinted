@@ -84,7 +84,9 @@ try {
   await sibling.goto(options.platformUrl);
   await page.context().route('https://www.vinted.co.uk/wallet/setup', async route => {
     await sibling.goto(new URL('/main/banned', options.platformUrl).href);
-    await loadWallet(route);
+    await route.fulfill({ contentType: 'text/html', body: `
+      <p>IMPORTANT. Your Vinted Balance is being managed by <strong>Mangopay SA</strong>, a licensed payment service provider.</p>
+      <p>Your Vinted Balance will be managed by Vinted Pay after the switch.</p>` });
   }, { times: 1 });
   const tabsBeforeWallet = page.context().pages().length;
   const saved = [];
@@ -92,7 +94,7 @@ try {
     async result => { saved.push(result.status); });
   assert.deepEqual(saved, ['待验证邮箱']);
   assert.equal(late.status, '已封禁', 'A ban appearing during a successful wallet lookup overrides the earlier status');
-  assert.equal(late.paymentMethod, 'VintedPay');
+  assert.equal(late.paymentMethod, 'MangoPay');
   assert.equal(new URL(page.url()).pathname, '/wallet/setup', 'Wallet collection preserves the original tab URL');
   assert.equal(page.context().pages().length, tabsBeforeWallet, 'Wallet probe closes after lookup');
   await sibling.close();
