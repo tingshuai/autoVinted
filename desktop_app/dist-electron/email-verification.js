@@ -4,7 +4,7 @@ import { acceptPrivacy } from './login.js';
 import { inspectAccountSession } from './login.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickRegistrationControl, enterRegistrationText, pauseBeforeRegistrationClick } from './human-input.js';
-import { resolveVisibleSlider, throwIfSessionBlocked } from './slider-challenge.js';
+import { EmailVerificationBlockedError, emailVerificationSessionBlocked, resolveVisibleSlider, throwIfSessionBlocked } from './slider-challenge.js';
 export function authenticatorCode(secret, now = Date.now()) {
     const normalized = secret.replace(/\s/g, '').toUpperCase();
     if (!/^[A-Z2-7]{16,}=*$/.test(normalized))
@@ -82,6 +82,9 @@ export async function requestVintedEmailCode(page, email, platformUrl, step = as
 /** Fetch the Vinted mailbox code from BHMailer and submit it on the current verification page. */
 export async function verifyRegistrationEmail(page, options, step) {
     const origin = new URL(options.platformUrl).origin;
+    const mailbox = options.mailbox ?? XinlanMailbox.fromEnv();
+    if (!mailbox)
+        throw new Error('心蓝 HTTP API 未配置，无法自动取码');
     let requestedAfter = options.requestedAfter;
     if (options.openFromConfirmedSettings) {
         await step('打开已核实账号的邮箱确认入口', async () => {
@@ -93,7 +96,8 @@ export async function verifyRegistrationEmail(page, options, step) {
             const text = await page.locator('body').innerText();
             if (!text.toLowerCase().includes(options.email.toLowerCase()))
                 throw new Error('账号设置邮箱不匹配，停止邮箱确认');
-            const confirm = page.getByRole('button', { name: /^(Confirm email|Conferma email)$/i }).filter({ visible: true });
+            const confirm = page.getByRole('button', { name: /^(Confirm email|Conferma email)$/i })
+                .or(page.getByRole('link', { name: /^(Confirm email|Conferma email)$/i })).filter({ visible: true });
             if (await confirm.count() !== 1)
                 throw new Error('邮箱确认入口无法唯一识别');
             // Confirm email sends a link, not a numeric code. Use the verified resend flow.
@@ -114,9 +118,6 @@ export async function verifyRegistrationEmail(page, options, step) {
     await page.locator('input:visible').first().waitFor({ timeout: 15000 });
     if (!(await page.locator('body').innerText()).toLowerCase().includes(options.email.toLowerCase()))
         throw new Error('邮箱验证页面账号不匹配');
-    const mailbox = options.mailbox ?? XinlanMailbox.fromEnv();
-    if (!mailbox)
-        throw new Error('心蓝 HTTP API 未配置，无法自动取码');
     const explicitInput = page.locator('input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"]').filter({ visible: true });
     const scopedInput = page.locator('main input:visible, [role="dialog"] input:visible');
     const input = await explicitInput.count() ? explicitInput : await scopedInput.count() ? scopedInput : page.locator('input:visible');
@@ -211,4 +212,45 @@ export async function verifyRegistrationEmail(page, options, step) {
     });
     const confirmed = await step('从受保护设置核实邮箱验证结果', () => confirmVerifiedEmail(page, options.email, options.platformUrl, step));
     await step('记录邮箱验证完成及后续待验证状态', async () => { }, confirmed);
+}
+/** Continue an already registered account from Open without submitting registration again. */
+export async function continueBoundEmailVerification(page, previous, options, step, save) {
+    const current = new URL(page.url());
+    const codePage = current.origin === new URL(options.platformUrl).origin
+        && current.pathname.startsWith('/users/verification/email');
+    const pending = previous.status === '待验证邮箱' || previous.emailPendingObserved
+        || (codePage && previous.preserveStatus && ['验证邮箱失败', '未知'].includes(previous.status));
+    if (!pending || previous.status === '已封禁')
+        return previous;
+    let verified;
+    try {
+        await step('继续绑定账号的邮箱验证码验证', () => verifyRegistrationEmail(page, {
+            ...options, openFromConfirmedSettings: !codePage,
+        }, step));
+        const observed = await step('复核绑定邮箱已验证及下一待验证项', () => inspectAccountSession(page, options.platformUrl, options.email, step));
+        if (!observed || ['待验证邮箱', '验证邮箱失败', '未知'].includes(observed.status))
+            throw new Error('受保护设置未确认邮箱验证完成');
+        verified = observed;
+    }
+    catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        let result;
+        if (error instanceof EmailVerificationBlockedError || await emailVerificationSessionBlocked(page)) {
+            const capture = await scenarioScreenshot(page, { email: options.email, action: 'email-verification-session-blocked' }, 'email-verification-session-blocked');
+            result = { status: '验证邮箱失败', registrationConfirmed: true,
+                remark: `${new EmailVerificationBlockedError().message}${capture.screenshot ? `；现场 ${capture.screenshot}` : ''}` };
+        }
+        else if (current.origin === new URL(options.platformUrl).origin
+            && (new URL(page.url()).pathname.startsWith('/main/banned')
+                || await page.getByRole('heading', { name: /^Your account is blocked$/i }).isVisible().catch(() => false))) {
+            result = { status: '已封禁', registrationConfirmed: true, remark: '邮箱验证期间出现明确封禁页面' };
+        }
+        else {
+            result = { status: previous.status, preserveStatus: true, remark: `邮箱验证码验证未完成，保留原状态：${reason}` };
+        }
+        await step('保存邮箱验证分支结果', () => save(result));
+        return result;
+    }
+    await step('保存邮箱已验证及下一待验证项', () => save(verified));
+    return verified;
 }

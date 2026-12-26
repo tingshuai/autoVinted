@@ -61,6 +61,7 @@ try {
   const failedEmail = await loginBoundAccount(page, { ...options, previousStatus: '验证邮箱失败' }, step);
   assert.equal(failedEmail.status, '验证邮箱失败');
   assert.equal(failedEmail.preserveStatus, true, 'Opening an unverified account must retain its recorded verification failure');
+  assert.equal(failedEmail.emailPendingObserved, true, 'Open must pass the confirmed pending email to the shared verification flow');
   scenario = 'phone';
   await assert.rejects(inspectAccountSession(page, options.platformUrl, options.email), /未能核实绑定邮箱已验证/);
   assert.equal((await loginBoundAccount(page, { ...options, previousStatus: '待验证邮箱' }, step)).status, '待验证邮箱');

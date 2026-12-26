@@ -65,6 +65,8 @@ import { EmailVerificationBlockedError, emailVerificationSessionBlocked } from '
 export type RegistrationResult = {
   status: '已封禁' | '已申诉' | '正常' | '待验证邮箱' | '验证邮箱失败' | '待验证手机号' | '待验证身份ID' | '注册失败' | '未知';
   preserveStatus?: boolean;
+  /** Protected settings still showed this account's email as unverified. */
+  emailPendingObserved?: boolean;
   remark: string;
   username?: string;
   attemptedUsername?: string;
@@ -130,6 +132,13 @@ export async function registerEmail(
     observedCases.add(key);
     await step(name,async()=>{},await scenarioScreenshot(page,{email:options.email,action:name},key));
   };
+  const blockedEmailResult = async (): Promise<RegistrationResult> => {
+    const capture = await scenarioScreenshot(page,
+      { email: options.email, action: 'email-verification-session-blocked' }, 'email-verification-session-blocked');
+    await step('记录邮箱验证会话被站点阻断', async () => {}, capture);
+    return accepted({ status: '验证邮箱失败',
+      remark: `${new EmailVerificationBlockedError().message}${capture.screenshot ? `；现场 ${capture.screenshot}` : ''}` });
+  };
   const securityChallenge = () => hasSecurityChallenge(page);
   const inspect = async (): Promise<RegistrationResult> => {
     let end = Date.now() + deadlineMs + 8000;
@@ -143,8 +152,7 @@ export async function registerEmail(
         return accepted({ status: '已封禁', remark: '' });
       }
       if (current.startsWith('/users/verification/email') && await emailVerificationSessionBlocked(page)) {
-        await observeScenario('记录邮箱验证会话被站点阻断', 'email-verification-session-blocked');
-        return accepted({ status: '验证邮箱失败', remark: new EmailVerificationBlockedError().message });
+        return blockedEmailResult();
       }
       // A service challenge can cover a late consent popup after submission.
       // Wait passively within the existing observation window; never click
@@ -165,7 +173,7 @@ export async function registerEmail(
             }
             return verified ? accepted(verified) : accepted({ status: '未知', remark: '手机验证页出现，但未能核实绑定邮箱已验证' });
           } catch (error) {
-            if (error instanceof EmailVerificationBlockedError) return accepted({ status: '验证邮箱失败', remark: error.message });
+            if (error instanceof EmailVerificationBlockedError) return blockedEmailResult();
             return accepted({ status: '未知', remark: `手机验证页出现，绑定邮箱验证结果未核实：${error instanceof Error ? error.message : String(error)}` });
           }
         }
@@ -176,7 +184,7 @@ export async function registerEmail(
           await save(accepted({ status: '未知', remark: '注册提交已接受，正在通过心蓝验证邮箱' }));
           try { await step('执行当前账号邮箱验证', () => options.verifyEmail!()); }
           catch (error) {
-            if (error instanceof EmailVerificationBlockedError) return accepted({ status: '验证邮箱失败', remark: error.message });
+            if (error instanceof EmailVerificationBlockedError) return blockedEmailResult();
             // The service can ban or finish verification between detection and
             // mailbox setup. Reclassify the live page before declaring failure.
             if (!location().startsWith('/users/verification/email')) {
@@ -222,7 +230,7 @@ export async function registerEmail(
             try {
               await step('验证已核实账号的待验证邮箱', () => options.verifyEmail!(true));
             } catch (error) {
-              if (error instanceof EmailVerificationBlockedError) return accepted({ status: '验证邮箱失败', remark: error.message });
+              if (error instanceof EmailVerificationBlockedError) return blockedEmailResult();
               if (paths.blocked.test(location()) || await uniqueVisible(page.getByRole('heading', { name: (await labels()).blocked }))) {
                 return accepted({ status: '已封禁', remark: '邮箱确认期间检测到封禁' });
               }

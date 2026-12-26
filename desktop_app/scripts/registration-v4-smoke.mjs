@@ -152,6 +152,11 @@ try {
       assert.equal(result.shopPassword, submittedPassword);
       assert.equal(writes.at(-1).shop_password.value, submittedPassword);
       assert.equal(result.status, ['ban','ban-challenge'].includes(scenario) ? '已封禁' : scenario === 'block-direct' ? '验证邮箱失败' : ['home','challenge-home','other-page'].includes(scenario) ? '正常' : ['phone','home-email','skeleton-home-email','late-consent'].includes(scenario) ? '待验证手机号' : '待验证邮箱');
+      if (scenario === 'block-direct') {
+        assert.match(result.remark, /Your session has been blocked/);
+        assert.match(result.remark, /现场 .+\.png/);
+        assert.match(writes.at(-1).registration_remark.value, /^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\]/);
+      }
     }
     if (scenario === 'email-pending') {
       assert.equal(new URL(page.url()).pathname, '/users/verification/email');

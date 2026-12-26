@@ -4,7 +4,7 @@ import { launchAccount } from './account-launch.js';
 import { recoverAcceptedRegistration, preserveAppealUntilReinstated } from './registration-result.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { runAccountTask, closeAccountWindow } from './window-cleanup.js';
-import { verifyRegistrationEmail } from './email-verification.js';
+import { continueBoundEmailVerification, verifyRegistrationEmail } from './email-verification.js';
 import { enrichWalletProvider } from './wallet-enrichment.js';
 import { collectWalletPaymentProvider } from './wallet-provider.js';
 import { appealAccount } from './appeal.js';
@@ -777,6 +777,27 @@ process.on('message', async (message) => {
                     setTimeout(() => { if (bindingWaiters.delete(requestId))
                         reject(new Error('登录结果保存超时')); }, 10000).unref();
                 });
+                const beforeEmailVerification = result;
+                const keepAppealAfterEmail = (observed) => account.fields.shop_status === '已申诉'
+                    && ['正常', '待验证手机号', '待验证身份ID'].includes(observed.status);
+                result = await continueBoundEmailVerification(page, result, {
+                    email: account.fields.shop_email ?? '',
+                    mailPassword: account.fields.shop_email_password ?? undefined,
+                    twoFactorAuth: account.fields.two_factor_auth ?? undefined,
+                    loginCredentials: account.fields.login_credentials ?? undefined,
+                    recoveryEmail: account.fields.recovery_email ?? undefined,
+                    platformUrl: workflow.browserProfile.platformUrl,
+                    mailbox,
+                }, step, observed => save(keepAppealAfterEmail(observed)
+                    ? { ...observed, preserveStatus: true,
+                        remark: `${observed.remark}；已核实原申诉状态，保留已申诉` }
+                    : observed));
+                // The continuation has already saved its verified or blocked outcome.
+                if (result !== beforeEmailVerification)
+                    return keepAppealAfterEmail(result)
+                        ? { ...result, status: '已申诉', remark: `${result.remark}；已核实原申诉状态，保留已申诉` }
+                        : account.fields.shop_status === '已申诉' && result.preserveStatus
+                            ? { ...result, status: '已申诉' } : result;
                 if (result.preserveStatus) {
                     await step('记录账号设置未核实原因并保留原状态', () => save(result));
                     return result;

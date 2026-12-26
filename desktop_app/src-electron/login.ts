@@ -152,7 +152,7 @@ export async function loginBoundAccount(page: Page, options: { platformUrl: stri
     try {
       const observed = await inspectOpenAccountSession(page, options.platformUrl, options.email, step);
       if (options.previousStatus === '验证邮箱失败' && observed?.status === '待验证邮箱') {
-        return { status: '验证邮箱失败', preserveStatus: true,
+        return { status: '验证邮箱失败', preserveStatus: true, emailPendingObserved: true,
           remark: '受保护设置仍提示邮箱未验证，保留已记录的验证邮箱失败状态；须完成邮箱验证后再更新' } as RegistrationResult;
       }
       return observed;

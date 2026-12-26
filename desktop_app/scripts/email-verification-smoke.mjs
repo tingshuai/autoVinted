@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
-import { verifyRegistrationEmail, requestVintedEmailCode, authenticatorCode, confirmVerifiedEmail } from '../dist-electron/email-verification.js';
+import { continueBoundEmailVerification, verifyRegistrationEmail, requestVintedEmailCode, authenticatorCode, confirmVerifiedEmail } from '../dist-electron/email-verification.js';
 import { XinlanMailbox } from '../dist-electron/adapters.js';
 import {scenarioScreenshot} from '../dist-electron/registration-evidence.js';
 import { mkdtemp } from 'node:fs/promises';
@@ -42,17 +42,19 @@ try {
   await page.context().route('https://**/*', async route => {
     const url = new URL(route.request().url());
     if (url.hostname === 'www.vinted.co.uk') {
-      if (url.pathname === '/settings/account') return route.fulfill({contentType:'text/html; charset=utf-8',body:scenario==='wrong-after' ? '<h1>Account settings</h1><p>other@outlook.com</p><p>Contact fixture@outlook.com.example.invalid</p><p>Phone number</p>' : `<h1>Account settings</h1><p>fixture@outlook.com</p><p>Phone number</p>${scenario==='still-pending' || scenario==='settings'&&!settingsConfirmed ? '<p>You haven’t confirmed your email.</p><button>Confirm email</button>' : '<p>Add your phone number</p>'}`});
+      if (url.pathname === '/settings/account') return route.fulfill({contentType:'text/html; charset=utf-8',body:scenario==='wrong-after' ? '<h1>Account settings</h1><p>other@outlook.com</p><p>Contact fixture@outlook.com.example.invalid</p><p>Phone number</p>' : `<h1>Account settings</h1><p>fixture@outlook.com</p><p>Phone number</p>${scenario==='still-pending' || ['settings','settings-link'].includes(scenario)&&!settingsConfirmed ? `<p>You haven’t confirmed your email.</p>${scenario==='settings-link'?'<a href="/users/verification/email">Confirm email</a>':'<button>Confirm email</button>'}` : '<p>Add your phone number</p>'}`});
       if (url.pathname === '/users/verification/email_code' && url.searchParams.get('view') === 'notReceiveEmail') return route.fulfill({contentType:'text/html; charset=utf-8',body:'<input name="email" type="email" value="fixture@outlook.com"><button onclick="location.href=\'/users/verification/email_code?view=enterCode\'">Resend verification code</button>'});
       if (url.pathname === '/users/verification/phone') {
         submissions++;
-        if(scenario==='settings') settingsConfirmed=true;
+        if(['settings','settings-link'].includes(scenario)) settingsConfirmed=true;
         return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<h1>Add phone number</h1>' });
       }
       const email = scenario === 'mailbox' ? 'other@example.invalid' : 'fixture@outlook.com';
+      if (scenario === 'blocked-session') return route.fulfill({contentType:'text/html; charset=utf-8',
+        body:`<p>${email}</p><iframe srcdoc="Your session has been blocked"></iframe><input name="code">`});
       return route.fulfill({
         contentType: 'text/html; charset=utf-8',
-        body: `<p>${email}</p>${scenario === 'settings' ? '<header><input name="search_text"></header><main><input name="code" autocomplete="one-time-code"></main><a href="/users/verification/email_code?view=notReceiveEmail">Didn’t receive our email?</a>' : scenario === 'ambiguous' ? '<input name="code"><input name="code">' : '<input>'}<button onclick="location.href='/users/verification/phone'">Verify</button>`,
+        body: `<p>${email}</p>${['settings','settings-link'].includes(scenario) ? '<header><input name="search_text"></header><main><input name="code" autocomplete="one-time-code"></main><a href="/users/verification/email_code?view=notReceiveEmail">Didn’t receive our email?</a>' : scenario === 'ambiguous' ? '<input name="code"><input name="code">' : '<input>'}<button onclick="location.href='/users/verification/phone'">Verify</button>`,
       });
     }
     return route.abort();
@@ -124,8 +126,32 @@ try {
   scenario='valid';
   await page.goto('https://www.vinted.co.uk/main/banned');
   await assert.rejects(()=>confirmVerifiedEmail(page,'fixture@outlook.com','https://www.vinted.co.uk/'),/封禁/);
+  const saved=[];
+  await page.goto('https://www.vinted.co.uk/users/verification/email_code?view=enterCode');
+  const resumed=await continueBoundEmailVerification(page,
+    {status:'验证邮箱失败',preserveStatus:true,emailPendingObserved:true,remark:'previous block'},
+    {email:'fixture@outlook.com',platformUrl:'https://www.vinted.co.uk/',mailbox,requestedAfter:Date.now()-1000},
+    async(_name,operation)=>operation(),async result=>{saved.push(result)});
+  assert.equal(resumed.status,'待验证手机号','Open must save the next state after protected settings confirm the email');
+  assert.deepEqual(saved.map(result=>result.status),['待验证手机号']);
+  scenario='settings-link';settingsConfirmed=false;
+  await page.goto('https://www.vinted.co.uk/');
+  const linked=await continueBoundEmailVerification(page,{status:'待验证邮箱',remark:'pending'},
+    {email:'fixture@outlook.com',platformUrl:'https://www.vinted.co.uk/',mailbox},
+    async(_name,operation)=>operation(),async result=>{saved.push(result)});
+  assert.equal(linked.status,'待验证手机号','Open must handle the protected settings link before reading a new code');
+  const mailCallsBeforeBlock=mailCalls;
+  scenario='blocked-session';
+  await page.goto('https://www.vinted.co.uk/users/verification/email_code?view=enterCode');
+  const blocked=await continueBoundEmailVerification(page,{status:'待验证邮箱',remark:'pending'},
+    {email:'fixture@outlook.com',platformUrl:'https://www.vinted.co.uk/',mailbox},
+    async(_name,operation)=>operation(),async result=>{saved.push(result)});
+  assert.equal(blocked.status,'验证邮箱失败');
+  assert.match(blocked.remark,/Your session has been blocked/);
+  assert.equal(mailCalls,mailCallsBeforeBlock,'A blocked session must stop before reading or resending a code');
+  assert.equal(saved.at(-1).status,'验证邮箱失败');
   assert.equal(page.context().pages().filter(tab => tab.url().includes('outlook')).length, 0);
-  console.log('PASS Xinlan valid, empty, multi-code, mailbox mismatch, settings recovery, search exclusion, ambiguous form without API, request budget and no Outlook tabs');
+  console.log('PASS Xinlan verification, Open continuation, blocked-session branch, and no Outlook tabs');
 } finally {
   globalThis.fetch = previousFetch;
   await app.close();
