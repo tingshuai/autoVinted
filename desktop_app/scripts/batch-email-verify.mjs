@@ -8,18 +8,15 @@ import {registrationFieldPatch} from '../dist-electron/registration-result.js';
 import {collectBanTiming} from '../dist-electron/ban-timing.js';
 import {cancelBanReviews} from '../dist-electron/ban-review.js';
 import {scenarioScreenshot} from '../dist-electron/registration-evidence.js';
-import {BitBrowserApi} from '../dist-electron/adapters.js';
-import {closeAccountWindow} from '../dist-electron/window-cleanup.js';
 const id=Number(process.argv[2]);assert.ok(id>=98);const country=process.env.BATCH_EMAIL_COUNTRY??'GB';
 const dir='D:/CodexData/CodexDownloads/vinted-test-evidence/batch-email';await mkdir(dir,{recursive:true});
 const db=new pg.Client({host:'127.0.0.1',port:45432,user:'autovinted',database:'autovinted'});await db.connect();
 const emit=(action,data={})=>console.log('EVIDENCE '+JSON.stringify({action,id,...data}));
-let page,ownedWindow;
+let page;
 try{
  const {rows:[a]}=await db.query('SELECT * FROM email_accounts WHERE id=$1 AND country_code=$2',[id,country]);
  assert.equal(a.fields.registration_confirmed?.value,'true');
  assert.equal(a.fields.shop_status?.value,'待验证邮箱');
- ownedWindow=a.bitbrowser_window_id;
  const [port,socket]=(await readFile(`D:/bitbrowser-cache/${a.bitbrowser_window_id}/DevToolsActivePort`,'utf8')).trim().split(/\r?\n/);
  const browser=await chromium.connectOverCDP(`ws://127.0.0.1:${port}${socket}`);
  page=browser.contexts()[0].pages().find(p=>p.url().startsWith('https://www.vinted.co.uk/'));
@@ -68,8 +65,6 @@ finally{
   try{await Promise.race([page.unrouteAll({behavior:'ignoreErrors'}),new Promise(resolve=>{timer=setTimeout(resolve,3000);})]);}
   catch{}finally{clearTimeout(timer);}
  }
- try {
-  if(ownedWindow){await closeAccountWindow(new BitBrowserApi(),ownedWindow);emit('独立自动验证结束关闭绑定窗口',{closed:true});}
- } finally {await db.end();}
+ await db.end();
 }
 process.exit();

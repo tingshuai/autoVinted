@@ -27,17 +27,38 @@ export async function confirmVerifiedEmail(page, email, platformUrl, step) {
     return { email, status: result.status, evidence: result.remark };
 }
 /** Request a numeric code once through Vinted's visible resend flow. Never registers or submits a code. */
-export async function requestVintedEmailCode(page, email, platformUrl, step = async (_name, operation) => operation()) {
+export async function requestVintedEmailCode(page, email, platformUrl, step = async (_name, operation) => operation(), skipSlider = false) {
     const origin = new URL(platformUrl).origin;
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname.startsWith('/main/banned'))
         throw new Error('账号站点不匹配或已封禁，停止请求验证码');
-    await page.goto(new URL('/users/verification/email', origin).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
-    await resolveVisibleSlider(page, step);
-    await page.locator('input[name="code"]').waitFor({ timeout: 15000 });
-    if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname !== '/users/verification/email'
-        || !(await page.locator('body').innerText()).toLowerCase().includes(email.toLowerCase()))
-        throw new Error('验证码页账号不匹配');
-    await clickRegistrationControl(page.getByText(/Didn.t receive our email\?/, { exact: true }));
+    if (!new URL(page.url()).pathname.startsWith('/users/verification/email')) {
+        await page.goto(new URL('/users/verification/email', origin).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    }
+    if (skipSlider)
+        await throwIfSessionBlocked(page, step);
+    else
+        await resolveVisibleSlider(page, step);
+    const current = new URL(page.url());
+    if (current.origin !== origin || !['/users/verification/email', '/users/verification/email_code'].includes(current.pathname))
+        throw new Error('验证码页站点不匹配');
+    if (current.searchParams.get('view') !== 'notReceiveEmail') {
+        await page.locator('input[name="code"]').waitFor({ timeout: 15000 });
+        if (!(await page.locator('body').innerText()).toLowerCase().includes(email.toLowerCase()))
+            throw new Error('验证码页账号不匹配');
+        await clickRegistrationControl(page.getByText(/Didn.t receive our email\?/, { exact: true }));
+        try {
+            await page.waitForURL(url => url.origin === origin && url.pathname === '/users/verification/email_code'
+                && url.searchParams.get('view') === 'notReceiveEmail', { timeout: 3500, waitUntil: 'domcontentloaded' });
+        }
+        catch {
+            // The bound window has sometimes reloaded enterCode after this click.
+            // Open the same observed recovery route, then validate its mailbox.
+            if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname !== '/users/verification/email_code')
+                throw new Error('重发入口未打开且页面已变化');
+            await step('记录重发入口未切换现场', async () => { }, await scenarioScreenshot(page, { email, action: 'resend-link-stayed-on-code' }, 'resend-link-stayed-on-code'));
+            await page.goto(new URL('/users/verification/email_code?view=notReceiveEmail', origin).href, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        }
+    }
     const input = page.locator('input[type="email"], input[name="email"]').filter({ visible: true });
     await input.waitFor({ timeout: 15000 });
     if (new URL(page.url()).origin !== origin || new URL(page.url()).pathname !== '/users/verification/email_code'
@@ -48,10 +69,14 @@ export async function requestVintedEmailCode(page, email, platformUrl, step = as
     await pauseBeforeRegistrationClick();
     const requestedAfter = Date.now();
     await resend.click({ timeout: 5000 });
-    await resolveVisibleSlider(page, step);
+    if (skipSlider)
+        await throwIfSessionBlocked(page, step);
+    else
+        await resolveVisibleSlider(page, step);
     await page.waitForURL(url => url.origin === origin && (url.pathname === '/users/verification/email'
         || (url.pathname === '/users/verification/email_code' && url.searchParams.get('view') === 'enterCode')), { timeout: 15000, waitUntil: 'domcontentloaded' });
     await page.locator('input[name="code"]').waitFor({ timeout: 15000 });
+    await step('记录本次验证码请求时间', async () => { }, { requestedAfter: new Date(requestedAfter).toISOString() });
     return requestedAfter;
 }
 /** Fetch the Vinted mailbox code from BHMailer and submit it on the current verification page. */
@@ -72,17 +97,23 @@ export async function verifyRegistrationEmail(page, options, step) {
             if (await confirm.count() !== 1)
                 throw new Error('邮箱确认入口无法唯一识别');
             // Confirm email sends a link, not a numeric code. Use the verified resend flow.
-            requestedAfter = await requestVintedEmailCode(page, options.email, options.platformUrl, step);
+            requestedAfter = await requestVintedEmailCode(page, options.email, options.platformUrl, step, options.skipSlider);
         });
     }
     if (new URL(page.url()).origin !== origin || !new URL(page.url()).pathname.startsWith('/users/verification/email')) {
         throw new Error('当前不是账号所属站点的邮箱验证页');
     }
-    await resolveVisibleSlider(page, step);
-    await page.locator('input[name="code"], input[autocomplete="one-time-code"], main input, input').filter({ visible: true }).first().waitFor({ timeout: 15000 });
-    if (!(await page.locator('body').innerText()).toLowerCase().includes(options.email.toLowerCase())) {
+    if (options.skipSlider)
+        await throwIfSessionBlocked(page, step);
+    else
+        await resolveVisibleSlider(page, step);
+    // A restored window may already show the resend form. Ask for a fresh code
+    // before choosing the code input; the form contains an email input instead.
+    if (!Number.isFinite(requestedAfter))
+        requestedAfter = await step('请求当前邮箱的新验证码', () => requestVintedEmailCode(page, options.email, options.platformUrl, step, options.skipSlider));
+    await page.locator('input:visible').first().waitFor({ timeout: 15000 });
+    if (!(await page.locator('body').innerText()).toLowerCase().includes(options.email.toLowerCase()))
         throw new Error('邮箱验证页面账号不匹配');
-    }
     const mailbox = options.mailbox ?? XinlanMailbox.fromEnv();
     if (!mailbox)
         throw new Error('心蓝 HTTP API 未配置，无法自动取码');
@@ -92,15 +123,11 @@ export async function verifyRegistrationEmail(page, options, step) {
     if (await input.count() !== 1)
         throw new Error('邮箱验证码输入框不唯一');
     await step('保存邮箱验证码页场景截图', async () => { }, await scenarioScreenshot(page, { email: options.email, action: 'email-code-entry' }, 'email-code-entry'));
-    // A recovered page has no reliable request time. Request one fresh code instead
-    // of accepting an unrelated code from the default mailbox lookback window.
-    if (!Number.isFinite(requestedAfter))
-        requestedAfter = await step('请求当前邮箱的新验证码', () => requestVintedEmailCode(page, options.email, options.platformUrl, step));
     const oauth = parseMailboxOAuth(options.loginCredentials);
     const code = await step('从心蓝读取当前账号 Vinted 验证码', async () => {
         const deadline = Date.now() + (options.timeoutMs ?? 180000);
         const configuredRequests = Number(options.maxMailRequests ?? process.env.XINLAN_BHMAILER_MAX_ATTEMPTS ?? 3);
-        const maxRequests = Number.isFinite(configuredRequests) ? Math.max(1, Math.min(10, Math.floor(configuredRequests))) : 3;
+        const maxRequests = Number.isFinite(configuredRequests) ? Math.max(1, Math.min(30, Math.floor(configuredRequests))) : 3;
         let requests = 0;
         let lastError;
         while (Date.now() < deadline && requests < maxRequests) {
@@ -137,11 +164,50 @@ export async function verifyRegistrationEmail(page, options, step) {
         }
         if (await input.count() !== 1)
             throw new Error('邮箱验证码输入框不唯一');
-        await enterRegistrationText(input, code);
-        if (await input.inputValue() !== code)
-            throw new Error('邮箱验证码回读不一致');
-        await clickRegistrationControl(page.getByRole('button', { name: /^(Verify|Confirm|Verify email|Confirm email)$/i }), { timeout: 5000 });
-        await page.waitForURL(url => url.origin === origin && !url.pathname.startsWith('/users/verification/email'), { timeout: 25000, waitUntil: 'domcontentloaded' });
+        const submitRequests = [];
+        const isVerificationPost = (url, method) => {
+            const target = new URL(url);
+            return method === 'POST' && target.origin === origin && /verification|email_code/i.test(target.pathname);
+        };
+        const onRequest = (request) => {
+            if (isVerificationPost(request.url(), request.method()))
+                submitRequests.push({ path: new URL(request.url()).pathname });
+        };
+        const onResponse = (response) => {
+            const request = response.request();
+            if (!isVerificationPost(request.url(), request.method()))
+                return;
+            const pending = submitRequests.find(item => item.path === new URL(request.url()).pathname && item.status === undefined);
+            if (pending)
+                pending.status = response.status();
+        };
+        page.on('request', onRequest);
+        page.on('response', onResponse);
+        try {
+            await enterRegistrationText(input, code);
+            if (await input.inputValue() !== code)
+                throw new Error('邮箱验证码回读不一致');
+            const submit = page.getByRole('button', { name: /^(Verify|Confirm|Verify email|Confirm email)$/i });
+            await page.waitForTimeout(800);
+            // The live form can start a submission while the last digit is typed.
+            // Never click again when a request or busy state already appeared.
+            const busy = await submit.getAttribute('aria-busy') === 'true';
+            let clicked = false;
+            if (!submitRequests.length && !busy) {
+                await submit.click({ trial: true, timeout: 5000 });
+                await pauseBeforeRegistrationClick();
+                if (!submitRequests.length && await submit.getAttribute('aria-busy') !== 'true') {
+                    await submit.click({ timeout: 5000 });
+                    clicked = true;
+                }
+            }
+            await page.waitForURL(url => url.origin === origin && !url.pathname.startsWith('/users/verification/email'), { timeout: 25000, waitUntil: 'domcontentloaded' }).catch(() => { throw new Error('验证码已填写，但页面未确认提交成功；停止再次提交并核查受保护设置'); });
+            await step('记录验证码提交后的页面跳转', async () => { }, { clicked, busyBeforeClick: busy, requests: submitRequests, resultPath: new URL(page.url()).pathname });
+        }
+        finally {
+            page.off('request', onRequest);
+            page.off('response', onResponse);
+        }
     });
     const confirmed = await step('从受保护设置核实邮箱验证结果', () => confirmVerifiedEmail(page, options.email, options.platformUrl, step));
     await step('记录邮箱验证完成及后续待验证状态', async () => { }, confirmed);

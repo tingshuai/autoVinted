@@ -7,6 +7,7 @@ const body='Use this code to verify your email address on Vinted:123456This one-
 const receipt=(overrides={})=>({code:0,data:{result:`${email}||Team Vinted<${sender}>||${email}<${email}>||2026-12-24 16:46:06||Verify your email||${body}`,time:now,...overrides}});
 test('actual Vinted text format extracts digits joined to following prose',()=>{
   assert.equal(parseVintedCodeMail(receipt(),email,sender,since,now).code,'123456');
+  assert.throws(()=>parseVintedCodeMail(receipt({result:receipt().data.result.replace('Verify your email','A different notification')}),email,sender,since,now),/主题/);
 });
 test('reject wrong mailbox, sender, recipient, old mail and incomplete receipts',()=>{
   for(const value of [receipt({result:receipt().data.result.replace(email,'other@outlook.com')}),receipt({result:receipt().data.result.replace(sender,'attacker@example.test')}),receipt({result:receipt().data.result.replace(`${email}<${email}>`,'other@outlook.com')}),receipt({time:since-1}),receipt({time:since}),receipt({time:NaN}),receipt({result:'123456'})]) assert.throws(()=>parseVintedCodeMail(value,email,sender,since,now));

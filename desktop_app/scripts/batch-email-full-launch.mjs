@@ -7,7 +7,6 @@ import {registrationEligibility} from '../dist-electron/registration-eligibility
 import {confirmVerifiedEmail} from '../dist-electron/email-verification.js';
 import {BitBrowserApi} from '../dist-electron/adapters.js';
 import {scenarioScreenshot} from '../dist-electron/registration-evidence.js';
-import {closeAccountWindow} from '../dist-electron/window-cleanup.js';
 import {waitForAccountAppeal} from './batch-email-await-appeal.mjs';
 const id=Number(process.argv[2]);
 assert.ok(Number.isSafeInteger(id)&&id>=98);
@@ -96,12 +95,8 @@ emit('Complete account-list Start, reached branches and retained window',result)
  if(clicked&&taskRunning) {
   emit('Flow still running; retain profile until its actual terminal event');
  } else if(clicked) {
- const final=await account();
   await waitForAccountAppeal(id,emit);
-  if(final.bitbrowser_window_id){
-  await closeAccountWindow(new BitBrowserApi(),final.bitbrowser_window_id);
-   emit('Close agent-executed complete flow after evidence, retain account and profile',{window:final.bitbrowser_window_seq,closed:true});
-  }
+  emit('Retain agent test window for follow-up inspection');
  }
 }
 process.exit();

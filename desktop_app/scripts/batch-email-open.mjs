@@ -23,7 +23,7 @@ if(process.argv.includes('--verify')&&a.fields.shop_status?.value==='待验证�
  if(result.status!==0)throw new Error('Independent verification failed; see recorded child output');
 }
 } finally {
- if((process.argv.includes('--verify')||process.argv.includes('--ai-close'))&&expected.bitbrowser_window_id) {
+ if(process.argv.includes('--ai-close')&&expected.bitbrowser_window_id) {
   await waitForAccountAppeal(id,(action,data)=>console.log('EVIDENCE '+JSON.stringify({action,...data})));
   await closeAccountWindow(new BitBrowserApi(),expected.bitbrowser_window_id);
   console.log('EVIDENCE '+JSON.stringify({action:'Close automatic recovery test on every terminal outcome',id,window:expected.bitbrowser_window_seq}));

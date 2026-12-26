@@ -266,7 +266,10 @@ export class XinlanMailbox {
             proofemail: credentials.proofemail,
             sent: String(since),
             from: sender,
-            title: 'verify your email|verification code|confirmation code|security code|confirm your email',
+            // BHMailer checkMail treats title as one literal search term. The pipe
+            // expression would exclude a real "Verify your email address" message.
+            // Search the official sender, then validate the subject and body locally.
+            title: '',
             fields: VINTED_MAIL_FIELDS,
         });
         const receipt = parseVintedCodeMail(response, email, sender, since);

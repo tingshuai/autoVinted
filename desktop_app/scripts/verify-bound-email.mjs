@@ -6,11 +6,11 @@ import { chromium } from 'playwright';
 import { BitBrowserApi, XinlanMailbox } from '../dist-electron/adapters.js';
 import { BhMailerApi } from '../dist-electron/bhmailer-api.js';
 import { ensureBitBrowser } from '../dist-electron/bitbrowser-service.js';
-import { closeAccountWindow } from '../dist-electron/window-cleanup.js';
 import { inspectAccountSession, loginBoundAccount } from '../dist-electron/login.js';
 import { verifyRegistrationEmail } from '../dist-electron/email-verification.js';
 import { registrationFieldPatch, formatRemarkEntry } from '../dist-electron/registration-result.js';
 import { EmailVerificationBlockedError } from '../dist-electron/slider-challenge.js';
+import { scenarioScreenshot } from '../dist-electron/registration-evidence.js';
 
 const accountId = Number(process.env.VINTED_VERIFY_ACCOUNT_ID);
 assert.ok(Number.isSafeInteger(accountId) && accountId > 0, 'Set VINTED_VERIFY_ACCOUNT_ID to the selected account');
@@ -34,7 +34,6 @@ const db = new pg.Client({ host: '127.0.0.1', port: Number(process.env.VINTED_DE
 const bitbrowser = new BitBrowserApi();
 let browser;
 let account;
-let openedWindow = false;
 let dbConnected = false;
 let outcome = 'failed';
 let reason = '';
@@ -50,6 +49,11 @@ try {
   assert.ok(account.bitbrowser_window_id, 'Selected account has no bound BitBrowser window');
   assert.equal(account.fields.registration_confirmed?.value, 'true', 'Selected account registration is unconfirmed');
   const platformUrl = 'https://www.vinted.co.uk/';
+  const previouslyRequestedAfter = process.env.VINTED_VERIFY_REQUESTED_AFTER
+    ? Date.parse(process.env.VINTED_VERIFY_REQUESTED_AFTER) : undefined;
+  if (process.env.VINTED_VERIFY_REQUESTED_AFTER) assert.ok(Number.isFinite(previouslyRequestedAfter)
+    && previouslyRequestedAfter < Date.now() && previouslyRequestedAfter > Date.now() - 30 * 60000,
+  'The supplied request time must be a recent, valid timestamp');
   const email = account.fields.shop_email?.value;
   assert.equal(email?.trim().toLowerCase(), account.email.toLowerCase(), 'Bound store email does not match the account');
   const mailbox = XinlanMailbox.fromEnv();
@@ -62,7 +66,6 @@ try {
 
   await ensureBitBrowser(bitbrowser);
   const opened = await bitbrowser.open(account.bitbrowser_window_id);
-  openedWindow = true;
   const endpoint = opened.data?.ws ?? opened.data?.wsEndpoint ?? opened.data?.http;
   assert.ok(endpoint, 'BitBrowser did not return a CDP endpoint');
   browser = await chromium.connectOverCDP(endpoint);
@@ -75,14 +78,28 @@ try {
   if (new URL(page.url()).origin !== new URL(platformUrl).origin) {
     await page.goto(platformUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
   }
-  let observed = await step('核对绑定账号设置和邮箱状态', () => inspectAccountSession(page, platformUrl, email, step));
-  if (!observed) observed = await step('恢复绑定账号登录', () => loginBoundAccount(page, {
-    platformUrl, email, password: account.fields.shop_password?.value,
-    previousStatus: account.fields.shop_status?.value,
-  }, step));
-  assert.equal(observed?.status, '待验证邮箱', `Current protected settings do not confirm pending email verification: ${observed?.remark ?? 'unknown'}`);
+  const url = new URL(page.url());
+  const directCodePage = url.origin === new URL(platformUrl).origin
+    && url.pathname === '/users/verification/email_code'
+    && ['enterCode', 'notReceiveEmail'].includes(url.searchParams.get('view'));
+  if (directCodePage) {
+    assert.ok((await page.locator('body').innerText()).toLowerCase().includes(email.toLowerCase())
+      || await page.locator('input[name="email"]:visible').inputValue().then(value => value.toLowerCase() === email.toLowerCase()).catch(() => false),
+    'The restored verification page does not belong to this mailbox');
+    await step('记录绑定窗口邮箱验证现场', async () => {}, await scenarioScreenshot(page,
+      { account_row: accountId, window_id: account.bitbrowser_window_id, action: 'bound-email-before-code' }));
+  } else {
+    let observed = await step('核对绑定账号设置和邮箱状态', () => inspectAccountSession(page, platformUrl, email, step));
+    if (!observed) observed = await step('恢复绑定账号登录', () => loginBoundAccount(page, {
+      platformUrl, email, password: account.fields.shop_password?.value,
+      previousStatus: account.fields.shop_status?.value,
+    }, step));
+    assert.equal(observed?.status, '待验证邮箱', `Current protected settings do not confirm pending email verification: ${observed?.remark ?? 'unknown'}`);
+  }
   await verifyRegistrationEmail(page, {
-    email, platformUrl, mailbox, openFromConfirmedSettings: true,
+    email, platformUrl, mailbox, openFromConfirmedSettings: !directCodePage, skipSlider: true,
+    requestedAfter: previouslyRequestedAfter,
+    timeoutMs: Number(process.env.VINTED_VERIFY_TIMEOUT_MS ?? 180000),
     mailPassword: account.fields.shop_email_password?.value,
     twoFactorAuth: account.fields.two_factor_auth?.value,
     loginCredentials: account.fields.login_credentials?.value,
@@ -100,6 +117,11 @@ try {
   outcome = verified.status;
 } catch (error) {
   reason = error instanceof Error ? error.message : String(error);
+  if (browser?.contexts()[0]) {
+    const candidate = browser.contexts()[0].pages().find(page => page.url().startsWith('https://www.vinted.co.uk/'));
+    if (candidate) await step('记录独立邮箱验证终止现场', async () => {}, await scenarioScreenshot(candidate,
+      { account_row: accountId, window_id: account?.bitbrowser_window_id, action: 'bound-email-terminal' })).catch(() => {});
+  }
   if (account && dbConnected) {
     const blocked = error instanceof EmailVerificationBlockedError;
     const failureEvidence = [...events].reverse().find(event => event.name === '记录邮箱验证会话被站点阻断')?.evidence?.screenshot;
@@ -117,7 +139,6 @@ try {
   }
 } finally {
   if (browser) await browser.close().catch(() => {});
-  if (openedWindow && account) await closeAccountWindow(bitbrowser, account.bitbrowser_window_id).catch(error => { reason += `；窗口关闭失败：${String(error)}`; });
   try {
     const base = (process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765').replace(/\/$/, '');
     const request = async (method, route, body) => {
@@ -146,7 +167,8 @@ try {
       ended_at: new Date().toISOString(), result_code: outcome, summary: reason || outcome });
   } catch (error) { recorderError = String(error); }
   await writeFile(evidenceFile, JSON.stringify({ accountId, country: account?.country_code, windowId: account?.bitbrowser_window_id,
-    outcome, reason, events, recorderRunId, recorderError, completedAt: new Date().toISOString() }, null, 2));
+    outcome, reason, events, recorderRunId, recorderError, windowKeptOpen: !!account,
+    completedAt: new Date().toISOString() }, null, 2));
   if (dbConnected) await db.end();
 }
 console.log(JSON.stringify({ accountId, outcome, reason, evidenceFile }));

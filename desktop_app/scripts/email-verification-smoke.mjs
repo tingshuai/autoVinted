@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import electronPath from 'electron';
-import { verifyRegistrationEmail, authenticatorCode, confirmVerifiedEmail } from '../dist-electron/email-verification.js';
+import { verifyRegistrationEmail, requestVintedEmailCode, authenticatorCode, confirmVerifiedEmail } from '../dist-electron/email-verification.js';
 import { XinlanMailbox } from '../dist-electron/adapters.js';
 import {scenarioScreenshot} from '../dist-electron/registration-evidence.js';
 import { mkdtemp } from 'node:fs/promises';
@@ -42,7 +42,7 @@ try {
   await page.context().route('https://**/*', async route => {
     const url = new URL(route.request().url());
     if (url.hostname === 'www.vinted.co.uk') {
-      if (url.pathname === '/settings/account') return route.fulfill({contentType:'text/html; charset=utf-8',body:scenario==='wrong-after' ? '<p>other@outlook.com</p><p>Contact fixture@outlook.com.example.invalid</p>' : `<p>fixture@outlook.com</p>${scenario==='still-pending' || scenario==='settings'&&!settingsConfirmed ? '<p>You haven’t confirmed your email.</p><button>Confirm email</button>' : '<p>Add your phone number</p>'}`});
+      if (url.pathname === '/settings/account') return route.fulfill({contentType:'text/html; charset=utf-8',body:scenario==='wrong-after' ? '<h1>Account settings</h1><p>other@outlook.com</p><p>Contact fixture@outlook.com.example.invalid</p><p>Phone number</p>' : `<h1>Account settings</h1><p>fixture@outlook.com</p><p>Phone number</p>${scenario==='still-pending' || scenario==='settings'&&!settingsConfirmed ? '<p>You haven’t confirmed your email.</p><button>Confirm email</button>' : '<p>Add your phone number</p>'}`});
       if (url.pathname === '/users/verification/email_code' && url.searchParams.get('view') === 'notReceiveEmail') return route.fulfill({contentType:'text/html; charset=utf-8',body:'<input name="email" type="email" value="fixture@outlook.com"><button onclick="location.href=\'/users/verification/email_code?view=enterCode\'">Resend verification code</button>'});
       if (url.pathname === '/users/verification/phone') {
         submissions++;
@@ -86,6 +86,12 @@ try {
   assert.equal(submissions, 1);
   assert.equal(new URL(page.url()).pathname, '/users/verification/phone');
   assert.ok(mailCalls >= 1);
+  scenario='settings';
+  await page.goto('https://www.vinted.co.uk/users/verification/email_code?view=enterCode');
+  const requestTime=await requestVintedEmailCode(page,'fixture@outlook.com','https://www.vinted.co.uk/');
+  assert.ok(Number.isFinite(requestTime));
+  assert.equal(new URL(page.url()).searchParams.get('view'),'enterCode');
+  scenario='valid';
 
   for (const failure of ['empty', 'multi', 'mailbox']) {
     scenario = failure;
@@ -112,7 +118,7 @@ try {
   assert.equal(mailCalls,0,'Known banned accounts must not request a code or navigate into recovery');
   for(scenario of ['still-pending','wrong-after']) {
     await page.goto('https://www.vinted.co.uk/users/verification/email');
-    await assert.rejects(run,scenario==='still-pending'?/仍要求邮箱验证/:/邮箱不匹配/);
+    await assert.rejects(run,scenario==='still-pending'?/未确认邮箱验证完成/:/登录邮箱与绑定账号不一致/);
   }
   assert.equal(submissions,4,'Each explicit attempt submits exactly once, even if post-check fails');
   scenario='valid';

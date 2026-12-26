@@ -219,6 +219,7 @@ test('stage 6 mock: mailbox result is strictly bound to the requesting account a
   const ok = (code, time = Date.now()) => Response.json({ code: 0, data: { result: `one@example.test||no-reply@vinted.co.uk||one@example.test||unused||Verify your email||Use this code to verify your email address on Vinted:${code}This one-time use code will expire in 30 minutes.`, id: 'mail-1', time } });
   globalThis.fetch = async (url) => {
     assert.match(String(url), /[?&]email=one%40example\.test/);
+    assert.doesNotMatch(String(url), /[?&]title=/, 'BHMailer title is a literal filter, not an OR expression');
     return ok('481205');
   };
   const mailbox = new XinlanMailbox('https://mailbox.example.test/bhmailer', 'mock-key');

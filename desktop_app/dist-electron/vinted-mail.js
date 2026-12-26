@@ -11,6 +11,8 @@ export function parseVintedCodeMail(response, email, sender, since, now = Date.n
         || addresses(from).join(',') !== sender.toLowerCase()
         || !addresses(to).includes(email.trim().toLowerCase()))
         throw new Error('验证邮件的邮箱、发件人或收件人不匹配');
+    if (!/verify your email|verification code|confirmation code|security code|confirm your email|email verification|verifica.*email/i.test(title))
+        throw new Error('Vinted 邮件主题不是邮箱验证');
     // RECEIVED is the signed-in BHMailer client's local time, on this workstation.
     const stamp = response.data?.time;
     const time = typeof stamp === 'number' ? (stamp > 10_000_000_000 ? stamp : stamp * 1000)
