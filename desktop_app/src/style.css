@@ -72,6 +72,9 @@ main { padding: 23px 24px 32px; display: grid; gap: 16px; align-content: start; 
 }
 .import-format .import-error { color: #8b2424; }
 .import-format form { display: flex; justify-content: end; }
+.refresh-link-editor form, .refresh-link-editor label { display: grid; gap: 8px; }
+.refresh-link-editor form { justify-content: stretch; gap: 14px; }
+.refresh-link-editor-actions { display: flex; justify-content: end; gap: 8px; }
 .account-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; }
 .account-details dl + dl { padding-top: 10px; border-top: 1px solid #e6ece7; }
 .account-details dl > div { display: contents; }
@@ -144,7 +147,7 @@ tr[data-selected="true"] > td { background: #e8f4ee; }
 .settings label { display: grid; gap: 4px; width: 100%; }
 .xinlan-client { border-bottom: 1px solid #e6ece7; }
 .xinlan-client-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
-.link-list > div { padding: 10px 14px; border-top: 1px solid #e6ece7; display: flex; align-items: center; justify-content: space-between; }
+.link-list > div { padding: 10px 14px; border-top: 1px solid #e6ece7; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .detail { background: white; position: fixed; inset: 0 0 0 auto; width: min(420px, 100vw);
   border-left: 1px solid #dde7e1; box-shadow: -5px 0 22px #072a211c; overflow: auto; }
 .detail-body { padding: 14px; display: grid; gap: 8px; }

@@ -386,6 +386,30 @@ localHandler('add-link', (country, label, selector, cooldown, device) => {
   }
   return bridge('add-link', { country: countryCode(country), label, selector, cooldown, device });
 });
+localHandler('update-link', async (rawCountry, id, label, cooldown, device) => {
+  const country = countryCode(rawCountry);
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择刷新链接');
+  const link = (await bridge<Snapshot>('snapshot', { country })).links.find(row => row.id === id);
+  if (!link) throw new Error('找不到该国家下选中的刷新链接');
+  if (!devices.some(item => item.id === device) && link.assigned_device !== device) throw new Error('请选择已连接的 iPhone');
+  return bridge('update-link', { country, id, label, cooldown, device });
+});
+localHandler('remove-link', async (rawCountry, id) => {
+  const country = countryCode(rawCountry);
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择刷新链接');
+  const link = (await bridge<Snapshot>('snapshot', { country })).links.find(row => row.id === id);
+  const owner = window;
+  if (!link) throw new Error('找不到该国家下选中的刷新链接');
+  if (!owner || owner.isDestroyed()) return false;
+  const answer = await dialog.showMessageBox(owner, {
+    type: 'warning', buttons: ['取消', '移除绑定'], defaultId: 0, cancelId: 0,
+    message: `移除${countries[country][0]}站刷新链接「${link.label}」的绑定？`,
+    detail: '此链接将从本机工作台和下一次状态同步中移除。Chrome 中打开的页面及 Recorder 运行记录会保留。',
+  });
+  if (answer.response !== 1) return false;
+  await bridge('remove-link', { country, id });
+  return true;
+});
 localHandler('verify-link', (country, id) => {
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择刷新链接');
   return bridge('verify-link', { country: countryCode(country), id });

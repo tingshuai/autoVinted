@@ -158,6 +158,35 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(expired["links"][0]["state"], "available")
         self.assertEqual(expired["links"][0]["lastCheck"], self.store.snapshot("GB")["links"][0]["lastCheck"])
 
+    def test_link_binding_changes_preserve_cooldown_and_respect_task_ownership(self):
+        one, two = "a" * 24, "b" * 24
+        self.link(1, one)
+        link_id = self.store.snapshot("GB")["links"][0]["id"]
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.update_link("FR", link_id, "Renamed", 60, two)
+        job, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_id)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.update_link("GB", link_id, "Renamed", 60, two)
+        self.assertEqual(self.store.claim([one], 100)["id"], job)
+        self.store.record_refresh_state(job, "pending", 100, 0)
+        self.store.finish(job, "blocked", "Fixture")
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.remove_link("GB", link_id, 101)
+        pending = self.store.refresh_link_for_review("GB", link_id)
+        self.store.confirm_refresh_availability("GB", link_id, pending["result"], 101, 299)
+        self.store.update_link("GB", link_id, " Renamed ", 60, two)
+        link, = self.store.snapshot("GB")["links"]
+        self.assertEqual((link["label"], link["assigned_device"], link["cooldown_seconds"], link["ready_after"]),
+                         ("Renamed", two, 60, 400))
+        self.assertEqual(link["lastCheck"], {"status": "inspected", "at": 101})
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.remove_link("GB", link_id, 399)
+        self.store.remove_link("GB", link_id, 400)
+        snapshot = self.store.snapshot("GB")
+        self.assertEqual(snapshot["links"], [])
+        self.assertEqual(snapshot["jobs"][0]["id"], job)
+        self.assertIsNone(snapshot["jobs"][0]["link_id"])
+
     def test_xinlan_resumes_original_batch_and_keeps_receipts_scoped_to_authorization(self):
         archive = self.archive(["one@example.test", "two@example.test"])
         first, second = archive["ids"]

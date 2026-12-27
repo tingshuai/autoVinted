@@ -427,7 +427,7 @@ class DesktopStore:
                            {_JOB_CAN_SHOW_EVIDENCE} AS can_show_evidence
                     FROM jobs j WHERE country=? ORDER BY rowid DESC LIMIT 250""", (country,))]
             links = [dict(row) for row in db.execute(
-                """SELECT l.id,l.label,l.ready_after,l.result,l.assigned_device,j.device,j.id AS job_id,
+                """SELECT l.id,l.label,l.ready_after,l.cooldown_seconds,l.result,l.assigned_device,j.device,j.id AS job_id,
                           (j.id IS NULL AND COALESCE(json_extract(l.result,'$.status')='pending',0)) AS pending_verification
                    FROM refresh_links l LEFT JOIN jobs j ON j.link_id=l.id AND j.status='running'
                    WHERE l.country=? ORDER BY l.rowid""", (country,))]
@@ -504,16 +504,46 @@ class DesktopStore:
             if changed != len(account_ids):
                 raise DesktopReviewRequired("心蓝归组回执与本次已核实账号不一致")
 
-    def add_link(self, country, label, selector, cooldown, device):
-        if len(selector) != 64 or any(char not in "0123456789abcdef" for char in selector):
-            raise DesktopReviewRequired("请选取已核实的 Chrome 刷新标签")
-        if not label.strip() or not 0 <= cooldown <= 3600:
+    @staticmethod
+    def _validate_refresh_configuration(label, cooldown, device):
+        if not isinstance(label, str) or not label.strip() or len(label) > 80 or type(cooldown) is not int or not 0 <= cooldown <= 3600:
             raise DesktopReviewRequired("刷新链接名称或冷却时间无效")
-        if len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
+        if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
             raise DesktopReviewRequired("请给刷新链接指定匹配的 iPhone")
+
+    def add_link(self, country, label, selector, cooldown, device):
+        if not isinstance(selector, str) or len(selector) != 64 or any(char not in "0123456789abcdef" for char in selector):
+            raise DesktopReviewRequired("请选取已核实的 Chrome 刷新标签")
+        self._validate_refresh_configuration(label, cooldown, device)
         with self.connection(write=True) as db:
             db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device)
-                          VALUES (?,?,?,?,?,?)""", (str(uuid4()), country, label, selector, cooldown, device))
+                          VALUES (?,?,?,?,?,?)""", (str(uuid4()), country, label.strip(), selector, cooldown, device))
+
+    @staticmethod
+    def _link_for_configuration(db, country, link_id):
+        row = db.execute("""SELECT ready_after, json_extract(result,'$.status') AS result_status,
+                                   EXISTS(SELECT 1 FROM jobs WHERE link_id=l.id AND status IN ('queued','running')) AS busy
+                            FROM refresh_links l WHERE id=? AND country=?""", (link_id, country)).fetchone()
+        if row is None:
+            raise DesktopReviewRequired("找不到该国家下选中的刷新链接")
+        if row["busy"] or row["result_status"] == "pending":
+            raise DesktopReviewRequired("请先结束该链接的任务并核实刷新状态")
+        return row
+
+    def update_link(self, country, link_id, label, cooldown, device):
+        self._validate_refresh_configuration(label, cooldown, device)
+        with self.connection(write=True) as db:
+            self._link_for_configuration(db, country, link_id)
+            db.execute("""UPDATE refresh_links SET label=?,cooldown_seconds=?,assigned_device=?
+                          WHERE id=? AND country=?""", (label.strip(), cooldown, device, link_id, country))
+
+    def remove_link(self, country, link_id, now):
+        with self.connection(write=True) as db:
+            row = self._link_for_configuration(db, country, link_id)
+            if row["ready_after"] > now:
+                raise DesktopReviewRequired("此链接仍在冷却，请冷却结束后再移除")
+            db.execute("UPDATE jobs SET link_id=NULL WHERE link_id=?", (link_id,))
+            db.execute("DELETE FROM refresh_links WHERE id=? AND country=?", (link_id, country))
 
     def enqueue(self, country, action, ids, device=None, link_id=None):
         if action in APPEAL_ACTIONS:

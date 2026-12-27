@@ -58,7 +58,7 @@ export type Device = { id: string; ios: string; label: string; ready: boolean; r
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
   recorder_id: string | null; detail: string | null; device: string | null; link_id: string | null;
   status: JobStatus; started_at: string | null; ended_at: string | null; pending_verification?: boolean; has_evidence?: boolean };
-export type Link = { id: string; label: string; ready_after: number; result: string | null;
+export type Link = { id: string; label: string; ready_after: number; cooldown_seconds: number; result: string | null;
   device: string | null; job_id: string | null; assigned_device: string | null; pending_verification: boolean;
   lastCheck?: RefreshCheck };
 export type Batch = { id: number; filename: string; created_at: string; count: number };
@@ -103,6 +103,8 @@ export interface Desktop {
   review(country: Country, id: number): Promise<PublicReviewResult>;
   listTabs(): Promise<string[]>;
   addLink(country: Country, label: string, selector: string, cooldown: number, device: string): Promise<void>;
+  updateLink(country: Country, id: string, label: string, cooldown: number, device: string): Promise<void>;
+  removeLink(country: Country, id: string): Promise<boolean>;
   verifyLink(country: Country, id: string): Promise<void>;
   connectRefreshStatus(server: string, token: string): Promise<void>;
   stopRefreshStatus(): Promise<void>;

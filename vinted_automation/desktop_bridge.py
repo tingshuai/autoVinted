@@ -316,6 +316,10 @@ def dispatch(store, request):
         return _select_refresh_tab()
     if command == "add-link":
         return store.add_link(country, request["label"], request["selector"], request["cooldown"], request["device"])
+    if command == "update-link":
+        return store.update_link(country, request["id"], request["label"], request["cooldown"], request["device"])
+    if command == "remove-link":
+        return store.remove_link(country, request["id"], int(time.time()))
     if command == "verify-link":
         return _verify_refresh_link(store, country, request["id"])
     if command == "refresh-status-projection":

@@ -73,8 +73,8 @@ function addOfflineLink(id) {
   const db = new DatabaseSync(path.join(profile(id),'business.sqlite3'));
   db.exec('PRAGMA busy_timeout=5000');
   try {
-    db.prepare('INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,result) VALUES(?,?,?,?,?,?)')
-      .run(randomUUID(),'GB','local-only fixture label',fixtureSelector,300,JSON.stringify({status:'pending'}));
+    db.prepare('INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,result,assigned_device) VALUES(?,?,?,?,?,?,?)')
+      .run(randomUUID(),'GB','local-only fixture label',fixtureSelector,300,JSON.stringify({status:'pending'}),'a'.repeat(24));
   } finally { db.close(); }
 }
 
@@ -190,6 +190,34 @@ try {
   assert.equal((await second.page.evaluate(() => window.desktop.snapshot('GB'))).links.length,0);
   assert.ok(!(await fs.readFile(path.join(profile(clients[2].id),'refresh-status.dat'))).includes(Buffer.from(clients[2].token)));
   await second.page.locator('.shared-refresh').screenshot({path:path.join(directory,'shared-refresh-readback.png')});
+  const beforeEdit=(await first.page.evaluate(() => window.desktop.snapshot('GB'))).links[0];
+  await first.page.getByRole('button',{name:'编辑 local-only fixture label',exact:true}).click();
+  const editor=first.page.getByRole('dialog',{name:'编辑刷新绑定'});
+  await editor.getByLabel('显示名称').fill('更新后的测试绑定');
+  await editor.getByLabel('冷却时间（秒）').fill('90');
+  await editor.getByRole('button',{name:'保存绑定'}).click();
+  await editor.waitFor({state:'detached'});
+  const afterEdit=(await first.page.evaluate(() => window.desktop.snapshot('GB'))).links[0];
+  assert.equal(afterEdit.label,'更新后的测试绑定');
+  assert.equal(afterEdit.cooldown_seconds,90);
+  assert.equal(afterEdit.ready_after,beforeEdit.ready_after);
+  assert.deepEqual(afterEdit.lastCheck,beforeEdit.lastCheck);
+  const remove=first.page.getByRole('button',{name:'移除 更新后的测试绑定',exact:true});
+  assert.ok(await remove.isDisabled());
+  const expired=new DatabaseSync(path.join(profile(clients[2].id),'business.sqlite3'));
+  try {
+    expired.exec('PRAGMA busy_timeout=5000');
+    const result=expired.prepare('SELECT selector FROM refresh_links WHERE id=?').get(afterEdit.id);
+    assert.equal(result.selector,fixtureSelector);
+    expired.prepare('UPDATE refresh_links SET ready_after=0 WHERE id=?').run(afterEdit.id);
+  } finally {expired.close();}
+  await first.electron.evaluate(({dialog}) => { dialog.showMessageBox=async()=>({response:1}); });
+  await remove.click();
+  await first.page.getByRole('status').getByText('已移除刷新链接绑定。',{exact:true}).waitFor();
+  await synchronize(first);
+  await synchronize(second);
+  await shared.waitFor({state:'detached'});
+  console.log('Editing preserved active cooldown and link identity; confirmed removal was reflected by the peer.');
   await second.page.getByRole('button',{name:'停用同步',exact:true}).click();
   await second.page.getByRole('status').getByText('已停用本机状态同步。',{exact:true}).waitFor();
   await second.page.getByRole('button',{name:'连接状态服务',exact:true}).waitFor();

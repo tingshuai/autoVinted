@@ -3,7 +3,7 @@ import type { DragEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ChevronRight, Copy, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
 import { accountCopyFields, actions, countries, jobStatusLabels, publicReviewLabels, refreshCheckLabels } from '../src-electron/model';
-import type { Account, AccountCopyField, AccountCopyOptions, AccountHistoryPage, Action, Country, Desktop, Job, PublicReviewResult, RefreshCheck, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
+import type { Account, AccountCopyField, AccountCopyOptions, AccountHistoryPage, Action, Country, Desktop, Device, Job, Link, PublicReviewResult, RefreshCheck, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
 import { emailImportMaxBytes, emailImportSizeError } from '../src-electron/email-import-format';
 import { AccountFilterBar, accountPageSize, emptyAccountFilters, filterAccounts } from './account-filters';
 import { AccountHistoryDialog } from './account-history';
@@ -67,6 +67,35 @@ function ImportFormatDialog({ reason, onClose }: { reason: string; onClose: () =
     <div><h3>CSV</h3><p>用英文逗号分隔。包含逗号或双引号的字段用英文双引号包住，字段内的双引号写两次。</p>
       <pre>{'demo@example.com,"Example,Pass123",EXAMPLE2FA'}</pre></div>
     <form method="dialog"><button autoFocus>知道了</button></form>
+  </dialog>;
+}
+
+function RefreshLinkEditor({ link, devices, pending, onSave, onClose }: {
+  link: Link; devices: Device[]; pending: boolean;
+  onSave: (label: string, cooldown: number, device: string) => void; onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [label, setLabel] = useState(link.label);
+  const [cooldown, setCooldown] = useState(String(link.cooldown_seconds));
+  const [device, setDevice] = useState(link.assigned_device ?? '');
+  const offlineDevice = devices.some(item => item.id === link.assigned_device) ? null : link.assigned_device;
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  return <dialog ref={dialog} className="import-format refresh-link-editor" aria-labelledby="refresh-link-edit-title" onClose={onClose}>
+    <h2 id="refresh-link-edit-title">编辑刷新绑定</h2>
+    <form onSubmit={event => { event.preventDefault(); onSave(label, Number(cooldown), device); }}>
+      <label>显示名称<input value={label} maxLength={80} required onChange={event => setLabel(event.target.value)}/></label>
+      <label>对应 iPhone<select value={device} required onChange={event => setDevice(event.target.value)}>
+        <option value="">选择手机</option>
+        {offlineDevice && <option value={offlineDevice}>当前绑定的 iPhone 离线</option>}
+        {devices.map(item => <option key={item.id} value={item.id}>{item.label} · iOS {item.ios}</option>)}
+      </select></label>
+      <label>冷却时间（秒）<input type="number" min="0" max="3600" required value={cooldown}
+        onChange={event => setCooldown(event.target.value)}/></label>
+      <div className="refresh-link-editor-actions">
+        <button type="button" disabled={pending} onClick={() => dialog.current?.close()}>取消</button>
+        <button className="primary" disabled={pending || !label.trim() || !device}>保存绑定</button>
+      </div>
+    </form>
   </dialog>;
 }
 
@@ -136,6 +165,7 @@ function App() {
   const [job, setJob] = useState<Job | null>(null);
   const [accountDetails, setAccountDetails] = useState<AccountCopyOptions | null>(null);
   const [accountHistory, setAccountHistory] = useState<AccountHistoryPage | null>(null);
+  const [editingLink, setEditingLink] = useState<Link | null>(null);
   const [steps, setSteps] = useState<Step[]>([]);
   const [region, setRegion] = useState<Region>('mainland');
   const [uid, setUid] = useState('');
@@ -243,6 +273,7 @@ function App() {
     setJob(null);
     setAccountDetails(null);
     setAccountHistory(null);
+    setEditingLink(null);
   }
 
   function openAccountDetails(id: number) {
@@ -605,6 +636,12 @@ function App() {
                     await window.desktop.verifyLink(country, link.id);
                     return '已读回授权页面的可刷新状态。';
                   })}>核实状态</button>}
+                <button className="text-button" disabled={pending || !!link.job_id || link.pending_verification}
+                  aria-label={`编辑 ${link.label}`} onClick={() => setEditingLink(link)}>编辑</button>
+                <button className="text-button" disabled={pending || !!link.job_id || link.pending_verification || link.ready_after * 1000 > Date.now()}
+                  aria-label={`移除 ${link.label}`} onClick={() => void perform(async () => {
+                    if (await window.desktop.removeLink(country, link.id)) return '已移除刷新链接绑定。';
+                  })}>移除</button>
               </div>)}</div>
             </section>
             <section className="panel settings shared-refresh">
@@ -655,6 +692,12 @@ function App() {
       {accountDetails && <AccountDetailsDialog details={accountDetails} onClose={() => setAccountDetails(null)}
         copyField={field => window.desktop.copyAccountField(country, accountDetails.id, field)}/>}
       {accountHistory && <AccountHistoryDialog country={country} firstPage={accountHistory} close={() => setAccountHistory(null)}/>}
+      {editingLink && <RefreshLinkEditor link={editingLink} devices={data.devices} pending={pending}
+        onClose={() => setEditingLink(null)} onSave={(label, cooldown, device) => void perform(async () => {
+          await window.desktop.updateLink(country, editingLink.id, label, cooldown, device);
+          setEditingLink(null);
+          return '已更新刷新链接绑定。';
+        })}/>}
     </div>
     {focusedJob && <aside className="detail" aria-label="任务详情">
       <div className="section-head"><h2><HardDrive size={18}/> 任务详情</h2><button onClick={() => setJob(null)}>关闭</button></div>
