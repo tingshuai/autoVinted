@@ -15,7 +15,50 @@ import {
 } from '@mantine/core';
 import { DatePickerInput } from '@mantine/dates';
 
-type Row = { row: number | string; fields: Record<string, string | null>; refreshUrl: string; status: string; detail?: string; launchAccount?: boolean; windowId?: string; windowSeq?: number };
+type Row = {
+  row: number | string;
+  fields: Record<string, string | null>;
+  refreshUrl: string;
+  status: string;
+  detail?: string;
+  launchAccount?: boolean;
+  windowId?: string;
+  windowSeq?: number;
+  recordingStatus?: 'failed' | 'saved';
+  recordingDetail?: string;
+  cleanupStatus?: 'closed' | 'skipped' | 'failed' | 'kept';
+  cleanupDetail?: string;
+};
+type ServiceHealth = {
+  worker?: { state: 'ready' | 'unavailable'; detail?: string };
+  recorder: { state: 'ready' | 'unavailable'; detail?: string };
+  online: { state: 'ready' | 'unavailable' | 'local'; detail?: string };
+};
+const cleanupLabels: Record<NonNullable<Row['cleanupStatus']>, string> = {
+  closed: '已关闭', skipped: '无需关闭', failed: '关闭失败', kept: '已保留',
+};
+
+function ServiceIndicator({ name, health }: { name: string; health?: ServiceHealth[keyof ServiceHealth] }) {
+  const labels = { ready: '就绪', unavailable: '不可用', local: '本地模式' };
+  return <span className="service-indicator" data-state={health?.state ?? 'checking'} title={health?.detail}>
+    <span className="worker-dot" aria-hidden="true" />{name} {health ? labels[health.state] : '检查中'}
+  </span>;
+}
+
+function TaskDetails({ row }: { row: Row }) {
+  return <>
+    <div>{row.detail ?? (['待处理', '待执行'].includes(row.status) ? '等待调度' : '—')}</div>
+    {row.recordingStatus && <div className="task-outcome" data-failed={row.recordingStatus === 'failed'}>
+      <strong>证据</strong> {row.recordingStatus === 'saved' ? '已保存' : '保存失败'}
+      {row.recordingDetail && <span> · {row.recordingDetail}</span>}
+    </div>}
+    {row.cleanupStatus && <div className="task-outcome" data-failed={row.cleanupStatus === 'failed'}>
+      <strong>窗口</strong> {cleanupLabels[row.cleanupStatus]}
+      {row.cleanupDetail && <span> · {row.cleanupDetail}</span>}
+    </div>}
+  </>;
+}
+
 const emptyNetwork: NetworkAvailability = { total: 0, free: 0, occupiedAccounts: [], blockedAccounts: [], refreshPairs: [] };
 const rowSelectionExclusions = 'button, a, input, label, select, textarea, summary, [contenteditable], [role="button"], [role="link"], [role="checkbox"], [role="switch"], [data-row-selection-ignore]';
 function formatRemarkLines(value: string) {
@@ -52,6 +95,7 @@ declare global {
       pickWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
+      serviceStatus: () => Promise<ServiceHealth>;
       onlineLogin: (username:string,password:string) => Promise<{required:boolean;authenticated:boolean}>;
       listCountries: () => Promise<{code:string;name:string}[]>;
       getCountryEvents: (country:string) => Promise<any[]>;
@@ -440,6 +484,7 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
   const [checkedAccounts, setCheckedAccounts] = useState<string[]>([]);
   const [addingToQueue,setAddingToQueue] = useState(false);
   const [queueCommand,setQueueCommand] = useState<'start'|'stop'|null>(null);
+  const [queueFailure, setQueueFailure] = useState('');
   const [clearingQueue,setClearingQueue] = useState(false);
   const [pendingActions, setPendingActions] = useState<Record<number,string>>({});
   const [accountTasks,setAccountTasks] = useState<Record<string,{runId:string;action:string}>>({});
@@ -458,6 +503,28 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
   const [schemaHelpOpen, setSchemaHelpOpen] = useState(false);
   const [notice, setNotice] = useState('');
   const [page, setPage] = useState<'status'|'mail'>('status');
+  const [services, setServices] = useState<ServiceHealth>();
+  useEffect(() => {
+    if (page !== 'status') return;
+    let active = true;
+    let timer: number;
+    async function checkServices() {
+      try {
+        const result = await window.desktop.serviceStatus();
+        if (active) setServices(result);
+      } catch {
+        if (active) setServices({
+          worker: { state: 'unavailable', detail: '无法读取 Worker 状态' },
+          recorder: { state: 'unavailable', detail: '无法读取 Recorder 状态' },
+          online: { state: 'unavailable', detail: '无法读取线上 API 状态' },
+        });
+      } finally {
+        if (active) timer = window.setTimeout(checkServices, 5000);
+      }
+    }
+    void checkServices();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [page]);
   const [configOpen, setConfigOpen] = useState(false);
   const [systemConfig, setSystemConfig] = useState<NetworkPair[]>([]);
   const [configLoadState, setConfigLoadState] = useState<'loading'|'ready'|'error'>('loading');
@@ -544,9 +611,13 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
         return next;
       });
       if (event.type === 'account') setRows(current => {
-        const row = current.find(item => String(item.row) === String(event.account.row));
-        return row ? current.map(item => item === row ? { ...item, ...event.account } : item)
-          : [...current, { fields: {}, refreshUrl: '', ...event.account }];
+        const update: Partial<Row> & Pick<Row, 'row'> = event.account;
+        const row = current.find(item => String(item.row) === String(update.row));
+        const merged: Row = { ...row, ...update,
+          fields: update.fields ?? row?.fields ?? {}, refreshUrl: update.refreshUrl ?? row?.refreshUrl ?? '',
+          status: update.status ?? row?.status ?? '待处理',
+          detail: update.status === undefined ? row?.detail : update.detail };
+        return row ? current.map(item => item === row ? merged : item) : [...current, merged];
       });
       if (['window-binding-complete', 'registration-saved', 'appeal-saved', 'network-pairs-saved'].includes(event.type)) {
         const reload = ++latestAccountReload;
@@ -564,7 +635,8 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
         setWorkbench({status:event.status,pending:event.pending});
         setRows(current=>{
           const ordered:Row[]=event.pending.map((id:string)=>({...(current.find(row=>String(row.row)===id) ?? {row:id,fields:{},refreshUrl:''}),
-            status:'待执行',detail:undefined,launchAccount:true}));
+            status:'待执行',detail:undefined,launchAccount:true,
+            recordingStatus:undefined,recordingDetail:undefined,cleanupStatus:undefined,cleanupDetail:undefined}));
           return [...current.filter(row=>!event.pending.includes(String(row.row))),...ordered];
         });
       }
@@ -630,6 +702,7 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
     ? historicalNetwork.rows : undefined;
   const eligibleForQueue = (item: (typeof mail.emails)[number]) =>
     item.enabled && !rowActions[item.id] && registrationEligibility(item.fields)==='eligible';
+  const retryableIds = new Set(mail.emails.filter(eligibleForQueue).map(item => String(item.id)));
   const pendingVerification = networkAvailability.refreshPairs.filter(pair => pair.occupancy?.state === 'pending-verification').length;
   let queueStartReason = '';
   if (networkReadState === 'loading') queueStartReason = '正在读取网络配置状态';
@@ -680,11 +753,25 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
 
   async function runQueueCommand(command: 'start'|'stop') {
     setQueueCommand(command);
+    setQueueFailure('');
     try {
       if (command==='start') await window.desktop.startWorkbenchQueue(effectiveConcurrency,country);
       else await window.desktop.stop(country);
-    } catch(error) { setNotice(String(error)); }
+    } catch(error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setQueueFailure(message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ''));
+    }
     finally { setQueueCommand(null); }
+  }
+
+  async function retryTask(row: Row) {
+    const pending: Row = { ...row, status: '待处理', detail: undefined,
+      recordingStatus: undefined, recordingDetail: undefined, cleanupStatus: undefined, cleanupDetail: undefined };
+    const replaceRow = (value: Row) => setRows(current => current.map(item =>
+      String(item.row) === String(value.row) ? value : item));
+    replaceRow(pending);
+    try { await window.desktop.start([pending], 1, country, true); }
+    catch (error) { replaceRow(row); setNotice(String(error)); }
   }
 
   async function clearWorkbenchQueue() {
@@ -962,16 +1049,22 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
         </> : <>
 
         <div className="workbench-header">
+          <div className="workbench-services" role="group" aria-label="服务状态">
+            {queue === 'running'
+              ? <div className="worker-pill"><span className="worker-dot pulse" aria-hidden="true" /><Text fw={600}>Worker 运行中</Text></div>
+              : <ServiceIndicator name="Worker" health={services?.worker} />}
+            <ServiceIndicator name="Recorder" health={services?.recorder} />
+            <ServiceIndicator name="线上 API" health={services?.online} />
+          </div>
           <div className="workbench-controls">
-            <div className="workbench-actions" role="group" aria-label="系统与 Worker">
-              <div className="worker-pill"><span className={`worker-dot ${queue === 'running' ? 'pulse' : ''}`} /><Text fw={600}>Worker {queue === 'running' ? '运行中' : '就绪'}</Text></div>
+            <div className="workbench-actions" role="group" aria-label="系统操作">
               <Button variant="default" disabled={running} onClick={async () => { await window.desktop.restartWorker(country); setNotice('独立 Worker 已重启。'); }}>重启 Worker</Button>
               <Button variant="default" leftSection={<Settings size={16} />} onClick={() => { setConfigSaveError(''); setConfigLoadState('loading'); setConfigOpen(true); }}>系统配置</Button>
             </div>
             <div className="workbench-actions" role="group" aria-label="队列调度">
               <Select className="concurrency-control" label="并发上限" value={String(effectiveConcurrency)} onChange={setConcurrency} data={pairCount ? Array.from({ length: pairCount }, (_, index) => String(index + 1)) : ['0']} disabled={!pairCount} allowDeselect={false} />
               <Button variant="filled" color="green" disabled={Boolean(queueStartReason) || !effectiveConcurrency}
-                aria-describedby="queue-network-status"
+                aria-describedby={queueFailure || services?.recorder.state === 'unavailable' ? 'queue-network-status queue-recorder-status' : 'queue-network-status'}
                 onClick={()=>void runQueueCommand('start')}>启动队列</Button>
               <Button color="red" variant="light" disabled={workbench.status!=='running' || queueCommand!==null}
                 onClick={()=>void runQueueCommand('stop')}>停止调度</Button>
@@ -979,6 +1072,10 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
                 loading={clearingQueue} onClick={()=>void clearWorkbenchQueue()}>清空队列</Button>
             </div>
           </div>
+          {queueFailure && <Text id="queue-recorder-status" className="queue-network-status" role="alert" data-unavailable="true">{queueFailure}</Text>}
+          {!queueFailure && services?.recorder.state === 'unavailable' && <Text id="queue-recorder-status" className="queue-network-status" role="status" data-unavailable="true">
+            {services.recorder.detail ?? '本机 Recorder 不可用'}。启动队列时将重新检查证据写入。
+          </Text>}
           <Text id="queue-network-status" className="queue-network-status" role="status"
             data-unavailable={networkReadState === 'error' || (networkReadState === 'ready' && !networkAvailability.free)}>
             {networkReadState === 'ready' && <strong>{networkAvailability.free}/{pairCount} 可用</strong>}
@@ -990,7 +1087,7 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
           <Metric label="账号总数" value={rows.length} tone="green" />
           <Metric label="等待处理" value={(totals['待处理'] ?? 0)+(totals['待执行'] ?? 0)} />
           <Metric label="执行中" value={rows.filter(x => rowActions[x.row] && x.status!=='待执行').length} />
-          <Metric label="成功 / 暂停" value={rows.filter(row=>!rowActions[row.row] && ['注册成功，未封禁','待验证邮箱','待验证手机号','待验证身份ID','已申诉','已封禁'].includes(row.status)).length} />
+          <Metric label="成功 / 暂停" value={rows.filter(row=>!rowActions[row.row] && ['注册成功，未封禁','待验证邮箱','待验证手机号','待验证身份ID','已申诉','已封禁','待复核'].includes(row.status)).length} />
           <Metric label="失败" value={(totals['失败'] ?? 0)} tone="red" />
         </SimpleGrid>
 
@@ -1001,15 +1098,18 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
           </Group>
           <ScrollArea className="table-scroll" type="auto" scrollbarSize={10}>
             <Table className="accounts-table" verticalSpacing="md" horizontalSpacing="sm" highlightOnHover>
-              <Table.Thead><Table.Tr><Table.Th>行</Table.Th><Table.Th>ID</Table.Th><Table.Th>当前状态</Table.Th><Table.Th>BitBrowser 窗口</Table.Th><Table.Th>执行详情</Table.Th><Table.Th>重试 / 关闭</Table.Th></Table.Tr></Table.Thead>
+              <Table.Thead><Table.Tr><Table.Th>行</Table.Th><Table.Th>ID</Table.Th><Table.Th>业务状态</Table.Th><Table.Th>BitBrowser 窗口</Table.Th><Table.Th>执行详情</Table.Th><Table.Th>重试 / 关闭</Table.Th></Table.Tr></Table.Thead>
               <Table.Tbody>{rows.map(row => <Table.Tr key={row.row}>
                 <Table.Td className="row-num">{row.row}</Table.Td>
                 <Table.Td><button type="button" className="task-account-id" aria-label={`查看邮箱账号 ID ${row.row}`}
                   onClick={() => showEmailAccount(row.row)}>{row.row}</button></Table.Td>
-                <Table.Td><Badge variant="light" color={row.status === '失败' ? 'red' : row.status === '等待人工指示' ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
+                <Table.Td><Badge className="task-status-badge" variant="light" color={row.status === '失败' ? 'red' : ['等待人工指示', '待复核'].includes(row.status) ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
                 <Table.Td>{row.windowId ? <><Text fw={600}>#{row.windowSeq || '—'}</Text><Text size="sm" c="dimmed">{row.windowId}</Text></> : '—'}</Table.Td>
-                <Table.Td className="detail">{row.detail ?? '等待调度'}</Table.Td>
-                <Table.Td>{row.status === '失败' && <Button variant="subtle" size="sm" disabled={!!rowActions[row.row]} onClick={() => { setRows(current => current.map(item => item.row === row.row ? { ...item, status: '待处理', detail: undefined } : item)); void window.desktop.start([{ ...row, status: '待处理', detail: undefined }], 1,country,true).catch(error => { setRows(current => current.map(item => item.row === row.row ? row : item)); setNotice(String(error)); }); }}>重试</Button>}{row.windowId && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!,country)}>关闭</Button>}</Table.Td>
+                <Table.Td className="detail"><TaskDetails row={row} /></Table.Td>
+                <Table.Td>
+                  {row.status === '失败' && retryableIds.has(String(row.row)) && <Button variant="subtle" size="sm" onClick={() => void retryTask(row)}>重试</Button>}
+                  {row.windowId && row.cleanupStatus !== 'closed' && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!,country)}>关闭</Button>}
+                </Table.Td>
               </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={6} className="empty">启动队列或从邮箱账号启动单个任务。</Table.Td></Table.Tr>}</Table.Tbody>
             </Table>
           </ScrollArea>

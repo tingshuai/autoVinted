@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('desktop', {
     pickWindowsClient: (client) => ipcRenderer.invoke('windows-clients:pick', client),
     resetWindowsClient: (client) => ipcRenderer.invoke('windows-clients:reset', client),
     onlineStatus: () => ipcRenderer.invoke('online:status'),
+    serviceStatus: () => ipcRenderer.invoke('services:status'),
     onlineLogin: (username, password) => ipcRenderer.invoke('online:login', username, password),
     listCountries: () => ipcRenderer.invoke('countries:list'),
     getCountryEvents: (country = 'GB') => ipcRenderer.invoke('country:events', country),

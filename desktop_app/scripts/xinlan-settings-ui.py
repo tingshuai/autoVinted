@@ -27,9 +27,9 @@ def group_menu_scale(menu, result):
     bounds = menu.rectangle()
     size = (bounds.width(), bounds.height())
     result['groupMenuSize'] = list(size)
-    # BHMailer 1.0.0.636 renders the same owner-drawn menu at these two sizes.
+    # The 198px and 213px menus have the same verified row positions at 100%.
     # An unaware WinForms window reports 96 DPI even on the 125% Huawei screen.
-    return {(213, 286): 1, (266, 358): 1.25}.get(size)
+    return {(198, 286): 1, (213, 286): 1, (266, 358): 1.25}.get(size)
 
 
 def reveal_group_root(main, result):
@@ -87,7 +87,12 @@ def ensure_group(client, main, name, result):
     if edit.get_value() != name:
         raise RuntimeError('分组名称输入回读不一致')
     handle = dialog.handle
-    dialog.child_window(auto_id='btnOk', title='保存', control_type='Button').click_input()
+    save = dialog.child_window(auto_id='btnOk', title='保存', control_type='Button').wrapper_object()
+    if not save.is_enabled():
+        raise RuntimeError('分组保存按钮不可操作')
+    # A Heart Mail announcement can cover the dialog without disabling Save.
+    # Invoke the verified dialog button without using its screen coordinates.
+    save.invoke()
     deadline = time.monotonic() + 10
     while win32gui.IsWindow(handle) and win32gui.IsWindowVisible(handle):
         if time.monotonic() >= deadline:
@@ -209,7 +214,8 @@ def open_ms_helper(main, result):
                 return 'toolbar'
 
             overflow = [item for item in toolbar.children(control_type='MenuItem')
-                        if item.window_text() == '工具栏选项' and item.is_visible() and item.is_enabled()]
+                        if item.window_text().strip().casefold() in ('工具栏选项', 'toolbar options')
+                        and item.is_visible() and item.is_enabled()]
             if not buttons and len(overflow) == 1:
                 overflow[0].click_input()
                 opened = False

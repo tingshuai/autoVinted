@@ -4,9 +4,18 @@
 
 ## 官网发布验收
 
+涉及 Recorder 的安装包先在原故障设备复现旧包报错并检验候选包，再在无预装 Python 的干净 Windows 上验收同一个 SHA-256 的官网候选包。两轮用隔离账号。确认工作台能分别读取 Worker、Recorder 和线上 API 状态。锁定证据库验证启动在占用配置、刷新 IP 及开窗之前停止，释放后验证两账号并行、运行中证据失败时业务结果仍可线上读回、窗口按实际情况收尾。重启 Recorder 和应用后分别检查证据和线上业务数据。安装目录和业务测试使用专用目录和隔离线上库。
+
 在没有预装 Python 和开发环境的 Windows 上从官网候选地址下载安装包。将心蓝和比特浏览器放在自定义目录，核对自动发现及「本机客户端」手动选择。用有 HTTP API 插件权限的心蓝测试账号和授权的测试邮箱，从「导入 TXT」执行完整导入。核对线上账号与批次、心蓝 API 和桌面分组，退出并重新登录验证数据保留。原名和改名的相同文件均应复用首次导入的批次。
 
 可由 `desktop_app/scripts/packaged-online-import.mjs` 驱动实际界面。提供已安装的 `AUTOVINTED_PACKAGED_EXE`、受保护的 `AUTOVINTED_OPERATOR_PASSWORD_FILE`、专用的 `AUTOVINTED_ONLINE_IMPORT_PROFILE`、`AUTOVINTED_ONLINE_IMPORT_FILE` 和 `AUTOVINTED_ONLINE_EVIDENCE_DIR`。首次连接验收设置 `AUTOVINTED_ONLINE_CONNECT_XINLAN=1`，使用全新用户数据目录和已登录且有 HTTP API 授权的心蓝。分别核对 MS 邮箱辅助插件总开关原来关闭和原来启用时的回执。提供另一份新的 `AUTOVINTED_ONLINE_SECOND_IMPORT_FILE` 验证重启后复用。记录 Windows 测试环境、官网候选包 SHA-256 和实际导入结果。完成后切换官网固定地址，重新下载并核对 SHA-256 和分段响应。
+
+## v0.1.3 更新（2026-12-27）
+
+- 官网两个下载按钮均指向 `/downloads/AutoVinted-bit-Setup.exe`，显示 v0.1.3 / 150.4 MB。公开文件完整下载为 150368534 字节，SHA-256 为 `CDD949A3528B1315267FDD1F00D1CC82738859584D9EB8F3594771D09FBB1F01`。已验证分段响应 `206`、`Cache-Control: no-store` 和线上 API 健康状态。
+- 华为 BOHB-WAX9 和没有系统 Python 的 Windows 10 LTSC 19044 验证同一安装包。锁定 Recorder 证据库时，队列在分配网络、刷新 IP 和开窗前停止。运行期间故障测试中，两个窗口均正常关闭并释放占用，隔离业务结果保留。Recorder 自动重启和应用重启后分别读回本机证据及线上业务结果。
+- 官网候选包实际安装到干净 Windows 的自定义目录。心蓝总开关关闭及开启两种初始状态均通过真实 TXT 导入、官方 API 归组和桌面核对。重启后原文件和改名文件复用原批次，新增账号及批次均为 0。复用保存的授权继续导入一份新样本，隔离线上库核实总共新增 3 个样本账号与 3 个批次。验收汇总 Recorder `dec7cb31-35a0-4141-b9ad-6714e8caa7de`。
+- 验收修复覆盖线上刷新时间的 ISO UTC 编码、英文 WinForms 工具栏折叠菜单、经实测的心蓝 198×286 分组菜单和公告遮挡保存按钮时的定向操作。切换前备份业务库并应用 `004_network_window_observation.sql` 对应的可空列。生产账号 183、184 逐行摘要一致。发布 Recorder `71f9adab-65da-4df3-ae4f-6d63988d80a7`，备份 `/var/backups/autovinted/autovinted-before-recorder-v013-20261227T135647Z.dump`。
 
 ## v0.1.1 更新（2026-12-26）
 

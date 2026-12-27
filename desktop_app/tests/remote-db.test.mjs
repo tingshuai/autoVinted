@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { RemotePool } from '../dist-electron/remote-db.js';
+import { decodeValues } from '../../online_service/src/protocol.mjs';
 
 test('packaged transport rejects plaintext and preserves auth, bytea, transactions, and token refresh', async () => {
   assert.throws(() => new RemotePool('http://example.test/api/v1'), /HTTPS/);
@@ -13,7 +14,13 @@ test('packaged transport rejects plaintext and preserves auth, bytea, transactio
     if (path === '/api/v1/sessions') return Response.json({ token: 'first', expiresAt: new Date(Date.now() + 1000).toISOString() });
     if (path === '/api/v1/sessions/refresh') return Response.json({ token: 'second', expiresAt: new Date(Date.now() + 600000).toISOString() });
     if (path === '/api/v1/sql/connections') return Response.json({ connectionId: 'connection-1' });
-    if (path === '/api/v1/sql/query') return Response.json({ rows: [{ bytes: { __autovintedType: 'bytea', base64: 'AQID' } }], rowCount: 1 });
+    if (path === '/api/v1/sql/query') {
+      decodeValues(body.values);
+      return Response.json({ rows: [{
+        bytes: { __autovintedType: 'bytea', base64: 'AQID' },
+        ready_at: { __autovintedType: 'date', value: '2026-12-27T06:30:00.000Z' },
+      }], rowCount: 1 });
+    }
     if (path === '/api/v1/sql/connections/connection-1') return Response.json({ ok: true });
     throw new Error(`Unexpected ${path}`);
   };
@@ -28,6 +35,10 @@ test('packaged transport rejects plaintext and preserves auth, bytea, transactio
     assert.equal(calls.at(-1).body.connectionId, 'connection-1');
     assert.equal(calls.at(-1).body.values[0].base64, 'BAU=');
     assert.equal(calls.at(-1).auth, 'Bearer second');
+    const readyAt = new Date('2026-12-27T06:30:00.000Z');
+    const saved = await client.query('SELECT $1::timestamptz AS ready_at', [readyAt]);
+    assert.equal(calls.at(-1).body.values[0], readyAt.toISOString());
+    assert.deepEqual(saved.rows[0].ready_at, readyAt);
     client.release();
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.ok(calls.some(call => call.path === '/api/v1/sql/connections/connection-1' && call.method === 'DELETE'));

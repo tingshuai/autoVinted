@@ -23,6 +23,7 @@ import { ensureBitBrowser } from './bitbrowser-service.js';
 import { reviewBanPage } from './late-ban-review.js';
 import { loadVintedHomepage } from './vinted-page-wait.js';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
+import { writeRecorder } from './recorder-worker.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const mailbox = XinlanMailbox.fromEnv()
   ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
@@ -43,7 +44,6 @@ function passwordPromptHelper() {
 }
 async function recordPasswordPrompt(accountRow: number, windowId: string, result: Record<string, unknown>) {
   const runId = randomUUID(), stepId = randomUUID(), now = new Date().toISOString();
-  await ensureRecorder();
   await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Dismiss browser save-password prompt', flow_version: 'desktop-email-v5', status: 'running', app_name: 'BitBrowser Desktop', metadata_json: { account_row: accountRow, window_id: windowId, module_hashes: flowHashes } });
   await recorderRequest('POST', '/steps', { id: stepId, run_id: runId, seq: 1, action: '核对绑定窗口的保存密码提示并点击 Never', status: 'running', started_at: now, metadata_json: { account_row: accountRow, window_id: windowId, ...result } });
   await recorderRequest('PATCH', `/steps/${stepId}`, { status: result.handled ? 'passed' : 'failed', ended_at: new Date().toISOString(), metadata_json: { account_row: accountRow, window_id: windowId, ...result } });
@@ -251,13 +251,12 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
       await recorderRequest('PATCH', `/steps/${id}`, { status: 'passed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started });
       return value;
     } catch (error) {
-      const capture=await scenarioScreenshot(sessions.get(account.windowId??'')?.page,{run_id:runId,step_id:id,account_row:account.row,action});
+      const capture=await captureScenario(sessions.get(account.windowId??'')?.page,{run_id:runId,step_id:id,account_row:account.row,action});
       await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error), metadata_json:{account_row:account.row,window_id:account.windowId??null,...evidence,...capture} });
       throw error;
     }
   };
   try {
-    await ensureRecorder();
     runId = randomUUID();
     await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'BitBrowser account window startup and binding', flow_version: 'desktop-v4', status: 'running', app_name: 'AutoVinted', labels_json: ['bitbrowser', 'desktop', 'window-binding'], metadata_json: { account_row: account.row, workflow } });
     status('BitBrowser 检查中'); await step('Check BitBrowser Local API', () => ensureBitBrowser(bitbrowser));
@@ -331,27 +330,21 @@ async function closeWindow(id: string) {
   emit({ type: 'window-closed', windowId: id, pid: null });
 }
 
-async function finishAutomaticWindow(account:Pick<Account,'row'|'windowId'>,workflow:WorkflowRun) {
+async function finishAutomaticWindow(account:Pick<Account,'row'|'windowId'>,workflow:WorkflowRun,keepOpen = false) {
   const runId=randomUUID(),stepId=randomUUID(),started=Date.now();
-  let recorded=false, failure:unknown, recordingFailure:unknown;
-  try {
-    await ensureRecorder();
-    await recorderRequest('POST','/runs',{id:runId,project:'Vinted BitBrowser Desktop',flow_name:'Automatic flow window cleanup',flow_version:'desktop-email-v5',status:'running',app_name:'BitBrowser Desktop',metadata_json:{account_row:account.row,window_id:account.windowId,workflow,module_hashes:flowHashes}});
-    await recorderRequest('POST','/steps',{id:stepId,run_id:runId,seq:1,action:'流程结束关闭绑定窗口并核对进程',status:'running',started_at:new Date(started).toISOString()});
-    recorded=true;
-  }catch(error){recordingFailure=error;}
-  let evidence:Record<string,unknown>;
-  try{evidence=await scenarioScreenshot(sessions.get(account.windowId??'')?.page,{run_id:runId,account_row:account.row,action:'automatic-flow-finally'});}
-  catch(error){evidence={screenshotUnavailable:true,reason:String(error)};}
-  try{if(account.windowId)await closeWindow(account.windowId);}catch(error){failure=error;}
-  if(recorded) {
-    try {
-      await recorderRequest('PATCH',`/steps/${stepId}`,{status:failure?'failed':'passed',ended_at:new Date().toISOString(),duration_ms:Date.now()-started,error_message:failure?String(failure):undefined,metadata_json:{account_row:account.row,window_id:account.windowId,window_closed:!failure,window_created:!!account.windowId,...evidence}});
-      await recorderRequest('PATCH',`/runs/${runId}`,{status:failure?'failed':'passed',ended_at:new Date().toISOString(),summary:failure?String(failure):account.windowId?'窗口已关闭，账号数据和窗口配置保留':'没有绑定窗口，无需关闭'});
-    }catch(error){recordingFailure=error;}
-  }
-  if(failure)throw failure;
-  if(recordingFailure)throw new Error(`窗口收尾完成，但记录保存失败：${String(recordingFailure)}`);
+  const action=keepOpen?'保留账号窗口':'流程结束关闭绑定窗口并核对进程';
+  const evidence=await captureScenario(sessions.get(account.windowId??'')?.page,{run_id:runId,step_id:stepId,account_row:account.row,action});
+  let cleanupStatus=account.windowId ? keepOpen ? 'kept' : 'closed' : 'skipped';
+  let cleanupDetail: string | undefined;
+  try { if(account.windowId && !keepOpen) await closeWindow(account.windowId); }
+  catch(error) { cleanupStatus='failed'; cleanupDetail=error instanceof Error?error.message:String(error); }
+  emit({type:'account',account:{row:account.row,cleanupStatus,cleanupDetail}});
+  const status=cleanupStatus==='failed'?'failed':'passed';
+  await recorderRequest('POST','/runs',{id:runId,project:'Vinted BitBrowser Desktop',flow_name:'Automatic flow window cleanup',flow_version:'desktop-email-v5',status:'running',app_name:'BitBrowser Desktop',metadata_json:{account_row:account.row,window_id:account.windowId,workflow,module_hashes:flowHashes}});
+  await recorderRequest('POST','/steps',{id:stepId,run_id:runId,seq:1,action,status,started_at:new Date(started).toISOString(),ended_at:new Date().toISOString(),
+    duration_ms:Date.now()-started,error_message:cleanupDetail,metadata_json:{account_row:account.row,window_id:account.windowId,cleanup_status:cleanupStatus,...evidence}});
+  await recorderRequest('PATCH',`/runs/${runId}`,{status,ended_at:new Date().toISOString(),summary:cleanupDetail ??
+    (cleanupStatus==='closed'?'窗口已关闭，账号数据和窗口配置保留':cleanupStatus==='kept'?'保留账号窗口':'没有绑定窗口，无需关闭')});
 }
 
 async function observeRetainedWindow(account: WindowAccount, workflow: WorkflowRun, registered: boolean, onBan: () => Promise<void>) {
@@ -388,29 +381,16 @@ async function observeRetainedWindow(account: WindowAccount, workflow: WorkflowR
   }
 }
 
-async function recorderRequest(method: string, route: string, payload?: unknown) {
-  const base = (process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765').replace(/\/$/, '');
-  const response = await fetch(`${base}${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(5000) });
-  if (!response.ok) throw new Error(`Recorder ${route} returned HTTP ${response.status}`);
-  const recorded=payload as {id?:string;status?:string}|undefined;
-  if(method==='POST'&&route==='/runs'&&recorded?.id)emit({type:'recorder-run',id:recorded.id,active:true});
-  if(method==='PATCH'&&/^\/runs\/[^/]+$/.test(route)&&recorded?.status&&recorded.status!=='running')emit({type:'recorder-run',id:route.split('/').at(-1),active:false});
-  return response.json() as Promise<any>;
+async function recorderRequest(method: 'POST' | 'PATCH', route: string, payload: object) {
+  try { await writeRecorder(method, route, payload); }
+  catch (error) { emit({type:'recorder-failure',detail:error instanceof Error?error.message:String(error)}); }
 }
 
-async function ensureRecorder() {
-  try { await recorderRequest('GET', '/health'); return; } catch { /* start the documented local recorder service */ }
-  const root = path.resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
-  const python = process.env.PYTHON ?? 'python';
-  const databasePath = process.env.VINTED_TEST_DB ?? 'D:\\CodexData\\CodexDownloads\\vinted-test-db\\vinted-tests.sqlite3';
-  const child = spawn(python, [path.join(root, 'db', 'local_service.py')], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, VINTED_TEST_DB: databasePath } });
-  child.unref();
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 250));
-    try { await recorderRequest('GET', '/health'); return; } catch { /* wait for service startup */ }
+async function captureScenario(...args: Parameters<typeof scenarioScreenshot>) {
+  try { return await scenarioScreenshot(...args); }
+  catch (error) {
+    return { screenshotUnavailable: true, screenshotFailure: error instanceof Error ? error.message : String(error) };
   }
-  throw new Error('本机 Recorder 服务不可用');
 }
 
 async function recordRegistration<Result extends RegistrationResult | { status: '已申诉'; remark: string }>(
@@ -420,7 +400,6 @@ async function recordRegistration<Result extends RegistrationResult | { status: 
   appeal = false,
   login = false,
 ) {
-  await ensureRecorder();
   const runId = randomUUID();
   await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: login ? 'Vinted bound account login check' : appeal ? '申述' : 'Vinted email registration', flow_version: 'desktop-email-v5', status: 'running', app_name: 'BitBrowser Desktop', labels_json: login ? ['bitbrowser', 'login', 'open-window'] : appeal ? ['bitbrowser', 'appeal'] : ['bitbrowser', 'registration', 'stage-two'], metadata_json: { account_row: account.row, workflow, module_hashes:flowHashes } });
   startPasswordPromptMonitor(account);
@@ -434,7 +413,7 @@ async function recordRegistration<Result extends RegistrationResult | { status: 
       return result;
     } catch (error) {
       const page=sessions.get(account.windowId??'')?.page;
-      const capture=await scenarioScreenshot(page,{run_id:runId,step_id:id,account_row:account.row,action:name});
+      const capture=await captureScenario(page,{run_id:runId,step_id:id,account_row:account.row,action:name});
       let nativePrompt:unknown;
       if(process.platform==='win32'&&error instanceof Error&&error.name==='TimeoutError'&&account.windowId&&account.windowSeq) {
         try {
@@ -449,7 +428,7 @@ async function recordRegistration<Result extends RegistrationResult | { status: 
   };
   try {
     const result = await action(step);
-    await step('记录实际终态与路线分支证据',async()=>{}, {outcome:result.status,reason:result.remark,...await scenarioScreenshot(sessions.get(account.windowId??'')?.page,{run_id:runId,account_row:account.row,action:'terminal',outcome:result.status})});
+    await step('记录实际终态与路线分支证据',async()=>{}, {outcome:result.status,reason:result.remark,...await captureScenario(sessions.get(account.windowId??'')?.page,{run_id:runId,account_row:account.row,action:'terminal',outcome:result.status})});
     await recorderRequest('PATCH', `/runs/${runId}`, { status: ['已封禁', '正常', '已申诉', '待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result.status) ? 'passed' : 'failed', ended_at: new Date().toISOString(), result_code: result.status, summary: result.remark || result.status });
     return result;
   } catch (error) {
@@ -615,7 +594,7 @@ process.on('message', async (message: any) => {
       await runAccountTask(async () => {
         await configureWindowNetwork(bitbrowser, account.bitbrowser_window_id, message.systemConfig.socks5);
         return startAppeal(account.id, account.bitbrowser_window_id, workflow, account.pending, recheck, Number(account.bitbrowser_window_seq) || undefined);
-      },()=>finishAutomaticWindow({row:account.id,windowId:account.bitbrowser_window_id},workflow),message.reusedOpenWindow===true);
+      },()=>finishAutomaticWindow({row:account.id,windowId:account.bitbrowser_window_id},workflow,message.reusedOpenWindow===true));
       emit({ type: 'account', account: { row: account.id, status: '已申诉' } });
     } catch (error) {
       status = 'failed';
@@ -707,6 +686,7 @@ process.on('message', async (message: any) => {
       status = 'failed';
       emit({ type: 'account', account: { row: account.row, status: '失败', detail: error instanceof Error ? error.message : String(error) } });
     }
+    emit({ type:'account',account:{row:account.row,cleanupStatus:'kept'} });
     emit({ type: 'registration-complete', status });
     return;
   }
@@ -715,7 +695,7 @@ process.on('message', async (message: any) => {
       const result = await runAccountTask(async () => {
         await configureWindowNetwork(bitbrowser, message.account.windowId, message.systemConfig.socks5);
         return startRegistration(message.account, message.workflow);
-      },()=>finishAutomaticWindow(message.account,message.workflow),message.reusedOpenWindow===true);
+      },()=>finishAutomaticWindow(message.account,message.workflow,message.reusedOpenWindow===true));
       emit({ type: 'registration-complete', status: result === '正常' || result === '已封禁' || ['待验证邮箱', '待验证手机号', '待验证身份ID'].includes(result ?? '') ? 'completed' : 'failed' });
     }catch(error){emit({type:'account',account:{row:message.account.row,status:'失败',detail:String(error)}});emit({type:'registration-complete',status:'failed'});}
     return;
@@ -754,15 +734,15 @@ process.on('message', async (message: any) => {
         },
         appeal,
         registrationFailed: result => {
-          awaitingReview = result === '未知' && registered;
+          awaitingReview = result === '未知';
           status(awaitingReview ? '待复核' : '失败', `注册结果为「${result}」，详情见邮箱账号备注。`);
         },
       });
       } finally {
         const confirmedBan = await observeRetainedWindow(account, workflow, registered, appeal);
-        if (awaitingReview && !confirmedBan) status('失败', '保留期结束，注册提交结果仍待复核，详情见邮箱账号备注。');
+         if (awaitingReview && !confirmedBan) status('待复核', '保留期结束，注册结果仍待复核，详情见邮箱账号备注。');
       }
-      },()=>finishAutomaticWindow(account,workflow),message.keepWindowOpen===true || message.reusedOpenWindow===true);
+       },()=>finishAutomaticWindow(account,workflow,message.keepWindowOpen===true || message.reusedOpenWindow===true));
     } catch (error) {
       status('失败', error instanceof Error ? error.message : String(error));
     } finally { emit({type:'account-task-finished',row:account.row}); }

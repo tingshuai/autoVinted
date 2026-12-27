@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Small loopback-only SQLite service for Vinted test telemetry."""
 import json
+import hmac
 import os
 import sqlite3
+import sys
+import threading
+from uuid import uuid4
 from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 DB_PATH = Path(os.environ.get("VINTED_TEST_DB", Path.home() / "CodexData/vinted-test-db/vinted-tests.sqlite3"))
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+SESSION_KEY = os.environ.get("AUTOVINTED_RECORDER_KEY", "")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -46,10 +51,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def authorized(self):
+        if SESSION_KEY and not hmac.compare_digest(
+            self.headers.get("X-AutoVinted-Recorder", "").encode(), SESSION_KEY.encode()
+        ):
+            self.respond(403, {"error": "recorder_access_denied"})
+            return False
+        return True
+
     def do_GET(self):
+        if not self.authorized():
+            return
         parsed = urlparse(self.path)
+        if parsed.path == "/ready":
+            try:
+                with sqlite3.connect(DB_PATH, timeout=1) as db:
+                    probe = str(uuid4())
+                    db.execute("INSERT INTO test_runs(id,project,flow_name,status) VALUES (?,'Recorder','Readiness','passed')", (probe,))
+                    if db.execute("SELECT status FROM test_runs WHERE id=?", (probe,)).fetchone() != ("passed",):
+                        return self.respond(503, {"error": "readback_mismatch"})
+                    db.rollback()
+            except sqlite3.Error:
+                return self.respond(503, {"error": "database_not_writable"})
+            return self.respond(200, {"status": "ok"})
         if parsed.path == "/health":
-            with sqlite3.connect(DB_PATH) as db:
+            with sqlite3.connect(DB_PATH, timeout=1) as db:
                 tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
                 version = db.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             return self.respond(200, {"status": "ok", "schema_version": version, "database": str(DB_PATH), "tables": tables})
@@ -57,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
             params = parse_qs(parsed.query)
             limit = max(1, min(int(params.get("limit", ["100"])[0]), 500))
             offset = max(0, int(params.get("offset", ["0"])[0]))
-            with sqlite3.connect(DB_PATH) as db:
+            with sqlite3.connect(DB_PATH, timeout=1) as db:
                 db.row_factory = sqlite3.Row
                 rows = db.execute("SELECT * FROM test_runs WHERE (? IS NULL OR flow_name=?) AND (? IS NULL OR status=?) ORDER BY started_at DESC,id DESC LIMIT ? OFFSET ?", (params.get("flow_name", [None])[0], params.get("flow_name", [None])[0], params.get("status", [None])[0], params.get("status", [None])[0], limit, offset)).fetchall()
             return self.respond(200, [dict(r) for r in rows])
@@ -65,12 +91,12 @@ class Handler(BaseHTTPRequestHandler):
             run_id = parse_qs(parsed.query).get("run_id", [None])[0]
             if not run_id:
                 return self.respond(400, {"error": "run_id_required"})
-            with sqlite3.connect(DB_PATH) as db:
+            with sqlite3.connect(DB_PATH, timeout=1) as db:
                 db.row_factory = sqlite3.Row
                 rows = db.execute("SELECT * FROM test_steps WHERE run_id=? ORDER BY seq", (run_id,)).fetchall()
             return self.respond(200, [dict(r) for r in rows])
         if parsed.path == "/metrics":
-            with sqlite3.connect(DB_PATH) as db:
+            with sqlite3.connect(DB_PATH, timeout=1) as db:
                 db.row_factory = sqlite3.Row
                 totals = db.execute("SELECT flow_name, COUNT(*) AS run_count, SUM(status='passed') AS passed, SUM(status='failed') AS failed, SUM(status='blocked') AS blocked FROM test_runs GROUP BY flow_name ORDER BY flow_name").fetchall()
                 failures = db.execute("SELECT flow_name, result_code, COUNT(*) AS occurrences FROM test_runs WHERE status IN ('failed','blocked') GROUP BY flow_name,result_code ORDER BY occurrences DESC").fetchall()
@@ -78,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"runs_by_flow": [dict(r) for r in totals], "failure_codes": [dict(r) for r in failures], "steps": [dict(r) for r in steps]})
         if parsed.path.startswith("/runs/"):
             run_id = parsed.path.removeprefix("/runs/")
-            with sqlite3.connect(DB_PATH) as db:
+            with sqlite3.connect(DB_PATH, timeout=1) as db:
                 db.row_factory = sqlite3.Row
                 row = db.execute("SELECT * FROM test_runs WHERE id=?", (run_id,)).fetchone()
             return self.respond(200, dict(row) if row else {"error": "not_found"})
@@ -86,6 +112,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(404, {"error": "not_found"})
 
     def do_POST(self):
+        if not self.authorized():
+            return
         route = self.ROUTES.get(self.path)
         if route is None:
             return self.respond(404, {"error": "not_found"})
@@ -103,13 +131,15 @@ class Handler(BaseHTTPRequestHandler):
             for i, key in enumerate(cols):
                 if key.endswith("_json") and not isinstance(vals[i], str):
                     vals[i] = json.dumps(vals[i])
-            with sqlite3.connect(DB_PATH) as db:
+            with sqlite3.connect(DB_PATH, timeout=1) as db:
                 db.execute(f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})", vals)
             return self.respond(201, {"id": payload["id"], "status": "created"})
         except (ValueError, sqlite3.Error) as exc:
             return self.respond(400, {"error": type(exc).__name__})
 
     def do_PATCH(self):
+        if not self.authorized():
+            return
         parsed = urlparse(self.path)
         parts = parsed.path.strip("/").split("/")
         if len(parts) != 2 or parts[0] not in {"runs", "steps"}:
@@ -122,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(400, {"error": "invalid_or_sensitive_fields"})
             cols = list(payload)
             vals = [json.dumps(payload[k]) if k.endswith("_json") and not isinstance(payload[k], str) else payload[k] for k in cols]
-            with sqlite3.connect(DB_PATH) as db:
+            with sqlite3.connect(DB_PATH, timeout=1) as db:
                 cur = db.execute(f"UPDATE {table} SET {','.join(k+'=?' for k in cols)} WHERE id=?", (*vals, record_id))
             return self.respond(200 if cur.rowcount else 404, {"id": record_id, "updated": bool(cur.rowcount)})
         except (ValueError, sqlite3.Error) as exc:
@@ -137,9 +167,20 @@ if __name__ == "__main__":
     if os.environ.get("VINTED_TEST_DB_HOST", "127.0.0.1") != "127.0.0.1":
         raise SystemExit("Service must bind to loopback only")
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    DB_PATH.parent.chmod(0o700)
+    if os.name != "nt":
+        DB_PATH.parent.chmod(0o700)
     with sqlite3.connect(DB_PATH) as db:
-        db.executescript(SCHEMA_PATH.read_text())
-    DB_PATH.chmod(0o600)
-    print(f"SQLite service listening on 127.0.0.1:8765; database={DB_PATH}", flush=True)
-    HTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+        db.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+    if os.name != "nt":
+        DB_PATH.chmod(0o600)
+    with HTTPServer(("127.0.0.1", 0 if SESSION_KEY else 8765), Handler) as server:
+        if SESSION_KEY:
+            def watch_parent():
+                sys.stdin.buffer.read()
+                server.shutdown()
+
+            threading.Thread(target=watch_parent, daemon=True).start()
+            print(json.dumps({"port": server.server_port}), flush=True)
+        else:
+            print(f"SQLite service listening on 127.0.0.1:8765; database={DB_PATH}", flush=True)
+        server.serve_forever()

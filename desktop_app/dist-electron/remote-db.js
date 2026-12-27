@@ -2,8 +2,9 @@ import { Buffer } from 'node:buffer';
 function encode(value) {
     if (Buffer.isBuffer(value))
         return { __autovintedType: 'bytea', base64: value.toString('base64') };
+    // PostgreSQL accepts ISO timestamps as parameters. The online API tags dates only in results.
     if (value instanceof Date)
-        return { __autovintedType: 'date', value: value.toISOString() };
+        return value.toISOString();
     if (Array.isArray(value))
         return value.map(encode);
     return value;

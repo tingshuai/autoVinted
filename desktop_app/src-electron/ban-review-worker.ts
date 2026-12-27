@@ -5,9 +5,12 @@ import { randomUUID } from 'node:crypto';
 import { reviewPublicMember } from './ban-review-page.js';
 import type { BanReviewJob } from './ban-review.js';
 import type { RegistrationStepRunner } from './registration.js';
+import { writeRecorder } from './recorder-worker.js';
 
 const base = process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765';
-async function record(method: string, route: string, payload?: unknown) {
+const managed = process.argv.includes('--managed-recorder');
+async function record(method: 'GET' | 'POST' | 'PATCH', route: string, payload?: object) {
+  if (managed && method !== 'GET' && payload) return writeRecorder(method, route, payload);
   const response = await fetch(base + route, { method, headers: { 'Content-Type': 'application/json' },
     body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error(`Recorder ${route}: HTTP ${response.status}`);
@@ -58,7 +61,7 @@ process.on('message', async (message: any) => {
     }
   };
   try {
-    await ensureRecorder();
+    if (!managed) await ensureRecorder();
     await record('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: '注册后公开会员搜索复查',
       flow_version: 'public-member-review-v1', status: 'running', app_name: 'AutoVinted Desktop',
       metadata_json: { country: job.country_code, account_row: job.account_id, minute: job.minute, workflow_version: job.version, node: process.version, os: process.platform } });

@@ -33,6 +33,7 @@ import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './netw
 import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedClientPath, savedClientPaths, windowsClients, type WindowsClient } from './windows-clients.js';
+import { RecorderService } from './recorder-service.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
@@ -48,7 +49,9 @@ type TaskRun = { token: string; country: string; id: string; action: string; res
   interruptRefresh?: (detail: string) => void;
   refreshSaved?: Promise<void>;
   child?: ChildProcess; autoAppealId?: string; error?: string; hadError: boolean; finishing?: boolean; stopped?: boolean;
-  recordingIds: Set<string>; completion: Promise<string>; complete: (status: string) => void };
+  recordingIds: Set<string>; recordingWritten?: boolean; recordingError?: string;
+  awaitingRegistrationResult?: boolean; persistedRegistrationStatus?: string;
+  completion: Promise<string>; complete: (status: string) => void };
 const activeRuns = new Map<string, TaskRun>();
 type WorkbenchBatch = { stopped: boolean; waiting?: TaskRun };
 const workbenchBatches = new Map<string, WorkbenchBatch>();
@@ -322,6 +325,17 @@ function databasePort(): number {
   return 54329;
 }
 const remoteDatabase = app.isPackaged ? new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101:80/api/v1') : null;
+const recorderDirectory = path.join(app.getPath('userData'), 'recorder');
+const recorder = new RecorderService(app.isPackaged ? {
+  python: path.join(process.resourcesPath, 'python', 'python.exe'),
+  script: path.join(process.resourcesPath, 'recorder', 'local_service.py'),
+  database: path.join(recorderDirectory, 'evidence.sqlite3'),
+} : { url: process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765' });
+class RecorderUnavailable extends Error {}
+async function requireRecorder() {
+  try { await recorder.checkWritable(); }
+  catch (error) { throw new RecorderUnavailable(error instanceof Error ? error.message : '本机 Recorder 不可用'); }
+}
 const database: pg.Pool = remoteDatabase ? remoteDatabase as unknown as pg.Pool : new pg.Pool({ host: '127.0.0.1', port: databasePort(), database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
 const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
 const emptyConfig = { refreshUrl: '', socks5: '' };
@@ -416,9 +430,50 @@ function publish(country: string, message: any) {
   const key = message.type === 'account' ? 'account:' + message.account.row
     : message.type === 'task-state' ? 'task:' + message.row
     : message.type === 'ip-refresh' ? 'ip-refresh:' + message.id : message.type;
+  const prior = events.get(key);
+  if (message.type === 'account' && prior?.runId === message.runId) {
+    message = { ...message, account: { ...prior?.account, ...message.account } };
+  }
   events.set(key, message);
   eventsByCountry.set(country, events);
   if (!shuttingDown) sendRendererEvent(mainWindow, { ...message, country });
+}
+
+function noteRecordingFailure(run: TaskRun, error: unknown, runId?: string) {
+  if (run.recordingError) return;
+  const detail = error instanceof Error ? error.message : '本机证据未完整保存';
+  run.recordingError = detail;
+  for (const { row } of run.resources) {
+    publish(run.country, { type: 'account', runId: run.token, account: { row, recordingStatus: 'failed', recordingDetail: detail } });
+  }
+  try {
+    fs.mkdirSync(recorderDirectory, { recursive: true });
+    fs.appendFileSync(path.join(recorderDirectory, 'interruptions.jsonl'), JSON.stringify({
+      at: new Date().toISOString(), country: run.country, rows: run.resources.map(({ row }) => row),
+      workflowRunId: run.id, recorderRunId: runId, detail, version: app.getVersion(),
+    }) + '\n');
+  } catch (writeError) { console.error('保存 Recorder 中断说明失败', writeError); }
+}
+
+function saveWorkerEvidence(child: ChildProcess, message: any, run?: TaskRun) {
+  const { method, route, payload, requestId } = message;
+  if (!(method === 'POST' && ['/runs', '/steps'].includes(route)) &&
+      !(method === 'PATCH' && /^\/(runs|steps)\/[a-f0-9-]{36}$/i.test(route))) return;
+  const openedRun = method === 'POST' && route === '/runs' ? payload.id : undefined;
+  if (openedRun) run?.recordingIds.add(openedRun);
+  void recorder.request(method, route, payload).then(() => {
+    if (run) {
+      run.recordingWritten = true;
+      if (method === 'PATCH' && route.startsWith('/runs/') && payload.status !== 'running') {
+        run.recordingIds.delete(route.slice('/runs/'.length));
+      }
+    }
+    sendWorkerReply(child, { type: 'recorder-result', requestId });
+  }, error => {
+    if (run) noteRecordingFailure(run, error, openedRun ?? payload.run_id ??
+      (route.startsWith('/runs/') ? route.slice('/runs/'.length) : [...run.recordingIds].at(-1)));
+    sendWorkerReply(child, { type: 'recorder-result', requestId, error: error.message });
+  });
 }
 
 function reserveTask(country: string, resources: AccountResource[], action: string) {
@@ -448,19 +503,18 @@ async function finishRun(run: TaskRun, status: string, error?: string) {
     await run.refreshSaved;
     if(run.id) await database.query('UPDATE country_workflow_runs SET status=$2 WHERE id=$1',[run.id,status]);
     if(run.autoAppealId) await finishAutoAppeal(database,run.autoAppealId,status,error??run.error);
-    if(run.recordingIds.size) {
-      const base=process.env.VINTED_TEST_DB_URL??'http://127.0.0.1:8765';
-      const patch=async(route:string,value:object)=>{
-        const response=await fetch(base+route,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(value),signal:AbortSignal.timeout(5000)});
-        if(!response.ok)throw new Error('Worker 中断记录写入失败');
-      };
-      for(const id of run.recordingIds) {
-        const response=await fetch(base+'/steps?run_id='+encodeURIComponent(id),{signal:AbortSignal.timeout(5000)});
-        if(!response.ok)throw new Error('Worker 中断步骤读取失败');
+    for(const id of run.recordingIds) {
+      try {
+        const recorded = await recorder.request<{ status: string }>('GET', '/runs/'+id);
+        if (recorded.status !== 'running') continue;
+        const steps = await recorder.request<{id:string;status:string}[]>('GET','/steps?run_id='+encodeURIComponent(id));
         const ended_at=new Date().toISOString(),reason=error??run.error??'应用退出或账号 Worker 中断；原页面截图不可用';
-        for(const step of await response.json() as {id:string;status:string}[])if(step.status==='running')await patch('/steps/'+step.id,{status:'failed',ended_at,error_type:'WorkerInterrupted',error_message:reason});
-        await patch('/runs/'+id,{status:status==='cancelled'?'cancelled':'failed',ended_at,result_code:'worker_interrupted',summary:reason});
-      }
+        for(const step of steps) if(step.status==='running') await recorder.request('PATCH','/steps/'+step.id,{status:'failed',ended_at,error_type:'WorkerInterrupted',error_message:reason});
+        await recorder.request('PATCH','/runs/'+id,{status:status==='cancelled'?'cancelled':'failed',ended_at,result_code:'worker_interrupted',summary:reason});
+      } catch (recordingError) { noteRecordingFailure(run, recordingError, id); }
+    }
+    if(run.recordingWritten && !run.recordingError) {
+      for(const {row} of run.resources) publish(run.country, {type:'account',runId:run.token,account:{row,recordingStatus:'saved'}});
     }
   } finally {
     releaseRows(run,run.resources);
@@ -484,6 +538,7 @@ async function dispatch(country: string, stage: keyof typeof workflowStages, pay
   const run=reserved??reserveTask(country,resources,payload.type==='login'?'open':stage==='prepare'?'launch':stage);
   run.autoAppealId=autoAppealId;
   try {
+    await requireRecorder();
     await assignNetwork(run, resources[0], !!payload.keepWindowOpen || payload.type === 'login', !!payload.waitForNetwork);
     const browserProfile=await getBrowserProfilePolicy(country);
     const result=await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1',[country]);
@@ -517,7 +572,7 @@ async function runDueBanReview() {
     let failure: string | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
-        const child = fork(path.join(__dirname, 'ban-review-worker.js'), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+        const child = fork(path.join(__dirname, 'ban-review-worker.js'), ['--managed-recorder'], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
         let finished = false;
         const complete = (error?: Error) => {
           if (finished) return;
@@ -530,7 +585,7 @@ async function runDueBanReview() {
         child.once('error', complete);
         child.once('exit', () => complete(new Error('定时复查进程中断，稍后自动重试')));
         child.on('message', (message: any) => {
-          if(message.type==='recorder-run')return;
+          if (message.type === 'recorder-write') { saveWorkerEvidence(child, message); return; }
           if (message.type === 'ban-review-complete') { complete(message.error ? new Error(message.error) : undefined); return; }
           if (message.type !== 'ban-review-save') return;
           void (async () => {
@@ -574,6 +629,7 @@ function tickBanReviews() {
 async function runDueAutoAppeal() {
   if(shuttingDown)return;
   await ensureDatabase();
+  if (!(await recorder.status().then(() => true, () => false))) return;
   const job=await claimAutoAppeal(database,locks.exclusions(),deviceId);
   if(!job)return;
   let task:TaskRun;
@@ -604,7 +660,9 @@ function launchWorker(run?:TaskRun) {
   const failed=(error?:Error)=>{
     if(run&&!run.finishing) {
       run.error=error?.message??'账号 Worker 已中断';
-      for(const resource of run.resources)if(locks.owns(run.token,resource.row))publish(run.country,{type:'account',account:{row:resource.row,status:'失败',detail:run.error},runId:run.token});
+      for(const resource of run.resources)if(locks.owns(run.token,resource.row))publish(run.country,{type:'account',account:{
+        row:resource.row,status:run.awaitingRegistrationResult?'待复核':run.persistedRegistrationStatus??'失败',detail:run.error,
+      },runId:run.token});
       void finishRun(run,'failed',run.error).catch(console.error);
     }
   };
@@ -615,16 +673,14 @@ function launchWorker(run?:TaskRun) {
     const message=rawMessage as any;
     if(message?.type==='worker-loaded') {
       void (async()=>{
-        const runId=randomUUID();
-        const base=(process.env.VINTED_TEST_DB_URL??'http://127.0.0.1:8765').replace(/\/$/,'');
-        const response=await fetch(`${base}/runs`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:runId,project:'Vinted BitBrowser Desktop',flow_name:'Production Worker module load',flow_version:'desktop-email-v5',status:'passed',app_name:'AutoVinted',started_at:message.loadedAt,ended_at:message.loadedAt,metadata_json:{pid:message.pid,loadedAt:message.loadedAt,module_hashes:message.hashes,workflow_run_id:run?.id??null}}),signal:AbortSignal.timeout(5000)});
-        if(!response.ok)throw new Error(`Recorder returned HTTP ${response.status}`);
+        await recorder.request('POST','/runs',{id:randomUUID(),project:'Vinted BitBrowser Desktop',flow_name:'Production Worker module load',flow_version:'desktop-email-v5',status:'passed',app_name:'AutoVinted',started_at:message.loadedAt,ended_at:message.loadedAt,metadata_json:{pid:message.pid,loadedAt:message.loadedAt,module_hashes:message.hashes,workflow_run_id:run?.id??null}});
       })().catch(error=>console.error('Worker startup hash Recorder write failed',error));
       return;
     }
     if(!run||run.finishing)return;
     const country=run.country;
-    if(message.type==='recorder-run') {if(message.active)run.recordingIds.add(message.id);else run.recordingIds.delete(message.id);return;}
+    if(message.type==='recorder-write') { saveWorkerEvidence(child, message, run);return; }
+    if(message.type==='recorder-failure') { noteRecordingFailure(run, new Error(message.detail));return; }
     if(message?.type==='close-result'||message?.type==='window-closed')return;
     if(message?.type==='ip-refresh-request') {
       const respond=(error?:string, retainUntil?:number)=>sendWorkerReply(child,{type:'ip-refresh-result',requestId:message.requestId,error,retainUntil});
@@ -663,6 +719,7 @@ function launchWorker(run?:TaskRun) {
       run.hadError=true;
       if(run.action==='open')run.error=message.account.detail;
     }
+    if(message.type==='account' && (message.account?.status==='待复核' || message.account?.cleanupStatus==='failed')) run.hadError=true;
     if(message.type==='appeal-error')run.error=message.detail;
     if(message.type==='registration-complete'||message.type==='appeal-complete'||message.type==='queue'&&['completed','stopped'].includes(message.status)) {
       void finishRun(run,message.status==='completed'&&run.hadError?'failed':message.status).catch(console.error);return;
@@ -735,6 +792,11 @@ function launchWorker(run?:TaskRun) {
             await scheduleAutoAppeal(client, country, message.row, message.windowId, 'registration-or-open');
           }
           await client.query('COMMIT');
+          if (message.beforeSubmit === true) run.awaitingRegistrationResult = true;
+          else if (run.action !== 'open' && !message.result.preserveStatus) {
+            run.awaitingRegistrationResult = status === '未知';
+            if (status !== '未知' && status !== '注册失败') run.persistedRegistrationStatus = status;
+          }
           sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
           publish(country, { type: 'registration-saved', status, row:message.row, runId:run.token });
         } catch (error) {
@@ -767,6 +829,7 @@ function launchWorker(run?:TaskRun) {
 app.setAppUserModelId('com.vinted.bitbrowser.desktop');
 app.whenReady().then(async () => {
   process.env.AUTOVINTED_APP_DATA = app.getPath('userData');
+  if (app.isPackaged) process.env.VINTED_SCENARIO_SCREENSHOT_DIR ??= path.join(recorderDirectory, 'scenarios');
   process.env.AUTOVINTED_CLIENTS_CONFIG = path.join(app.getPath('userData'), 'windows-clients.json');
   if (remoteDatabase) deviceId = await deviceIdForUserData(app.getPath('userData'));
   mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
@@ -783,6 +846,9 @@ app.whenReady().then(async () => {
   if (process.env.VITE_DEV_SERVER_URL) void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   else void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   launchWorker();
+  const checkRecorder = () => void recorder.status().catch(() => {});
+  checkRecorder();
+  setInterval(checkRecorder, 5000).unref();
   tickBanReviews();
   setInterval(tickBanReviews, 5000).unref();
 });
@@ -815,6 +881,15 @@ function saveClientPath(client: WindowsClient, executable?: string) {
   return clients;
 }
 ipcMain.handle('online:status', () => ({ required: Boolean(remoteDatabase), authenticated: remoteDatabase ? remoteDatabase.authenticated : true }));
+ipcMain.handle('services:status', async () => {
+  const [recording, online] = await Promise.all([
+    recorder.status().then(() => ({ state: 'ready' }), error => ({ state: 'unavailable', detail: error.message })),
+    remoteDatabase ? remoteDatabase.ping().then(() => ({ state: 'ready' }), () => ({
+      state: 'unavailable', detail: remoteDatabase.authenticated ? '无法读回线上数据库' : '请先登录线上数据服务',
+    })) : { state: 'local' },
+  ]);
+  return { recorder: recording, online, worker: { state: worker?.connected ? 'ready' : 'unavailable' } };
+});
 ipcMain.handle('online:login', async (_event, username: string, password: string) => {
   if (!remoteDatabase) return { required: false, authenticated: true };
   await remoteDatabase.login(username, password);
@@ -1119,6 +1194,12 @@ async function runWorkbenchBatch(country: string, batch: WorkbenchBatch, ids: st
           inFlight.add(done);
         });
       } catch(error) {
+        if (error instanceof RecorderUnavailable) {
+          batch.stopped = true;
+          publish(country,{type:'account',account:{row:id,recordingStatus:'failed',recordingDetail:error.message}});
+          publishWorkbench(country);
+          break;
+        }
         if ((workbenchPending.get(country) ?? []).includes(id) && (!batch.stopped || !batch.waiting?.stopped)) {
           publish(country,{type:'account',account:{row:id,status:'失败',detail:error instanceof Error?error.message:String(error)}});
           removePending(id);
@@ -1142,6 +1223,7 @@ countryHandler('workbench:start', async (country, concurrency:number) => {
   workbenchBatches.set(country,batch);
   publishWorkbench(country);
   try {
+    await requireRecorder();
     const limit=Math.min((await getNetworkPairs(database,country)).filter(isCompletePair).length,concurrency);
     if (!limit) throw new Error('请先保存一对完整的刷新链接和 SOCKS5 配置');
     let ids=workbenchPending.get(country) ?? [];
@@ -1200,6 +1282,7 @@ countryHandler('email-accounts:open-window', async (country, id: number | string
   const rowId = String(id);
   if (!/^[1-9]\d{0,18}$/.test(rowId)) throw new Error('邮箱账号行无效');
   return withTask(country,[{row:rowId}],'open',async task=>{
+  await requireRecorder();
   await ensureDatabase();
   const result = await database.query(`SELECT e.id, e.fields, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.bitbrowser_device_id, i.filename,
       jsonb_typeof(e.fields->'appeal_attempt')='object' AND EXISTS (
@@ -1288,6 +1371,6 @@ app.on('before-quit', event => {
   tray = null;
   void (async () => {
     try { await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
-    finally { await database.end(); }
+    finally { recorder.stop(); await database.end(); }
   })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });
 });
