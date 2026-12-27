@@ -145,6 +145,12 @@
 
 0.1.22 补充了葡萄牙站的葡语会员搜索标题与空结果提示。六步验收记录 `5f0eb2a2-225b-48af-874a-30ceddf910b7` 通过，包括 133 项 Python 回归、2 项导入测试和打包工作台测试。用打包程序向真实葡萄牙官网复查一个新的合成店铺名，页面返回 HTTP 200 并明确显示无结果，账号历史保存「公开未找到」，原店铺状态保持「已注册」。两台 iPhone 前后均就绪，版本仍为 16.6 和 18.5。现场授权刷新标签数为零。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0122/AutoVinted-iOS-Setup-0.1.22.exe`。
 
+0.1.23 在官网搜索页正文可读后即可核对结果。法国和荷兰站实测正文可读后，图片等资源仍需约 12 至 17 秒才加载完毕。根据官网实际页面补充了法语、德语、意大利语、西班牙语、荷兰语和波兰语的结果提示。只有站点、搜索路径、店铺名和结果均可核对时，才保存已核实的公开结论。
+
+0.1.23 最终包的六步验收 `cd1378df-6fc6-4cda-98b0-f15d1f3f55ba` 通过。预检误将 OCR 工具定位到界面证据目录，恢复工具路径后 133 项 Python 回归全部通过，2 项导入测试通过。打包工作台验证图片尚未加载时即可保存葡语空结果，也保存了西语空结果。真实意大利和西班牙官网均对各自的合成店铺名返回明确空结果，读回账号状态均保留「已注册」。两台 iPhone 前后均就绪，版本保持 16.6 和 18.5，现场未发现已打开的授权刷新标签。
+
+同一最终包的其余八站由 `90e7eb1a-ec72-40c7-b3ea-cd530b7d9ef4` 复测。荷兰站首次连接关闭，程序保存待核实。重新发起一次普通查询后读到明确空结果（`713020ac-298a-4c43-9a23-1cd154b5947f`）。十个站点均有一次 HTTP 200 的明确空结果并保存到各自账号历史。真实复测使用合成店铺名，账号状态保持原值。汇总证据为 `D:/CodexData/CodexDownloads/autovinted-ios-0123-public-ready-final/market-verification.json`，未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0123-final/AutoVinted-iOS-Setup-0.1.23.exe`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。
