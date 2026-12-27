@@ -1,6 +1,7 @@
 /** Read only the saved MS helper options; never expose the rest of BHMailer.xml. */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { requireWindowsClient } from './windows-clients.js';
 
 export const xinlanImportSettings = [
   ['Custom3AutoSetAux', '需绑定辅助邮箱时自动绑定', 'True'],
@@ -24,24 +25,15 @@ export function inspectXinlanSettings(xml: string) {
   return { source: 'saved-client-config' as const, valid: items.every(item => item.matches), items };
 }
 
-export function xinlanExecutablePath() {
-  if (process.env.AUTOVINTED_XINLAN_EXE) return process.env.AUTOVINTED_XINLAN_EXE;
-  try {
-    const saved = JSON.parse(readFileSync('D:/CodexData/CodexDownloads/desktop-automation/last-xinlan-client.json', 'utf8'));
-    if (typeof saved.client === 'string' && path.basename(saved.client).toLowerCase() === 'bhmailer.exe') return saved.client;
-  } catch { /* Standard workstation installation. */ }
-  return 'D:/Program Files (x86)/BHData/BHMailer/BHMailer.exe';
-}
-
-export function xinlanSettingsPath() {
+export async function xinlanSettingsPath() {
   return process.env.AUTOVINTED_XINLAN_SETTINGS
-    ?? path.join(path.dirname(xinlanExecutablePath()), 'Data', 'BHMailer.xml');
+    ?? path.join(path.dirname((await requireWindowsClient('xinlan')).path), 'Data', 'BHMailer.xml');
 }
 
-export function requireXinlanImportSettings() {
+export async function requireXinlanImportSettings() {
   let xml: string;
   try {
-    const bytes = readFileSync(xinlanSettingsPath());
+    const bytes = readFileSync(await xinlanSettingsPath());
     xml = bytes[0] === 0xff && bytes[1] === 0xfe ? bytes.toString('utf16le') : bytes.toString('utf8');
   } catch {
     throw new Error('无法读取心蓝已保存的插件设置，请检查客户端配置文件。未执行导入。');

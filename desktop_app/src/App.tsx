@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
 import type { NetworkAvailability, NetworkPair } from '../src-electron/network-pair-types';
+import type { WindowsClient } from '../src-electron/windows-clients';
 import { registrationEligibility } from '../src-electron/registration-eligibility';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { importSteps, type ImportProgress, type ImportResult } from '../src-electron/import-progress';
@@ -46,6 +47,9 @@ const shopStatusColors: Readonly<Record<string, string>> = {
 declare global {
   interface Window {
     desktop: {
+      getWindowsClients: () => Promise<Partial<Record<WindowsClient, string>>>;
+      pickWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
+      resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
       onlineLogin: (username:string,password:string) => Promise<{required:boolean;authenticated:boolean}>;
       listCountries: () => Promise<{code:string;name:string}[]>;
@@ -76,6 +80,39 @@ declare global {
       onEvent: (fn: (e: any) => void) => () => void;
     };
   }
+}
+
+const localClients = { xinlan: '心蓝邮箱助手', bitbrowser: '比特浏览器' } as const;
+
+function LocalClients() {
+  const [opened, setOpened] = useState(false);
+  const [clients, setClients] = useState<Partial<Record<WindowsClient, string>>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function update(load: () => Promise<Partial<Record<WindowsClient, string>>>) {
+    setBusy(true);
+    setError('');
+    try { setClients(await load()); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : '无法读取本机客户端配置。'); }
+    finally { setBusy(false); }
+  }
+  return <>
+    <NavLink className="rail-link" label="本机客户端" leftSection={<Settings size={19} />}
+      onClick={() => { setOpened(true); void update(() => window.desktop.getWindowsClients()); }} />
+    <Modal opened={opened} onClose={() => setOpened(false)} title="本机客户端" centered>
+      <Stack>
+        {(Object.keys(localClients) as WindowsClient[]).map(client => <Stack key={client} gap="xs">
+          <Text fw={600}>{localClients[client]}</Text>
+          <Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{clients[client] ?? '自动查找'}</Text>
+          <Group>
+            <Button size="sm" variant="default" disabled={busy} onClick={() => void update(() => window.desktop.pickWindowsClient(client))}>选择程序</Button>
+            {clients[client] && <Button size="sm" variant="subtle" disabled={busy} onClick={() => void update(() => window.desktop.resetWindowsClient(client))}>恢复自动查找</Button>}
+          </Group>
+        </Stack>)}
+        {error && <Text role="alert" c="red">{error}</Text>}
+      </Stack>
+    </Modal>
+  </>;
 }
 
 const fields = FIELD_DEFINITIONS;
@@ -557,6 +594,7 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
       <NavLink className="rail-link" active={page === 'status'} aria-label="工作台" label="工作台" leftSection={<Activity size={19} strokeWidth={1.9} />} onClick={() => setPage('status')} />
       <NavLink className="rail-link" active={page === 'mail'} aria-label="邮箱账号" label="邮箱账号" leftSection={<Mail size={19} strokeWidth={1.9} />} onClick={() => setPage('mail')} />
       <div className="rail-spacer" />
+      <LocalClients />
       <Text className="rail-footnote">{online ? 'ONLINE DATA' : 'LOCAL WORKSPACE'}</Text>
     </AppShell.Navbar>
     <AppShell.Main className="main-area">

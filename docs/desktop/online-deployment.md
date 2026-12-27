@@ -1,5 +1,18 @@
 # AutoVinted-bit 线上数据上线记录
 
+## 官网发布验收
+
+在没有预装 Python 和开发环境的 Windows 上从官网候选地址下载安装包。将心蓝和比特浏览器放在自定义目录，核对自动发现及「本机客户端」手动选择。用有 HTTP API 插件权限的心蓝测试账号和授权的测试邮箱，从「导入 TXT」执行完整导入。核对线上账号与批次、心蓝 API 和桌面分组，退出并重新登录验证数据保留。原名和改名的相同文件均应复用首次导入的批次。
+
+可由 `desktop_app/scripts/packaged-online-import.mjs` 驱动实际界面。提供已安装的 `AUTOVINTED_PACKAGED_EXE`、受保护的 `AUTOVINTED_OPERATOR_PASSWORD_FILE`、专用的 `AUTOVINTED_ONLINE_IMPORT_PROFILE`、`AUTOVINTED_ONLINE_IMPORT_FILE` 和 `AUTOVINTED_ONLINE_EVIDENCE_DIR`。先为测试环境配置心蓝凭据。记录 Windows 测试环境、官网候选包 SHA-256 和实际导入结果。完成后切换官网固定地址，重新下载并核对 SHA-256 和分段响应。
+
+## v0.1.1 更新（2026-12-26）
+
+- 官网固定下载地址已发布 v0.1.1。Windows x64 安装包为 131917698 字节，SHA-256 为 `760555B5548A162DE9B3362D5862E91E15AF94B0B6C368FA04EEF05132A090A9`。已从公网固定地址完整下载并核对哈希、分段响应及 `Cache-Control: no-store`。原站点和安装包保留在旧发布目录。
+- 以首次迁移的原始快照为基准比对本机正式库和服务器，核对已登记的 Windows 设备及两个仍打开的绑定窗口。服务器备份验证通过后执行增量合并和 `003_network_refresh_results.sql`。共同步 51 条变动，涉及 10 个邮箱账号、16 条流程运行、7 条申诉记录、12 条复查计划及 6 条网络记录。合并后核对 88 个邮箱账号、15 个导入批次和两条 IP 刷新结果。
+- 生产构建、74 项单元测试和独立消息栏验收通过。公网下载的预发布安装包与正式下载文件哈希一致。实装后通过线上登录、业务数据及刷新历史读回、网络配置写入和客户端重启读回。服务器数据库确认收到配置写入，断网时安装版明确报错。
+- 验收证据位于 `D:/CodexData/CodexDownloads/autovinted-release-0.1.1/`。本机源库保留，变更前服务器备份为 `/var/backups/autovinted/autovinted-20261226T151846Z.dump`。
+
 ## 上线结果（2026-12-26）
 
 - 官网固定地址 `http://43.139.54.101/downloads/AutoVinted-bit-Setup.exe` 已替换为 v0.1.0。安装包 131576000 字节，SHA-256：`1BFD3E7A9FCDD9D9AFDE18192C342F95A749B87BA92D46E324BDA0D25F758554`；原 v0.0.0 发布目录保留。

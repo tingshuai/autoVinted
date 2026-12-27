@@ -5,6 +5,7 @@ import path from 'node:path';
 const executablePath = process.env.AUTOVINTED_PACKAGED_EXE;
 const passwordFile = process.env.AUTOVINTED_OPERATOR_PASSWORD_FILE;
 const evidenceDirectory = process.env.AUTOVINTED_ONLINE_EVIDENCE_DIR;
+const expectedRefreshCount = process.env.AUTOVINTED_ONLINE_EXPECTED_REFRESH_COUNT;
 if (!executablePath || !passwordFile) throw new Error('Set AUTOVINTED_PACKAGED_EXE and AUTOVINTED_OPERATOR_PASSWORD_FILE');
 const password = (await readFile(passwordFile, 'utf8')).trim();
 let expectedPairs;
@@ -23,6 +24,13 @@ async function launchAndRead(save) {
       throw new Error(`Online account read-back mismatch: ${accounts.emails.length}/${accounts.imports.length}`);
     }
     const pairs = await page.evaluate(() => window.desktop.getNetworkPairs('GB'));
+    if (expectedRefreshCount !== undefined) {
+      const availability = await page.evaluate(() => window.desktop.getNetworkAvailability('GB'));
+      const refreshCount = availability.refreshPairs.filter(pair => pair.refresh?.finishedAt).length;
+      if (availability.refreshResultsUnavailable || refreshCount !== Number(expectedRefreshCount)) {
+        throw new Error(`Online refresh history read-back mismatch: ${refreshCount}/${expectedRefreshCount}`);
+      }
+    }
     if (save) {
       await page.evaluate(value => window.desktop.setNetworkPairs(value, 'GB'), pairs);
       expectedPairs = pairs;

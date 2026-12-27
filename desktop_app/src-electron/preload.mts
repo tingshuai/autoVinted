@@ -1,6 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { ImportProgress } from './import-progress.js';
+import type { WindowsClient } from './windows-clients.js';
 contextBridge.exposeInMainWorld('desktop', {
+  getWindowsClients: () => ipcRenderer.invoke('windows-clients:get'),
+  pickWindowsClient: (client: WindowsClient) => ipcRenderer.invoke('windows-clients:pick', client),
+  resetWindowsClient: (client: WindowsClient) => ipcRenderer.invoke('windows-clients:reset', client),
   onlineStatus: () => ipcRenderer.invoke('online:status'),
   onlineLogin: (username: string, password: string) => ipcRenderer.invoke('online:login', username, password),
   listCountries: () => ipcRenderer.invoke('countries:list'),

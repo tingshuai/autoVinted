@@ -1,31 +1,25 @@
 import { app } from 'electron';
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import { xinlanExecutablePath } from './xinlan-settings.js';
+import { nativeScripts, nativeUiPython, requireWindowsClient, runNativePowerShell } from './windows-clients.js';
 
-const execute = promisify(execFile);
-const receiptDirectory = process.env.VINTED_XINLAN_UI_RECEIPT_DIR
-  ?? 'D:/CodexData/CodexDownloads/desktop-automation/xinlan-settings-receipts';
+const receiptDirectory = () => process.env.VINTED_XINLAN_UI_RECEIPT_DIR
+  ?? path.join(app.getPath('userData'), 'xinlan-settings-receipts');
 const expected: Record<string, number> = {
   chkAutoSetAux: 1, chkAutoVerifyEmail: 1, chkAutoFindAuxEmail: 1,
   chkSkipSetProofEmail: 0, chkAutoSetPhone: 0, chkAutoVerifySMS: 0,
   chkAutoFindPhone: 0, chkOpenPOPIMAP: 0, chkGetProfile: 0,
 };
-async function runXinlanUi(resultPath: string, args: string[]) {
-  const python = process.env.AUTOVINTED_XINLAN_UI_PYTHON
-    ?? 'D:/CodexData/CodexDownloads/xinlan-ui-venv/Scripts/python.exe';
-  if (!existsSync(python)) throw new Error('未找到心蓝客户端核对所需的 Python/pywinauto');
-  const scripts = app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'scripts');
+async function runXinlanUi(client: string, resultPath: string, parameters: Record<string, string>) {
+  const python = nativeUiPython();
+  if (!python || !existsSync(python)) throw new Error('心蓝客户端核对运行环境缺失，请重新安装 AutoVinted-bit');
   try {
-    await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-File',
-      path.join(scripts, 'run-xinlan-settings.ps1'), '-Python', python,
-      '-Script', path.join(scripts, 'xinlan-settings-ui.py'), '-Client', xinlanExecutablePath(), '-Result', resultPath,
-      ...args],
-    { windowsHide: true, timeout: 150000, maxBuffer: 100000 });
+    await runNativePowerShell('run-xinlan-settings.ps1', {
+      Python: python, Script: path.join(nativeScripts, 'xinlan-settings-ui.py'),
+      Client: client, Result: resultPath, ...parameters,
+    }, 150000);
   } catch {
     let reason = '无法启动设置检查脚本或管理员授权未完成';
     try { reason = JSON.parse(await readFile(resultPath, 'utf8')).error || reason; } catch { /* No receipt. */ }
@@ -34,10 +28,11 @@ async function runXinlanUi(resultPath: string, args: string[]) {
   return JSON.parse(await readFile(resultPath, 'utf8'));
 }
 
-export async function verifyXinlanLiveSettings(groupName?: string) {
-  await mkdir(receiptDirectory, { recursive: true });
-  const resultPath = path.join(receiptDirectory, randomUUID() + '.json');
-  const receipt = await runXinlanUi(resultPath, groupName ? ['-Group', groupName] : []).catch(error => {
+export async function verifyXinlanLiveSettings(client: string, groupName?: string) {
+  const directory = receiptDirectory();
+  await mkdir(directory, { recursive: true });
+  const resultPath = path.join(directory, randomUUID() + '.json');
+  const receipt = await runXinlanUi(client, resultPath, groupName ? { Group: groupName } : {}).catch(error => {
     throw new Error(`心蓝设置确认失败：${error.message}。未执行导入。`);
   });
   const rows = receipt.checklist;
@@ -53,13 +48,15 @@ export async function verifyXinlanLiveSettings(groupName?: string) {
 }
 
 export async function verifyXinlanDesktopGroup(group: string, members: string[]) {
-  await mkdir(receiptDirectory, { recursive: true });
-  const base = path.join(receiptDirectory, randomUUID());
+  const client = await requireWindowsClient('xinlan');
+  const directory = receiptDirectory();
+  await mkdir(directory, { recursive: true });
+  const base = path.join(directory, randomUUID());
   const resultPath = base + '.json';
   const requestPath = base + '.request';
   await writeFile(requestPath, JSON.stringify({ group, members }), { flag: 'wx', mode: 0o600 });
   try {
-    const receipt = await runXinlanUi(resultPath, ['-VerifyGroupRequest', requestPath]);
+    const receipt = await runXinlanUi(client.path, resultPath, { VerifyGroupRequest: requestPath });
     if (receipt.ok !== true || receipt.source !== 'live-group-controls' || receipt.actionMethod !== 'win32-background' || receipt.group !== group
         || receipt.displayPreferenceRestored !== true || receipt.matched !== true
         || receipt.groupCount !== members.length || receipt.listCount !== members.length) {

@@ -1,5 +1,6 @@
 /** Official BHMailer HTTP API client. Secrets stay in memory and are never logged. */
 import fs from 'node:fs';
+import path from 'node:path';
 
 export type BhMailerConfig = {
   base: string;
@@ -38,9 +39,9 @@ export function loadBhMailerConfig(): BhMailerConfig | null {
   const fromEnv = envConfig();
   if (fromEnv) return fromEnv;
   try {
-    const file = process.env.XINLAN_BHMAILER_CREDENTIALS
-      ?? 'D:/CodexData/CodexDownloads/desktop-automation/xinlan-api.json';
-    if (!fs.existsSync(file)) return null;
+    const appData = process.env.AUTOVINTED_APP_DATA;
+    const file = process.env.XINLAN_BHMAILER_CREDENTIALS ?? (appData && path.join(appData, 'xinlan-api.json'));
+    if (!file || !fs.existsSync(file)) return null;
     const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<BhMailerConfig>;
     if (!raw.uid || !raw.sign) return null;
     return {

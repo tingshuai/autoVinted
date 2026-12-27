@@ -4,7 +4,7 @@ import { verifyXinlanDesktopGroup } from './xinlan-settings-ui.js';
 import { readXinlanSourceMembers, xinlanSourceGroup } from './xinlan-groups.js';
 import type { ImportProgress, ImportResult, ImportStep } from './import-progress.js';
 import { archiveNewEmails, initializeEmailImportIdentity, planEmailImport, prepareEmailSource, withEmailImportLock } from './email-import.js';
-import { app, BrowserWindow, ipcMain, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { execFile, execFileSync, fork, ChildProcess } from 'node:child_process';
@@ -29,6 +29,7 @@ import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCo
 import { deviceIdForUserData } from './device-identity.js';
 import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { installedClientPath, savedClientPaths, windowsClients, type WindowsClient } from './windows-clients.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
@@ -764,6 +765,8 @@ function launchWorker(run?:TaskRun) {
 }
 app.setAppUserModelId('com.vinted.bitbrowser.desktop');
 app.whenReady().then(async () => {
+  process.env.AUTOVINTED_APP_DATA = app.getPath('userData');
+  process.env.AUTOVINTED_CLIENTS_CONFIG = path.join(app.getPath('userData'), 'windows-clients.json');
   if (remoteDatabase) deviceId = await deviceIdForUserData(app.getPath('userData'));
   mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
     icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
@@ -782,6 +785,34 @@ app.whenReady().then(async () => {
   tickBanReviews();
   setInterval(tickBanReviews, 5000).unref();
 });
+ipcMain.handle('windows-clients:get', () => savedClientPaths());
+ipcMain.handle('windows-clients:pick', async (_event, client: WindowsClient) => {
+  if (!Object.hasOwn(windowsClients, client) || !mainWindow) throw new Error('无法选择本机客户端。');
+  const { label, names } = windowsClients[client];
+  const selection = await dialog.showOpenDialog(mainWindow, {
+    title: `选择${label}`, properties: ['openFile'],
+    filters: [{ name: label, extensions: ['exe'] }],
+  });
+  if (selection.canceled) return savedClientPaths();
+  const executable = installedClientPath(client, selection.filePaths[0]);
+  if (!executable) throw new Error(`请选择 ${names.join(' 或 ')}。`);
+  return saveClientPath(client, executable);
+});
+ipcMain.handle('windows-clients:reset', (_event, client: WindowsClient) => {
+  if (!Object.hasOwn(windowsClients, client)) throw new Error('未知的本机客户端。');
+  return saveClientPath(client);
+});
+
+function saveClientPath(client: WindowsClient, executable?: string) {
+  const file = process.env.AUTOVINTED_CLIENTS_CONFIG;
+  if (!file) throw new Error('本机配置尚未就绪。');
+  const clients = { ...savedClientPaths(), [client]: executable };
+  const staged = file + '.' + randomUUID() + '.tmp';
+  fs.writeFileSync(staged, JSON.stringify(clients), { flag: 'wx', mode: 0o600 });
+  try { fs.renameSync(staged, file); }
+  finally { fs.rmSync(staged, { force: true }); }
+  return clients;
+}
 ipcMain.handle('online:status', () => ({ required: Boolean(remoteDatabase), authenticated: remoteDatabase ? remoteDatabase.authenticated : true }));
 ipcMain.handle('online:login', async (_event, username: string, password: string) => {
   if (!remoteDatabase) return { required: false, authenticated: true };

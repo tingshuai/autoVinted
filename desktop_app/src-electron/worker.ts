@@ -22,6 +22,7 @@ import { banInterval, collectBanTiming } from './ban-timing.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
 import { reviewBanPage } from './late-ban-review.js';
 import { loadVintedHomepage } from './vinted-page-wait.js';
+import { nativeScripts, nativeUiPython } from './windows-clients.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const mailbox = XinlanMailbox.fromEnv()
   ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
@@ -36,10 +37,9 @@ const emit = (event: unknown) => { if (process.connected) process.send?.(event, 
 const execFileAsync = promisify(execFile);
 const passwordPromptMonitors = new Map<string, { timer: ReturnType<typeof setInterval>; accountRow: number; windowSeq?: string }>();
 function passwordPromptHelper() {
-  const base = path.dirname(fileURLToPath(import.meta.url));
-  const script = [path.join(base, '..', 'scripts', 'dismiss-password-prompt.py'), path.join(base, '..', '..', 'dismiss-password-prompt.py')].find(p => fs.existsSync(p));
-  const python = process.env.AUTOVINTED_XINLAN_UI_PYTHON ?? 'D:/CodexData/CodexDownloads/xinlan-ui-venv/Scripts/python.exe';
-  return script && fs.existsSync(python) ? { script, python } : undefined;
+  const script = path.join(nativeScripts, 'dismiss-password-prompt.py');
+  const python = nativeUiPython();
+  return python && fs.existsSync(python) && fs.existsSync(script) ? { script, python } : undefined;
 }
 async function recordPasswordPrompt(accountRow: number, windowId: string, result: Record<string, unknown>) {
   const runId = randomUUID(), stepId = randomUUID(), now = new Date().toISOString();
@@ -438,10 +438,8 @@ async function recordRegistration<Result extends RegistrationResult | { status: 
       let nativePrompt:unknown;
       if(process.platform==='win32'&&error instanceof Error&&error.name==='TimeoutError'&&account.windowId&&account.windowSeq) {
         try {
-          const base=path.dirname(fileURLToPath(import.meta.url));
-          const script=[path.join(base,'..','scripts','dismiss-password-prompt.py'),path.join(base,'..','..','dismiss-password-prompt.py')].find(p=>fs.existsSync(p));
-          const python=process.env.AUTOVINTED_XINLAN_UI_PYTHON??'D:/CodexData/CodexDownloads/xinlan-ui-venv/Scripts/python.exe';
-          if(script&&fs.existsSync(python))nativePrompt=JSON.parse(execFileSync(python,[script,'--pid',String(await bitbrowser.pids(account.windowId)),'--window-seq',String(account.windowSeq)],{encoding:'utf8',timeout:10000,windowsHide:true}));
+          const helper = passwordPromptHelper();
+          if(helper)nativePrompt=JSON.parse(execFileSync(helper.python,[helper.script,'--pid',String(await bitbrowser.pids(account.windowId)),'--window-seq',String(account.windowSeq)],{encoding:'utf8',timeout:10000,windowsHide:true}));
           else nativePrompt={handled:false,reason:'Native prompt helper or UI Python environment unavailable'};
         }catch{nativePrompt={handled:false,reason:'Native prompt inspection unavailable'};}
       }

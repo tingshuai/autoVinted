@@ -55,17 +55,22 @@ await new Promise(resolve => api.listen(0,'127.0.0.1',resolve));
 const base = 'http://127.0.0.1:' + api.address().port;
 const entry = path.join(directory,'native-fixture.cjs');
 const appPath = process.cwd();
+const fixtureClient = path.join(directory, 'BHMailer.exe');
+await writeFile(fixtureClient, '');
 await writeFile(entry,`
   const cp=require('node:child_process'), fs=require('node:fs/promises'), {promisify}=require('node:util');
   const real=promisify(cp.execFile);
   const mocked=(...args)=>cp.spawn(...args);
   mocked[promisify.custom]=async (file,args,options)=>{
-    if(file==='tasklist.exe') return {stdout:'"BHMailer.exe","123"',stderr:''};
-    if(!args.some(arg=>arg.endsWith('run-xinlan-settings.ps1'))) return real(file,args,options);
-    const request=args.indexOf('-VerifyGroupRequest');
+    const command = JSON.parse(options?.env?.AUTOVINTED_NATIVE_COMMAND ?? '{}');
+    if(command.script?.endsWith('find-windows-client.ps1')) {
+      return { stdout: JSON.stringify({ running: [${JSON.stringify(fixtureClient)}], installed: [] }) };
+    }
+    if(!command.script?.endsWith('run-xinlan-settings.ps1')) return real(file,args,options);
+    const request=command.parameters.VerifyGroupRequest;
     let receipt;
-    if(request>=0){
-      const sample=JSON.parse(await fs.readFile(args[request+1],'utf8'));
+    if(request){
+      const sample=JSON.parse(await fs.readFile(request,'utf8'));
       const response=await fetch(${JSON.stringify(base+'/native-desktop')});
       const {code}=await response.json();
       receipt={ok:code===0,source:'live-group-controls',actionMethod:'win32-background',
@@ -76,7 +81,7 @@ await writeFile(entry,`
       receipt={ok:true,source:'live-controls',checklist:[...enabled.map(id=>({id,checked:1})),...disabled.map(id=>({id,checked:0}))],
         forwarding:'不处理',keepForward:{enabled:false},httpApiEnabled:true};
     }
-    await fs.writeFile(args[args.indexOf('-Result')+1],JSON.stringify(receipt));
+    await fs.writeFile(command.parameters.Result,JSON.stringify(receipt));
     return {stdout:'',stderr:''};
   };
   cp.execFile=mocked;
@@ -92,6 +97,7 @@ try {
   app = await electron.launch({executablePath:electronPath,args:['--user-data-dir='+path.join(directory,'profile'),entry],
     env:{...process.env,VINTED_DESKTOP_DB_PORT:String(connection.port),VINTED_DESKTOP_DATABASE:name,VITE_DEV_SERVER_URL:'',
       VINTED_XINLAN_UI_RECEIPT_DIR:path.join(directory,'native-fixture-receipts'),
+      AUTOVINTED_XINLAN_UI_PYTHON:process.execPath,
       XINLAN_BHMAILER_BASE:base,XINLAN_BHMAILER_UID:'fixture',XINLAN_BHMAILER_SIGN:'fixture'}});
   const page=await app.firstWindow();
   await page.getByLabel('邮箱账号',{exact:true}).click();

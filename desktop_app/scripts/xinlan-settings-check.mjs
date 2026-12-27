@@ -8,7 +8,7 @@ if (api) {
     code: response.code, fields: Object.keys(response.data ?? {}),
     checkboxEndpointInPublishedDocs: false }));
 }
-const saved = requireXinlanImportSettings();
+const saved = await requireXinlanImportSettings();
 console.log('EVIDENCE ' + JSON.stringify({ action: 'Verify saved import settings', ...saved,
   liveUiStateClaimed: false,
   disabledKeepForward: 'Ignored while forwarding is set to no action, matching the reference screenshot' }));

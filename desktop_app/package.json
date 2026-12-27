@@ -1,7 +1,7 @@
 {
   "name": "autovinted",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"npm:dev:compile\" \"npm:dev:electron\"",
@@ -46,6 +46,7 @@
   "build": {
     "appId": "com.vinted.bitbrowser.desktop",
     "productName": "AutoVinted",
+    "afterPack": "scripts/bundle-windows-python.cjs",
     "files": [
       "dist/**",
       "dist-electron/**",
@@ -68,6 +69,10 @@
       {
         "from": "scripts/run-xinlan-settings.ps1",
         "to": "run-xinlan-settings.ps1"
+      },
+      {
+        "from": "scripts/find-windows-client.ps1",
+        "to": "find-windows-client.ps1"
       }
     ],
     "win": {
