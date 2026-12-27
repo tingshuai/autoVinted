@@ -72,6 +72,12 @@ main { padding: 23px 24px 32px; display: grid; gap: 16px; align-content: start; 
 }
 .import-format .import-error { color: #8b2424; }
 .import-format form { display: flex; justify-content: end; }
+.account-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; }
+.account-details dl + dl { padding-top: 10px; border-top: 1px solid #e6ece7; }
+.account-details dl > div { display: contents; }
+.account-details dt { align-self: center; color: #486357; }
+.account-details dd { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; margin: 0; overflow-wrap: anywhere; }
+.account-details-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .notice { padding: 9px 12px; background: #e6f2eb; border: 1px solid #c8e3d3; border-radius: 7px;
   display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .panel, .metric { background: #fff; border: 1px solid #dce5de; border-radius: 10px; min-width: 0; }

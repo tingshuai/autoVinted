@@ -24,6 +24,7 @@ REGISTRATION_ACTIONS = {"vinted.google_register", "vinted.safari_register"}
 NETWORK_ACTIONS = REGISTRATION_ACTIONS | {"environment.refresh"}
 TERMINAL = {"passed", "failed", "blocked", "cancelled"}
 PRIVATE_FIELDS = {"shop_email_password", "shop_password", "two_factor_auth", "login_credentials", "recovery_email"}
+ACCOUNT_COPY_FIELDS = PRIVATE_FIELDS | {"shop_email", "shop_verification_phone", "email_verification_phone"}
 _JOB_CAN_SHOW_EVIDENCE = """(
     j.status IN ('blocked','failed') OR (
         j.status='passed' AND j.action='vinted.account_review' AND EXISTS (
@@ -211,6 +212,27 @@ class DesktopStore:
         if row is None:
             raise DesktopReviewRequired("找不到该国家下选中的邮箱账号")
         return self._private_account(row)
+
+    def account_copy_options(self, country, account_id):
+        account = self.account(account_id, country)
+        details = {key: account[key] for key in ("id", "email", "filename", "shop_name", "device_number", "shop_status")}
+        details["copy_fields"] = [key for key in sorted(ACCOUNT_COPY_FIELDS) if self._copyable_account_value(account, key)]
+        return details
+
+    def account_copy_value(self, country, account_id, field):
+        if not isinstance(field, str) or field not in ACCOUNT_COPY_FIELDS:
+            raise DesktopReviewRequired("此账号字段不可复制")
+        value = self._copyable_account_value(self.account(account_id, country), field)
+        if value is None:
+            raise DesktopReviewRequired("此账号字段暂无内容")
+        return value
+
+    @staticmethod
+    def _copyable_account_value(account, field):
+        value = account["fields"].get(field)
+        if field == "shop_email" and not value:
+            value = account["email"]
+        return value if isinstance(value, str) and value.strip() else None
 
     @staticmethod
     def _private_account(row):

@@ -273,6 +273,10 @@ def dispatch(store, request):
                              request["rows"])
     if command == "account":
         return store.account(request["id"], country)
+    if command == "account-copy-options":
+        return store.account_copy_options(country, request["id"])
+    if command == "account-copy-value":
+        return store.account_copy_value(country, request["id"], request.get("field"))
     if command == "enable":
         return store.set_enabled(country, request["id"], bool(request["enabled"]))
     if command == "xinlan-pending-batch":

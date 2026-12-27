@@ -28,6 +28,15 @@ export type Account = {
   appeal_opened_at: string | null;
   appeal_handoff_job_id: string | null;
 };
+export const accountCopyFields = {
+  shop_email: '店铺邮箱', shop_email_password: '邮箱密码', shop_password: '店铺密码',
+  two_factor_auth: '2FA', login_credentials: 'OAuth2 令牌', recovery_email: '辅助邮箱',
+  shop_verification_phone: '店铺接码电话', email_verification_phone: '邮箱接码电话',
+} as const;
+export type AccountCopyField = keyof typeof accountCopyFields;
+export type AccountCopyOptions = Pick<Account, 'id' | 'email' | 'filename' | 'shop_name' | 'device_number' | 'shop_status'> & {
+  copy_fields: AccountCopyField[];
+};
 export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
   recorder_id: string | null; detail: string | null; device: string | null; link_id: string | null;
@@ -48,6 +57,8 @@ export type EmailImportResult = { added: number; skipped: number; xinlanStatus?:
 
 export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
+  accountCopyOptions(country: Country, id: number): Promise<AccountCopyOptions>;
+  copyAccountField(country: Country, id: number, field: AccountCopyField): Promise<void>;
   importFile(country: Country): Promise<EmailImportResult | null>;
   importDroppedFile(country: Country, filename: string, contents: ArrayBuffer): Promise<EmailImportResult>;
   enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string): Promise<string[]>;

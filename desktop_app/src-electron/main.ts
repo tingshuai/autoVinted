@@ -1,11 +1,11 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell, Tray } from 'electron';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { actions, countries } from './model.js';
+import { accountCopyFields, actions, countries } from './model.js';
 import type { Account, Action, Country, Device, EmailImportResult, Job, Region, SharedRefreshStatus, Snapshot } from './model.js';
 import { EmailImportFormatError, emailImportExtensions, emailImportMaxBytes, emailImportSizeError, validateEmailImport } from './email-import-format.js';
 import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
@@ -271,6 +271,14 @@ localHandler('snapshot', async raw => {
     if (link.job_id && !activeWorkers.has(link.job_id)) link.pending_verification = true;
   }
   return { ...result, devices, deviceError, xinlan: Boolean(xinlan), sharedRefresh };
+});
+
+localHandler('account-copy-options', (country, id) =>
+  bridge('account-copy-options', { country: countryCode(country), id: accountIds([id])[0] }));
+localHandler('account-copy-field', async (country, id, field) => {
+  if (typeof field !== 'string' || !Object.hasOwn(accountCopyFields, field)) throw new Error('此账号字段不可复制');
+  const value = await bridge<string>('account-copy-value', { country: countryCode(country), id: accountIds([id])[0], field });
+  clipboard.writeText(value);
 });
 async function archiveEmailFile(country: Country, filename: string, contents: ArrayBuffer): Promise<EmailImportResult> {
   if (contents.byteLength > emailImportMaxBytes) return { formatError: emailImportSizeError };

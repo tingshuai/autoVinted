@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, ChevronRight, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
-import { actions, countries } from '../src-electron/model';
-import type { Account, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
+import { Activity, ChevronRight, Copy, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
+import { accountCopyFields, actions, countries } from '../src-electron/model';
+import type { Account, AccountCopyField, AccountCopyOptions, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
 import { emailImportMaxBytes, emailImportSizeError } from '../src-electron/email-import-format';
 import './style.css';
 
@@ -60,6 +60,52 @@ function ImportFormatDialog({ reason, onClose }: { reason: string; onClose: () =
   </dialog>;
 }
 
+function AccountDetailsDialog({ details, copyField, onClose }: {
+  details: AccountCopyOptions;
+  copyField: (field: AccountCopyField) => Promise<void>;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [copying, setCopying] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  useEffect(() => { dialog.current?.showModal(); }, []);
+
+  async function copy(field: AccountCopyField) {
+    setCopying(true);
+    setFeedback('');
+    try {
+      await copyField(field);
+      setFeedback(`已复制${accountCopyFields[field]}。`);
+    } catch (error) {
+      setFeedback(stripIpcError(error));
+    } finally { setCopying(false); }
+  }
+
+  return <dialog ref={dialog} className="import-format account-details" aria-labelledby="account-details-title" onClose={onClose}>
+    <h2 id="account-details-title">账号资料</h2>
+    <dl>
+      <dt>账号 ID</dt><dd>{details.id}</dd>
+      <dt>店铺名</dt><dd>{details.shop_name || '—'}</dd>
+      <dt>店铺状态</dt><dd>{details.shop_status}</dd>
+      <dt>AD/手机编号</dt><dd>{details.device_number || '—'}</dd>
+      <dt>来源文件</dt><dd>{details.filename}</dd>
+    </dl>
+    <dl>
+      {(Object.entries(accountCopyFields) as [AccountCopyField, string][]).map(([field, label]) =>
+        <div key={field}><dt>{label}</dt>
+          <dd>{field === 'shop_email' && details.email}
+            {details.copy_fields.includes(field) ? <button className="text-button" disabled={copying} type="button"
+              onClick={() => void copy(field)}><Copy size={15}/> 复制{label}</button> : '—'}
+          </dd>
+        </div>)}
+    </dl>
+    <div className="account-details-footer">
+      <p role="status">{feedback}</p>
+      <form method="dialog"><button autoFocus>关闭</button></form>
+    </div>
+  </dialog>;
+}
+
 function App() {
   const [country, setCountry] = useState<Country>('GB');
   const [view, setView] = useState<View>('workbench');
@@ -79,6 +125,7 @@ function App() {
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
   const [job, setJob] = useState<Job | null>(null);
+  const [accountDetails, setAccountDetails] = useState<AccountCopyOptions | null>(null);
   const [steps, setSteps] = useState<Step[]>([]);
   const [region, setRegion] = useState<Region>('mainland');
   const [uid, setUid] = useState('');
@@ -184,6 +231,16 @@ function App() {
     setSourceBatch('');
     setNotice('');
     setJob(null);
+    setAccountDetails(null);
+  }
+
+  function openAccountDetails(id: number) {
+    void perform(async () => {
+      const details = await window.desktop.accountCopyOptions(country, id);
+      if (currentCountry.current !== country) return;
+      setJob(null);
+      setAccountDetails(details);
+    });
   }
 
   function checkAccount(row: Account, checked: boolean) {
@@ -316,7 +373,9 @@ function App() {
             })}>取消待运行</button></div>
             <div className="table-scroll"><table><thead><tr><th>任务</th><th>账号</th><th>执行目标</th><th>状态</th><th>开始时间</th><th>详情</th></tr></thead>
               <tbody>{data.jobs.map(item => <tr key={item.id}>
-                <td>{actions[item.action].label}</td><td>{item.account_id || '—'}</td>
+                <td>{actions[item.action].label}</td><td>{item.account_id === null ? '—' :
+                  <button type="button" className="text-button" disabled={pending} aria-label={`查看账号 ${item.account_id} 的资料`}
+                    onClick={() => openAccountDetails(item.account_id!)}>{item.account_id}</button>}</td>
                 <td>{[item.device ? data.devices.find(device => device.id === item.device)?.label || '设备待连接' : '',
                   data.links.find(link => link.id === item.link_id)?.label].filter(Boolean).join(' · ') || '—'}</td>
                 <td><span className={`tag ${item.pending_verification ? 'blocked' : item.status}`}>
@@ -388,7 +447,7 @@ function App() {
             onChange={event => {
               const visible = filtered.filter(row => row.enabled).map(row => row.id);
               setSelected(current => event.target.checked ? [...new Set([...current, ...visible])] : current.filter(id => !visible.includes(id)));
-            }}/></th><th>ID</th><th>邮箱</th><th>店铺名</th><th>店铺状态</th><th>AD/手机编号</th><th>支付方式</th><th>心蓝</th><th>来源</th><th>公开复查</th><th>启用</th></tr></thead>
+            }}/></th><th>ID</th><th>邮箱</th><th>店铺名</th><th>店铺状态</th><th>AD/手机编号</th><th>支付方式</th><th>心蓝</th><th>来源</th><th>公开复查</th><th>启用</th><th>资料</th></tr></thead>
             <tbody>{filtered.map(row => <tr key={row.id}><td><input type="checkbox" aria-label={`选择 ${row.email}`}
               checked={selected.includes(row.id)} disabled={!row.enabled} onChange={event => checkAccount(row, event.target.checked)}/></td>
               <td>{row.id}</td><td>{row.email}</td><td>{row.shop_name || '—'}</td><td><span className="tag">{row.shop_status}</span>
@@ -415,6 +474,8 @@ function App() {
                 })}>复查</button>}</td>
               <td><input type="checkbox" aria-label={`启用 ${row.email}`} checked={Boolean(row.enabled)} disabled={pending}
                 onChange={event => void perform(() => window.desktop.enable(country, row.id, event.target.checked))}/></td>
+              <td><button className="text-button" disabled={pending} aria-label={`查看 ${row.email} 的账号资料`}
+                onClick={() => openAccountDetails(row.id)}>查看资料</button></td>
             </tr>)}</tbody></table></div>
             {!filtered.length && <p className="empty">{data.accounts.length ? '没有符合筛选条件的账号' : '从 TXT、CSV 或 LOG 导入账号'}</p>}
           </section>
@@ -541,6 +602,8 @@ function App() {
         </>}
       </main>
       {importFormat !== null && <ImportFormatDialog reason={importFormat} onClose={() => setImportFormat(null)}/>}
+      {accountDetails && <AccountDetailsDialog details={accountDetails} onClose={() => setAccountDetails(null)}
+        copyField={field => window.desktop.copyAccountField(country, accountDetails.id, field)}/>}
     </div>
     {focusedJob && <aside className="detail" aria-label="任务详情">
       <div className="section-head"><h2><HardDrive size={18}/> 任务详情</h2><button onClick={() => setJob(null)}>关闭</button></div>

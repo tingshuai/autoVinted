@@ -8,6 +8,8 @@
 
 安装包使用独立 ID `com.vinted.ios.desktop`。Windows 本机数据默认位于 `D:\CodexData\autovinted-ios`，业务库为 `business.sqlite3`，运行记录为 `recorder.sqlite3`。连接密钥、账号秘密字段和归档原件使用 Windows 用户保护；页面只接收显示所需字段。可通过 `AUTOVINTED_IOS_DATA` 为验收选用独立目录。开发机可用 `AUTOVINTED_IOS_PYTHON` 指定 Python。旧版 XLSX 和旧应用数据库不参与桌面任务的正常读写。原命令行仍支持其原有 XLSX 工作流。
 
+从 0.1.17 起，邮箱账号列表的「查看资料」和工作台的账号编号都可打开该站点选中的账号。资料显示店铺名、状态、AD/手机编号和来源文件。邮箱、邮箱密码、店铺密码、2FA、OAuth2 令牌、辅助邮箱及已记录的接码电话可逐项复制。页面显示凭据是否可用和复制结果，复制时由桌面主进程从该账号读取单项内容并写入 Windows 剪贴板。
+
 ## 本机工作流
 
 1. 按国家导入原应用兼容的 UTF-8 TXT、CSV 或 LOG，按原件摘要和国家内邮箱去重。账号、批次及原件一起保存。在邮箱账号页可拖放一个文件或点击「导入账号」，两个入口共用校验和存档流程。校验失败时显示原因及格式示例，数据行错误同时显示原文件行号，整份文件均不入库。可以按本国家的来源批次筛选，同名文件仍按各自批次显示。
@@ -118,6 +120,8 @@
 0.1.16 心蓝专项复测 `cdbf00ba-b7a0-461b-87de-b20591d0c363` 的三步记录均已读回通过。真实安装的心蓝 1.0.0.636 通过 Windows 注册位置及签名检查，同名未签名测试文件被拒绝，所选位置在重启后读回。以测试替身检查传给 Windows 的启动路径。模拟 API 返回授权不符或客户端离线时未保存连接。使用「导入记录」直接继续旧批次，两条账号和分组均核对通过，另一国家没有发出同步请求，旧分组仍在。早期打包验证曾遇到 PowerShell 模块类型重复，限定使用 Windows PowerShell 自带模块路径后复测通过。真实心蓝账号和客户端控件仍待联调。批次读回截图为 `D:/CodexData/CodexDownloads/autovinted-ios-0116-xinlan-client-verified-1798369469-xinlan/xinlan-batch-readback.png`。
 
 0.1.16 完整复测 `090d3cc0-5d4c-4bc7-be22-ce408322e29d` 的九步记录通过，包括 126 项 Python 回归、2 项导入测试、安装包品牌资源、打包界面、独立 PostgreSQL 刷新状态同步。两台 iPhone 前后只读复核均就绪，版本保持 iOS 16.6 和 18.5。未看见可用于实际刷新的授权标签。验收用未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0116/AutoVinted-iOS-Setup-0.1.16.exe`。
+
+0.1.17 验收 `911db781-73e6-44c3-9ed9-f8ed0d4e08ed` 的九步记录均通过。127 项 Python 回归、2 项导入测试、安装资源、打包界面、心蓝和独立 PostgreSQL 刷新状态同步均已核验。用打包程序检查了两个账号资料入口、字段可用性、跨站点拒绝和原凭据在 SQLite 中的加密保存。剪贴板替身收到用户所选的单项合成字段，页面只读回成功提示。两台 iPhone 前后只读复核均就绪，版本保持 iOS 16.6 和 18.5。账号资料截图为 `D:/CodexData/CodexDownloads/autovinted-ios-0117-account-details-1798369838/account-copy-readback.png`。
 
 ## 构建与本地测试
 

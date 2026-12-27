@@ -61,6 +61,27 @@ class DesktopStoreTests(unittest.TestCase):
     def link(self, number, device):
         self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300, device)
 
+    def test_desktop_clipboard_exposes_options_and_a_single_confirmed_field(self):
+        account_id, = self.archive(["owner@example.test"])["ids"]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.password_number")
+        binding.update(binding.slot, store_name=None, store_password="SyntheticStorePassword!", expected_store_password="",
+                       device_number="IOS-42", expected_device_number="")
+        store = DesktopStore(self.path)
+        options = dispatch(store, {"command": "account-copy-options", "country": "GB", "id": account_id})
+        self.assertEqual(options["device_number"], "IOS-42")
+        self.assertEqual(set(options["copy_fields"]), {"shop_email", "shop_email_password", "shop_password", "recovery_email"})
+        self.assertNotIn("SyntheticStorePassword!", json.dumps(options))
+        self.assertNotIn("FixtureMailboxSecret9!", json.dumps(options))
+        request = {"command": "account-copy-value", "country": "GB", "id": account_id, "field": "shop_password"}
+        self.assertEqual(dispatch(store, request), "SyntheticStorePassword!")
+        for invalid in ({"country": "FR"}, {"field": "two_factor_auth"}, {"field": "credentials"}):
+            with self.assertRaises(DesktopReviewRequired):
+                dispatch(store, {**request, **invalid})
+        with closing(sqlite3.connect(self.path)) as db:
+            fields, secrets = db.execute("SELECT fields,credentials FROM accounts WHERE id=?", (account_id,)).fetchone()
+            self.assertNotIn("SyntheticStorePassword!", fields)
+            self.assertNotIn(b"SyntheticStorePassword!", secrets)
+
     def test_refresh_status_projection_is_scoped_and_excludes_local_link_details(self):
         device = "a" * 24
         selector = "b" * 64
