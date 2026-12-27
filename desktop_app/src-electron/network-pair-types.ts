@@ -6,7 +6,15 @@ export type RefreshPair = {
   key: string;
   row: number;
   complete: boolean;
-  occupancy?: { row?: string; windowId?: string; windowSeq?: string };
+  occupancy?: {
+    row?: string;
+    windowId?: string;
+    windowSeq?: string;
+    deviceId?: string;
+    deviceName?: string;
+    lastCheckedAt?: number;
+    state?: 'in-use' | 'pending-verification';
+  };
   refresh?: RefreshEvent;
   readyAt?: number;
 };

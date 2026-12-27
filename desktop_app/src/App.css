@@ -29,6 +29,8 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .workbench-actions .mantine-Button-root,
 .workbench-actions .mantine-Select-input { height: var(--workbench-control-height); min-height: var(--workbench-control-height); font-size: 13px; }
 .workbench-actions .mantine-Button-root { padding-inline: 12px; }
+.queue-network-status { margin-top: 5px; color: #51685a; font-size: 13px; text-align: end; }
+.queue-network-status[data-unavailable="true"] { color: #765000; }
 .concurrency-control { display: flex; align-items: center; gap: 8px; }
 .concurrency-control .mantine-Select-label { color: #58665e; font-size: 13px; }
 .concurrency-control .mantine-Select-wrapper { width: 60px; }

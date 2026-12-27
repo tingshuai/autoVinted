@@ -10,13 +10,14 @@ import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { execFile, execFileSync, fork, ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
+import { hostname } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { RemotePool } from './remote-db.js';
 import { migrateCountries, workflowStages } from './countries.js';
-import { BitBrowserApi, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
-import { ensureBitBrowser } from './bitbrowser-service.js';
+import { BitBrowserApi, BitBrowserConnectionError, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
+import { confirmBitBrowserStopped, ensureBitBrowser } from './bitbrowser-service.js';
 import { accountForRegistration, parseTxt } from './shared.js';
 import { IpRefresh, type RefreshEvent, type RefreshStatus } from './ip-refresh.js';
 import { AccountLocks, type AccountResource } from './account-locks.js';
@@ -28,6 +29,7 @@ import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicRev
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
+import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './network-window-observation.js';
 import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedClientPath, savedClientPaths, windowsClients, type WindowsClient } from './windows-clients.js';
@@ -73,7 +75,7 @@ async function assertWindowOwner(country: string, row: string | number, windowId
   if (!account) throw new Error('邮箱账号不存在');
   assertDeviceOwner(account.bitbrowser_device_id, account.bitbrowser_window_id);
 }
-let reconcilingNetwork = false;
+let reconcilingNetwork: Promise<void> | undefined;
 let legacyOwnership: Promise<void> | undefined;
 function recoverOpenNetworkWindows() {
   legacyOwnership ??= (async () => {
@@ -99,34 +101,37 @@ function recoverOpenNetworkWindows() {
   })().catch(error => { legacyOwnership = undefined; throw error; });
   return legacyOwnership;
 }
-async function reconcileNetworkWindows() {
-  if (reconcilingNetwork) return;
-  reconcilingNetwork = true;
-  try {
-    const { rows } = await database.query('SELECT * FROM desktop_network_windows WHERE device_id=$1', [deviceId]);
-    for (const row of rows) {
-      if (activeRuns.has(row.run_token)) continue;
-      if (row.owner_pid && row.owner_pid !== process.pid) {
-        try { process.kill(row.owner_pid, 0); continue; } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue;
-        }
-      }
+function reconcileNetworkWindows() {
+  if (reconcilingNetwork) return reconcilingNetwork;
+  const probe = new BitBrowserApi(openingApi.base, Math.min(openingApi.timeout, 2_000));
+  const localApi = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(probe.base);
+  let stopped: Promise<boolean> | undefined;
+  reconcilingNetwork = reconcileWindowLeases(database, {
+    deviceId,
+    deviceName: hostname(),
+    active: token => activeRuns.has(token),
+    otherOwnerRunning(pid) {
+      if (pid === process.pid) return false;
+      try { process.kill(pid, 0); return true; }
+      catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+    },
+    async windowRunning(windowId) {
       try {
-        const alive = row.window_id && await openingApi.pids(row.window_id);
-        if (alive) {
-          if (!row.keep_open) {
-            if (row.retain_until && +new Date(row.retain_until) > Date.now()) continue;
-            await openingApi.close(row.window_id);
-            if (await openingApi.pids(row.window_id)) continue;
-          } else {
-            await database.query('UPDATE desktop_network_windows SET owner_pid=0 WHERE run_token=$1 AND device_id=$2', [row.run_token,deviceId]);
-            continue;
-          }
-        }
-        await database.query('DELETE FROM desktop_network_windows WHERE run_token=$1 AND device_id=$2', [row.run_token,deviceId]);
-      } catch { /* An unverified window continues to occupy its configuration. */ }
-    }
-  } finally { reconcilingNetwork = false; }
+        const { data } = await probe.post('/browser/pids/alive', { ids: [windowId] });
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+        const raw = data[windowId];
+        if (raw === undefined || raw === null || raw === 0) return false;
+        const pid = typeof raw === 'string' || typeof raw === 'number' ? Number(raw) : NaN;
+        return Number.isSafeInteger(pid) && pid >= 0 ? pid > 0 : null;
+      } catch (error) {
+        if (!localApi || !(error instanceof BitBrowserConnectionError)) return null;
+        stopped ??= confirmBitBrowserStopped().catch(() => false);
+        return await stopped ? false : null;
+      }
+    },
+    async closeWindow(windowId) { await openingApi.close(windowId); },
+  }).finally(() => { reconcilingNetwork = undefined; });
+  return reconcilingNetwork;
 }
 
 async function assignNetwork(run: TaskRun, resource: AccountResource, keepOpen: boolean, wait = false) {
@@ -176,14 +181,18 @@ const latestRefreshes = new Map<string, Map<string, RefreshEvent>>();
 async function networkAvailability(country: string): Promise<NetworkAvailability> {
   const [configured, { rows }, { rows: bound }, results] = await Promise.all([
     getNetworkPairs(database, country),
-    database.query('SELECT pair_key,country_code,account_id,device_id,window_id,run_token,retain_until FROM desktop_network_windows'),
+    database.query<WindowLease & { pair_key: string; server_time: string }>(`
+      SELECT n.pair_key,n.country_code,n.account_id,n.device_id,n.window_id,n.run_token,n.owner_pid,n.keep_open,n.retain_until,
+        to_jsonb(n)->'window_observation' AS window_observation, a.bitbrowser_window_seq AS window_seq,
+        (EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint AS server_time
+      FROM desktop_network_windows n LEFT JOIN email_accounts a
+        ON (a.country_code,a.id,a.bitbrowser_window_id,a.bitbrowser_device_id)=(n.country_code,n.account_id,n.window_id,n.device_id)`),
     database.query('SELECT id,registration_network_pair_key,bitbrowser_window_id,bitbrowser_window_seq,bitbrowser_device_id FROM email_accounts WHERE country_code=$1', [country]),
     database.query<{ pair_key: string; event: RefreshEvent; ready_at: Date | null }>(`SELECT r.pair_key,r.event,c.ready_at
       FROM desktop_network_refresh_results r LEFT JOIN desktop_network_refreshes c USING(pair_key) WHERE r.country_code=$1`, [country]).catch(() => null),
   ]);
   const pairs = configured.filter(isCompletePair);
   const occupancy = new Map(rows.map(row => [row.pair_key, row]));
-  const accounts = new Map(bound.map(row => [String(row.id), row]));
   const saved = new Map(results?.rows.map(row => [row.pair_key, row]));
   const refreshPairs = configured.flatMap((pair, index): RefreshPair[] => {
     if (!pair.refreshUrl) return [];
@@ -191,21 +200,12 @@ async function networkAvailability(country: string): Promise<NetworkAvailability
     if (!isCompletePair(pair)) return [{ key: `incomplete-${row}`, row, complete: false }];
     const key = networkPairKey(pair);
     const occupied = occupancy.get(key);
-    const local = occupied?.country_code === country && occupied.device_id === deviceId;
-    let usage: RefreshPair['occupancy'];
-    if (occupied) {
-      usage = {};
-      if (local) {
-        const account = accounts.get(String(occupied.account_id));
-        usage = { row: String(occupied.account_id), windowId: occupied.window_id ?? undefined,
-          windowSeq: account?.bitbrowser_window_id === occupied.window_id ? account?.bitbrowser_window_seq ?? undefined : undefined };
-      }
-    }
+    const usage = occupied && windowOccupancy(occupied, Number(occupied.server_time));
     const history = saved.get(key);
     const live = latestRefreshes.get(country)?.get(key);
     const current = live && (live.finishedAt ? live.startedAt >= (history?.event.startedAt ?? 0) : occupied?.run_token === live.runId);
     return [{ key, row, complete: true, refresh: current ? live : history?.event,
-      occupancy: usage,
+      occupancy: occupied?.country_code === country ? usage : usage && { state: usage.state },
       readyAt: occupied?.retain_until ? +new Date(occupied.retain_until) : history?.ready_at?.getTime(),
     }];
   });
@@ -1259,7 +1259,11 @@ countryHandler('bitbrowser:close', async (country, windowId: string) => {
       clearTimeout(timer);
       child.off('message', receive);
       if (error) reject(error);
-      else { publish(country, { type: 'window-closed', windowId }); resolve({ accepted: true }); }
+      else {
+        void reconcileNetworkWindows().catch(console.error);
+        publish(country, { type: 'window-closed', windowId });
+        resolve({ accepted: true });
+      }
     };
     const receive = (message: any) => {
       if (message.type === 'close-result' && message.requestId === requestId) {

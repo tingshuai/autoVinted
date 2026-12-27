@@ -52,7 +52,8 @@ export function MessageBar({ messages, refreshPairs, refreshError, tab, onTab, d
   const importFailed = messages.some(message => message.status === 'failed' || message.status === 'partial');
   const pairs = refreshPairs ?? [];
   const refreshCount = pairs.filter(pair => pair.refresh && !pair.refresh.finishedAt).length;
-  const refreshFailed = Boolean(refreshError) || pairs.some(({ refresh }) => refresh?.status.phase === 'failed' || refresh?.resultSaveFailed);
+  const refreshFailed = Boolean(refreshError) || pairs.some(({ occupancy, refresh }) =>
+    occupancy?.state === 'pending-verification' || refresh?.status.phase === 'failed' || refresh?.resultSaveFailed);
   const orderedPairs = pairs.toSorted((a, b) => refreshPriority(b) - refreshPriority(a) ||
     (b.refresh?.finishedAt ?? b.refresh?.startedAt ?? 0) - (a.refresh?.finishedAt ?? a.refresh?.startedAt ?? 0) || a.row - b.row);
   const CollapseIcon = dock === 'left' ? ChevronLeft : dock === 'right' ? ChevronRight : ChevronDown;
@@ -213,12 +214,15 @@ function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: b
   const inProgress = refresh && !refresh.finishedAt;
   const changed = status?.phase === 'changed';
   const verifiedChange = changed && status.before && status.after && status.before !== status.after;
-  const occupancyLabel = !pair.complete ? '待补全配置' : occupancy ? '占用中' : '空闲';
+  const pendingVerification = occupancy?.state === 'pending-verification';
+  const occupancyLabel = !pair.complete ? '待补全配置' : pendingVerification ? '待核实' : occupancy ? '占用中' : '空闲';
   const accountRow = occupancy?.row ?? (inProgress ? refresh.row : undefined);
   const label = status ? verifiedChange ? 'IP 已更换' : refreshLabels[status.phase] : occupancyLabel;
-  const tone = status?.phase === 'changed' ? 'done' : !status || status.phase === 'cooldown' ? 'waiting' : status.phase;
+  const tone = !status ? pendingVerification ? 'partial' : 'waiting' :
+    status.phase === 'changed' ? 'done' : status.phase === 'cooldown' ? 'waiting' : status.phase;
   const Icon = stepVisuals[tone].icon;
   const time = refresh ? new Date(refresh.finishedAt ?? refresh.startedAt) : undefined;
+  const lastChecked = occupancy?.lastCheckedAt ? new Date(occupancy.lastCheckedAt) : undefined;
   const readyAt = Math.max(pair.readyAt ?? 0, status && 'readyAt' in status ? status.readyAt ?? 0 : 0);
   return <article className="refresh-entry" data-pair-row={pair.row}>
     <button className="message-choice" type="button" aria-expanded={open} aria-controls={detailsId} onClick={() => setOpen(value => !value)}>
@@ -228,7 +232,8 @@ function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: b
         <span className="message-status" data-status={tone}>{label}</span>
       </span>
       <span className="refresh-entry-meta">
-        {status && <span>{occupancyLabel}</span>}
+        {status && <span className={pendingVerification ? 'message-status' : undefined}
+          data-status={pendingVerification ? 'partial' : undefined}>{occupancyLabel}</span>}
         {occupancy?.windowSeq && <span>窗口 #{occupancy.windowSeq}</span>}
         {occupancy?.windowId && !occupancy.windowSeq && <span className="refresh-window" title={occupancy.windowId}>窗口 {occupancy.windowId}</span>}
         {time && <time dateTime={time.toISOString()}>{time.toLocaleTimeString('zh-CN', { hour12: false })} {status?.phase === 'failed' ? '失败' : inProgress ? '开始' : '完成'}</time>}
@@ -238,6 +243,16 @@ function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: b
     </button>
     <div id={detailsId} hidden={!open}>
       {showDetails && open && <div className="refresh-details">
+        {occupancy && <>
+          {occupancy.deviceName && <div>占用设备 {occupancy.deviceName}</div>}
+          {occupancy.deviceId && <div>设备标识 <code>{occupancy.deviceId}</code></div>}
+          {occupancy.row && <div>账号 ID {occupancy.row}</div>}
+          {occupancy.windowId && <div>窗口 ID <code>{occupancy.windowId}</code></div>}
+          <div>最后核实 {lastChecked
+            ? <time dateTime={lastChecked.toISOString()} title={lastChecked.toISOString()}>{lastChecked.toLocaleString('zh-CN', { hour12: false })}</time>
+            : '暂无记录'}</div>
+          {pendingVerification && <div>等待所属设备确认窗口状态，配置暂不可用。</div>}
+        </>}
         {time && refresh ? <div>{refresh.finishedAt ? '最近一次刷新' : '本次刷新'} · 账号行 {refresh.row} · <time dateTime={time.toISOString()}>{time.toLocaleString('zh-CN', { hour12: false })}</time></div> :
           <div>{pair.complete ? '暂无 IP 刷新结果' : '请在系统配置中补全 SOCKS5'}</div>}
         {status && <RefreshDetails status={status} />}

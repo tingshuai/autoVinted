@@ -163,6 +163,7 @@
 @container (max-width: 760px) {
   .workbench-controls { justify-content: flex-start; }
   .workbench-actions { flex-wrap: wrap; }
+  .queue-network-status { text-align: start; }
   .mail-toolbar > div:first-child { flex-basis: 100%; }
   .mail-accounts-table .mail-actions { right: auto; box-shadow: none; }
   .mail-accounts-table tbody .mail-actions { position: static; }

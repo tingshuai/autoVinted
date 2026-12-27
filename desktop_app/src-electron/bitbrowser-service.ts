@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BitBrowserApi, BitBrowserConnectionError } from './adapters.js';
-import { requireWindowsClient } from './windows-clients.js';
+import { installedClientPath, requireWindowsClient, runNativePowerShell, savedClientPaths } from './windows-clients.js';
 
 const startups = new Map<string, Promise<void>>();
 
@@ -41,4 +41,12 @@ export async function ensureBitBrowser(api: BitBrowserApi) {
     startups.set(api.base, startup);
   }
   await startup;
+}
+
+export async function confirmBitBrowserStopped() {
+  if (process.platform !== 'win32') return false;
+  const clientPath = installedClientPath('bitbrowser', savedClientPaths().bitbrowser)
+    ?? installedClientPath('bitbrowser', process.env.BITBROWSER_EXE);
+  const { stdout } = await runNativePowerShell('check-bitbrowser-processes.ps1', { ClientPath: clientPath ?? '' }, 5_000);
+  return JSON.parse(stdout).stopped === true;
 }

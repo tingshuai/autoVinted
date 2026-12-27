@@ -57,6 +57,7 @@ export async function initializeNetworkConfig(db) {
     );
     ALTER TABLE desktop_network_windows ADD COLUMN IF NOT EXISTS retain_until TIMESTAMPTZ;
     ALTER TABLE desktop_network_windows ADD COLUMN IF NOT EXISTS device_id TEXT;
+    ALTER TABLE desktop_network_windows ADD COLUMN IF NOT EXISTS window_observation JSONB;
     UPDATE desktop_network_windows SET device_id='legacy-local' WHERE device_id IS NULL;
     ALTER TABLE desktop_network_windows ALTER COLUMN device_id SET NOT NULL;
     ALTER TABLE desktop_network_windows DROP CONSTRAINT IF EXISTS desktop_network_windows_window_id_key;

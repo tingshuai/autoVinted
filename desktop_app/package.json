@@ -77,6 +77,10 @@
       {
         "from": "scripts/find-windows-client.ps1",
         "to": "find-windows-client.ps1"
+      },
+      {
+        "from": "scripts/check-bitbrowser-processes.ps1",
+        "to": "check-bitbrowser-processes.ps1"
       }
     ],
     "win": {

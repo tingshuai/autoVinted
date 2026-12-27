@@ -4,6 +4,7 @@ import pg from 'pg';
 import { bindRegistrationNetwork, initializeNetworkConfig, networkPairKey, NoNetworkPair,
   reserveNetworkPair, saveNetworkPairs } from '../dist-electron/network-config.js';
 import { claimAutoAppeal, initializeAutoAppeals, recoverAutoAppeals, scheduleAutoAppeal } from '../dist-electron/auto-appeal.js';
+import { reconcileWindowLeases, windowOccupancy } from '../dist-electron/network-window-observation.js';
 
 const connection = {
   host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 45432), user: 'autovinted',
@@ -57,6 +58,49 @@ try {
   assert.deepEqual(new Set(leases.map(row => row.window_id)), new Set(['same-window']));
   assert.equal((await db.query('SELECT registration_network_pair_key FROM email_accounts WHERE id=1')).rows[0]
     .registration_network_pair_key, networkPairKey(pairA));
+
+  const leaseFor = async device => (await db.query('SELECT * FROM desktop_network_windows WHERE device_id=$1', [device])).rows[0];
+  const observer = {
+    deviceId: deviceA,
+    deviceName: 'WINDOWS-A',
+    active: () => false,
+    otherOwnerRunning: () => false,
+    windowRunning: async () => true,
+    closeWindow: async () => { assert.fail('A retained or unverified window must stay open'); },
+  };
+  const results = { status: 'fixture', finishedAt: 42 };
+  await db.query('INSERT INTO desktop_network_refresh_results VALUES($1,$2,$3)', ['GB', networkPairKey(pairA), results]);
+  await reconcileWindowLeases(db, observer);
+  const checked = await leaseFor(deviceA);
+  const current = windowOccupancy(checked, checked.window_observation.reportedAt);
+  assert.equal(current.state, 'in-use');
+  assert.equal(current.deviceName, 'WINDOWS-A');
+  assert.equal(current.windowId, 'same-window');
+  assert.equal(checked.owner_pid, 0);
+  assert.equal((await leaseFor(deviceB)).window_observation, null);
+  assert.equal(windowOccupancy(checked, checked.window_observation.reportedAt + 30_000).state, 'pending-verification');
+
+  await reconcileWindowLeases(db, { ...observer, windowRunning: async () => null });
+  const uncertain = await leaseFor(deviceA);
+  assert.equal(windowOccupancy(uncertain, uncertain.window_observation.reportedAt).state, 'pending-verification');
+  assert.equal(uncertain.window_observation.lastCheckedAt, current.lastCheckedAt);
+  await assert.rejects(reserveNetworkPair(db, 'GB', 1, 'same-window', randomUUID(), true,
+    undefined, undefined, deviceB), /另一台设备/);
+
+  const replacement = randomUUID();
+  await reconcileWindowLeases(db, { ...observer, windowRunning: async () => {
+    await reserveNetworkPair(db, 'GB', 1, 'same-window', replacement, true, undefined, undefined, deviceA);
+    return false;
+  } });
+  const currentLease = await leaseFor(deviceA);
+  assert.equal(currentLease.run_token, replacement);
+  assert.equal(windowOccupancy(currentLease, Date.now()).lastCheckedAt, undefined);
+  await reconcileWindowLeases(db, { ...observer, windowRunning: async () => false });
+  assert.equal(await leaseFor(deviceA), undefined);
+  assert.equal((await leaseFor(deviceB)).window_id, 'same-window');
+  assert.equal((await db.query('SELECT bitbrowser_window_id FROM email_accounts WHERE id=1')).rows[0].bitbrowser_window_id, 'same-window');
+  assert.deepEqual((await db.query('SELECT event FROM desktop_network_refresh_results')).rows[0].event, results);
+
   await db.query(`ALTER TABLE email_accounts ADD CONSTRAINT email_accounts_country_id UNIQUE(country_code,id);
     ALTER TABLE email_accounts ADD COLUMN fields JSONB NOT NULL DEFAULT '{"shop_status":{"value":"已封禁"}}'::jsonb`);
   await initializeAutoAppeals(db);
@@ -75,7 +119,7 @@ try {
     'pending');
   assert.equal((await db.query('SELECT state FROM desktop_auto_appeals WHERE id=$1', [otherJob.id])).rows[0].state,
     'running');
-  console.log('PASS: legacy ownership preserved; foreign device rejected; pair global; window ID device scoped; appeals claimed and recovered only by their device');
+  console.log('PASS: device isolation, global exclusivity, verified and stale observations, ambiguous window retention, late release guard, binding/history retention, and device-owned appeals');
 } finally {
   await db?.end();
   if (created) {

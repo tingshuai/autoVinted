@@ -392,10 +392,13 @@ export default function App() {
   </main>;
   const currentNetwork = network?.country === country ? network : undefined;
   const availability = currentNetwork?.availability;
-  const refreshError = currentNetwork?.failed ? '无法读取刷新链接状态' : availability?.refreshResultsUnavailable ? '无法读取已保存的刷新结果' : undefined;
+  const networkReadState = currentNetwork?.failed ? 'error' : availability ? 'ready' : 'loading';
+  const refreshError = networkReadState === 'error'
+    ? availability ? '无法读取刷新链接状态，以下为上次读取结果' : '无法读取刷新链接状态'
+    : availability?.refreshResultsUnavailable ? '无法读取已保存的刷新结果' : undefined;
   return <>
     <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry} online={onlineStatus.required}
-    networkAvailability={availability ?? emptyNetwork}
+    networkAvailability={availability ?? emptyNetwork} networkReadState={networkReadState}
     importingMail={importingMail} importEmail={importEmail} showImportFormat={() => setFormatHelp({ reason: '' })}
     importRevision={importRevision[country] ?? 0}
     messagePanel={{
@@ -418,7 +421,7 @@ export default function App() {
   </>;
 }
 
-function CountryWorkspace({ country, countries, setCountry, online, importingMail, importEmail, showImportFormat, importRevision, messagePanel, networkAvailability }: {
+function CountryWorkspace({ country, countries, setCountry, online, importingMail, importEmail, showImportFormat, importRevision, messagePanel, networkAvailability, networkReadState }: {
   country: string;
   countries: { code: string; name: string }[];
   setCountry: (country: string) => void;
@@ -429,6 +432,7 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
   importRevision: number;
   messagePanel: { dock: Dock; expanded: boolean; content: React.ReactNode };
   networkAvailability: NetworkAvailability;
+  networkReadState: 'loading' | 'ready' | 'error';
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [queue, setQueue] = useState('idle');
@@ -626,6 +630,23 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
     ? historicalNetwork.rows : undefined;
   const eligibleForQueue = (item: (typeof mail.emails)[number]) =>
     item.enabled && !rowActions[item.id] && registrationEligibility(item.fields)==='eligible';
+  const pendingVerification = networkAvailability.refreshPairs.filter(pair => pair.occupancy?.state === 'pending-verification').length;
+  let queueStartReason = '';
+  if (networkReadState === 'loading') queueStartReason = '正在读取网络配置状态';
+  else if (networkReadState === 'error') queueStartReason = '无法读取线上网络配置状态';
+  else if (!pairCount) queueStartReason = '请在系统配置中补全刷新链接和 SOCKS5';
+  else if (!networkAvailability.free) {
+    if (!pendingVerification) queueStartReason = '所有配置对均被占用';
+    else if (pendingVerification === pairCount) queueStartReason = `${pendingVerification} 对配置待核实`;
+    else queueStartReason = `${pairCount - pendingVerification} 对占用中，${pendingVerification} 对待核实`;
+  } else if (workbench.status === 'running') queueStartReason = '队列正在调度';
+  else if (workbench.status === 'stopping') queueStartReason = '已开始的任务正在收尾';
+  else if (queueCommand) queueStartReason = '正在处理调度请求';
+  else if (!workbench.pending.length && !mail.emails.some(eligibleForQueue)) {
+    if (dbStatus === '连接中') queueStartReason = '正在读取邮箱账号';
+    else if (dbStatus === '连接失败') queueStartReason = '无法读取邮箱账号';
+    else queueStartReason = '暂无可启动账号';
+  }
   const queuedIds = new Set(workbench.pending);
   const canSelect = (item: (typeof mail.emails)[number]) => eligibleForQueue(item) && !queuedIds.has(String(item.id));
   const selectableIds = visibleEmails.filter(canSelect).map(item=>String(item.id));
@@ -949,8 +970,8 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
             </div>
             <div className="workbench-actions" role="group" aria-label="队列调度">
               <Select className="concurrency-control" label="并发上限" value={String(effectiveConcurrency)} onChange={setConcurrency} data={pairCount ? Array.from({ length: pairCount }, (_, index) => String(index + 1)) : ['0']} disabled={!pairCount} allowDeselect={false} />
-              <Button variant="filled" color="green" disabled={workbench.status!=='idle' || queueCommand!==null || !effectiveConcurrency ||
-                !networkAvailability.free || (!workbench.pending.length && !mail.emails.some(eligibleForQueue))}
+              <Button variant="filled" color="green" disabled={Boolean(queueStartReason) || !effectiveConcurrency}
+                aria-describedby="queue-network-status"
                 onClick={()=>void runQueueCommand('start')}>启动队列</Button>
               <Button color="red" variant="light" disabled={workbench.status!=='running' || queueCommand!==null}
                 onClick={()=>void runQueueCommand('stop')}>停止调度</Button>
@@ -958,6 +979,11 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
                 loading={clearingQueue} onClick={()=>void clearWorkbenchQueue()}>清空队列</Button>
             </div>
           </div>
+          <Text id="queue-network-status" className="queue-network-status" role="status"
+            data-unavailable={networkReadState === 'error' || (networkReadState === 'ready' && !networkAvailability.free)}>
+            {networkReadState === 'ready' && <strong>{networkAvailability.free}/{pairCount} 可用</strong>}
+            {networkReadState === 'ready' && queueStartReason && ' · '}{queueStartReason}
+          </Text>
         </div>
 
         <SimpleGrid className="metrics" cols={5} spacing="sm">
