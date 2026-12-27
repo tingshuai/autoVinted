@@ -172,9 +172,12 @@ class DesktopStore:
                 """SELECT id,action,account_id,status,started_at,ended_at,recorder_id,detail,device,link_id
                    FROM jobs WHERE country=? ORDER BY rowid DESC LIMIT 250""", (country,))]
             links = [dict(row) for row in db.execute(
-                """SELECT l.id,l.label,l.ready_after,l.result,l.assigned_device,j.device,j.id AS job_id
+                """SELECT l.id,l.label,l.ready_after,l.result,l.assigned_device,j.device,j.id AS job_id,
+                          (j.id IS NULL AND COALESCE(json_extract(l.result,'$.status')='pending',0)) AS pending_verification
                    FROM refresh_links l LEFT JOIN jobs j ON j.link_id=l.id AND j.status='running'
                    WHERE l.country=? ORDER BY l.rowid""", (country,))]
+            for link in links:
+                link["pending_verification"] = bool(link["pending_verification"])
             imports = [dict(row) for row in db.execute(
                 """SELECT i.id,i.filename,i.created_at,count(a.id) AS count
                    FROM imports i LEFT JOIN accounts a ON a.import_id=i.id
@@ -250,6 +253,7 @@ class DesktopStore:
                 if job["action"] in NETWORK_ACTIONS:
                     cooldown_limit = now if job["action"] == "environment.refresh" else 2**62
                     links = db.execute("""SELECT * FROM refresh_links l WHERE country=? AND ready_after<=?
+                                          AND COALESCE(json_extract(l.result,'$.status'),'')<>'pending'
                                           AND NOT EXISTS (SELECT 1 FROM jobs WHERE link_id=l.id AND status='running')
                                           ORDER BY l.rowid""", (job["country"], cooldown_limit))
                     link = next((row for row in links if row["assigned_device"] in free), None)
@@ -265,19 +269,52 @@ class DesktopStore:
         with self.connection(write=True) as db:
             db.execute("UPDATE jobs SET recorder_id=? WHERE id=? AND status='running'", (run_id, job_id))
 
-    def finish(self, job_id, status, detail, now):
+    def finish(self, job_id, status, detail):
         if status not in TERMINAL:
             raise ValueError("Invalid terminal status")
         with self.connection(write=True) as db:
-            job = db.execute("""SELECT j.link_id,j.action,l.cooldown_seconds FROM jobs j LEFT JOIN refresh_links l
-                                ON l.id=j.link_id WHERE j.id=? AND j.status='running'""", (job_id,)).fetchone()
-            if job is None:
-                return
-            db.execute("UPDATE jobs SET status=?,detail=?,ended_at=? WHERE id=?",
+            db.execute("UPDATE jobs SET status=?,detail=?,ended_at=? WHERE id=? AND status='running'",
                        (status, detail, _now(), job_id))
-            if job["link_id"] and job["action"] == "environment.refresh":
-                db.execute("UPDATE refresh_links SET ready_after=?,result=? WHERE id=?",
-                           (now + job["cooldown_seconds"], json.dumps({"status": status, "at": now}), job["link_id"]))
+
+    def record_refresh_state(self, job_id, state, now, provider_cooldown):
+        if state not in {"pending", "verified", "not-sent"}:
+            raise ValueError("Invalid refresh state")
+        with self.connection(write=True) as db:
+            link = db.execute("""SELECT l.id,l.ready_after,l.cooldown_seconds,l.result
+                                 FROM refresh_links l JOIN jobs j ON j.link_id=l.id AND j.country=l.country
+                                 WHERE j.id=? AND j.action='environment.refresh' AND j.status='running'""",
+                              (job_id,)).fetchone()
+            if link is None:
+                raise DesktopReviewRequired("刷新任务已失去链接占用")
+            previous = json.loads(link["result"] or "{}")
+            if state == "pending" and previous.get("status") == "pending":
+                raise DesktopReviewRequired("上次刷新仍待核实")
+            if state != "pending" and (previous.get("status"), previous.get("job")) != ("pending", job_id):
+                raise DesktopReviewRequired("刷新结果与当前任务不匹配")
+            cooldown = max(provider_cooldown, link["cooldown_seconds"] if state == "verified" else 0)
+            ready_after = max(link["ready_after"], now + cooldown) if cooldown else link["ready_after"]
+            db.execute("UPDATE refresh_links SET ready_after=?,result=? WHERE id=?",
+                       (ready_after, json.dumps({"status": state, "job": job_id, "at": now}), link["id"]))
+
+    def refresh_link_for_review(self, country, link_id):
+        with self.connection() as db:
+            link = db.execute("""SELECT selector,result FROM refresh_links AS l WHERE id=? AND country=?
+                                  AND json_extract(result,'$.status')='pending'
+                                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE link_id=l.id AND status='running')""",
+                              (link_id, country)).fetchone()
+        if link is None:
+            raise DesktopReviewRequired("该刷新链接当前不可核实")
+        return dict(link)
+
+    def confirm_refresh_availability(self, country, link_id, pending_result, now, provider_cooldown):
+        with self.connection(write=True) as db:
+            result = json.dumps({"status": "inspected", "at": now, "job": json.loads(pending_result)["job"]})
+            changed = db.execute("""UPDATE refresh_links AS l SET ready_after=MAX(ready_after,?),result=?
+                                     WHERE id=? AND country=? AND result=?
+                                     AND NOT EXISTS (SELECT 1 FROM jobs WHERE link_id=l.id AND status='running')""",
+                                 (now + provider_cooldown, result, link_id, country, pending_result)).rowcount
+            if changed != 1:
+                raise DesktopReviewRequired("刷新链接状态已变化，请重新读取")
 
     def cancel_queued(self, country):
         with self.connection(write=True) as db:

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from vinted_automation.desktop_account import AccountBinding
-from vinted_automation.desktop_bridge import _inventory
+from vinted_automation.desktop_bridge import _inventory, _verify_refresh_link
 from vinted_automation.desktop_store import DesktopReviewRequired, DesktopStore
 
 
@@ -69,7 +70,7 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual((b["account_id"], b["device"]), (second, two))
         self.assertNotEqual(a["link"]["id"], b["link"]["id"])
         self.assertIsNone(self.store.claim([one, two, three], 100))
-        self.store.finish(a["id"], "blocked", "Fixture", 101)
+        self.store.finish(a["id"], "blocked", "Fixture")
         self.assertEqual(self.store.claim([one, two, three], 102)["account_id"], third)
 
     def test_cooldown_prevents_reuse_and_applies_to_bound_device(self):
@@ -79,10 +80,54 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.claim([one], 100))
         running = self.store.claim([one, two], 100)
         self.assertEqual(running["device"], two)
-        self.store.finish(running["id"], "passed", None, 101)
+        self.store.record_refresh_state(running["id"], "pending", 100, 0)
+        self.store.record_refresh_state(running["id"], "verified", 101, 0)
+        self.store.finish(running["id"], "blocked", "Device follow-up failed after the verified refresh")
         self.store.enqueue("GB", "environment.refresh", [])
         self.assertIsNone(self.store.claim([one, two], 400))
         self.assertEqual(self.store.claim([one, two], 401)["device"], two)
+
+    def test_pending_refresh_blocks_only_its_link_until_the_provider_page_is_read_back(self):
+        one, two = "a" * 24, "b" * 24
+        self.link(1, one)
+        self.link(2, two)
+        self.store.enqueue("GB", "environment.refresh", [])
+        job_a = self.store.claim([one, two], 100)
+        self.store.record_refresh_state(job_a["id"], "pending", 100, 0)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.refresh_link_for_review("GB", job_a["link"]["id"])
+        self.store.finish(job_a["id"], "blocked", "Response unavailable")
+
+        job_b_id, = self.store.enqueue("GB", "environment.refresh", [])
+        job_b = self.store.claim([one, two], 101)
+        self.assertEqual((job_b["id"], job_b["device"]), (job_b_id, two))
+        self.store.record_refresh_state(job_b_id, "pending", 101, 0)
+        self.store.record_refresh_state(job_b_id, "not-sent", 102, 0)
+        self.store.finish(job_b_id, "blocked", "Page was not loaded")
+        link_id = job_a["link"]["id"]
+        self.assertTrue(self.store.snapshot("GB")["links"][0]["pending_verification"])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.refresh_link_for_review("FR", link_id)
+
+        with patch("vinted_automation.actions.environment_refresh.WindowsChromeRefresh") as helper, \
+             patch("vinted_automation.desktop_bridge.time.time", return_value=103):
+            browser = helper.return_value
+            browser.last_result = {"page_loaded": True, "link_valid": True, "cooldown_notice_present": True,
+                                   "cooldown_seconds_remaining": 0}
+            with self.assertRaises(DesktopReviewRequired):
+                _verify_refresh_link(self.store, "GB", link_id)
+            browser.last_result["cooldown_seconds_remaining"] = 30
+            _verify_refresh_link(self.store, "GB", link_id)
+            browser.reload_existing.assert_not_called()
+        link_a, link_b = self.store.snapshot("GB")["links"]
+        self.assertFalse(link_a["pending_verification"])
+        self.assertEqual(link_a["ready_after"], 133)
+        self.assertEqual(json.loads(link_a["result"])["job"], job_a["id"])
+        self.assertFalse(link_b["pending_verification"])
+        self.assertEqual(link_b["ready_after"], 0)
+        self.store.enqueue("GB", "environment.refresh", [])
+        self.assertIsNone(self.store.claim([one], 132))
+        self.assertEqual(self.store.claim([one], 133)["device"], one)
 
     def test_uncertain_registration_needs_review_and_writeback_is_account_bound(self):
         account_id = self.archive(["first@example.test"])["ids"][0]

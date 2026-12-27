@@ -306,14 +306,28 @@ return "not_found"'''
 class WindowsChromeRefresh:
     """Operate on an existing Chrome tab via Windows UI Automation."""
 
-    def __init__(self, resources: WorkflowResources | None = None, *, selector: str | None = None):
+    def __init__(self, resources: WorkflowResources | None = None, *, selector: str | None = None,
+                 observe=None):
         self.resources = resources or WorkflowResources()
         self.selector = selector
+        self.observe = observe
         self.last_result = {}
         self.last_wait_seconds = 0
 
     def reload_existing(self) -> bool:
-        return self._run()
+        if self.observe is None:
+            return self._run()
+        self.observe("pending", 0)
+        verified = False
+        try:
+            verified = self._run()
+            return verified
+        finally:
+            cooldown = self.last_result.get("cooldown_seconds_remaining", 0)
+            if verified:
+                self.observe("verified", cooldown)
+            elif self.last_result.get("refresh_request_sent") is False:
+                self.observe("not-sent", cooldown)
 
     def inspect_existing_result(self) -> bool:
         return self._run(inspect_only=True)

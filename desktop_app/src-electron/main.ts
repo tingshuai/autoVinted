@@ -214,6 +214,10 @@ localHandler('add-link', (country, label, selector, cooldown, device) => {
   }
   return bridge('add-link', { country: countryCode(country), label, selector, cooldown, device });
 });
+localHandler('verify-link', (country, id) => {
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择刷新链接');
+  return bridge('verify-link', { country: countryCode(country), id });
+});
 
 localHandler('xinlan-connect', async (region: Region, uid, sign) => {
   if (!Object.hasOwn(xinlanRegions, region) || typeof uid !== 'string' || typeof sign !== 'string' ||

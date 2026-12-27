@@ -90,7 +90,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    accept_terms_authorized: bool = False,
                    account_row: int | None = None,
                    mailbox_code: str | None = None, on_recorded=None,
-                   refresh_selector: str | None = None, desktop_device: bool = False):
+                   refresh_selector: str | None = None, desktop_device: bool = False,
+                   on_refresh_state=None):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
     if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
@@ -150,7 +151,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 if browser_mode == "cua":
                     browser = environment_refresh.CUARefreshAck()
                 elif browser_mode == "windows-uia":
-                    browser = environment_refresh.WindowsChromeRefresh(selector=refresh_selector)
+                    browser = environment_refresh.WindowsChromeRefresh(selector=refresh_selector,
+                                                                      observe=on_refresh_state)
                 result = action_fn(action_run, wda_url=lease.url, udid=lease.udid,
                                    device_id=lease.device_id, browser=browser,
                                    client_factory=lambda _: client,

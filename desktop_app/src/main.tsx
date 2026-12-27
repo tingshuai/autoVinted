@@ -264,6 +264,11 @@ function App() {
                 <strong>{link.label}</strong><span>{data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}</span>
                 <span className="tag">{link.pending_verification ? '待核实' : link.job_id ? '占用中' : link.ready_after * 1000 > Date.now()
                   ? `冷却至 ${clock(new Date(link.ready_after * 1000).toISOString())}` : '空闲'}</span>
+                {Boolean(link.pending_verification && !link.job_id) &&
+                  <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
+                    await window.desktop.verifyLink(country, link.id);
+                    return '已读回授权页面的可刷新状态。';
+                  })}>核实状态</button>}
               </div>)}</div>
             </section>
           </div>

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -99,6 +100,43 @@ try {
     }
   } finally {
     db.close();
+  }
+  if (process.env.AUTOVINTED_TEST_DESKTOP_LINK_RECOVERY === '1') {
+    const browser = await playwright.chromium.launch({ channel: 'chrome', headless: false,
+      args: ['--force-renderer-accessibility'] });
+    const state = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    try {
+      const link = randomUUID();
+      const license = 'mock-refresh-license';
+      const selector = createHash('sha256').update(license).digest('hex');
+      const fixtureUrl = `https://rotate.changeip.cloud/backend/api_v1/proxy/change-ip?license=${license}`;
+      state.prepare(`INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device,result)
+                     VALUES (?,'GB','测试刷新链接',?,300,?,?)`)
+        .run(link, selector, 'a'.repeat(24), JSON.stringify({ status: 'pending', job: randomUUID() }));
+      const provider = await browser.newPage();
+      let loads = 0;
+      await provider.route('**/*', route => {
+        if (route.request().url() !== fixtureUrl) return route.abort();
+        loads++;
+        return route.fulfill({ contentType: 'text/html; charset=utf-8',
+          body: '<!doctype html><html lang="zh"><title>IP test fixture</title><main><p>链接有效</p><p>5 分 0 秒后可再次更换</p></main></html>' });
+      });
+      await provider.goto(fixtureUrl);
+      await provider.getByText('链接有效').waitFor();
+      await page.getByRole('button', { name: '系统配置', exact: true }).click();
+      await page.getByText('待核实', { exact: true }).waitFor();
+      await page.getByRole('button', { name: '核实状态', exact: true }).click();
+      await page.getByRole('status').filter({ hasText: '已读回授权页面的可刷新状态。' }).waitFor();
+      await page.getByText(/^冷却至 /).waitFor();
+      const verified = state.prepare('SELECT ready_after,result FROM refresh_links WHERE id=?').get(link);
+      assert.equal(JSON.parse(verified.result).status, 'inspected');
+      assert.ok(verified.ready_after >= Math.floor(Date.now() / 1000) + 290);
+      assert.equal(loads, 1);
+      console.log('The packaged workbench verified a pending refresh link in Chrome and saved the provider cooldown without reloading.');
+    } finally {
+      state.close();
+      await browser.close();
+    }
   }
   await page.getByRole('button', { name: '工作台', exact: true }).click();
   await page.screenshot({ path: path.join(data, 'workbench.png') });

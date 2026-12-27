@@ -93,10 +93,14 @@ def _run_phone(store, request, country):
             store.bind_recorder(job["id"], run_id)
             _output({"event": "recorder", "id": run_id})
 
+        def refresh_state(state, provider_cooldown):
+            store.record_refresh_state(job["id"], state, int(time.time()), provider_cooldown)
+
         result = execute_action(
             action, udid=device["udid"], account=account, desktop_device=True,
             google_account_source="desktop", account_row=binding.slot if binding else None,
-            on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None)
+            on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None,
+            on_refresh_state=refresh_state if action == "environment.refresh" else None)
     finally:
         active_account.reset(scope)
     return {"status": result["status"], "detail": result.get("page") or result.get("result"),
@@ -109,6 +113,26 @@ def _recorder_steps(run_id):
     base = os.environ.get("VINTED_TEST_DB_URL", "http://127.0.0.1:8765")
     with urlopen(base.rstrip("/") + "/steps?" + urlencode({"run_id": identity}), timeout=4) as response:
         return [{key: row[key] for key in ("seq", "action", "status", "duration_ms")} for row in json.load(response)]
+
+
+def _verify_refresh_link(store, country, link_id):
+    from .actions.environment_refresh import WindowsChromeRefresh
+    from .wda import WDAError
+
+    link = store.refresh_link_for_review(country, link_id)
+    browser = WindowsChromeRefresh(selector=link["selector"])
+    try:
+        browser.inspect_existing_result()
+    except WDAError as exc:
+        raise DesktopReviewRequired("请打开对应的授权刷新标签，再核实刷新状态") from exc
+    state = browser.last_result
+    cooldown = state.get("cooldown_seconds_remaining", 0)
+    timing_known = (state.get("cooldown_notice_present") and cooldown > 0) or (
+        state.get("can_refresh_now_present") and not state.get("cooldown_notice_present"))
+    if not (state.get("page_loaded") and state.get("link_valid") and timing_known
+            and not state.get("service_error_notice_present")):
+        raise DesktopReviewRequired("页面尚未明确显示可刷新或剩余冷却时间")
+    store.confirm_refresh_availability(country, link_id, link["result"], int(time.time()), cooldown)
 
 
 def dispatch(store, request):
@@ -134,7 +158,7 @@ def dispatch(store, request):
     if command == "claim":
         return store.claim(request["devices"], int(time.time()))
     if command == "finish":
-        return store.finish(request["id"], request["status"], request.get("detail"), int(time.time()))
+        return store.finish(request["id"], request["status"], request.get("detail"))
     if command == "cancel-queued":
         return store.cancel_queued(country)
     if command == "run-phone":
@@ -145,6 +169,8 @@ def dispatch(store, request):
         return _select_refresh_tab()
     if command == "add-link":
         return store.add_link(country, request["label"], request["selector"], request["cooldown"], request["device"])
+    if command == "verify-link":
+        return _verify_refresh_link(store, country, request["id"])
     if command == "save-review":
         return store.save_review(country, request["id"], request["result"])
     if command == "next-review":

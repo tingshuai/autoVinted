@@ -24,7 +24,7 @@ export type Job = { id: string; action: Action; country?: Country; account_id: n
   recorder_id: string | null; detail: string | null; device: string | null; link_id: string | null;
   status: JobStatus; started_at: string | null; ended_at: string | null; pending_verification?: boolean };
 export type Link = { id: string; label: string; ready_after: number; result: string | null;
-  device: string | null; job_id: string | null; assigned_device: string | null; pending_verification?: boolean };
+  device: string | null; job_id: string | null; assigned_device: string | null; pending_verification: boolean };
 export type Batch = { id: number; filename: string; created_at: string; count: number };
 export type Step = { seq: number; action: string; status: string; duration_ms: number | null };
 export type Snapshot = { accounts: Account[]; jobs: Job[]; links: Link[]; imports: Batch[];
@@ -43,4 +43,5 @@ export interface Desktop {
   review(country: Country, id: number): Promise<{ state: 'visible' | 'not-found'; checkedAt: string }>;
   listTabs(): Promise<string[]>;
   addLink(country: Country, label: string, selector: string, cooldown: number, device: string): Promise<void>;
+  verifyLink(country: Country, id: string): Promise<void>;
 }

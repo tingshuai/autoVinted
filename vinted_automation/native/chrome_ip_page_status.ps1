@@ -165,7 +165,8 @@ function Invoke-RefreshInWindow($window, [switch]$SelectTab) {
     $mutex = New-Object Threading.Mutex($false, "Local\AutoVinted-iOS-ChromeRefresh-$handle")
     $held = $false
     try {
-        try { $held = $mutex.WaitOne([TimeSpan]::FromMinutes(15)) }
+        $lockTimeout = if ($InspectOnly) { [TimeSpan]::FromSeconds(3) } else { [TimeSpan]::FromMinutes(15) }
+        try { $held = $mutex.WaitOne($lockTimeout) }
         catch [Threading.AbandonedMutexException] { $held = $true }
         if (!$held) { $result.outcome = 'chrome_busy'; return $true }
         if (!(Find-Page $window) -and (!$SelectTab -or !(Select-RefreshTab $window))) { return $false }

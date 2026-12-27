@@ -13,5 +13,6 @@ const api: Desktop = {
   review: (country, id) => ipcRenderer.invoke('ios:public-review', country, id),
   listTabs: () => ipcRenderer.invoke('ios:tabs'),
   addLink: (country, label, selector, cooldown, device) => ipcRenderer.invoke('ios:add-link', country, label, selector, cooldown, device),
+  verifyLink: (country, id) => ipcRenderer.invoke('ios:verify-link', country, id),
 };
 contextBridge.exposeInMainWorld('desktop', api);
