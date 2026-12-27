@@ -15,6 +15,14 @@ def label(value, visible=True):
     return f'<XCUIElementTypeStaticText label="{value}" visible="{str(visible).lower()}"/>'
 
 
+def bar(name, controls=""):
+    return f'<XCUIElementTypeNavigationBar name="{name}" visible="true">{controls}</XCUIElementTypeNavigationBar>'
+
+
+def contact(title, value, state):
+    return f'<XCUIElementTypeCell visible="true">{label(title)}{label(value)}{label(state)}</XCUIElementTypeCell>'
+
+
 class MobileAccountReviewTests(TestCase):
     def test_profile_and_current_wallet_disclosure_are_verified_before_returning_a_provider(self):
         client = Mock()
@@ -29,6 +37,49 @@ class MobileAccountReviewTests(TestCase):
         result = run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop")
         self.assertEqual(result, {"account_status": None, "payment_method": "VintedPay"})
         self.assertEqual(client.request.call_count, 2)
+
+    def test_selects_the_first_verified_account_status_after_reading_the_wallet(self):
+        profile = f'<tree>{label("my.shop")}{button("Settings, Action needed")}{button("Vinted Balance")}</tree>'
+        for test_email, phone_state, notice, expected_status in [
+            ("member@example.test", "Verified", "Verify your identity", "待验证身份ID"),
+            ("member@example.test", "Not verified", "Verify your identity", "待验证手机号"),
+            ("other@example.test", "Not verified", "Verify your identity", None),
+            ("member@example.test", "Not verified", "Confirm your email", "待验证邮箱"),
+            ("member@example.test", "Not verified", "Your account is blocked", "已封禁"),
+        ]:
+            with self.subTest(mailbox_matches=test_email.startswith("member"), phone=phone_state, notice=notice):
+                client = Mock()
+                client.source.side_effect = [
+                    f'<tree>{button("Profile")}</tree>',
+                    profile,
+                    f'<tree>{bar("Vinted Balance", button("Back"))}'
+                    f'{label("Vinted Balance is managed by MongoPay")}{button("Activate balance")}</tree>',
+                    profile,
+                    f'<tree>{bar("Settings")}{button("Security")}</tree>',
+                    f'<tree>{bar("Security")}{button("Password")}{label(notice)}'
+                    f'{contact("Email", test_email, "Verified")}'
+                    f'{contact("Phone number", "Phone suffix", phone_state)}</tree>',
+                ]
+                recorder = Mock(step=Mock(side_effect=lambda *args: nullcontext("step")))
+                result = run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop",
+                             email="member@example.test")
+                self.assertEqual(result, {"account_status": expected_status, "payment_method": "MongoPay"})
+                self.assertEqual(client.request.call_count, 5)
+
+    def test_verified_label_outside_any_contact_row_does_not_authorize_phone_status(self):
+        client = Mock()
+        client.source.side_effect = [
+            f'<tree>{button("Profile")}</tree>',
+            f'<tree>{label("my.shop")}{button("Settings")}</tree>',
+            f'<tree>{bar("Settings")}{button("Security")}</tree>',
+            f'<tree>{bar("Security")}{label("Verified")}{label("member@example.test")}'
+            f'{label("Verify your phone number")}</tree>',
+        ]
+        recorder = Mock(step=Mock(side_effect=lambda *args: nullcontext("step")))
+        result = run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop",
+                     email="member@example.test")
+        self.assertIsNone(result["account_status"])
+        self.assertEqual(client.request.call_count, 3)
 
     def test_profile_with_different_punctuation_cannot_authorize_review(self):
         client = Mock()

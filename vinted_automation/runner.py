@@ -92,7 +92,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    account_row: int | None = None,
                    mailbox_code: str | None = None, on_recorded=None,
                    refresh_selector: str | None = None, desktop_device: bool = False,
-                   on_refresh_state=None, review_shop_name: str | None = None, on_review_result=None):
+                   on_refresh_state=None, review_shop_name: str | None = None,
+                   review_email: str | None = None, on_review_result=None):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
     if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
@@ -100,7 +101,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     if action_id == "vinted.password_number" and (
             account_row is None or account_row < WorkflowResources().tencent_first_data_row):
         raise ValueError("vinted.password_number requires a valid explicit --account-row")
-    if action_id == "vinted.account_review" and (not desktop_device or not review_shop_name or on_review_result is None):
+    if action_id == "vinted.account_review" and (
+            not desktop_device or not review_shop_name or not review_email or on_review_result is None):
         raise ValueError("The mobile account review requires a selected desktop account and iPhone")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     if browser_mode is None:
@@ -199,7 +201,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     action_run, client, account_index=account_index, account_row=account_row,
                     action_id=label, resources=WorkflowResources(), amg_api_url=lease.amg_api_url)
             elif action_id == "vinted.account_review":
-                result = action_fn(action_run, client, bundle_id=bundle_id, store_name=review_shop_name)
+                result = action_fn(action_run, client, bundle_id=bundle_id,
+                                   store_name=review_shop_name, email=review_email)
             elif action_id == "vinted.safari_register":
                 if resume_registration and account_row is None:
                     raise ValueError("Resuming Task 3.1 requires the explicit --account-row")

@@ -308,8 +308,8 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.claim([alternate], 100))
         self.assertEqual(self.store.claim([alternate, target], 100)["device"], target)
         with self.assertRaises(DesktopReviewRequired):
-            self.store.mobile_review_name("GB", job_id, alternate)
-        self.assertEqual(self.store.mobile_review_name("GB", job_id, target), "my.shop")
+            self.store.mobile_review_identity("GB", job_id, alternate)
+        self.assertEqual(self.store.mobile_review_identity("GB", job_id, target), ("my.shop", "first@example.test"))
         self.store.bind_recorder(job_id, "fixture-run")
         with self.assertRaises(DesktopReviewRequired):
             self.store.record_mobile_review("GB", job_id, "myshop", "fixture-run", "已封禁", None)
@@ -322,3 +322,13 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(rows[account_id]["payment_method"], "VintedPay")
         self.assertTrue(rows[account_id]["mobile_reviewed_at"])
         self.assertIsNone(rows[other_id]["mobile_reviewed_at"])
+
+        next_job, = self.store.enqueue("GB", "vinted.account_review", [account_id], target)
+        self.assertEqual(self.store.claim([target], 101)["id"], next_job)
+        self.store.bind_recorder(next_job, "next-fixture-run")
+        self.store.record_mobile_review("GB", next_job, "my.shop", "next-fixture-run", "待验证手机号", "MongoPay")
+        self.store.finish(next_job, "passed", "fixture")
+        rows = {row["id"]: row for row in self.store.snapshot("GB")["accounts"]}
+        self.assertEqual(rows[account_id]["shop_status"], "待验证手机号")
+        self.assertEqual(rows[account_id]["payment_method"], "MongoPay")
+        self.assertIsNone(rows[other_id]["payment_method"])

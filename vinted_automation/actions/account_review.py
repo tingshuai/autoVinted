@@ -13,15 +13,29 @@ from .errors import HumanRequired
 _ACCOUNT_NOTICES = {
     "verify your email": "待验证邮箱",
     "confirm your email": "待验证邮箱",
+    "email not verified": "待验证邮箱",
+    "you haven't confirmed your email": "待验证邮箱",
     "verify your phone number": "待验证手机号",
+    "add a phone number": "待验证手机号",
+    "add your phone number": "待验证手机号",
+    "phone number not verified": "待验证手机号",
     "verify your identity": "待验证身份ID",
+    "identity verification required": "待验证身份ID",
     "your account is blocked": "已封禁",
     "your account has been suspended": "已封禁",
 }
 _WALLET = {"balance", "vinted balance", "wallet"}
+_SETTINGS = {"settings", "设置"}
+_ACCOUNT_SETTINGS = {"security", "account settings", "安全", "账号设置"}
+_PROFILE = {"profile", "个人主页", "个人资料"}
+_EMAIL = {"email", "email address"}
+_PHONE = {"phone number", "mobile number"}
+_EMAIL_ADDRESS = re.compile(r"[\w.!#$%&'*+/=?^_\x60{|}~-]+@[\w.-]+\.[\w-]+")
 _PROVIDER = re.compile(
-    r"\bvinted balance (?:is )?(?:being )?managed by\s+(vinted\s*pay|mango\s*pay)\b", re.IGNORECASE
+    r"\bvinted balance (?:is )?(?:being )?managed by\s+(vinted\s*pay|mango\s*pay|mongo\s*pay)\b",
+    re.IGNORECASE,
 )
+_PROVIDER_NAMES = {"vintedpay": "VintedPay", "mangopay": "MangoPay", "mongopay": "MongoPay"}
 
 
 def username_key(value):
@@ -60,6 +74,26 @@ def _button(nodes, names):
     return None
 
 
+def _navigation(nodes, names):
+    bars = [node for node in nodes if node.tag == "XCUIElementTypeNavigationBar"
+            and _labels(node) & names]
+    return bars[0] if len(bars) == 1 else None
+
+
+def _wait_for_screen(client, names, timeout, sleep, required_controls=None):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        nodes = _visible(client)
+        if _navigation(nodes, names) is not None and (
+            required_controls is None or _button(nodes, required_controls) is not None
+        ):
+            return nodes
+        if "已封禁" in _notices(nodes):
+            return nodes
+        sleep(0.4)
+    return []
+
+
 def _tap(client, node):
     x, y, width, height = (float(node.get(key, "0")) for key in ("x", "y", "width", "height"))
     if width <= 0 or height <= 0:
@@ -75,13 +109,67 @@ def _notices(nodes):
 
 
 def _wallet_provider(nodes):
-    providers = {"VintedPay" if value.casefold().startswith("vinted") else "MangoPay"
+    providers = {_PROVIDER_NAMES["".join(value.split()).casefold()]
                  for node in nodes if node.tag == "XCUIElementTypeStaticText"
                  for text in _labels(node) for value in _PROVIDER.findall(" ".join(text.split()))}
     return next(iter(providers)) if len(providers) == 1 else None
 
 
-def run(run, client, *, bundle_id, store_name, timeout=30, sleep=time.sleep):
+def _contact_evidence(nodes, email):
+    expected_email = email.strip().casefold()
+    verified = set()
+    pending = set()
+    for node in nodes:
+        if node.tag not in {"XCUIElementTypeCell", "XCUIElementTypeButton", "XCUIElementTypeStaticText"}:
+            continue
+        labels = set()
+        for child in node.iter():
+            if child.get("visible") in {"true", "1"}:
+                for label_text in _labels(child):
+                    labels.update(piece.strip() for piece in re.split(r"[,\n]", label_text))
+        has_email_field = bool(labels & _EMAIL)
+        has_phone_field = bool(labels & _PHONE)
+        if has_email_field == has_phone_field:
+            continue
+        addresses = {address for label_text in labels for address in _EMAIL_ADDRESS.findall(label_text)}
+        field = "待验证邮箱" if has_email_field else "待验证手机号"
+        if has_email_field and addresses and addresses != {expected_email}:
+            continue
+        if labels & {"not verified", "unverified", "verify", "not added"}:
+            pending.add(field)
+        elif "verified" in labels and (has_phone_field or addresses == {expected_email}):
+            verified.add(field)
+    return pending, verified - pending
+
+
+def _verification_status(notices, email_verified, phone_verified):
+    if "已封禁" in notices:
+        return "已封禁"
+    if "待验证邮箱" in notices:
+        return "待验证邮箱"
+    if email_verified and "待验证手机号" in notices:
+        return "待验证手机号"
+    if email_verified and phone_verified and "待验证身份ID" in notices:
+        return "待验证身份ID"
+    return None
+
+
+def _account_settings(client, nodes, timeout, sleep):
+    settings = _button(nodes, _SETTINGS)
+    if settings is None:
+        return []
+    _tap(client, settings)
+    nodes = _wait_for_screen(client, _SETTINGS, timeout, sleep, required_controls=_ACCOUNT_SETTINGS)
+    if "已封禁" in _notices(nodes):
+        return nodes
+    security = _button(nodes, _ACCOUNT_SETTINGS)
+    if security is None:
+        return []
+    _tap(client, security)
+    return _wait_for_screen(client, _ACCOUNT_SETTINGS, timeout, sleep)
+
+
+def run(run, client, *, bundle_id, store_name, email="", timeout=30, sleep=time.sleep):
     expected = username_key(store_name)
     if not expected:
         raise ValueError("Mobile review requires a verified shop name")
@@ -89,7 +177,7 @@ def run(run, client, *, bundle_id, store_name, timeout=30, sleep=time.sleep):
         client.launch(bundle_id)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            profile = _button(_visible(client), {"profile", "个人主页", "个人资料"})
+            profile = _button(_visible(client), _PROFILE)
             if profile is not None:
                 _tap(client, profile)
                 break
@@ -105,7 +193,7 @@ def run(run, client, *, bundle_id, store_name, timeout=30, sleep=time.sleep):
         while time.monotonic() < deadline:
             nodes = _visible(client)
             profile_ready = any(_button(nodes, {name}) is not None
-                                for name in _WALLET | {"settings", "view my profile", "设置"})
+                                for name in _WALLET | _SETTINGS | {"view my profile"})
             names = [node for node in nodes if node.tag == "XCUIElementTypeStaticText" and expected in _values(node)]
             if profile_ready and len(names) == 1:
                 verified_by = "accessibility"
@@ -125,23 +213,56 @@ def run(run, client, *, bundle_id, store_name, timeout=30, sleep=time.sleep):
         run.record_evidence(step, {"identity_matches_selected_shop": True, "shop_name_recorded": False,
                                    "identity_check": verified_by})
 
-    with run.step("Read explicit account notices and the wallet provider disclosure") as step:
-        notices = _notices(nodes)
+    notices = _notices(nodes)
+    subpage_timeout = min(timeout, 12)
+    on_profile = True
+    with run.step("Read the wallet provider disclosure without changing the wallet") as step:
         provider = None
         wallet = _button(nodes, _WALLET)
-        if wallet is not None and not notices:
+        if wallet is not None and "已封禁" not in notices:
             _tap(client, wallet)
-            deadline = time.monotonic() + min(timeout, 12)
+            on_profile = False
+            deadline = time.monotonic() + subpage_timeout
             while time.monotonic() < deadline:
-                current = _visible(client)
-                if any(_labels(node) & _WALLET for node in current if node.tag in {
+                nodes = _visible(client)
+                if "已封禁" in _notices(nodes):
+                    notices.add("已封禁")
+                    break
+                if any(_labels(node) & _WALLET for node in nodes if node.tag in {
                         "XCUIElementTypeStaticText", "XCUIElementTypeNavigationBar"}):
-                    provider = _wallet_provider(current)
+                    provider = _wallet_provider(nodes)
                 if provider:
                     break
                 sleep(0.5)
-        status = next(iter(notices)) if len(notices) == 1 else None
-        run.record_evidence(step, {"explicit_status": status, "payment_provider": provider,
-                                   "wallet_entry_visible": wallet is not None,
-                                   "account_or_wallet_changed": False})
+        run.record_evidence(step, {"payment_provider": provider, "wallet_entry_visible": wallet is not None})
+
+    with run.step("Read verification notices on the selected account's settings") as step:
+        settings_nodes = []
+        if "已封禁" not in notices:
+            wallet_bar = _navigation(nodes, _WALLET)
+            if wallet_bar is not None:
+                back = _button(list(wallet_bar.iter())[1:], {"back"} | _PROFILE)
+                if back is not None and back.get("visible") in {"true", "1"}:
+                    _tap(client, back)
+                    deadline = time.monotonic() + subpage_timeout
+                    while time.monotonic() < deadline:
+                        nodes = _visible(client)
+                        if _button(nodes, _SETTINGS) is not None and (
+                            _navigation(nodes, _PROFILE) is not None or
+                            any(expected in _values(node) for node in nodes if node.tag == "XCUIElementTypeStaticText")
+                        ):
+                            on_profile = True
+                            break
+                        sleep(0.4)
+            if on_profile:
+                settings_nodes = _account_settings(client, nodes, subpage_timeout, sleep)
+            notices |= _notices(settings_nodes)
+        pending, verified = _contact_evidence(settings_nodes, email)
+        notices |= pending
+        email_verified = "待验证邮箱" in verified
+        phone_verified = "待验证手机号" in verified
+        status = _verification_status(notices, email_verified, phone_verified)
+        run.record_evidence(step, {"explicit_status": status, "verification_notices": sorted(notices),
+                                   "account_settings_reached": _navigation(settings_nodes, _ACCOUNT_SETTINGS) is not None,
+                                   "selected_email_verified": email_verified, "phone_verified": phone_verified})
     return {"account_status": status, "payment_method": provider}

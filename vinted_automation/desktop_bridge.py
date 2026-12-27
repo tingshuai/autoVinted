@@ -155,8 +155,8 @@ def _execute_phone_job(store, job, country, mailbox):
     if device is None:
         raise DesktopReviewRequired("执行前目标 iPhone 的隧道或 XCTest 服务未就绪")
     action = job["action"]
-    review_name = (store.mobile_review_name(country, job["id"], device["id"])
-                   if action == "vinted.account_review" else None)
+    review_name, review_email = (store.mobile_review_identity(country, job["id"], device["id"])
+                                 if action == "vinted.account_review" else (None, None))
     binding = (AccountBinding(store, country, job["account_id"], action, mailbox,
                               f"no-reply@{SITES[country].removeprefix('www.')}")
                if job["account_id"] and review_name is None else None)
@@ -187,7 +187,8 @@ def _execute_phone_job(store, job, country, mailbox):
             google_account_source="desktop", account_row=binding.slot if binding else None,
             on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None,
             on_refresh_state=refresh_state if action == "environment.refresh" else None,
-            review_shop_name=review_name, on_review_result=reviewed if review_name else None)
+            review_shop_name=review_name, review_email=review_email,
+            on_review_result=reviewed if review_name else None)
     finally:
         active_account.reset(scope)
     detail = result.get("page") or result.get("result")

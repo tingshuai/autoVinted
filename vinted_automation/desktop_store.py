@@ -339,20 +339,20 @@ class DesktopStore:
                              (job_id, country)).fetchone()
         return row["recorder_id"] if row else None
 
-    def mobile_review_name(self, country, job_id, device):
+    def mobile_review_identity(self, country, job_id, device):
         with self.connection() as db:
-            row = db.execute("""SELECT a.shop_name FROM jobs j JOIN accounts a ON a.id=j.account_id
+            row = db.execute("""SELECT a.shop_name,a.email FROM jobs j JOIN accounts a ON a.id=j.account_id
                                 WHERE j.id=? AND j.country=? AND a.country=j.country AND a.enabled=1
                                 AND j.device=? AND j.status='running' AND j.action='vinted.account_review'""",
                              (job_id, country, device)).fetchone()
         if row is None or not row["shop_name"]:
             raise DesktopReviewRequired("选中的复查任务缺少已核实的店铺名")
-        return row["shop_name"]
+        return row["shop_name"], row["email"]
 
     def record_mobile_review(self, country, job_id, shop_name, run_id, status, payment):
         if status not in {None, "待验证邮箱", "待验证手机号", "待验证身份ID", "已封禁"}:
             raise ValueError("Unknown Vinted account status")
-        if payment not in {None, "MangoPay", "VintedPay"}:
+        if payment not in {None, "MangoPay", "MongoPay", "VintedPay"}:
             raise ValueError("Unknown Vinted wallet provider")
         with self.connection(write=True) as db:
             row = db.execute("""SELECT a.id,a.fields FROM jobs j JOIN accounts a ON a.id=j.account_id

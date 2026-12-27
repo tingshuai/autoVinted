@@ -11,7 +11,7 @@ export const actions = {
   'vinted.google_register': { label: 'App 注册', hint: '在 Vinted App 注册所选账号', account: true, requiresDevice: false },
   'vinted.safari_register': { label: 'Safari 注册', hint: '在 Safari 隐身模式注册所选账号', account: true, requiresDevice: false },
   'vinted.password_number': { label: '密码与编号', hint: '维护所选账号及 AMG 当前备份', account: true, requiresDevice: true },
-  'vinted.account_review': { label: 'App 账号复查', hint: '核对指定 iPhone 当前登录的店铺和支付服务商', account: true, requiresDevice: true },
+  'vinted.account_review': { label: 'App 账号复查', hint: '核对指定 iPhone 当前登录的店铺、验证状态和支付服务商', account: true, requiresDevice: true },
 } as const;
 export type Action = keyof typeof actions;
 export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
