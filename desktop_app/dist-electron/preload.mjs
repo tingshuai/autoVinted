@@ -20,7 +20,7 @@ contextBridge.exposeInMainWorld('desktop', {
     setShopStatus: (id, shopStatus, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
     updateRefreshUrl: (id, refreshUrl, country = 'GB') => ipcRenderer.invoke('email-accounts:update-refresh-url', country, id, refreshUrl),
     deleteEmailAccount: (id, country = 'GB') => ipcRenderer.invoke('email-accounts:delete', country, id),
-    importEmailFile: (filename, contents, country = 'GB', id) => ipcRenderer.invoke('email-accounts:import', country, filename, contents, id),
+    importEmailFile: (filename, contents, country = 'GB', id, connection) => ipcRenderer.invoke('email-accounts:import', country, filename, contents, id, connection),
     onImportProgress: (callback) => {
         const listener = (_event, progress) => callback(progress);
         ipcRenderer.on('email-accounts:import-progress', listener);

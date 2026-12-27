@@ -4,7 +4,7 @@
 
 在没有预装 Python 和开发环境的 Windows 上从官网候选地址下载安装包。将心蓝和比特浏览器放在自定义目录，核对自动发现及「本机客户端」手动选择。用有 HTTP API 插件权限的心蓝测试账号和授权的测试邮箱，从「导入 TXT」执行完整导入。核对线上账号与批次、心蓝 API 和桌面分组，退出并重新登录验证数据保留。原名和改名的相同文件均应复用首次导入的批次。
 
-可由 `desktop_app/scripts/packaged-online-import.mjs` 驱动实际界面。提供已安装的 `AUTOVINTED_PACKAGED_EXE`、受保护的 `AUTOVINTED_OPERATOR_PASSWORD_FILE`、专用的 `AUTOVINTED_ONLINE_IMPORT_PROFILE`、`AUTOVINTED_ONLINE_IMPORT_FILE` 和 `AUTOVINTED_ONLINE_EVIDENCE_DIR`。先为测试环境配置心蓝凭据。记录 Windows 测试环境、官网候选包 SHA-256 和实际导入结果。完成后切换官网固定地址，重新下载并核对 SHA-256 和分段响应。
+可由 `desktop_app/scripts/packaged-online-import.mjs` 驱动实际界面。提供已安装的 `AUTOVINTED_PACKAGED_EXE`、受保护的 `AUTOVINTED_OPERATOR_PASSWORD_FILE`、专用的 `AUTOVINTED_ONLINE_IMPORT_PROFILE`、`AUTOVINTED_ONLINE_IMPORT_FILE` 和 `AUTOVINTED_ONLINE_EVIDENCE_DIR`。首次连接验收设置 `AUTOVINTED_ONLINE_CONNECT_XINLAN=1`，使用全新用户数据目录和已登录且有 HTTP API 授权的心蓝。分别核对 MS 邮箱辅助插件总开关原来关闭和原来启用时的回执。提供另一份新的 `AUTOVINTED_ONLINE_SECOND_IMPORT_FILE` 验证重启后复用。记录 Windows 测试环境、官网候选包 SHA-256 和实际导入结果。完成后切换官网固定地址，重新下载并核对 SHA-256 和分段响应。
 
 ## v0.1.1 更新（2026-12-26）
 

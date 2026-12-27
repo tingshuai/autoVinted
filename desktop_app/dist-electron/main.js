@@ -1,5 +1,6 @@
 import { syncStoredXinlanAccounts } from './xinlan-inventory.js';
-import { prepareXinlanImport } from './xinlan-client.js';
+import { prepareXinlanImport, XinlanConnectionNeeded } from './xinlan-client.js';
+import { BhMailerApi } from './bhmailer-api.js';
 import { verifyXinlanDesktopGroup } from './xinlan-settings-ui.js';
 import { readXinlanSourceMembers, xinlanSourceGroup } from './xinlan-groups.js';
 import { archiveNewEmails, initializeEmailImportIdentity, planEmailImport, prepareEmailSource, withEmailImportLock } from './email-import.js';
@@ -1077,7 +1078,7 @@ countryHandler('email-accounts:delete', async (country, id) => {
         client.release();
     }
 });
-ipcMain.handle('email-accounts:import', async (event, country, filename, input, id) => {
+ipcMain.handle('email-accounts:import', async (event, country, filename, input, id, connection) => {
     let step = 'prepare';
     const report = (status, detail) => {
         if (!id || event.sender.isDestroyed())
@@ -1089,8 +1090,8 @@ ipcMain.handle('email-accounts:import', async (event, country, filename, input, 
         report('running');
     };
     report('running');
+    const source = prepareEmailSource(country, filename, input);
     await requireCountry(country);
-    const source = prepareEmailSource(country, input);
     return withEmailImportLock(database, async (client) => {
         const plan = await planEmailImport(client, country, source);
         const result = { imported: 0, skipped: plan.skipped, resumed: 0, verified: 0, groupVerified: 0, desktopVerified: 0 };
@@ -1102,6 +1103,10 @@ ipcMain.handle('email-accounts:import', async (event, country, filename, input, 
                 report('skipped', phase === 'archive' && plan.batch ? `复用原批次 #${plan.batch.id}` : '没有新增邮箱或待同步步骤');
             }
             return result;
+        }
+        if (!connection && !BhMailerApi.fromEnv()) {
+            report('waiting', '等待连接心蓝');
+            return { ...result, connectionRequired: {} };
         }
         let importId = plan.batch ? Number(plan.batch.id) : undefined;
         if (importId) {
@@ -1115,6 +1120,8 @@ ipcMain.handle('email-accounts:import', async (event, country, filename, input, 
             result.groupName = groupName;
             let members;
             if (plan.kind === 'desktop') {
+                if (connection)
+                    await prepareXinlanImport(undefined, undefined, connection);
                 for (const phase of ['prepare', 'sourceGroup', 'archive', 'inventory', 'membership']) {
                     step = phase;
                     report('skipped', phase === 'archive' ? `复用原批次 #${importId}` : '本批次已完成心蓝 API 核对');
@@ -1127,7 +1134,7 @@ ipcMain.handle('email-accounts:import', async (event, country, filename, input, 
                 result.preflight = await prepareXinlanImport(groupName, () => {
                     report('done', '辅助邮箱设置和 HTTP API 已确认');
                     advance('sourceGroup');
-                });
+                }, connection);
                 report('done', groupName);
                 if (!importId) {
                     advance('archive');
@@ -1186,6 +1193,10 @@ ipcMain.handle('email-accounts:import', async (event, country, filename, input, 
         }
         catch (error) {
             const reason = error instanceof Error ? error.message : '导入失败';
+            if (error instanceof XinlanConnectionNeeded || connection && step === 'prepare') {
+                report('waiting', reason);
+                return { ...result, connectionRequired: { detail: reason, allowManual: error instanceof XinlanConnectionNeeded && error.allowManual } };
+            }
             report('failed', reason);
             if (!importId)
                 throw error;

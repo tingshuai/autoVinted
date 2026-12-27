@@ -28,14 +28,23 @@ async function runXinlanUi(client: string, resultPath: string, parameters: Recor
   return JSON.parse(await readFile(resultPath, 'utf8'));
 }
 
-export async function verifyXinlanLiveSettings(client: string, groupName?: string) {
+export async function verifyXinlanLiveSettings(client: string, { groupName, credentialTarget, enableMsHelper }: {
+  groupName?: string; credentialTarget?: string; enableMsHelper?: boolean;
+} = {}) {
   const directory = receiptDirectory();
   await mkdir(directory, { recursive: true });
   const resultPath = path.join(directory, randomUUID() + '.json');
-  const receipt = await runXinlanUi(client, resultPath, groupName ? { Group: groupName } : {}).catch(error => {
+  const parameters: Record<string, string> = {};
+  if (groupName) parameters.Group = groupName;
+  if (credentialTarget) parameters.CredentialTarget = credentialTarget;
+  if (enableMsHelper) parameters.EnableMsHelper = '1';
+  const receipt = await runXinlanUi(client, resultPath, parameters).catch(error => {
     throw new Error(`心蓝设置确认失败：${error.message}。未执行导入。`);
   });
   const rows = receipt.checklist;
+  if (enableMsHelper && receipt.msHelperEnable?.after !== 1) {
+    throw new Error('MS 邮箱辅助插件总开关回读未通过，未执行导入。');
+  }
   if (receipt.ok !== true || receipt.source !== 'live-controls' || !Array.isArray(rows)
       || rows.length !== Object.keys(expected).length
       || new Set(rows.map(row => row.id)).size !== rows.length

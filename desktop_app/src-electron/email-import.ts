@@ -1,7 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Pool, PoolClient } from 'pg';
 import { fieldValue, registrationEligibility } from './registration-eligibility.js';
-import { parseTxt, toStructuredAccount, type StructuredAccount } from './shared.js';
+import { validateEmailImport } from './email-import-format.js';
+import { toStructuredAccount, type StructuredAccount } from './shared.js';
 
 const importLock = 631292703;
 const emailKey = (email: string) => email.trim().toLowerCase();
@@ -25,23 +26,16 @@ export async function withEmailImportLock<T>(database: Pool, operation: (client:
   }
 }
 
-export function prepareEmailSource(country: string, input: string | ArrayBuffer) {
+export function prepareEmailSource(country: string, filename: string, input: string | ArrayBuffer) {
+  const parsed = validateEmailImport(filename, input);
   const source = typeof input === 'string' ? Buffer.from(input) : Buffer.from(new Uint8Array(input));
-  const text = source.toString('utf8');
-  const parsed = parseTxt(text).rows.map(row => toStructuredAccount({ ...row.fields, country }));
-  if (!parsed.length) {
-    const addresses = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
-    parsed.push(...addresses.map(email => toStructuredAccount({ shop_email: emailKey(email), country })));
-  }
   const unique = new Map<string, StructuredAccount>();
   let repeated = 0;
-  for (const account of parsed) {
-    const key = emailKey(account.shop_email.value ?? '');
-    if (!key) continue;
+  for (const { fields } of parsed) {
+    const key = emailKey(fields.shop_email ?? '');
     if (unique.has(key)) repeated++;
-    else unique.set(key, account);
+    else unique.set(key, toStructuredAccount({ ...fields, country }));
   }
-  if (!unique.size) throw new Error('文件中没有找到有效邮箱地址');
   return { source, unique, repeated };
 }
 

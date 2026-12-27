@@ -1,16 +1,17 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import './App.css';
 import type { NetworkAvailability, NetworkPair } from '../src-electron/network-pair-types';
 import type { WindowsClient } from '../src-electron/windows-clients';
 import { registrationEligibility } from '../src-electron/registration-eligibility';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
-import { importSteps, type ImportProgress, type ImportResult } from '../src-electron/import-progress';
+import { emailImportExtensions, emailImportFileType, EmailImportFormatError, validateEmailImport } from '../src-electron/email-import-format';
+import { importSteps, type ImportProgress, type ImportResult, type XinlanConnection } from '../src-electron/import-progress';
 import { MessageBar, type Dock, type MessageTab, type SystemMessage } from './MessageBar';
 import { sortRemarkEntriesNewestFirst } from './remark-order';
-import { Activity, CalendarDays, CircleCheck, CircleX, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import { Activity, CalendarDays, CircleCheck, CircleX, FileUp, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import {
   AppShell, Badge, Button, Checkbox, CloseButton, FileButton, Group, NavLink, Notification, Paper, Switch,
-  Modal, PasswordInput, ScrollArea, Select, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip,
+  Modal, PasswordInput, Portal, ScrollArea, Select, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip,
 } from '@mantine/core';
 import { DatePickerInput } from '@mantine/dates';
 
@@ -65,7 +66,7 @@ declare global {
       deleteEmailAccount: (id:number,country?:string) => Promise<{ok:boolean}>;
       listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;xinlan_imported:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;network_config_row:number|'missing'|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
       getHistoricalNetworkRows: (ids: string[], country?:string) => Promise<Record<string, number>>;
-      importEmailFile: (filename:string, contents:string | ArrayBuffer, country?:string, id?:string) => Promise<ImportResult>;
+      importEmailFile: (filename:string, contents:string | ArrayBuffer, country?:string, id?:string, connection?:XinlanConnection) => Promise<ImportResult>;
       onImportProgress: (callback: (progress: ImportProgress) => void) => () => void;
       addToWorkbenchQueue: (ids: string[],country:string) => Promise<{added:number;skipped:number}>;
       clearWorkbenchQueue: (country:string) => Promise<{cleared:boolean}>;
@@ -146,6 +147,66 @@ const copyableMailFields = new Set([
   'ip_address',
 ]);
 
+type PendingEmailImport = { id: string; country: string; filename: string; contents: ArrayBuffer };
+
+function carriesFiles(event: { dataTransfer: DataTransfer | null }) {
+  return event.dataTransfer?.types.includes('Files');
+}
+
+function ImportFormatDialog({ reason, onClose }: { reason: string; onClose: () => void }) {
+  return <Modal opened onClose={onClose} title="导入格式示例" size={600} centered closeButtonProps={{ 'aria-label': '关闭导入格式示例' }}>
+    <Stack gap="md">
+      {reason && <Text className="import-format-reason">{reason}</Text>}
+      <Text size="sm">请保存为 UTF-8 文本，每行填写一个账号，无需表头。三列依次为邮箱地址、邮箱密码和 2FA／辅助邮箱／OAuth2 令牌（三选一）。</Text>
+      <div className="import-format-example">
+        <Text component="h3" fw={700}>TXT / LOG</Text>
+        <Text size="sm">用至少 4 个英文连字符分隔。</Text>
+        <pre>demo@example.com----ExamplePass123----EXAMPLE2FA</pre>
+      </div>
+      <div className="import-format-example">
+        <Text component="h3" fw={700}>CSV</Text>
+        <Text size="sm">用英文逗号分隔。字段含逗号或双引号时用英文双引号包住，字段内的双引号写两次。</Text>
+        <pre>{'demo@example.com,"Example,Pass123",EXAMPLE2FA'}</pre>
+      </div>
+      <Group justify="flex-end"><Button data-autofocus onClick={onClose}>知道了</Button></Group>
+    </Stack>
+  </Modal>;
+}
+
+function XinlanConnectionDialog({ filename, detail, allowManual, onConnect, onCancel }: NonNullable<ImportResult['connectionRequired']> & {
+  filename: string; onConnect: (connection: XinlanConnection) => void; onCancel: () => void;
+}) {
+  const [manual, setManual] = useState(false);
+  const [uid, setUid] = useState('');
+  const [sign, setSign] = useState('');
+  const [region, setRegion] = useState<'mainland' | 'hongkong'>('mainland');
+  return <Modal opened onClose={onCancel} title="连接心蓝" centered>
+    <Stack gap="md">
+      <Text size="sm">连接完成后，继续导入 <strong>{filename}</strong>。这台电脑以后会自动使用已验证的授权。</Text>
+      {detail && <Text size="sm" role="status" c="dimmed">{detail}</Text>}
+      {manual ? <form onSubmit={event => { event.preventDefault(); onConnect({ mode: 'manual', uid, sign, region }); }}>
+        <Stack gap="sm">
+          <Text size="sm">在心蓝的「文件 → 插件管理 → HTTP API 插件」中查看授权 ID 和 API Key。</Text>
+          <TextInput label="授权 ID" value={uid} onChange={event => setUid(event.currentTarget.value)} required autoComplete="off" />
+          <PasswordInput label="API Key" value={sign} onChange={event => setSign(event.currentTarget.value)} required autoComplete="off" />
+          <Select label="心蓝登录区域" data={[{ value: 'mainland', label: '内地' }, { value: 'hongkong', label: '香港' }]}
+            value={region} allowDeselect={false} onChange={value => setRegion(value === 'hongkong' ? 'hongkong' : 'mainland')} />
+          <Group justify="space-between">
+            <Button variant="subtle" onClick={() => { setManual(false); setSign(''); }}>返回</Button>
+            <Button type="submit">验证并继续导入</Button>
+          </Group>
+        </Stack>
+      </form> : <Group justify="space-between">
+        <Group gap="xs">
+          <Button variant="default" onClick={onCancel}>取消</Button>
+          {allowManual && <Button variant="subtle" onClick={() => setManual(true)}>手动连接</Button>}
+        </Group>
+        <Button onClick={() => onConnect({ mode: 'automatic' })}>{detail ? '重试连接' : '连接心蓝'}</Button>
+      </Group>}
+    </Stack>
+  </Modal>;
+}
+
 export default function App() {
   const [onlineStatus, setOnlineStatus] = useState<{required:boolean;authenticated:boolean}|null>(null);
   const [onlineUsername, setOnlineUsername] = useState('');
@@ -161,7 +222,10 @@ export default function App() {
   const [expanded, setExpanded] = useState(false);
   const [importingMail, setImportingMail] = useState(false);
   const [importRevision, setImportRevision] = useState<Record<string, number>>({});
+  const [importMessage, setImportMessage] = useState<{ text: string }>();
+  const [formatHelp, setFormatHelp] = useState<{ reason: string }>();
   const activeImport = useRef<string | null>(null);
+  const [pendingConnection, setPendingConnection] = useState<{ task: PendingEmailImport } & NonNullable<ImportResult['connectionRequired']>>();
   useEffect(() => { void window.desktop.onlineStatus().then(setOnlineStatus).catch(error => setOnlineError(String(error))); }, []);
   useEffect(() => {
     if (!onlineStatus?.authenticated) return;
@@ -173,6 +237,27 @@ export default function App() {
       } : message));
     });
   }, [onlineStatus?.authenticated]);
+
+  useEffect(() => {
+    if (!importMessage) return;
+    const timer = window.setTimeout(() => setImportMessage(undefined), 5000);
+    return () => window.clearTimeout(timer);
+  }, [importMessage]);
+
+  useEffect(() => {
+    const preventFileNavigation = (event: globalThis.DragEvent) => {
+      const { dataTransfer } = event;
+      if (!dataTransfer || !carriesFiles(event)) return;
+      if (event.type === 'dragover' && !event.defaultPrevented) dataTransfer.dropEffect = 'none';
+      event.preventDefault();
+    };
+    window.addEventListener('dragover', preventFileNavigation);
+    window.addEventListener('drop', preventFileNavigation);
+    return () => {
+      window.removeEventListener('dragover', preventFileNavigation);
+      window.removeEventListener('drop', preventFileNavigation);
+    };
+  }, []);
 
   useEffect(() => {
     if (!onlineStatus?.authenticated) return;
@@ -213,11 +298,35 @@ export default function App() {
     } finally { setOnlineBusy(false); }
   }
 
-  async function importEmail(file: File | null) {
-    if (!file || activeImport.current) return;
+  async function importEmail(files: File[], hasFolder = false) {
+    if (activeImport.current) {
+      setImportMessage({ text: '已有文件正在导入，请等本次导入结束。' });
+      return;
+    }
+    if (hasFolder || files.length !== 1) {
+      setImportMessage({ text: hasFolder ? '请选择文件夹内的文件，每次导入一个文件。' : '每次只能导入一个文件，请重新选择。' });
+      return;
+    }
+    const [file] = files;
     const id = crypto.randomUUID();
     activeImport.current = id;
     setImportingMail(true);
+    setImportMessage(undefined);
+    let contents: ArrayBuffer;
+    try {
+      emailImportFileType(file.name);
+      contents = await file.arrayBuffer();
+      validateEmailImport(file.name, contents);
+    } catch (error) {
+      if (error instanceof EmailImportFormatError) {
+        setImportMessage({ text: error.message });
+        setFormatHelp({ reason: error.message });
+      } else {
+        setImportMessage({ text: '无法读取文件，请确认文件仍在原位置且可以打开。' });
+      }
+      finishEmailImport(id);
+      return;
+    }
     setExpanded(true);
     setMessages(current => [{
       id, country, kind: 'email-import', title: '导入邮箱', subject: file.name,
@@ -226,8 +335,29 @@ export default function App() {
       status: 'running',
       steps: importSteps.map(step => ({ ...step, status: step.id === 'prepare' ? 'running' : 'waiting' })),
     }, ...current]);
+    await continueEmailImport({ id, country, filename: file.name, contents });
+  }
+
+  function finishEmailImport(id: string, reason?: string) {
+    if (reason) setMessages(current => current.map(message => message.id === id ? {
+      ...message,
+      status: 'failed',
+      summary: reason,
+      steps: message.steps.map(step => step.status === 'running' ? { ...step, status: 'failed', detail: reason } : step),
+    } : message));
+    activeImport.current = null;
+    setImportingMail(false);
+  }
+
+  async function continueEmailImport(task: PendingEmailImport, connection?: XinlanConnection) {
+    const { id, country, filename, contents } = task;
+    setPendingConnection(undefined);
     try {
-      const result = await window.desktop.importEmailFile(file.name, await file.arrayBuffer(), country, id);
+      const result = await window.desktop.importEmailFile(filename, contents, country, id, connection);
+      if (result.connectionRequired) {
+        setPendingConnection({ task, ...result.connectionRequired });
+        return;
+      }
       const count = `新增 ${result.imported} 个邮箱，跳过 ${result.skipped} 条重复记录，续同步 ${result.resumed} 个邮箱。`;
       const summary = !result.imported && !result.resumed
         ? `${count}${result.importId ? ` 原批次 #${result.importId} 已存在。` : ''}`
@@ -238,17 +368,11 @@ export default function App() {
         summary,
       } : message));
       setImportRevision(current => ({ ...current, [country]: (current[country] ?? 0) + 1 }));
+      finishEmailImport(id);
     } catch (error) {
       const reason = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : '导入失败';
-      setMessages(current => current.map(message => message.id === id ? {
-        ...message,
-        status: 'failed',
-        summary: reason,
-        steps: message.steps.map(step => step.status === 'running' ? { ...step, status: 'failed', detail: reason } : step),
-      } : message));
-    } finally {
-      activeImport.current = null;
-      setImportingMail(false);
+      setImportMessage({ text: reason });
+      finishEmailImport(id, reason);
     }
   }
 
@@ -269,24 +393,39 @@ export default function App() {
   const currentNetwork = network?.country === country ? network : undefined;
   const availability = currentNetwork?.availability;
   const refreshError = currentNetwork?.failed ? '无法读取刷新链接状态' : availability?.refreshResultsUnavailable ? '无法读取已保存的刷新结果' : undefined;
-  return <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry} online={onlineStatus.required}
+  return <>
+    <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry} online={onlineStatus.required}
     networkAvailability={availability ?? emptyNetwork}
-    importingMail={importingMail} importEmail={importEmail} importRevision={importRevision[country] ?? 0}
+    importingMail={importingMail} importEmail={importEmail} showImportFormat={() => setFormatHelp({ reason: '' })}
+    importRevision={importRevision[country] ?? 0}
     messagePanel={{
       dock, expanded, content: <MessageBar messages={messages.filter(message => message.country === country)}
         refreshPairs={availability?.refreshPairs} refreshError={refreshError}
         tab={messageTab} onTab={setMessageTab}
         dock={dock} expanded={expanded} onDock={setDock} onToggle={() => setExpanded(value => !value)} />,
-    }} />;
+    }} />
+    {formatHelp && <ImportFormatDialog reason={formatHelp.reason} onClose={() => setFormatHelp(undefined)} />}
+    {importMessage && <Portal>
+      <div className="import-message" role="alert">
+        <CircleX size={17} aria-hidden="true" />
+        <span>{importMessage.text}</span>
+        <CloseButton aria-label="关闭导入错误提示" onClick={() => setImportMessage(undefined)} />
+      </div>
+    </Portal>}
+    {pendingConnection && <XinlanConnectionDialog filename={pendingConnection.task.filename} detail={pendingConnection.detail}
+      allowManual={pendingConnection.allowManual} onConnect={connection => void continueEmailImport(pendingConnection.task, connection)}
+      onCancel={() => { setPendingConnection(undefined); finishEmailImport(pendingConnection.task.id, '已取消连接心蓝，本次未导入。'); }} />}
+  </>;
 }
 
-function CountryWorkspace({ country, countries, setCountry, online, importingMail, importEmail, importRevision, messagePanel, networkAvailability }: {
+function CountryWorkspace({ country, countries, setCountry, online, importingMail, importEmail, showImportFormat, importRevision, messagePanel, networkAvailability }: {
   country: string;
   countries: { code: string; name: string }[];
   setCountry: (country: string) => void;
   online: boolean;
   importingMail: boolean;
-  importEmail: (file: File | null) => Promise<void>;
+  importEmail: (files: File[], hasFolder?: boolean) => Promise<void>;
+  showImportFormat: () => void;
   importRevision: number;
   messagePanel: { dock: Dock; expanded: boolean; content: React.ReactNode };
   networkAvailability: NetworkAvailability;
@@ -330,6 +469,29 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
   const [dbStatus, setDbStatus] = useState('连接中');
   const [refreshingMail, setRefreshingMail] = useState(false);
   const importPickerReset = useRef<() => void>(null);
+  const dragDepth = useRef(0);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const resetFileDrag = () => { dragDepth.current = 0; setDraggingFiles(false); };
+  useEffect(() => {
+    window.addEventListener('drop', resetFileDrag);
+    window.addEventListener('dragend', resetFileDrag);
+    window.addEventListener('blur', resetFileDrag);
+    return () => {
+      window.removeEventListener('drop', resetFileDrag);
+      window.removeEventListener('dragend', resetFileDrag);
+      window.removeEventListener('blur', resetFileDrag);
+    };
+  }, []);
+  function isMailFileDrag(event: DragEvent<HTMLDivElement>) {
+    return page === 'mail' && event.target instanceof Node && event.currentTarget.contains(event.target) && carriesFiles(event);
+  }
+  function dropEmailFile(event: DragEvent<HTMLDivElement>) {
+    if (!isMailFileDrag(event)) return;
+    event.preventDefault();
+    const hasFolder = Array.from(event.dataTransfer.items).some(item => item.webkitGetAsEntry?.()?.isDirectory);
+    resetFileDrag();
+    void importEmail(Array.from(event.dataTransfer.files), hasFolder);
+  }
   const [toast, setToast] = useState<{ message: string; success: boolean; duration?: number } | null>(null);
   useEffect(() => {
     if (!toast) return;
@@ -599,7 +761,23 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
     </AppShell.Navbar>
     <AppShell.Main className="main-area">
       <div className="message-layout" data-dock={messagePanel.dock} data-expanded={messagePanel.expanded}>
-      <Stack className="dashboard" gap="md">
+      <Stack className="dashboard" gap="md"
+        onDragEnter={event => {
+          if (!isMailFileDrag(event)) return;
+          event.preventDefault();
+          dragDepth.current++;
+          setDraggingFiles(true);
+        }}
+        onDragOver={event => {
+          if (!isMailFileDrag(event)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = importingMail ? 'none' : 'copy';
+        }}
+        onDragLeave={event => {
+          if (dragDepth.current && event.target instanceof Node && event.currentTarget.contains(event.target) &&
+            --dragDepth.current === 0) resetFileDrag();
+        }}
+        onDrop={dropEmailFile}>
         <Modal opened={configOpen} onClose={() => { if (!savingConfig) setConfigOpen(false); }} title="系统配置" centered size="min(880px, 95vw)">
           <Stack>
             {configLoadState === 'loading' && <Text role="status">正在读取系统配置…</Text>}
@@ -634,7 +812,31 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
 
         {page === 'status' && <Text size="sm" c="dimmed">全部国家统计 · 待接入</Text>}
         {page === 'mail' ? <>
-          <Group className="toolbar mail-toolbar" justify="space-between" align="end"><div><Title order={2}>邮箱账号</Title><Text role="status" c="dimmed">{Object.keys(rowActions).length>0 ? `${Object.keys(rowActions).length} 个账号任务正在执行或排队；仅这些账号暂不可重复操作，其他账号可正常操作。` : 'TXT、CSV 文件中的账号会按来源分别保存。'}</Text></div><Group gap="md" align="end"><Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group><Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button><FileButton accept=".txt,.csv,.log,text/plain,text/csv" resetRef={importPickerReset} onChange={file => { void importEmail(file); importPickerReset.current?.(); }}>{props=><Button variant="default" loading={importingMail} {...props}>导入 TXT</Button>}</FileButton></Group></Group>
+          <Group className="toolbar mail-toolbar" justify="space-between" align="end">
+            <div>
+              <Title order={2}>邮箱账号</Title>
+              <Group gap="xs" className="mail-import-hint">
+                <Text size="sm" c="dimmed">拖放 TXT、CSV 或 LOG 文件到此页</Text>
+                <button className="import-format-link" type="button" onClick={showImportFormat}>格式示例</button>
+              </Group>
+              {Object.keys(rowActions).length > 0 && <Text role="status" c="dimmed">{Object.keys(rowActions).length} 个账号任务正在执行或排队。</Text>}
+            </div>
+            <Group gap="md" align="end">
+              <Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group>
+              <Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button>
+              <FileButton accept={emailImportExtensions} resetRef={importPickerReset} onChange={file => {
+                if (file) void importEmail([file]);
+                importPickerReset.current?.();
+              }}>{props => <Button leftSection={<FileUp size={16} aria-hidden="true" />} loading={importingMail} {...props}>导入 TXT</Button>}</FileButton>
+            </Group>
+          </Group>
+          {draggingFiles && <div className="mail-drop-overlay" data-busy={importingMail}>
+            <div className="mail-drop-prompt" role="status">
+              <FileUp size={28} aria-hidden="true" />
+              <strong>{importingMail ? '正在导入，请稍候' : '松开文件开始导入'}</strong>
+              <span>{importingMail ? '当前文件处理完毕后可继续导入。' : 'TXT、CSV 或 LOG · 每次一个文件'}</span>
+            </div>
+          </div>}
           <Modal opened={schemaHelpOpen} onClose={() => setSchemaHelpOpen(false)} title="结构化 JSON 格式说明" size="xl" centered>
             <Text mb="sm">最外层对象以来源文件名为键，每个文件对应一个账号数组。每个账号包含以下固定字段；字段值统一使用 label 和 value。导入文件未提供的值为 null。</Text>
             <ScrollArea className="json-scroll" h="55vh" type="auto" scrollbarSize={10}><pre className="json">{JSON.stringify({ 'accounts-a.txt': [Object.fromEntries(fields.map(field => [field.key, { label: field.label, value: field.key === 'country' ? country : field.key === 'shop_email' ? 'account-a@example.com' : field.key === 'shop_email_password' ? 'example-password' : field.key === 'two_factor_auth' ? 'example-2fa' : null }]))] }, null, 2)}</pre></ScrollArea>
@@ -676,8 +878,11 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
               searchable clearable clearButtonProps={{ 'aria-label': '清除店铺状态筛选', 'aria-hidden': false, tabIndex: 0 }}
               classNames={{ option: 'mail-filter-option', empty: 'mail-filter-option' }}
               nothingFoundMessage="没有匹配的店铺状态" onChange={value => updateMailFilters({ shopStatus: value ?? '' })} />
-            <Select className="mail-source-filter" aria-label="选择导入文件" withCheckIcon={false} classNames={{ option: 'import-file-option' }}
-              comboboxProps={{ width: 300, position: 'bottom-start' }}
+            <Select className="mail-source-filter" aria-label="选择导入文件" withCheckIcon={false}
+              classNames={{ dropdown: 'import-file-dropdown', option: 'import-file-option' }}
+              comboboxProps={{ width: 'max-content', position: 'bottom-start' }}
+              scrollAreaProps={{ scrollbars: 'y', styles: { content: { minWidth: 0 } } }}
+              renderOption={({ option }) => <span className="import-file-label" title={option.label}>{option.label}</span>}
               value={importId} clearable={Boolean(importId)} clearButtonProps={{ 'aria-label': '清除来源文件筛选', 'aria-hidden': false, tabIndex: 0 }}
               onChange={value => updateMailFilters({ importId: value ?? '' })}
               data={[{ value: '', label: '全部来源文件' }, ...mail.imports.map(item => ({

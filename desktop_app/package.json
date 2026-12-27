@@ -67,6 +67,10 @@
         "to": "xinlan-settings-ui.py"
       },
       {
+        "from": "scripts/xinlan_credentials.py",
+        "to": "xinlan_credentials.py"
+      },
+      {
         "from": "scripts/run-xinlan-settings.ps1",
         "to": "run-xinlan-settings.ps1"
       },

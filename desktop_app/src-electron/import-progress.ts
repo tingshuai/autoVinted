@@ -16,6 +16,10 @@ export type ImportProgress = {
   detail?: string;
 };
 
+export type XinlanConnection = { mode: 'automatic' } | {
+  mode: 'manual'; uid: string; sign: string; region: 'mainland' | 'hongkong';
+};
+
 export type ImportResult = {
   imported: number;
   skipped: number;
@@ -29,4 +33,5 @@ export type ImportResult = {
   groupError?: string;
   desktopVerified: number;
   desktopError?: string;
+  connectionRequired?: { detail?: string; allowManual?: boolean };
 };

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { accountForRegistration, browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
+import { validateEmailImport } from '../dist-electron/email-import-format.js';
 import { BitBrowserApi, createBitBrowserWindow, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, reconcileWindowOsVersion, refreshIp, resolveBitBrowserBase, XinlanMailbox } from '../dist-electron/adapters.js';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -135,6 +136,28 @@ test('stage 1: third TXT column is classified as recovery email, 2FA or full log
 test('stage 1: malformed and empty columns point to the physical source line', () => {
   const parsed = parseTxt('\nvalid@example.test ---- pass ---- totp\nbad@example.test ---- pass\n---- pass ---- totp\nextra ---- pass ---- totp ---- fourth');
   assert.deepEqual(parsed.errors.map(e => e.row), [3,4,5]); assert.equal(parsed.rows[0].row, 2);
+});
+test('email import checks file type, encoding and every physical line before accepting the file', () => {
+  const good = 'demo@example.com----ExamplePass123----EXAMPLE2FA';
+  assert.deepEqual(validateEmailImport('ACCOUNTS.TXT', new TextEncoder().encode('\uFEFF' + good)).map(row => row.fields.shop_email), ['demo@example.com']);
+  assert.equal(validateEmailImport('accounts.log', good).length, 1);
+  assert.equal(validateEmailImport('legacy.csv', good).length, 1);
+  assert.throws(() => validateEmailImport('accounts.xlsx', good), /文件类型不支持/);
+  assert.throws(() => validateEmailImport('accounts.txt', Uint8Array.of(0xc0, 0x80).buffer), /UTF-8/);
+  assert.throws(() => validateEmailImport('accounts.txt', 'PK\x03\x04'), /非文本字符/);
+  assert.throws(() => validateEmailImport('accounts.txt', '  \r\n'), /文件为空/);
+  assert.throws(() => validateEmailImport('accounts.txt', good + '\r\n\r\nsecond@example.com----pass\ninvalid----pass----2fa'),
+    /第 3 行.*共 2 行/);
+  assert.throws(() => validateEmailImport('accounts.txt', 'invalid----pass----2fa'), /第一列的邮箱地址格式不正确/);
+  assert.throws(() => validateEmailImport('accounts.txt', 'only-email@example.com'), /第 1 行/);
+});
+test('CSV imports quoted commas and double quotes without accepting malformed or missing columns', () => {
+  const [account] = validateEmailImport('accounts.csv', 'demo@example.com,"Example,""Pass""",backup@example.com');
+  assert.equal(account.fields.shop_email_password, 'Example,"Pass"');
+  assert.equal(account.fields.recovery_email, 'backup@example.com');
+  for (const line of ['demo@example.com,"unclosed,TOTP', 'demo@example.com,pass,TOTP,extra', 'demo@example.com,,TOTP']) {
+    assert.throws(() => validateEmailImport('accounts.csv', line), /英文逗号/);
+  }
 });
 test('structured account data uses stable keys with labels and values', () => {
   const row = parseTxt('one@example.test ---- MailPass ---- TOTP-X').rows[0];

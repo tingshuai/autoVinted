@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { ImportProgress } from './import-progress.js';
+import type { ImportProgress, XinlanConnection } from './import-progress.js';
 import type { WindowsClient } from './windows-clients.js';
 contextBridge.exposeInMainWorld('desktop', {
   getWindowsClients: () => ipcRenderer.invoke('windows-clients:get'),
@@ -22,8 +22,8 @@ contextBridge.exposeInMainWorld('desktop', {
   setShopStatus: (id: number, shopStatus: string, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
   updateRefreshUrl: (id: number, refreshUrl: string, country = 'GB') => ipcRenderer.invoke('email-accounts:update-refresh-url', country, id, refreshUrl),
   deleteEmailAccount: (id: number, country = 'GB') => ipcRenderer.invoke('email-accounts:delete', country, id),
-  importEmailFile: (filename: string, contents: string | ArrayBuffer, country = 'GB', id?: string) =>
-    ipcRenderer.invoke('email-accounts:import', country, filename, contents, id),
+  importEmailFile: (filename: string, contents: string | ArrayBuffer, country = 'GB', id?: string, connection?: XinlanConnection) =>
+    ipcRenderer.invoke('email-accounts:import', country, filename, contents, id, connection),
   onImportProgress: (callback: (progress: ImportProgress) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, progress: ImportProgress) => callback(progress);
     ipcRenderer.on('email-accounts:import-progress', listener);

@@ -72,23 +72,55 @@ export async function runQueue<T>(items: T[], concurrency: number, execute: (ite
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, loop));
 }
 
-export function parseTxt(text: string) {
+const emailAddress = /^[^\s@,;"<>]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+const loginCredential = /^(?:M\.C\d+_(?:SN|BAY|BL)\d+\.\d+\.UMsaArtifacts\.|.{120,})/is;
+
+function parseAccountRows(text: string, split: (line: string) => string[] | null, separatorHint: string) {
   const rows: Account[] = [], errors: { row: number; message: string }[] = [];
-  text.split(/\r?\n/).forEach((line, index) => {
+  text.split(/\r\n|\n|\r/).forEach((line, index) => {
     if (!line.trim()) return;
-    const parts = line.split(/-{4,}/).map(value => value.trim());
-    const third = parts.slice(2).join('----');
-    const isLoginCredential = /^(?:M\.C\d+_(?:SN|BAY|BL)\d+\.\d+\.UMsaArtifacts\.|.{120,})/is.test(third);
-    if (parts.length < 3 || parts.slice(0, 3).some(value => !value) || (parts.length > 3 && !isLoginCredential)) {
-      errors.push({ row: index + 1, message: `需要至少 3 个非空字段（当前 ${parts.length} 列）` }); return;
+    const parts = split(line)?.map(value => value.trim());
+    if (parts?.length !== 3 || parts.some(value => !value)) {
+      errors.push({ row: index + 1, message: separatorHint });
+      return;
     }
+    if (!emailAddress.test(parts[0])) {
+      errors.push({ row: index + 1, message: '第一列的邮箱地址格式不正确' });
+      return;
+    }
+    const [email, password, third] = parts;
     const fields = Object.fromEntries(JSON_FIELDS.map(field => [field, null])) as Record<string, string | null>;
-    fields['shop_email'] = parts[0];
-    fields['shop_email_password'] = parts[1];
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(third)) fields['recovery_email'] = third;
-    else if (isLoginCredential) fields['login_credentials'] = third;
+    fields['shop_email'] = email;
+    fields['shop_email_password'] = password;
+    if (emailAddress.test(third)) fields['recovery_email'] = third;
+    else if (loginCredential.test(third)) fields['login_credentials'] = third;
     else fields['two_factor_auth'] = third;
     rows.push({ row: index + 1, fields, refreshUrl: '', status: '待处理' });
   });
-  return { rows, errors, totalLines: text.split(/\r?\n/).filter(line => line.trim()).length };
+  return { rows, errors, totalLines: rows.length + errors.length };
+}
+
+export function parseTxt(text: string) {
+  return parseAccountRows(text, line => {
+    const separator = /-{4,}/g;
+    const first = separator.exec(line);
+    const second = separator.exec(line);
+    if (!first || !second) return null;
+    const third = line.slice(separator.lastIndex).trim();
+    if (/-{4,}/.test(third) && !loginCredential.test(third)) return null;
+    return [line.slice(0, first.index), line.slice(first.index + first[0].length, second.index), third];
+  }, '需要以至少 4 个英文连字符（----）分隔 3 个非空字段');
+}
+
+export function parseCsv(text: string) {
+  return parseAccountRows(text, line => {
+    const columns: string[] = [];
+    const field = /(?:[ \t]*"((?:[^"]|"")*)"[ \t]*|([^",]*))(,|$)/y;
+    for (let index = 0; index < 3; index++) {
+      const match = field.exec(line);
+      if (!match || Boolean(match[3]) !== (index < 2)) return null;
+      columns.push(match[1]?.replaceAll('""', '"') ?? match[2]);
+    }
+    return columns;
+  }, '需要以英文逗号分隔 3 个非空字段，包含逗号或双引号的字段请加英文双引号');
 }

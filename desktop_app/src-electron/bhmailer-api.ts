@@ -1,6 +1,7 @@
 /** Official BHMailer HTTP API client. Secrets stay in memory and are never logged. */
 import fs from 'node:fs';
 import path from 'node:path';
+import { readSavedXinlanCredentials } from './xinlan-credential-store.js';
 
 export type BhMailerConfig = {
   base: string;
@@ -25,6 +26,12 @@ export type BhMailerResponse = {
   data?: { result?: string; id?: string; time?: number; email?: string; total?: number; [key: string]: unknown };
 };
 
+export class BhMailerGroupListError extends Error {
+  constructor(readonly code: number) {
+    super(code === 4 ? '心蓝客户端未在线，请登录心蓝后重试。' : '心蓝分组清单读取失败');
+  }
+}
+
 function envConfig(): BhMailerConfig | null {
   const base = (process.env.XINLAN_BHMAILER_BASE
     ?? process.env.VINTED_BHMAILER_BASE_URL
@@ -36,6 +43,8 @@ function envConfig(): BhMailerConfig | null {
 }
 
 export function loadBhMailerConfig(): BhMailerConfig | null {
+  const saved = readSavedXinlanCredentials();
+  if (saved) return saved;
   const fromEnv = envConfig();
   if (fromEnv) return fromEnv;
   try {
@@ -130,7 +139,8 @@ export class BhMailerApi {
       const response = await this.call('groupList', { page: String(page), top: '1000' });
       const rows = response.data?.value;
       const count = response.data?.total;
-      if (response.code !== 0 || !Array.isArray(rows) || typeof count !== 'number' || !Number.isSafeInteger(count)
+      if (response.code !== 0) throw new BhMailerGroupListError(response.code);
+      if (!Array.isArray(rows) || typeof count !== 'number' || !Number.isSafeInteger(count)
           || count < 0 || (total !== undefined && total !== count)) throw new Error('心蓝分组清单读取失败');
       total = count;
       for (const row of rows) {

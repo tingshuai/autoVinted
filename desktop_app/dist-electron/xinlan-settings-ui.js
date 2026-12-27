@@ -31,14 +31,24 @@ async function runXinlanUi(client, resultPath, parameters) {
     }
     return JSON.parse(await readFile(resultPath, 'utf8'));
 }
-export async function verifyXinlanLiveSettings(client, groupName) {
+export async function verifyXinlanLiveSettings(client, { groupName, credentialTarget, enableMsHelper } = {}) {
     const directory = receiptDirectory();
     await mkdir(directory, { recursive: true });
     const resultPath = path.join(directory, randomUUID() + '.json');
-    const receipt = await runXinlanUi(client, resultPath, groupName ? { Group: groupName } : {}).catch(error => {
+    const parameters = {};
+    if (groupName)
+        parameters.Group = groupName;
+    if (credentialTarget)
+        parameters.CredentialTarget = credentialTarget;
+    if (enableMsHelper)
+        parameters.EnableMsHelper = '1';
+    const receipt = await runXinlanUi(client, resultPath, parameters).catch(error => {
         throw new Error(`心蓝设置确认失败：${error.message}。未执行导入。`);
     });
     const rows = receipt.checklist;
+    if (enableMsHelper && receipt.msHelperEnable?.after !== 1) {
+        throw new Error('MS 邮箱辅助插件总开关回读未通过，未执行导入。');
+    }
     if (receipt.ok !== true || receipt.source !== 'live-controls' || !Array.isArray(rows)
         || rows.length !== Object.keys(expected).length
         || new Set(rows.map(row => row.id)).size !== rows.length

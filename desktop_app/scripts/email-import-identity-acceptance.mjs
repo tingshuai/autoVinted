@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -14,13 +15,15 @@ const name = 'email_identity_fixture_' + randomUUID().slice(0, 8);
 const connection = { host:'127.0.0.1', port:Number(process.env.VINTED_DESKTOP_DB_PORT ?? 45432), user:'autovinted' };
 const admin = new pg.Pool({ ...connection, database:'postgres' });
 const db = new pg.Pool({ ...connection, database:name });
-const groups = ['[GB] first.txt','[GB] mixed.txt','[IT] first.txt','[GB] concurrent.txt','[GB] renamed-concurrent.txt']
+const groups = ['[GB] first.txt','[GB] mixed.csv','[IT] first.txt','[GB] concurrent.txt','[GB] renamed-concurrent.txt']
   .map((name, index) => ({ id:index+1, name, parentId:0 }));
 const accounts = new Map();
 const writes = [];
+let apiRequests = 0;
 let allowSecond = false;
 let nativeDesktopFailure = true;
 const api = createServer(async (request,response) => {
+  apiRequests++;
   const url = new URL(request.url,'http://127.0.0.1');
   const params = url.searchParams;
   let code = 0;
@@ -96,6 +99,7 @@ try {
   created = true;
   app = await electron.launch({executablePath:electronPath,args:['--user-data-dir='+path.join(directory,'profile'),entry],
     env:{...process.env,VINTED_DESKTOP_DB_PORT:String(connection.port),VINTED_DESKTOP_DATABASE:name,VITE_DEV_SERVER_URL:'',
+      AUTOVINTED_ACCEPTANCE_MODE:'1',
       VINTED_XINLAN_UI_RECEIPT_DIR:path.join(directory,'native-fixture-receipts'),
       AUTOVINTED_XINLAN_UI_PYTHON:process.execPath,
       XINLAN_BHMAILER_BASE:base,XINLAN_BHMAILER_UID:'fixture',XINLAN_BHMAILER_SIGN:'fixture'}});
@@ -108,14 +112,86 @@ try {
   const good='first@example.invalid----fixture-pass----fixture-key';
   const second='second@example.invalid----fixture-pass----fixture-key';
   const first=good+'\n'+good.toUpperCase()+'\n'+second;
-  const upload=async (name, text, summary) => {
-    const selector=page.getByRole('button',{name:'导入 TXT',exact:true});
+  const selector=page.getByRole('button',{name:'导入 TXT',exact:true});
+  const dropTarget=page.locator('.mail-accounts-table');
+  const dropFiles=async (files, outcome='drop') => {
+    const dataTransfer=await page.evaluateHandle(files => {
+      const transfer=new DataTransfer();
+      for (const {name, text} of files) transfer.items.add(new File([text],name));
+      return transfer;
+    },files);
+    try {
+      await dropTarget.dispatchEvent('dragenter',{dataTransfer});
+      await expect(page.getByText('松开文件开始导入',{exact:true})).toBeVisible();
+      await dropTarget.getByRole('columnheader').first().dispatchEvent('dragenter',{dataTransfer});
+      await dropTarget.dispatchEvent('dragleave',{dataTransfer});
+      await expect(page.getByText('松开文件开始导入',{exact:true})).toBeVisible();
+      await dropTarget.getByRole('columnheader').first().dispatchEvent(outcome,{dataTransfer});
+      await expect(page.locator('.mail-drop-overlay')).toHaveCount(0);
+    } finally {
+      await dataTransfer.dispose();
+    }
+  };
+  const chooseFile=async (name, text) => {
     await expect(selector).toBeEnabled();
     const [picker]=await Promise.all([page.waitForEvent('filechooser'),selector.click()]);
     await picker.setFiles({name,mimeType:'text/plain',buffer:Buffer.from(text)});
+  };
+  const upload=async (name, text, summary) => {
+    await chooseFile(name,text);
     await expect(page.locator('.message-summary')).toContainText(summary,{timeout:30_000});
     await expect(selector).toBeEnabled();
   };
+  const formatDialog=page.getByRole('dialog',{name:'导入格式示例'});
+  const importError=page.locator('.import-message');
+  const revision=execFileSync('git',['rev-parse','--short','HEAD'],{encoding:'utf8'}).trim();
+  const evidence=async (action, outcome) => {
+    const screenshot=path.join(directory,action+'.png');
+    await page.screenshot({path:screenshot});
+    console.log('EVIDENCE '+JSON.stringify({action, outcome, screenshot, country:'GB', codeVersion:revision+' + working tree',
+      scenario:'isolated Electron UI with simulated Xinlan', account:null, boundWindow:null}));
+  };
+  const closeImportError=async () => {
+    await formatDialog.getByRole('button',{name:'知道了'}).click();
+    await expect(formatDialog).toHaveCount(0);
+    await importError.getByRole('button',{name:'关闭导入错误提示'}).click();
+  };
+  const invalidText=good+'\n\nbad@example.invalid----missing-field';
+  await page.setViewportSize({width:1100,height:740});
+  await page.getByRole('button',{name:'格式示例',exact:true}).click();
+  await expect(formatDialog.getByText(/demo@example.com----/)).toBeVisible();
+  await expect(formatDialog.getByText(/demo@example.com,"Example,Pass123"/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(formatDialog).toHaveCount(0);
+  await dropFiles([{name:'left.txt',text:good}],'dragleave');
+  await dropFiles([{name:'one.txt',text:good},{name:'two.txt',text:second}]);
+  await expect(importError).toContainText('每次只能导入一个文件');
+  await evidence('multiple-files', 'Multiple files rejected and drag highlight cleared');
+  await importError.getByRole('button',{name:'关闭导入错误提示'}).click();
+  await dropFiles([{name:'renamed.xlsx',text:good}]);
+  await expect(importError).toContainText('文件类型不支持');
+  await expect(formatDialog).toBeVisible();
+  await evidence('unsupported-file', 'Unsupported extension shows a top message and examples');
+  await closeImportError();
+  await dropFiles([{name:'bad.txt',text:invalidText}]);
+  await expect(importError).toContainText('第 3 行');
+  const dropError=await importError.locator('span').innerText();
+  await expect(formatDialog).toBeVisible();
+  await evidence('invalid-row', 'Drop rejects the entire file and reports physical line 3');
+  await closeImportError();
+  await chooseFile('bad.txt',invalidText);
+  await expect(importError.locator('span')).toHaveText(dropError);
+  await expect(formatDialog).toBeVisible();
+  await closeImportError();
+  await chooseFile('bad.txt',invalidText);
+  await expect(formatDialog).toBeVisible();
+  await closeImportError();
+  await assert.rejects(page.evaluate(text => window.desktop.importEmailFile('bad.txt',text,'GB'),invalidText), /第 3 行/);
+  assert.equal(apiRequests,0);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM email_imports')).rows[0].n,0);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM email_accounts')).rows[0].n,0);
+  await expect(page.locator('.message-summary')).toHaveCount(0);
+  await evidence('validation-before-import', 'Picker and drop reported the same row, reselect worked, and no requests or database rows were created');
   const batch=async ()=>(await db.query("SELECT id,email_count,xinlan_sync_state FROM email_imports WHERE filename='first.txt' AND country_code='GB'")).rows[0];
   await upload('first.txt',first,'新增 2 个邮箱，跳过 1 条重复记录，续同步 0 个邮箱');
   const original=await batch();
@@ -134,8 +210,29 @@ try {
   assert.deepEqual(writes,previousWrites);
   await upload('all-existing.txt',second+'\n'+good,'新增 0 个邮箱，跳过 2 条重复记录');
   assert.deepEqual(writes,previousWrites);
-  await upload('mixed.txt',good.toUpperCase()+'\nthird@example.invalid----fixture-pass----fixture-key',
-    '新增 1 个邮箱，跳过 1 条重复记录');
+  const csvFile=path.join(directory,'mixed.csv');
+  await writeFile(csvFile,'FIRST@EXAMPLE.INVALID,fixture-pass,fixture-key\nthird@example.invalid,"fixture,pass",fixture-key');
+  const cdp=await app.context().newCDPSession(page);
+  try {
+    const bounds=await dropTarget.getByRole('columnheader').first().boundingBox();
+    assert.ok(bounds);
+    const coordinates={x:bounds.x+bounds.width/2,y:bounds.y+bounds.height/2};
+    const data={items:[],files:[csvFile],dragOperationsMask:1};
+    await cdp.send('Input.dispatchDragEvent',{type:'dragEnter',...coordinates,data});
+    await cdp.send('Input.dispatchDragEvent',{type:'dragOver',...coordinates,data});
+    await expect(page.getByText('松开文件开始导入',{exact:true})).toBeVisible();
+    await evidence('file-drag-highlight', 'Chromium file drag over the table activates the full account area');
+    await cdp.send('Input.dispatchDragEvent',{type:'drop',...coordinates,data});
+    await expect(page.locator('.mail-drop-overlay')).toHaveCount(0);
+  } finally {
+    await cdp.detach();
+  }
+  await expect(page.locator('.message-summary')).toContainText('新增 1 个邮箱，跳过 1 条重复记录',{timeout:30_000});
+  await expect(selector).toBeEnabled();
+  const third=(await db.query("SELECT fields->'shop_email_password'->>'value' AS password FROM email_accounts WHERE email='third@example.invalid'")).rows[0];
+  assert.equal(third.password,'fixture,pass');
+  await expect(page.getByRole('cell',{name:'third@example.invalid',exact:true})).toBeVisible();
+  await evidence('csv-drop-completed', 'CSV dropped onto the table, deduplicated, archived, synced and read back');
   assert.deepEqual((await db.query("SELECT id,enabled FROM email_accounts WHERE email='first@example.invalid'")).rows,[{id:firstId,enabled:false}]);
   assert.deepEqual(accounts.get('first@example.invalid').groups,[1]);
   assert.equal((await db.query('SELECT count(*)::int n FROM email_imports')).rows[0].n,2);
