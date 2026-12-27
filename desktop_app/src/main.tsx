@@ -36,6 +36,7 @@ function App() {
   const [accountStatus, setAccountStatus] = useState('');
   const [action, setAction] = useState<Action>('vinted.google_register');
   const [reviewDevice, setReviewDevice] = useState('');
+  const [refreshLink, setRefreshLink] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
   const [job, setJob] = useState<Job | null>(null);
@@ -93,6 +94,7 @@ function App() {
     setCountry(value);
     setSelected([]);
     setReviewDevice('');
+    setRefreshLink('');
     setAccountStatus('');
     setNotice('');
     setJob(null);
@@ -118,6 +120,7 @@ function App() {
     completed: data.jobs.filter(item => item.status === 'passed').length,
   };
   const focusedJob = data.jobs.find(item => item.id === job?.id) || job;
+  const selectedRefresh = data.links.find(link => link.id === refreshLink && link.assigned_device);
 
   return <div className="workspace">
     <aside className="sidebar">
@@ -144,7 +147,7 @@ function App() {
           <div className="page-title"><div><h1>工作台</h1><p>查看真机、任务队列和执行记录</p></div>
             <button onClick={() => setView('accounts')}>选择账号 <ChevronRight size={16}/></button></div>
           <div className="metrics">
-            {[['隧道已就绪', counts.ready], ['待运行', counts.queued], ['运行中', counts.running], ['已完成', counts.completed]]
+            {[['真机已就绪', counts.ready], ['待运行', counts.queued], ['运行中', counts.running], ['已完成', counts.completed]]
               .map(([label, value]) => <div key={label} className="metric"><span>{label}</span><strong>{value}</strong></div>)}
           </div>
           <section className="panel"><div className="section-head"><h2><Smartphone size={18}/> 已连接的 iPhone</h2></div>
@@ -155,7 +158,23 @@ function App() {
               </article>)}</div> : <p className="empty">暂无通过 USBMUX 识别的 iPhone</p>}
           </section>
           <section className="panel"><div className="section-head"><h2><ListTodo size={18}/> 独立任务</h2></div>
-            <div className="task-options">{actionKeys.map(id => <article className="task" key={id}>
+            <div className="task-options">{actionKeys.map(id => id === 'environment.refresh' ?
+              <article className="task task-refresh" key={id}>
+                <div><strong>{actions[id].label}</strong><p>{actions[id].hint}</p></div>
+                <div className="refresh-controls">
+                  <select aria-label="环境更新刷新链接" value={selectedRefresh?.id || ''} onChange={event => setRefreshLink(event.target.value)}>
+                    <option value="">选择已绑定的链接</option>
+                    {data.links.filter(link => link.assigned_device).map(link => <option value={link.id} key={link.id}>
+                      {link.label} · {data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}
+                    </option>)}
+                  </select>
+                  <button disabled={pending || !selectedRefresh} onClick={() => void perform(async () => {
+                    if (!selectedRefresh) return;
+                    const jobs = await window.desktop.enqueue(country, id, [], undefined, selectedRefresh.id);
+                    return jobs.length ? `${selectedRefresh.label} 已加入队列。` : `${selectedRefresh.label} 已有待运行或正在运行的任务。`;
+                  })}>更新所选链接</button>
+                </div>
+              </article> : <article className="task" key={id}>
               <div><strong>{actions[id].label}</strong><p>{actions[id].hint}</p></div>
               <button disabled={pending} onClick={() => {
                 if (actions[id].account) { setAction(id); setView('accounts'); }
@@ -170,9 +189,11 @@ function App() {
             <button disabled={pending || !counts.queued} onClick={() => void perform(async () => {
               await window.desktop.cancelQueue(country); return '已取消待运行任务。';
             })}>取消待运行</button></div>
-            <div className="table-scroll"><table><thead><tr><th>任务</th><th>账号</th><th>状态</th><th>开始时间</th><th>详情</th></tr></thead>
+            <div className="table-scroll"><table><thead><tr><th>任务</th><th>账号</th><th>执行目标</th><th>状态</th><th>开始时间</th><th>详情</th></tr></thead>
               <tbody>{data.jobs.map(item => <tr key={item.id}>
                 <td>{actions[item.action].label}</td><td>{item.account_id || '—'}</td>
+                <td>{[item.device ? data.devices.find(device => device.id === item.device)?.label || '设备待连接' : '',
+                  data.links.find(link => link.id === item.link_id)?.label].filter(Boolean).join(' · ') || '—'}</td>
                 <td><span className={`tag ${item.pending_verification ? 'blocked' : item.status}`}>
                   {item.pending_verification ? '待核实' : statusLabels[item.status]}</span></td>
                 <td>{item.started_at ? clock(item.started_at) : '—'}</td>

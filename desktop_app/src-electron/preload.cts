@@ -4,7 +4,7 @@ import type { Desktop } from './model.js';
 const api: Desktop = {
   snapshot: country => ipcRenderer.invoke('ios:snapshot', country),
   importFile: country => ipcRenderer.invoke('ios:import', country),
-  enqueue: (country, action, ids, device) => ipcRenderer.invoke('ios:enqueue', country, action, ids, device),
+  enqueue: (country, action, ids, device, linkId) => ipcRenderer.invoke('ios:enqueue', country, action, ids, device, linkId),
   cancelQueue: country => ipcRenderer.invoke('ios:cancel', country),
   enable: (country, id, enabled) => ipcRenderer.invoke('ios:enable', country, id, enabled),
   steps: id => ipcRenderer.invoke('ios:steps', id),

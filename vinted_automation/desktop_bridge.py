@@ -39,7 +39,7 @@ def _device_key(udid):
 def _inventory():
     devices = []
     legacy_tool = _windows_legacy_xctest_tool().is_file()
-    for index, device in enumerate(_windows_device_inventory(include_legacy_runner=legacy_tool), 1):
+    for device in _windows_device_inventory(include_legacy_runner=legacy_tool):
         udid, version = device.get("udid"), device.get("osVersion")
         if not udid or not version:
             continue
@@ -57,8 +57,9 @@ def _inventory():
                     reason = "XCTest 服务已就绪" if ready else "隧道已注册，XCTest 开发服务未就绪"
             except (OSError, ValueError):
                 pass
-        devices.append({"id": _device_key(udid), "udid": udid, "ios": version,
-                        "label": f"iPhone {index}", "ready": ready, "reason": reason})
+        device_id = _device_key(udid)
+        devices.append({"id": device_id, "udid": udid, "ios": version,
+                        "label": f"iPhone {device_id[-6:].upper()}", "ready": ready, "reason": reason})
     return devices
 
 
@@ -74,7 +75,7 @@ def _select_refresh_tab():
 
 
 def _run_phone(store, request, country):
-    job = request["job"]
+    job = store.claimed_job(country, request["job"]["id"])
     device = next((row for row in _inventory() if row["id"] == job["device"] and row["ready"]), None)
     if device is None:
         raise DesktopReviewRequired("执行前目标 iPhone 的隧道或 XCTest 服务未就绪")
@@ -169,7 +170,7 @@ def dispatch(store, request):
     if command == "set-group":
         return store.set_group(country, request["id"], request["group"])
     if command == "enqueue":
-        return store.enqueue(country, request["action"], request["ids"], request.get("device"))
+        return store.enqueue(country, request["action"], request["ids"], request.get("device"), request.get("linkId"))
     if command == "claim":
         return store.claim(request["devices"], int(time.time()))
     if command == "finish":

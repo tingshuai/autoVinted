@@ -100,6 +100,28 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.claim([one, two], 400))
         self.assertEqual(self.store.claim([one, two], 401)["device"], two)
 
+    def test_explicit_refresh_links_queue_independently_and_do_not_move_to_another_phone(self):
+        first, second = "a" * 24, "b" * 24
+        self.link(1, first)
+        self.link(2, second)
+        link_a, link_b = [row["id"] for row in self.store.snapshot("GB")["links"]]
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("FR", "environment.refresh", [], link_id=link_a)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.reinstall", [], link_id=link_a)
+        job_a, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_a)
+        job_b, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_b)
+        self.assertEqual(self.store.enqueue("GB", "environment.refresh", [], link_id=link_a), [])
+        claimed_b = self.store.claim([second], 100)
+        self.assertEqual((claimed_b["id"], claimed_b["device"], claimed_b["link"]["id"]), (job_b, second, link_b))
+        self.assertIsNone(self.store.claim([second], 101))
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.claimed_job("GB", job_a)
+        claimed_a = self.store.claim([first, second], 102)
+        self.assertEqual((claimed_a["id"], claimed_a["device"], claimed_a["link"]["id"]), (job_a, first, link_a))
+        self.store.finish(job_b, "blocked", "Test B stopped before refreshing")
+        self.assertEqual(self.store.claimed_job("GB", job_a)["link"]["id"], link_a)
+
     def test_pending_refresh_blocks_only_its_link_until_the_provider_page_is_read_back(self):
         one, two = "a" * 24, "b" * 24
         self.link(1, one)

@@ -177,6 +177,83 @@ try {
     }
   }
   await page.getByRole('button', { name: '工作台', exact: true }).click();
+  if (process.env.AUTOVINTED_TEST_DESKTOP_DUAL_REFRESH_PROBE === '1') {
+    const devices = await page.evaluate(async () => (await window.desktop.snapshot('GB')).devices.filter(device => device.ready));
+    assert.equal(devices.length, 2);
+    const browser = await playwright.chromium.launch({ channel: 'chrome', headless: false,
+      args: ['--force-renderer-accessibility', '--disable-backgrounding-occluded-windows'] });
+    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    const recorder = new DatabaseSync(path.join(data, 'recorder.sqlite3'));
+    try {
+      const fixtures = [];
+      for (const device of devices) {
+        const link = randomUUID();
+        const license = `mock-rejected-refresh-${link}`;
+        const label = `测试链路 ${device.ios}`;
+        const selector = createHash('sha256').update(license).digest('hex');
+        business.prepare(`INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device)
+                          VALUES (?,'GB',?,?,300,?)`).run(link, label, selector, device.id);
+        const fixtureUrl = `https://rotate.changeip.cloud/backend/api_v1/proxy/change-ip?license=${license}`;
+        const provider = await browser.newPage();
+        const serviceError = device.ios === '16.6';
+        const providerText = serviceError ? '链接无效' : '链接状态未确认';
+        const fixture = { link, label, device, serviceError, loads: 0 };
+        await provider.route('**/*', route => {
+          if (route.request().url() !== fixtureUrl) return route.abort();
+          fixture.loads++;
+          return route.fulfill({ contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html lang="zh"><title>IP fixture</title><p>${providerText}</p></html>` });
+        });
+        await provider.goto(fixtureUrl);
+        await provider.getByText(providerText).waitFor();
+        fixtures.push(fixture);
+      }
+      const selector = page.getByRole('combobox', { name: '环境更新刷新链接' });
+      const enqueue = page.getByRole('button', { name: '更新所选链接' });
+      await selector.locator(`option[value="${fixtures[1].link}"]`).waitFor({ state: 'attached' });
+      assert.ok(await enqueue.isDisabled());
+      for (const fixture of fixtures) {
+        await selector.selectOption(fixture.link);
+        await enqueue.click();
+        await page.getByRole('status').filter({ hasText: `${fixture.label} 已加入队列。` }).waitFor();
+      }
+      const jobs = await waitForValue(() => {
+        const rows = business.prepare("SELECT * FROM jobs WHERE action='environment.refresh' ORDER BY rowid").all();
+        return rows.length === 2 && rows.every(row => row.status === 'blocked') ? rows : null;
+      }, 90000, 'Both assigned refresh jobs did not stop at their rejected fixture tabs.');
+      const starts = [];
+      const ends = [];
+      for (const [index, job] of jobs.entries()) {
+        const fixture = fixtures[index];
+        assert.equal(job.link_id, fixture.link);
+        assert.equal(job.device, fixture.device.id);
+        const run = recorder.prepare('SELECT device_id,status,ended_at FROM test_runs WHERE id=?').get(job.recorder_id);
+        assert.equal(run.device_id, `iphone11-ios${fixture.device.ios}`);
+        assert.equal(run.status, 'blocked');
+        const steps = recorder.prepare('SELECT action,status,started_at,evidence_json FROM test_steps WHERE run_id=? ORDER BY seq').all(job.recorder_id);
+        assert.ok(steps.some(step => step.action === 'Discover iPhone and ensure WDA is ready' && step.status === 'passed'));
+        assert.ok(steps.some(step => step.action === 'Verify iOS system version remained unchanged' && step.status === 'passed'));
+        const preflight = steps.find(step => step.action === 'Check assigned Chrome refresh tab before touching the iPhone network');
+        assert.equal(preflight.status, 'failed');
+        const evidence = JSON.parse(preflight.evidence_json);
+        assert.equal(evidence.page_loaded, true);
+        assert.equal(evidence.link_valid, false);
+        assert.equal(evidence.service_error, fixture.serviceError);
+        assert.equal(evidence.refresh_request_sent, false);
+        assert.equal(evidence.phone_network_changed, false);
+        assert.ok(!steps.some(step => step.action.includes('Open Shadowrocket')));
+        assert.equal(fixture.loads, 1);
+        starts.push(Date.parse(steps[0].started_at));
+        ends.push(Date.parse(run.ended_at));
+      }
+      assert.ok(Math.max(...starts) < Math.min(...ends), 'The real device workers did not overlap');
+      console.log(`Parallel physical assignments stopped at their individual invalid mock links. Recorder ${jobs.map(job => job.recorder_id).join(', ')}`);
+    } finally {
+      recorder.close();
+      business.close();
+      await browser.close();
+    }
+  }
   await page.screenshot({ path: path.join(data, 'workbench.png') });
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));

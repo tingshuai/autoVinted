@@ -2,8 +2,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from vinted_automation.actions.environment_refresh import (
-    ChromeRefresh, NEW_DEVICE_XPATH, run,
+    ChromeRefresh, NEW_DEVICE_XPATH, WindowsChromeRefresh, run,
 )
+from vinted_automation.actions.errors import HumanRequired
 
 
 class FakeRun:
@@ -70,6 +71,19 @@ class FakeBrowser:
 
 
 class EnvironmentRefreshTests(unittest.TestCase):
+    def test_invalid_assigned_refresh_tab_stops_before_opening_the_proxy(self):
+        browser = WindowsChromeRefresh(selector="a" * 64, observe=Mock())
+        browser.last_result = {"page_loaded": True, "link_valid": False, "service_error_notice_present": True}
+        browser.inspect_existing_result = Mock(return_value=False)
+        client_factory = Mock()
+        recorder = FakeRun()
+        with self.assertRaises(HumanRequired):
+            run(recorder, wda_url="http://127.0.0.1:4723", udid="device", device_id="device",
+                browser=browser, client_factory=client_factory)
+        browser.inspect_existing_result.assert_called_once()
+        browser.observe.assert_not_called()
+        client_factory.assert_not_called()
+        self.assertEqual(recorder.evidence[-1][1]["phone_network_changed"], False)
     def test_uses_forwarded_amg_api_for_both_identity_reads(self):
         reader = Mock(side_effect=["previous", "new"])
         appium_url = "http://127.0.0.1:4723"

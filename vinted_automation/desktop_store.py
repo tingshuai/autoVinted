@@ -210,7 +210,7 @@ class DesktopStore:
             db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device)
                           VALUES (?,?,?,?,?,?)""", (str(uuid4()), country, label, selector, cooldown, device))
 
-    def enqueue(self, country, action, ids, device=None):
+    def enqueue(self, country, action, ids, device=None, link_id=None):
         if action not in PHONE_ACTIONS or (action in ACCOUNT_ACTIONS) != bool(ids):
             raise DesktopReviewRequired("所选任务与账号范围不匹配")
         if action == "vinted.account_review":
@@ -220,8 +220,16 @@ class DesktopStore:
                 raise DesktopReviewRequired("请选择已登录所选店铺的 iPhone")
         elif device is not None:
             raise DesktopReviewRequired("该任务按关联设备自动分配")
+        if link_id is not None and action != "environment.refresh":
+            raise DesktopReviewRequired("只有环境更新可以指定刷新链接")
         added = []
         with self.connection(write=True) as db:
+            if link_id is not None:
+                link = db.execute("SELECT assigned_device FROM refresh_links WHERE id=? AND country=?",
+                                  (link_id, country)).fetchone()
+                if link is None or not link["assigned_device"]:
+                    raise DesktopReviewRequired("请选择当前国家已绑定 iPhone 的刷新链接")
+                device = link["assigned_device"]
             for account_id in dict.fromkeys(ids or [None]):
                 if account_id is not None:
                     row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?",
@@ -233,12 +241,13 @@ class DesktopStore:
                     if action in {"vinted.password_number", "vinted.account_review"} and not row["shop_name"]:
                         raise DesktopReviewRequired("此任务需要已核实的店铺名")
                 if db.execute("""SELECT id FROM jobs WHERE country=? AND action=? AND account_id IS ?
-                                 AND status IN ('queued','running')""", (country, action, account_id)).fetchone():
+                                 AND (? IS NULL OR link_id=?) AND status IN ('queued','running')""",
+                              (country, action, account_id, link_id, link_id)).fetchone():
                     continue
                 job = str(uuid4())
-                db.execute("""INSERT INTO jobs(id,country,action,account_id,device,status,created_at)
-                              VALUES (?,?,?,?,?,'queued',?)""",
-                           (job, country, action, account_id, device, _now()))
+                db.execute("""INSERT INTO jobs(id,country,action,account_id,device,link_id,status,created_at)
+                              VALUES (?,?,?,?,?,?,'queued',?)""",
+                           (job, country, action, account_id, device, link_id, _now()))
                 added.append(job)
         return added
 
@@ -270,10 +279,13 @@ class DesktopStore:
                 if job["action"] in NETWORK_ACTIONS:
                     cooldown_limit = now if job["action"] == "environment.refresh" else 2**62
                     links = db.execute("""SELECT * FROM refresh_links l WHERE country=? AND ready_after<=?
+                                          AND (? IS NULL OR l.id=?)
                                           AND COALESCE(json_extract(l.result,'$.status'),'')<>'pending'
                                           AND NOT EXISTS (SELECT 1 FROM jobs WHERE link_id=l.id AND status='running')
-                                          ORDER BY l.rowid""", (job["country"], cooldown_limit))
-                    link = next((row for row in links if row["assigned_device"] in free), None)
+                                          ORDER BY l.rowid""", (job["country"], cooldown_limit,
+                                                                 job["link_id"], job["link_id"]))
+                    link = next((row for row in links if row["assigned_device"] in free
+                                 and job["device"] in (None, row["assigned_device"])), None)
                     if link is None:
                         continue
                     target = link["assigned_device"]
@@ -281,6 +293,20 @@ class DesktopStore:
                            (target, link["id"] if link else None, _now(), job["id"]))
                 return dict(job) | {"device": target, "link": dict(link) if link else None}
         return None
+
+    def claimed_job(self, country, job_id):
+        with self.connection() as db:
+            job = db.execute("SELECT * FROM jobs WHERE id=? AND country=? AND status='running'",
+                             (job_id, country)).fetchone()
+            if job is None or not job["device"]:
+                raise DesktopReviewRequired("该任务已无运行中的 iPhone 分配")
+            link = None
+            if job["action"] in NETWORK_ACTIONS:
+                link = db.execute("SELECT * FROM refresh_links WHERE id=? AND country=? AND assigned_device=?",
+                                  (job["link_id"], country, job["device"])).fetchone()
+                if link is None:
+                    raise DesktopReviewRequired("任务的 iPhone 与刷新链接不再匹配")
+        return dict(job) | {"link": dict(link) if link else None}
 
     def bind_recorder(self, job_id, run_id):
         with self.connection(write=True) as db:

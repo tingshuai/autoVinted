@@ -36,7 +36,7 @@ export type Region = 'mainland' | 'hongkong';
 export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
   importFile(country: Country): Promise<{ added: number; skipped: number } | null>;
-  enqueue(country: Country, action: Action, ids: number[], device?: string): Promise<string[]>;
+  enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string): Promise<string[]>;
   cancelQueue(country: Country): Promise<void>;
   enable(country: Country, id: number, enabled: boolean): Promise<void>;
   steps(id: string): Promise<Step[]>;

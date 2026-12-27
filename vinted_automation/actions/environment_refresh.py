@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 
 from ..wda import WDAClient, WDAError
 from ..workflow_config import WorkflowResources
+from .errors import HumanRequired
 from db.client import sanitize_diagnostic
 
 SHADOWROCKET = "com.liguangming.Shadowrocket"
@@ -344,7 +345,7 @@ class WindowsChromeRefresh:
             command.append("-InspectOnly")
         self.last_result = {"refresh_request_sent": None if not inspect_only else False}
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=2100,
+            result = subprocess.run(command, capture_output=True, text=True, timeout=20 if inspect_only else 2100,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             if result.returncode:
                 raise WDAError("Windows Chrome accessibility helper failed to start")
@@ -441,6 +442,26 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
     current_record_before = None
     record_reader_options = {"api_url": amg_api_url} if amg_api_url else {}
     try:
+        if isinstance(browser, WindowsChromeRefresh) and browser.selector:
+            with run.step("Check assigned Chrome refresh tab before touching the iPhone network",
+                          target="authorized Chrome tab") as sid:
+                try:
+                    browser.inspect_existing_result()
+                except WDAError as exc:
+                    raise HumanRequired("The assigned Chrome refresh tab could not be inspected",
+                                        page="对应的 Chrome 授权刷新页面未就绪",
+                                        options=["open_assigned_refresh_tab"]) from exc
+                finally:
+                    state = browser.last_result
+                    run.record_evidence(sid, {"page_loaded": bool(state.get("page_loaded")),
+                                              "link_valid": bool(state.get("link_valid")),
+                                              "service_error": bool(state.get("service_error_notice_present")),
+                                              "refresh_request_sent": False, "phone_network_changed": False})
+                if (not state.get("page_loaded") or not state.get("link_valid")
+                        or state.get("service_error_notice_present")):
+                    raise HumanRequired("The assigned refresh page did not confirm a valid link",
+                                        page="对应的 Chrome 刷新链接未通过有效性核验",
+                                        options=["verify_assigned_refresh_tab"])
         with run.step("Open Shadowrocket and inspect proxy switch", target=SHADOWROCKET,
                       metadata={"action_id": "environment.refresh", "phase": "proxy"}) as sid:
             client = client_factory(wda_url)
