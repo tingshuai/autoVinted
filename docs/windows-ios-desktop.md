@@ -151,6 +151,8 @@
 
 同一最终包的其余八站由 `90e7eb1a-ec72-40c7-b3ea-cd530b7d9ef4` 复测。荷兰站首次连接关闭，程序保存待核实。重新发起一次普通查询后读到明确空结果（`713020ac-298a-4c43-9a23-1cd154b5947f`）。十个站点均有一次 HTTP 200 的明确空结果并保存到各自账号历史。真实复测使用合成店铺名，账号状态保持原值。汇总证据为 `D:/CodexData/CodexDownloads/autovinted-ios-0123-public-ready-final/market-verification.json`，未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0123-final/AutoVinted-iOS-Setup-0.1.23.exe`。
 
+0.1.24 在本机刷新链接及同步列表中显示最近一次核实结果与时间。同步列表将核实时间和快照更新时间分别显示。通过独立 PostgreSQL 和本机 HTTPS，在两个打包客户端之间读回合成结果，验证了旧快照兼容、过期后仍可查看历史结果、断线后恢复及重启后保留。服务端保存的最近核实记录只包含结果类型和时间，丢弃测试负载附带的原始 URL。六步验收 `cc28e18a-0863-445a-b6a9-4060f1e817fb` 通过，包含 133 项 Python 回归、2 项原格式导入测试及工作台。两台 iPhone 前后均就绪，版本保持 16.6 和 18.5。现场没有授权刷新标签，真实双机刷新和正式线上部署仍待验收。截图为 `D:/CodexData/CodexDownloads/autovinted-ios-0124-refresh-last-check/refresh-status/shared-refresh-readback.png`，未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0124/AutoVinted-iOS-Setup-0.1.24.exe`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。

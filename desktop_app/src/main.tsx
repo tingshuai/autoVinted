@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ChevronRight, Copy, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
-import { accountCopyFields, actions, countries, jobStatusLabels, publicReviewLabels } from '../src-electron/model';
-import type { Account, AccountCopyField, AccountCopyOptions, AccountHistoryPage, Action, Country, Desktop, Job, PublicReviewResult, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
+import { accountCopyFields, actions, countries, jobStatusLabels, publicReviewLabels, refreshCheckLabels } from '../src-electron/model';
+import type { Account, AccountCopyField, AccountCopyOptions, AccountHistoryPage, Action, Country, Desktop, Job, PublicReviewResult, RefreshCheck, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
 import { emailImportMaxBytes, emailImportSizeError } from '../src-electron/email-import-format';
 import { AccountFilterBar, accountPageSize, emptyAccountFilters, filterAccounts } from './account-filters';
 import { AccountHistoryDialog } from './account-history';
@@ -24,6 +24,8 @@ const clock = (value: string) => new Date(value).toLocaleString('zh-CN', { hour1
 const sharedLabels: Record<SharedRefreshLink['state'], string> = {
   available: '空闲', busy: '占用中', cooldown: '冷却中', pending: '待核实', unknown: '状态过期',
 };
+const refreshCheckText = (check: RefreshCheck) =>
+  `${refreshCheckLabels[check.status]} · ${clock(new Date(check.at * 1000).toISOString())}`;
 
 function reviewLabel(value: string | null) {
   if (!value) return '—';
@@ -588,7 +590,8 @@ function App() {
                 </form>
               </div>
               <div className="link-list">{data.links.map(link => <div key={link.id}>
-                <strong>{link.label}</strong><span>{data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}</span>
+                <div><strong>{link.label}</strong>{link.lastCheck && <div>{refreshCheckText(link.lastCheck)}</div>}</div>
+                <span>{data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}</span>
                 <span className="tag">{link.pending_verification ? '待核实' : link.job_id ? '占用中' : link.ready_after * 1000 > Date.now()
                   ? `冷却至 ${clock(new Date(link.ready_after * 1000).toISOString())}` : '空闲'}</span>
                 {Boolean(link.pending_verification && !link.job_id) &&
@@ -629,11 +632,12 @@ function App() {
                   })}>停用同步</button>
                   {data.sharedRefresh.error && <p>{data.sharedRefresh.error}</p>}
                 </div>
-                <div className="table-scroll"><table><thead><tr><th>发布端</th><th>链接标识</th><th>线上状态</th><th>更新时间</th></tr></thead>
+                <div className="table-scroll"><table><thead><tr><th>发布端</th><th>链接标识</th><th>线上状态</th><th>最近一次核实</th><th>更新时间</th></tr></thead>
                   <tbody>{data.sharedRefresh.links.filter(link => link.country === country).map(link =>
                     <tr key={`${link.publisher}-${link.id}`}><td>{link.publisher}</td><td>{link.id.slice(0, 8)}</td>
                       <td>{data.sharedRefresh.error ? '待更新' : sharedLabels[link.state]}
                         {!data.sharedRefresh.error && link.state === 'cooldown' && ` · ${link.remainingSeconds} 秒`}</td>
+                      <td>{link.lastCheck ? refreshCheckText(link.lastCheck) : '—'}</td>
                       <td>{clock(link.observedAt)}</td></tr>)}</tbody></table></div>
                 {!data.sharedRefresh.links.some(link => link.country === country) && <p className="empty">当前站点暂无同步状态</p>}
               </>}

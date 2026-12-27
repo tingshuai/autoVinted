@@ -142,7 +142,9 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(self.store.claim([device], 100)["id"], job)
         self.assertEqual(self.store.refresh_status_projection(scope, 100)["links"][0]["state"], "busy")
         self.store.record_refresh_state(job, "pending", 100, 0)
-        self.assertEqual(self.store.refresh_status_projection(scope, 100)["links"][0]["state"], "pending")
+        pending = self.store.refresh_status_projection(scope, 100)["links"][0]
+        self.assertEqual(pending["state"], "pending")
+        self.assertEqual(pending["lastCheck"], {"status": "pending", "at": 100})
         self.store.record_refresh_state(job, "verified", 100, 35)
         self.store.finish(job, "passed", None)
         reopened = DesktopStore(self.store.path)
@@ -150,7 +152,11 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(cooling["revision"], 4)
         self.assertEqual(cooling["links"][0]["remainingSeconds"], 297)
         self.assertEqual(cooling["links"][0]["state"], "cooldown")
-        self.assertEqual(reopened.refresh_status_projection("d" * 64, 500)["revision"], 1)
+        self.assertEqual(cooling["links"][0]["lastCheck"], {"status": "verified", "at": 100})
+        expired = reopened.refresh_status_projection("d" * 64, 500)
+        self.assertEqual(expired["revision"], 1)
+        self.assertEqual(expired["links"][0]["state"], "available")
+        self.assertEqual(expired["links"][0]["lastCheck"], self.store.snapshot("GB")["links"][0]["lastCheck"])
 
     def test_xinlan_resumes_original_batch_and_keeps_receipts_scoped_to_authorization(self):
         archive = self.archive(["one@example.test", "two@example.test"])

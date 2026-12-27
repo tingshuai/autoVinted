@@ -59,11 +59,17 @@ export type Job = { id: string; action: Action; country?: Country; account_id: n
   recorder_id: string | null; detail: string | null; device: string | null; link_id: string | null;
   status: JobStatus; started_at: string | null; ended_at: string | null; pending_verification?: boolean; has_evidence?: boolean };
 export type Link = { id: string; label: string; ready_after: number; result: string | null;
-  device: string | null; job_id: string | null; assigned_device: string | null; pending_verification: boolean };
+  device: string | null; job_id: string | null; assigned_device: string | null; pending_verification: boolean;
+  lastCheck?: RefreshCheck };
 export type Batch = { id: number; filename: string; created_at: string; count: number };
 export type Step = { seq: number; action: string; status: string; duration_ms: number | null };
+export const refreshCheckLabels = {
+  pending: '刷新待核实', verified: '刷新已确认', 'not-sent': '未发送刷新请求', inspected: '链接状态已核实',
+} as const;
+export type RefreshCheck = { status: keyof typeof refreshCheckLabels; at: number };
 export type SharedRefreshLink = { id: string; country: Country; publisher: string; observedAt: string; stale: boolean;
-  state: 'available' | 'busy' | 'cooldown' | 'pending' | 'unknown'; remainingSeconds: number };
+  state: 'available' | 'busy' | 'cooldown' | 'pending' | 'unknown'; remainingSeconds: number;
+  lastCheck?: RefreshCheck };
 export type SharedRefreshStatus = { publisher: string | null; links: SharedRefreshLink[]; error: string | null };
 export type Snapshot = { accounts: Account[]; jobs: Job[]; links: Link[]; imports: Batch[];
   devices: Device[]; deviceError: string | null; xinlan: boolean; sharedRefresh: SharedRefreshStatus };

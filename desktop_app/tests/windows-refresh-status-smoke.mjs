@@ -71,6 +71,7 @@ async function synchronize(app, message='已更新线上刷新状态。') {
 
 function addOfflineLink(id) {
   const db = new DatabaseSync(path.join(profile(id),'business.sqlite3'));
+  db.exec('PRAGMA busy_timeout=5000');
   try {
     db.prepare('INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,result) VALUES(?,?,?,?,?,?)')
       .run(randomUUID(),'GB','local-only fixture label',fixtureSelector,300,JSON.stringify({status:'pending'}));
@@ -132,22 +133,28 @@ try {
   }
   assert.equal((await exchange(null)).status,401);
   const pending={id:remoteId,country:'GB',state:'pending',remainingSeconds:0};
+  const lastCheck={status:'verified', at:Math.floor(Date.now()/1000)};
   assert.equal((await exchange(clients[0].token,{revision:2,links:[{...pending,rawUrl:'https://test.invalid/0'}]})).status,200);
   assert.equal((await exchange(clients[0].token,{revision:1,links:[]})).status,409);
   const available = createHash('sha256').update('offline-available').digest('hex');
   const busy = createHash('sha256').update('offline-busy').digest('hex');
   assert.equal((await exchange(clients[1].token,{revision:1,links:[
-    {...pending,state:'cooldown',remainingSeconds:20},
+    {...pending,state:'cooldown',remainingSeconds:20,lastCheck:{...lastCheck, rawUrl:'https://test.invalid/1'}},
     {...pending,id:available,state:'available'},
     {...pending,id:busy,state:'busy'},
   ]})).status,200);
   const fresh=(await exchange(clients[0].token)).body.links;
   assert.deepEqual(fresh.map(row=>row.state),['pending','cooldown','available','busy']);
+  assert.equal(fresh[0].lastCheck,undefined);
+  assert.deepEqual(fresh[1].lastCheck,lastCheck);
   assert.equal((await exchange(clients[1].token,{revision:2,links:[{...pending,state:'remote-command'}]})).status,400);
+  assert.equal((await exchange(clients[1].token,{revision:2,links:[{...pending,lastCheck:{status:'verified',at:-1}}]})).status,400);
   await pool.query("UPDATE public.ios_refresh_status SET observed_at=clock_timestamp()-interval '46 seconds'");
   const observed=(await exchange(clients[1].token)).body.links;
   assert.deepEqual(observed.map(row=>[row.state,row.stale]),[['pending',true],['unknown',true],['unknown',true],['unknown',true]]);
+  assert.deepEqual(observed[1].lastCheck,lastCheck);
   assert.ok(!(await pool.query('SELECT links FROM public.ios_refresh_status')).rows.some(row=>row.links[0].rawUrl));
+  assert.deepEqual((await pool.query("SELECT links FROM public.ios_refresh_status WHERE publisher='probe-b'")).rows[0].links[0].lastCheck,lastCheck);
   await pool.query("DELETE FROM public.ios_refresh_status WHERE publisher LIKE 'probe-%'");
   console.log('PostgreSQL verified authorization, stale revisions, publisher isolation, expiry, and minimal mirrored data.');
 
@@ -163,10 +170,12 @@ try {
   first=null;
   const db=new DatabaseSync(path.join(profile(clients[2].id),'business.sqlite3'));
   try {
-    db.prepare("UPDATE refresh_links SET result=NULL,ready_after=?").run(Math.floor(Date.now()/1000)+300);
+    db.prepare('UPDATE refresh_links SET result=?,ready_after=?').run(JSON.stringify({...lastCheck,job:'local-fixture'}),
+      Math.floor(Date.now()/1000)+300);
   } finally { db.close(); }
   first=await launch(clients[2].id,pem);
   await first.page.getByText('已连接 · iphone-one',{exact:true}).waitFor();
+  await first.page.locator('.link-list').getByText(/^刷新已确认/).waitFor();
   await synchronize(first);
   temporarilyUnavailable=true;
   await synchronize(second,'刷新状态服务返回 HTTP 503');
@@ -174,6 +183,10 @@ try {
   temporarilyUnavailable=false;
   await synchronize(second);
   await shared.getByText(/^冷却中/).waitFor();
+  await shared.getByText(/^刷新已确认/).waitFor();
+  const delivered=(await second.page.evaluate(() => window.desktop.snapshot('GB'))).sharedRefresh.links
+    .find(link=>link.publisher==='iphone-one');
+  assert.deepEqual(delivered.lastCheck,lastCheck);
   assert.equal((await second.page.evaluate(() => window.desktop.snapshot('GB'))).links.length,0);
   assert.ok(!(await fs.readFile(path.join(profile(clients[2].id),'refresh-status.dat'))).includes(Buffer.from(clients[2].token)));
   await second.page.locator('.shared-refresh').screenshot({path:path.join(directory,'shared-refresh-readback.png')});

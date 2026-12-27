@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { countries } from './model.js';
+import { countries, refreshCheckLabels } from './model.js';
 import type { SharedRefreshLink } from './model.js';
 
 export type StatusConnection = { base: string; token: string; publisher: string };
 export type StatusProjection = {
   revision: number;
-  links: Array<Pick<SharedRefreshLink, 'id' | 'country' | 'remainingSeconds'> & { state: 'available' | 'busy' | 'cooldown' | 'pending' }>;
+  links: Array<Pick<SharedRefreshLink, 'id' | 'country' | 'remainingSeconds' | 'lastCheck'>
+    & { state: 'available' | 'busy' | 'cooldown' | 'pending' }>;
 };
 type StatusReply = { service: string; publisher: string; links: SharedRefreshLink[] };
 
@@ -48,7 +49,9 @@ export async function exchangeRefreshStatus(base: string, token: string, project
     ['available', 'busy', 'cooldown', 'pending', 'unknown'].includes(item.state) &&
     typeof item.stale === 'boolean' && Number.isSafeInteger(item.remainingSeconds) && item.remainingSeconds >= 0 &&
     item.remainingSeconds <= 604800 &&
-    Number.isFinite(Date.parse(item.observedAt)));
+    Number.isFinite(Date.parse(item.observedAt)) &&
+    (item.lastCheck === undefined || (item.lastCheck && Object.hasOwn(refreshCheckLabels, item.lastCheck.status) &&
+      Number.isSafeInteger(item.lastCheck.at) && item.lastCheck.at >= 1 && item.lastCheck.at <= 253402300799)));
   if (!valid) throw new Error('线上刷新状态内容无法核实');
   return { publisher: result.publisher, links: result.links };
 }

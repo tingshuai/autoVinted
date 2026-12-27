@@ -4,6 +4,7 @@ const ROUTE = '/api/v1/ios-refresh-status';
 const SERVICE = 'autovinted-ios-refresh-status-v1';
 const COUNTRIES = new Set(['GB', 'US', 'FR', 'DE', 'IT', 'ES', 'NL', 'BE', 'PL', 'PT']);
 const STATES = new Set(['available', 'busy', 'cooldown', 'pending']);
+const CHECK_STATES = new Set(['pending', 'verified', 'not-sent', 'inspected']);
 const MAX_BODY = 262144;
 const STALE_MS = 45000;
 
@@ -78,14 +79,19 @@ async function readSnapshot(request) {
   }
   const seen = new Set();
   const links = snapshot.links.map(link => {
-    const { id, country, state, remainingSeconds } = link ?? {};
+    const { id, country, state, remainingSeconds, lastCheck } = link ?? {};
     if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) || seen.has(id) ||
         !COUNTRIES.has(country) || !STATES.has(state) || !Number.isSafeInteger(remainingSeconds) ||
         (state === 'cooldown' ? remainingSeconds < 1 || remainingSeconds > 604800 : remainingSeconds !== 0)) {
       throw new StatusError(400, 'Invalid link status');
     }
     seen.add(id);
-    return { id, country, state, remainingSeconds };
+    if (lastCheck === undefined) return { id, country, state, remainingSeconds };
+    const { status, at } = lastCheck ?? {};
+    if (!CHECK_STATES.has(status) || !Number.isSafeInteger(at) || at < 1 || at > 253402300799) {
+      throw new StatusError(400, 'Invalid last refresh check');
+    }
+    return { id, country, state, remainingSeconds, lastCheck: { status, at } };
   });
   return { revision: snapshot.revision, links };
 }
@@ -102,7 +108,8 @@ async function listStatuses(pool, publishers) {
       const stale = ageMs >= STALE_MS;
       const state = link.state === 'cooldown' && !left ? 'available' : link.state;
       return { id: link.id, country: link.country, publisher: row.publisher, observedAt, stale,
-               state: stale && state !== 'pending' ? 'unknown' : state, remainingSeconds: stale ? 0 : left };
+               state: stale && state !== 'pending' ? 'unknown' : state, remainingSeconds: stale ? 0 : left,
+               lastCheck: link.lastCheck };
     });
   });
 }

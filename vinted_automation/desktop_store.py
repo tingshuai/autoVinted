@@ -45,6 +45,13 @@ _JOB_CAN_SHOW_EVIDENCE = """(
 )"""
 
 
+def _refresh_check(result):
+    status, at = result.get("status"), result.get("at")
+    if status in ("pending", "verified", "not-sent", "inspected") and type(at) is int and 0 < at <= 253402300799:
+        return {"status": status, "at": at}
+    return None
+
+
 class DesktopReviewRequired(ValueError):
     """Business data requires explicit review before another external action."""
 
@@ -420,6 +427,8 @@ class DesktopStore:
                    WHERE l.country=? ORDER BY l.rowid""", (country,))]
             for link in links:
                 link["pending_verification"] = bool(link["pending_verification"])
+                if check := _refresh_check(json.loads(link["result"] or "{}")):
+                    link["lastCheck"] = check
             imports = [dict(row) for row in db.execute(
                 """SELECT i.id,i.filename,i.created_at,count(a.id) AS count
                    FROM imports i LEFT JOIN accounts a ON a.import_id=i.id
@@ -810,8 +819,11 @@ class DesktopStore:
                 else:
                     state = "cooldown" if remaining else "available"
                 opaque = hashlib.sha256(("ios-refresh-status-v1:" + row["selector"]).encode()).hexdigest()
-                links.append({"id": opaque, "country": row["country"], "state": state,
-                              "remainingSeconds": remaining if state == "cooldown" else 0})
+                projected = {"id": opaque, "country": row["country"], "state": state,
+                             "remainingSeconds": remaining if state == "cooldown" else 0}
+                if check := _refresh_check(result):
+                    projected["lastCheck"] = check
+                links.append(projected)
         return {"revision": revision, "links": links}
 
     def refresh_link_for_review(self, country, link_id):
