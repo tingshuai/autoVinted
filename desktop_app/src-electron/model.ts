@@ -26,6 +26,7 @@ export type Account = {
   shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
   xinlan_group: string | null; xinlan_inventory_confirmed: boolean; payment_method: string | null; review_result: string | null;
   latest_public_check: (PublicReviewResult & { source: 'manual' | 'scheduled' }) | null;
+  next_public_review_at: number | null;
   mobile_reviewed_at: string | null; registration_ui_submitted_at: string | null;
   first_ban_detected_at: string | null;
   official_ban_notice_at: string | null;

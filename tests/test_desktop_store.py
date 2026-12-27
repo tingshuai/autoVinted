@@ -62,6 +62,11 @@ class DesktopStoreTests(unittest.TestCase):
     def link(self, number, device):
         self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300, device)
 
+    def seed_public_review(self, account_id, username, *times):
+        with self.store.connection(write=True) as db:
+            db.executemany("INSERT INTO public_reviews(account_id,username,due_at) VALUES (?,?,?)",
+                           [(account_id, username, when) for when in times])
+
     def test_account_history_merges_scoped_results_and_paginates_equal_timestamps(self):
         account_id, other_id = self.archive(["owner@example.test", "other@example.test"])["ids"]
         review_run, review_job, blocked_job = (str(uuid4()) for _ in range(3))
@@ -393,7 +398,7 @@ class DesktopStoreTests(unittest.TestCase):
                        expected_store_password=None, device_number=None, expected_device_number=None)
         self.assertEqual(self.store.account(account_id, "GB")["registration_state"], "confirmed")
         with self.store.connection() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM public_reviews").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT count(*) FROM public_reviews").fetchone()[0], 0)
 
     def test_unverified_scheduled_review_keeps_the_last_verified_result(self):
         account_id = self.archive(["first@example.test"])["ids"][0]
@@ -401,15 +406,16 @@ class DesktopStoreTests(unittest.TestCase):
         binding.update(binding.slot, store_name="fixture", store_password=None,
                        expected_store_password=None, device_number=None, expected_device_number=None)
         self.store.save_review("GB", account_id, "fixture", {"state": "visible"})
+        self.seed_public_review(account_id, "fixture", 1, 2)
         now = 4_000_000_000
         pending = self.store.next_review(now)
-        self.store.record_scheduled_review(pending["id"], {"state": "unverified", "reason": "HTTP 429"})
+        self.store.record_scheduled_review(pending["id"], pending["lease_token"], {"state": "unverified", "reason": "HTTP 429"}, now)
         self.assertIn('"visible"', self.store.snapshot("GB")["accounts"][0]["review_result"])
         check = self.store.snapshot("GB")["accounts"][0]["latest_public_check"]
         self.assertEqual((check["state"], check["source"], check["reason"]), ("unverified", "scheduled", "HTTP 429"))
         next_pending = self.store.next_review(now)
         self.assertNotEqual(next_pending["id"], pending["id"])
-        self.store.record_scheduled_review(next_pending["id"], {"state": "not-found"})
+        self.store.record_scheduled_review(next_pending["id"], next_pending["lease_token"], {"state": "not-found"}, now)
         self.assertIn('"not-found"', self.store.snapshot("GB")["accounts"][0]["review_result"])
         with self.store.connection() as db:
             row = db.execute("SELECT state,result FROM public_reviews WHERE id=?", (pending["id"],)).fetchone()
@@ -422,20 +428,111 @@ class DesktopStoreTests(unittest.TestCase):
         binding.update(binding.slot, store_name="fixture", store_password=None,
                        expected_store_password=None, device_number=None, expected_device_number=None)
         self.store.save_review("GB", account_id, "fixture", {"state": "visible"})
-        due = self.store.next_review(4_000_000_000)
+        self.seed_public_review(account_id, "fixture", 1)
+        now = 4_000_000_000
+        due = self.store.next_review(now)
         with self.assertRaises(DesktopReviewRequired):
             self.store.save_review("FR", account_id, "fixture", {"state": "not-found"})
         with self.store.connection(write=True) as db:
             db.execute("UPDATE accounts SET shop_name='renamed' WHERE id=?", (account_id,))
         with self.assertRaises(DesktopReviewRequired):
             self.store.save_review("GB", account_id, "fixture", {"state": "not-found"})
-        self.store.record_scheduled_review(due["id"], {"state": "not-found"})
+        self.store.record_scheduled_review(due["id"], due["lease_token"], {"state": "not-found"}, now)
         row, = self.store.snapshot("GB")["accounts"]
         self.assertIsNone(row["review_result"])
         self.assertIsNone(row["latest_public_check"])
         with self.store.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM public_review_checks").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT state FROM public_reviews WHERE id=?", (due["id"],)).fetchone()[0], "cancelled")
+
+    def test_verified_wallet_plans_follow_the_original_utc_schedule(self):
+        account_id, = self.archive(["owner@example.test"])["ids"]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        binding.mark_submitted()
+        submitted = datetime(2024, 1, 31, 21, 45, tzinfo=timezone.utc)
+        with patch("vinted_automation.desktop_account.datetime", wraps=datetime) as clock:
+            clock.now.return_value = submitted
+            binding.record_submission()
+        binding.update(binding.slot, store_name="fixture.shop", store_password=None,
+                       expected_store_password=None, device_number=None, expected_device_number=None)
+        day3 = int(datetime(2024, 2, 3, 21, 45, tzinfo=timezone.utc).timestamp())
+        month1 = int(datetime(2024, 2, 29, 21, 45, tzinfo=timezone.utc).timestamp())
+        self.assertIsNone(self.store.next_review(day3))
+        phone = "a" * 24
+        for attempt, provider in enumerate(("VintedPay", "MangoPay", "MangoPay", "VintedPay")):
+            job, = self.store.enqueue("GB", "vinted.account_review", [account_id], phone)
+            self.store.claim([phone], 100)
+            run_id = f"fixture-wallet-{attempt}"
+            self.store.bind_recorder(job, run_id)
+            self.store.record_mobile_review("GB", job, "fixture.shop", run_id, None, provider)
+            self.store.finish(job, "passed", None)
+            with self.store.connection() as db:
+                rows = db.execute("SELECT policy,due_at,state FROM public_reviews ORDER BY due_at").fetchall()
+            expected = [("wallet-day3", day3, "pending")]
+            if attempt:
+                expected.append(("wallet-month1", month1, "pending" if provider == "MangoPay" else "cancelled"))
+            self.assertEqual([tuple(row) for row in rows], expected)
+        reopened = DesktopStore(self.path)
+        self.assertEqual(reopened.snapshot("GB")["accounts"][0]["next_public_review_at"], day3)
+        self.assertIsNone(reopened.next_review(day3 - 1))
+        due = reopened.next_review(day3)
+        self.assertEqual(due["account_id"], account_id)
+        self.assertIsNone(self.store.next_review(day3 + 1))
+        reclaimed = reopened.next_review(day3 + 180)
+        self.assertEqual(reclaimed["id"], due["id"])
+        self.assertNotEqual(reclaimed["lease_token"], due["lease_token"])
+        self.store.record_scheduled_review(due["id"], due["lease_token"], {"state": "not-found"}, day3 + 180)
+        self.assertIsNone(reopened.snapshot("GB")["accounts"][0]["review_result"])
+        reopened.set_enabled("GB", account_id, False)
+        reopened.record_scheduled_review(reclaimed["id"], reclaimed["lease_token"], {"state": "not-found"}, day3 + 181)
+        self.assertIsNone(reopened.next_review(day3 + 182))
+        reopened.set_enabled("GB", account_id, True)
+        resumed = reopened.next_review(day3 + 183)
+        self.assertEqual(resumed["id"], due["id"])
+        reopened.record_scheduled_review(resumed["id"], resumed["lease_token"], {"state": "visible"}, day3 + 184)
+        self.assertIn('"visible"', self.store.snapshot("GB")["accounts"][0]["review_result"])
+        self.assertIsNone(reopened.next_review(month1))
+
+    def test_wallet_review_retries_are_persisted_and_bounded(self):
+        account_id, = self.archive(["owner@example.test"])["ids"]
+        with self.store.connection(write=True) as db:
+            db.execute("""UPDATE accounts SET shop_name='fixture.shop',registration_state='confirmed',shop_status='已封禁',
+                               fields=json_set(fields,'$.payment_method','VintedPay'),
+                               registration_ui_submitted_at='2026-01-01T00:00:00Z' WHERE id=?""", (account_id,))
+            DesktopStore.schedule_wallet_reviews(db, account_id)
+        self.store.save_review("GB", account_id, "fixture.shop", {"state": "visible"})
+        moment = int(datetime(2026, 1, 4, tzinfo=timezone.utc).timestamp())
+        for delay in (900, 1800, None):
+            review = self.store.next_review(moment)
+            self.store.record_scheduled_review(review["id"], review["lease_token"],
+                                               {"state": "unverified", "reason": "HTTP 429"}, moment)
+            self.store = DesktopStore(self.path)
+            row, = self.store.snapshot("GB")["accounts"]
+            self.assertEqual(row["next_public_review_at"], moment + delay if delay else None)
+            self.assertEqual(row["latest_public_check"]["state"], "unverified")
+            self.assertIn('"visible"', row["review_result"])
+            self.assertEqual(row["shop_status"], "已封禁")
+            if delay:
+                moment += delay
+                self.assertIsNone(self.store.next_review(moment - 1))
+        self.assertIsNone(self.store.next_review(moment + 3 * 86400))
+
+    def test_wallet_review_migration_supersedes_only_unfinished_old_checks(self):
+        account_id, = self.archive(["owner@example.test"])["ids"]
+        with self.store.connection(write=True) as db:
+            db.execute("""UPDATE accounts SET shop_name='fixture.shop',registration_state='confirmed',
+                                  fields=json_set(fields,'$.payment_method','VintedPay'),
+                                  registration_ui_submitted_at='2026-01-01T00:00:00Z' WHERE id=?""", (account_id,))
+            db.execute("INSERT INTO public_reviews(account_id,username,due_at,state) VALUES (?,'fixture.shop',1,'done')", (account_id,))
+            db.execute("INSERT INTO public_reviews(account_id,username,due_at) VALUES (?,'fixture.shop',2)", (account_id,))
+            for column in ("policy", "submitted_at", "lease_until", "lease_token", "retry_at", "attempts"):
+                db.execute(f"ALTER TABLE public_reviews DROP COLUMN {column}")
+        self.store = DesktopStore(self.path)
+        day3 = int(datetime(2026, 1, 4, tzinfo=timezone.utc).timestamp())
+        with self.store.connection() as db:
+            rows = db.execute("SELECT policy,due_at,state FROM public_reviews ORDER BY due_at").fetchall()
+        self.assertEqual([tuple(row) for row in rows],
+                         [("legacy", 1, "done"), ("legacy", 2, "cancelled"), ("wallet-day3", day3, "pending")])
 
     def test_mobile_review_is_bound_to_the_selected_phone_account_and_recorder(self):
         target, alternate = "a" * 24, "b" * 24

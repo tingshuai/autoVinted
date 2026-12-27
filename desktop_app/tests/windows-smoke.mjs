@@ -13,6 +13,12 @@ const require = createRequire(import.meta.url);
 const playwright = require(process.env.AUTOVINTED_TEST_PLAYWRIGHT || 'playwright');
 const project = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
 
+function openFixtureDatabase(filename, options = {}) {
+  const db = new DatabaseSync(path.join(data, filename), options);
+  db.exec('PRAGMA busy_timeout=5000');
+  return db;
+}
+
 async function waitForValue(read, timeout, failure) {
   const deadline = Date.now() + timeout;
   do {
@@ -112,7 +118,7 @@ try {
   await page.getByText('暂无导入记录', { exact: true }).waitFor();
   await page.getByRole('combobox', { name: '国家站点' }).selectOption('GB');
   await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
-  const db = new DatabaseSync(path.join(data, 'business.sqlite3'));
+  const db = openFixtureDatabase('business.sqlite3');
   try {
     const liveReview = process.env.AUTOVINTED_TEST_PUBLIC_LIVE === '1';
     const username = liveReview ? 'iosfixture' + randomUUID().replaceAll('-', '').slice(0, 14) : 'fixture_member';
@@ -212,7 +218,7 @@ try {
   if (process.env.AUTOVINTED_TEST_DESKTOP_LINK_RECOVERY === '1') {
     const browser = await playwright.chromium.launch({ channel: 'chrome', headless: false,
       args: ['--force-renderer-accessibility'] });
-    const state = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    const state = openFixtureDatabase('business.sqlite3');
     try {
       const link = randomUUID();
       const license = 'mock-refresh-license';
@@ -252,8 +258,8 @@ try {
     assert.equal(devices.length, 2);
     const browser = await playwright.chromium.launch({ channel: 'chrome', headless: false,
       args: ['--force-renderer-accessibility', '--disable-backgrounding-occluded-windows'] });
-    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
-    const recorder = new DatabaseSync(path.join(data, 'recorder.sqlite3'));
+    const business = openFixtureDatabase('business.sqlite3');
+    const recorder = openFixtureDatabase('recorder.sqlite3');
     try {
       const fixtures = [];
       for (const device of devices) {
@@ -333,7 +339,7 @@ try {
     const png = await page.screenshot();
     await fs.mkdir(root, { recursive: true });
     await fs.writeFile(path.join(root, `blocked-${runId}.png`), png);
-    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    const business = openFixtureDatabase('business.sqlite3');
     try {
       business.prepare(`INSERT INTO jobs(id,country,action,status,created_at,recorder_id)
                         VALUES (?,'GB','vinted.account_review','blocked',?,?)`)
@@ -356,7 +362,7 @@ try {
     const png = await page.screenshot();
     await fs.mkdir(root, { recursive: true });
     await fs.writeFile(path.join(root, `blocked-${runId}.png`), png);
-    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    const business = openFixtureDatabase('business.sqlite3');
     try {
       const account = business.prepare("SELECT id FROM accounts WHERE country='GB' AND email=?").get('fixture@example.test').id;
       const detectedAt = '2026-12-27T10:42:00+00:00';
@@ -387,8 +393,8 @@ try {
     const linkId = randomUUID();
     const resources = packaged && path.join(path.dirname(packaged), 'resources');
     const python = resources ? path.join(resources, 'python', 'python.exe') : 'python';
-    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
-    const recorder = new DatabaseSync(path.join(data, 'recorder.sqlite3'));
+    const business = openFixtureDatabase('business.sqlite3');
+    const recorder = openFixtureDatabase('recorder.sqlite3');
     const worker = spawn(python, ['-B', '-u', '-c', `
 from pathlib import Path
 import sys
@@ -454,7 +460,7 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
   if (process.env.AUTOVINTED_TEST_DESKTOP_MAINTENANCE_ROUTING === '1') {
     const devices = await page.evaluate(async () => (await window.desktop.snapshot('GB')).devices.filter(device => device.ready));
     assert.equal(devices.length, 2);
-    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    const business = openFixtureDatabase('business.sqlite3');
     try {
       // Reserve both devices in this isolated fixture DB. The maintenance jobs must stay queued.
       for (const device of devices) {
@@ -497,7 +503,7 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
     }
   }
   if (process.env.AUTOVINTED_TEST_DESKTOP_APPEAL_RECEIPT === '1') {
-    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    const business = openFixtureDatabase('business.sqlite3');
     try {
       const devices = await page.evaluate(async () => (await window.desktop.snapshot('GB')).devices.filter(device => device.ready));
       const available = devices.find(device =>
@@ -646,7 +652,7 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
   await copyDialog.waitFor({ state: 'detached' });
   console.log('Account details showed no secrets, and a single selected field reached only the native clipboard facade.');
 
-  const filterData = new DatabaseSync(path.join(data, 'business.sqlite3'));
+  const filterData = openFixtureDatabase('business.sqlite3');
   try {
     const updateDay = filterData.prepare('UPDATE imports SET created_at=? WHERE id=?');
     updateDay.run(new Date(2026, 11, 24, 23, 53).toISOString(), firstBatch);
@@ -732,7 +738,7 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
 
   const historyAccount = imported.accounts.find(row => row.email === 'fixture@example.test').id;
   await assert.rejects(page.evaluate(id => window.desktop.accountHistory('FR', id), historyAccount), /找不到该国家/);
-  const historyDatabase = new DatabaseSync(path.join(data, 'business.sqlite3'));
+  const historyDatabase = openFixtureDatabase('business.sqlite3');
   let beforeHistory;
   try {
     beforeHistory = historyDatabase.prepare('SELECT shop_status,review_result FROM accounts WHERE id=?').get(historyAccount);
@@ -774,13 +780,62 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
   await accountHistory.screenshot({path:path.join(data,'account-history-readback.png')});
   await accountHistory.getByRole('button',{name:'关闭',exact:true}).click();
   await accountHistory.waitFor({state:'detached'});
-  const finalHistoryDatabase = new DatabaseSync(path.join(data, 'business.sqlite3'), {readOnly:true});
+  const finalHistoryDatabase = openFixtureDatabase('business.sqlite3', {readOnly:true});
   try {
     assert.deepEqual(finalHistoryDatabase.prepare('SELECT shop_status,review_result FROM accounts WHERE id=?').get(historyAccount),beforeHistory);
   } finally {
     finalHistoryDatabase.close();
   }
   console.log('The account history read review results, source, failed checks and original evidence, paginated the archive, and preserved current status.');
+  if (process.env.AUTOVINTED_TEST_DESKTOP_PROVIDER_REVIEW === '1') {
+    await electron.close();
+    const schedule = openFixtureDatabase('business.sqlite3');
+    try {
+      const account = schedule.prepare("SELECT id FROM accounts WHERE country='GB' AND email='page21@example.test'").get();
+      const dueAt = Math.floor(Date.now() / 1000) + 300;
+      const submittedAt = new Date((dueAt - 3 * 86400) * 1000).toISOString();
+      schedule.prepare(`UPDATE accounts SET shop_name='provider_fixture_shop',registration_state='confirmed',
+        shop_status='已封禁',registration_ui_submitted_at=?,fields=json_set(fields,'$.payment_method','VintedPay') WHERE id=?`)
+        .run(submittedAt, account.id);
+      schedule.prepare(`INSERT INTO public_reviews(account_id,username,due_at,policy,submitted_at,state,lease_until,lease_token,attempts)
+        VALUES (?,'provider_fixture_shop',?,'wallet-day3',?,'running',1,'expired-fixture-lease',1)`)
+        .run(account.id, dueAt, submittedAt);
+      electron = await launch();
+      page = await electron.firstWindow({timeout:15000});
+      await electron.evaluate(({app,BrowserWindow}) => {
+        const main = BrowserWindow.getAllWindows()[0].webContents.session;
+        globalThis.providerReviewFixtureRequests = 0;
+        app.on('web-contents-created', (_event, contents) => {
+          if (contents.session === main) return;
+          contents.session.protocol.handle('https', incoming => {
+            const url = new URL(incoming.url);
+            if (url.href !== 'https://www.vinted.co.uk/member/general/search?search_text=provider_fixture_shop') {
+              return new Response(null, {status:404});
+            }
+            globalThis.providerReviewFixtureRequests++;
+            return new Response('<div data-testid="user-search-grid-item--title"><span data-testid="profile-username">provider_fixture_shop</span></div>',
+              {headers:{'content-type':'text/html'}});
+          });
+        });
+      });
+      await page.getByRole('button',{name:'邮箱账号',exact:true}).click();
+      await page.getByLabel('账号 ID',{exact:true}).fill(String(account.id));
+      const providerRow = page.getByRole('row').filter({hasText:'page21@example.test'});
+      await providerRow.getByText(/下次复查/).waitFor();
+      await page.locator('main').screenshot({path:path.join(data,'provider-review-readback.png')});
+      schedule.prepare("UPDATE public_reviews SET retry_at=1 WHERE account_id=? AND policy='wallet-day3'").run(account.id);
+      await providerRow.getByText(/公开可见/).waitFor({timeout:25000});
+      const finished = schedule.prepare("SELECT state,attempts,lease_token FROM public_reviews WHERE account_id=? AND policy='wallet-day3'").get(account.id);
+      assert.deepEqual([finished.state,finished.attempts,finished.lease_token],['done',2,null]);
+      assert.equal(await electron.evaluate(()=>globalThis.providerReviewFixtureRequests),1);
+      const persisted = schedule.prepare('SELECT shop_status,review_result FROM accounts WHERE id=?').get(account.id);
+      assert.equal(persisted.shop_status,'已封禁');
+      assert.equal(JSON.parse(persisted.review_result).state,'visible');
+      console.log('The packaged app recovered an expired scheduled review on restart and saved one public result without changing the ban state.');
+    } finally {
+      schedule.close();
+    }
+  }
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));
   console.log('Desktop branding, import, duplicate prevention, queue, country isolation and independent Recorder verified.');

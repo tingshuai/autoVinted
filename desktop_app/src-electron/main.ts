@@ -193,7 +193,7 @@ async function currentXinlanClient() {
   });
   return locateXinlanClient(selected);
 }
-type ScheduledReview = { id: number; country: Country; username: string };
+type ScheduledReview = { id: number; country: Country; username: string; lease_token: string };
 
 async function refreshQueue() {
   if (ticking) return;
@@ -222,8 +222,8 @@ async function refreshPublicReviews() {
     const due = await bridge<ScheduledReview | null>('next-review');
     if (!due) return;
     const result = await checkPublicMember(due.country, due.username);
-    await bridge('finish-review', { id: due.id, result });
-  } catch { /* Uncommitted reviews remain due after restart. */ }
+    await bridge('finish-review', { id: due.id, leaseToken: due.lease_token, result });
+  } catch { /* The claim expires when a review cannot commit. */ }
   finally { reviewBusy = false; }
 }
 

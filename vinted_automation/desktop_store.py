@@ -1,7 +1,8 @@
 """Local business data and transactional queue for the Windows iOS desktop app."""
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from calendar import monthrange
+from datetime import datetime, timedelta, timezone
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -26,6 +27,14 @@ TERMINAL = {"passed", "failed", "blocked", "cancelled"}
 PRIVATE_FIELDS = {"shop_email_password", "shop_password", "two_factor_auth", "login_credentials", "recovery_email"}
 ACCOUNT_COPY_FIELDS = PRIVATE_FIELDS | {"shop_email", "shop_verification_phone", "email_verification_phone"}
 ACCOUNT_HISTORY_PAGE = 24
+PUBLIC_REVIEW_LEASE_SECONDS = 180
+PUBLIC_REVIEW_RETRY_SECONDS = (900, 1800)
+_REVIEW_TARGET_MATCHES = """r.username=a.shop_name AND (
+    r.policy='legacy' OR (r.policy IN ('wallet-day3','wallet-month1') AND r.submitted_at=a.registration_ui_submitted_at
+      AND a.registration_state='confirmed'
+      AND (json_extract(a.fields,'$.payment_method')='MangoPay'
+        OR (r.policy='wallet-day3' AND json_extract(a.fields,'$.payment_method')='VintedPay')))
+)"""
 _JOB_CAN_SHOW_EVIDENCE = """(
     j.status IN ('blocked','failed') OR (
         j.status='passed' AND j.action='vinted.account_review' AND EXISTS (
@@ -117,8 +126,11 @@ CREATE INDEX IF NOT EXISTS jobs_account_history ON jobs(country,account_id);
 CREATE TABLE IF NOT EXISTS public_reviews (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
     username TEXT NOT NULL, due_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-    result TEXT, UNIQUE(account_id,username,due_at)
+    result TEXT, policy TEXT NOT NULL DEFAULT 'legacy', submitted_at TEXT,
+    lease_until INTEGER, lease_token TEXT, retry_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(account_id,username,due_at)
 );
+CREATE INDEX IF NOT EXISTS public_reviews_due ON public_reviews(state,due_at);
 CREATE TABLE IF NOT EXISTS public_review_checks (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
     username TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('manual','scheduled')),
@@ -164,6 +176,55 @@ class DesktopStore:
                 if column not in fields:
                     db.execute(f"ALTER TABLE appeal_cases ADD COLUMN {column} TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS active_appeal_handoff ON appeal_cases(handoff_device)")
+            self._migrate_public_review_plan(db)
+
+    @staticmethod
+    def _migrate_public_review_plan(db):
+        fields = {row["name"] for row in db.execute("PRAGMA table_info(public_reviews)")}
+        if "policy" in fields:
+            return
+        for column, definition in {
+            "policy": "TEXT NOT NULL DEFAULT 'legacy'", "submitted_at": "TEXT", "lease_until": "INTEGER",
+            "lease_token": "TEXT", "retry_at": "INTEGER", "attempts": "INTEGER NOT NULL DEFAULT 0",
+        }.items():
+            db.execute(f"ALTER TABLE public_reviews ADD COLUMN {column} {definition}")
+        db.execute("UPDATE public_reviews SET state='cancelled' WHERE state='pending'")
+        for row in db.execute("""SELECT id FROM accounts WHERE registration_state='confirmed' AND shop_name IS NOT NULL
+                                  AND registration_ui_submitted_at IS NOT NULL
+                                  AND json_extract(fields,'$.payment_method') IN ('MangoPay','VintedPay')""").fetchall():
+            DesktopStore.schedule_wallet_reviews(db, row["id"])
+
+    @staticmethod
+    def schedule_wallet_reviews(db, account_id):
+        account = db.execute("""SELECT shop_name,registration_state,registration_ui_submitted_at,
+                               json_extract(fields,'$.payment_method') AS provider FROM accounts WHERE id=?""",
+                             (account_id,)).fetchone()
+        shop, state, anchor, provider = account
+        plan = []
+        if shop and state == "confirmed" and anchor and provider in {"MangoPay", "VintedPay"}:
+            try:
+                submitted = datetime.fromisoformat(anchor)
+                if submitted.utcoffset() is not None:
+                    submitted = submitted.astimezone(timezone.utc)
+                    plan.append(("wallet-day3", int((submitted + timedelta(days=3)).timestamp())))
+                    if provider == "MangoPay":
+                        month, year = (1, submitted.year + 1) if submitted.month == 12 else (submitted.month + 1, submitted.year)
+                        day = min(submitted.day, monthrange(year, month)[1])
+                        due = submitted.replace(year=year, month=month, day=day)
+                        plan.append(("wallet-month1", int(due.timestamp())))
+            except (ValueError, OverflowError):
+                plan.clear()
+        db.execute("""UPDATE public_reviews SET state='cancelled',lease_token=NULL,lease_until=NULL,retry_at=NULL
+                      WHERE account_id=? AND state IN ('pending','running') AND policy<>'legacy'
+                      AND (submitted_at IS NOT ? OR username IS NOT ? OR policy NOT IN
+                           (SELECT value FROM json_each(?)))""",
+                   (account_id, anchor, shop, json.dumps([policy for policy, _ in plan])))
+        db.executemany("""INSERT INTO public_reviews(account_id,username,due_at,policy,submitted_at)
+                          VALUES (?,?,?,?,?) ON CONFLICT(account_id,username,due_at) DO UPDATE
+                          SET state='pending',policy=excluded.policy,submitted_at=excluded.submitted_at,
+                              lease_token=NULL,lease_until=NULL,retry_at=NULL,attempts=0
+                          WHERE public_reviews.state='cancelled' AND public_reviews.result IS NULL""",
+                       [(account_id, shop, due, policy, anchor) for policy, due in plan])
 
     @contextmanager
     def connection(self, *, write=False):
@@ -310,7 +371,7 @@ class DesktopStore:
     def snapshot(self, country, xinlan_scope=None):
         with self.connection() as db:
             accounts = [dict(row) for row in db.execute(
-                """SELECT a.id,a.email,a.enabled,a.import_id,a.shop_name,a.device_number,a.registration_state,
+                f"""SELECT a.id,a.email,a.enabled,a.import_id,a.shop_name,a.device_number,a.registration_state,
                           a.shop_status,CASE WHEN ? IS NULL THEN a.xinlan_group ELSE x.group_name END AS xinlan_group,
                           COALESCE(x.inventory_confirmed,0) AS xinlan_inventory_confirmed,
                           a.review_result,a.fields,i.filename,i.created_at,
@@ -324,6 +385,9 @@ class DesktopStore:
                           (SELECT json_object('state',c.state,'checkedAt',c.checked_at,'source',c.source,'reason',c.reason)
                            FROM public_review_checks c WHERE c.account_id=a.id AND c.username=a.shop_name
                            ORDER BY c.id DESC LIMIT 1) AS latest_public_check,
+                          (SELECT MIN(COALESCE(r.retry_at,r.due_at)) FROM public_reviews r
+                           WHERE r.account_id=a.id AND a.enabled=1 AND r.policy<>'legacy'
+                           AND r.state IN ('pending','running') AND {_REVIEW_TARGET_MATCHES}) AS next_public_review_at,
                           (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id
                            ORDER BY id DESC LIMIT 1) AS mobile_reviewed_at,
                           (SELECT MIN(c.official_notice_at) FROM appeal_cases c
@@ -364,7 +428,10 @@ class DesktopStore:
 
     def set_enabled(self, country, account_id, enabled):
         with self.connection(write=True) as db:
-            db.execute("UPDATE accounts SET enabled=? WHERE country=? AND id=?", (enabled, country, account_id))
+            changed = db.execute("UPDATE accounts SET enabled=? WHERE country=? AND id=?",
+                                 (enabled, country, account_id)).rowcount
+            if changed and enabled:
+                self.schedule_wallet_reviews(db, account_id)
 
     def pending_xinlan_batch(self, country, import_id, scope):
         with self.connection() as db:
@@ -691,6 +758,8 @@ class DesktopStore:
                 fields["payment_method"] = payment
             db.execute("UPDATE accounts SET fields=?,shop_status=COALESCE(?,shop_status) WHERE id=?",
                        (json.dumps(fields, ensure_ascii=False), status, row["id"]))
+            if payment:
+                self.schedule_wallet_reviews(db, row["id"])
             db.execute("""INSERT INTO mobile_reviews(account_id,run_id,checked_at,account_status,payment_method)
                           VALUES (?,?,?,?,?)""", (row["id"], run_id, _now(), status, payment))
 
@@ -794,21 +863,39 @@ class DesktopStore:
 
     def next_review(self, now):
         with self.connection(write=True) as db:
-            row = db.execute("""SELECT r.id,a.id AS account_id,a.country,r.username
-                                FROM public_reviews r JOIN accounts a ON a.id=r.account_id
-                                WHERE r.state='pending' AND r.due_at<=? AND a.enabled=1
-                                AND r.username=a.shop_name ORDER BY r.due_at LIMIT 1""", (now,)).fetchone()
-            return dict(row) if row else None
+            db.execute("""UPDATE public_reviews SET state='pending',lease_token=NULL,lease_until=NULL
+                          WHERE state='running' AND lease_until<=?""", (now,))
+            row = db.execute(f"""SELECT r.id,a.id AS account_id,a.country,r.username
+                                 FROM public_reviews r JOIN accounts a ON a.id=r.account_id
+                                 WHERE r.state='pending' AND a.enabled=1 AND COALESCE(r.retry_at,r.due_at)<=?
+                                 AND {_REVIEW_TARGET_MATCHES}
+                                 AND NOT EXISTS (SELECT 1 FROM public_reviews active WHERE active.account_id=a.id
+                                                 AND active.state='running')
+                                 ORDER BY COALESCE(r.retry_at,r.due_at),r.id LIMIT 1""", (now,)).fetchone()
+            if row is None:
+                return None
+            token = str(uuid4())
+            db.execute("""UPDATE public_reviews SET state='running',lease_token=?,lease_until=?,attempts=attempts+1
+                          WHERE id=?""", (token, now + PUBLIC_REVIEW_LEASE_SECONDS, row["id"]))
+            return dict(row) | {"lease_token": token}
 
-    def record_scheduled_review(self, review_id, result):
+    def record_scheduled_review(self, review_id, lease_token, result, now):
         with self.connection(write=True) as db:
-            row = db.execute("""SELECT r.account_id,r.username,r.state,a.shop_name,a.enabled
-                                FROM public_reviews r JOIN accounts a ON a.id=r.account_id WHERE r.id=?""",
-                             (review_id,)).fetchone()
-            if row is None or row["state"] != "pending":
+            row = db.execute(f"""SELECT r.account_id,r.username,r.policy,r.attempts,({_REVIEW_TARGET_MATCHES}) AS target_matches,
+                                        a.enabled FROM public_reviews r JOIN accounts a ON a.id=r.account_id
+                                 WHERE r.id=? AND r.state='running' AND r.lease_token=? AND r.lease_until>?""",
+                             (review_id, lease_token, now)).fetchone()
+            if row is None:
                 return
-            if row["username"] != row["shop_name"] or not row["enabled"]:
-                db.execute("UPDATE public_reviews SET state='cancelled' WHERE id=?", (review_id,))
+            if not row["target_matches"]:
+                db.execute("UPDATE public_reviews SET state='cancelled',lease_token=NULL,lease_until=NULL WHERE id=?", (review_id,))
+                return
+            if not row["enabled"]:
+                db.execute("UPDATE public_reviews SET state='pending',lease_token=NULL,lease_until=NULL WHERE id=?", (review_id,))
                 return
             raw = self._record_public_check(db, row["account_id"], row["username"], "scheduled", result)
-            db.execute("UPDATE public_reviews SET state='done',result=? WHERE id=?", (raw, review_id))
+            retry_at = None
+            if result["state"] == "unverified" and row["policy"] != "legacy" and row["attempts"] <= len(PUBLIC_REVIEW_RETRY_SECONDS):
+                retry_at = now + PUBLIC_REVIEW_RETRY_SECONDS[row["attempts"] - 1]
+            db.execute("""UPDATE public_reviews SET state=?,result=?,retry_at=?,lease_token=NULL,lease_until=NULL
+                          WHERE id=?""", ("pending" if retry_at else "done", raw, retry_at, review_id))

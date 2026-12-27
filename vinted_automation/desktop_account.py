@@ -81,10 +81,7 @@ class AccountBinding:
                     raise DesktopReviewRequired("桌面账号已记录不同的店铺名")
                 db.execute("""UPDATE accounts SET shop_name=?,shop_status='已注册',
                               registration_state='confirmed' WHERE id=?""", (store_name, self.account_id))
-                if row["registration_state"] != "confirmed":
-                    now = int(time.time())
-                    db.executemany("INSERT INTO public_reviews(account_id,username,due_at) VALUES (?,?,?)",
-                                   [(self.account_id, store_name, now + minutes * 60) for minutes in (1, 5, 30, 60)])
+                self.store.schedule_wallet_reviews(db, self.account_id)
                 result["store_name_cell"] = f"{label} 店铺名"
             if store_password is not None:
                 credentials = json.loads(_dpapi(row["credentials"], decrypt=True))

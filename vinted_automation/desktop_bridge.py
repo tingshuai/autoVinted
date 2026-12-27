@@ -328,7 +328,7 @@ def dispatch(store, request):
     if command == "next-review":
         return store.next_review(int(time.time()))
     if command == "finish-review":
-        return store.record_scheduled_review(request["id"], request["result"])
+        return store.record_scheduled_review(request["id"], request["leaseToken"], request["result"], int(time.time()))
     raise DesktopReviewRequired("不支持的桌面操作")
 
 

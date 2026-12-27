@@ -498,6 +498,7 @@ function App() {
                 {row.latest_public_check?.state === 'unverified' && <div title={
                   [clock(row.latest_public_check.checkedAt), row.latest_public_check.reason].filter(Boolean).join(' · ')
                 }>{row.latest_public_check.source === 'manual' ? '手动复查待核实' : '定时复查待核实'}</div>}
+                {row.next_public_review_at !== null && <div>下次复查 · {clock(new Date(row.next_public_review_at * 1000).toISOString())}</div>}
                 {row.shop_name && <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
                   const result = await window.desktop.review(country, row.id);
                   if (result.state === 'unverified') return result.reason || '公开复查待核实。';
