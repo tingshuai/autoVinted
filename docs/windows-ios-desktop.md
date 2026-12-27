@@ -153,6 +153,8 @@
 
 0.1.24 在本机刷新链接及同步列表中显示最近一次核实结果与时间。同步列表将核实时间和快照更新时间分别显示。通过独立 PostgreSQL 和本机 HTTPS，在两个打包客户端之间读回合成结果，验证了旧快照兼容、过期后仍可查看历史结果、断线后恢复及重启后保留。服务端保存的最近核实记录只包含结果类型和时间，丢弃测试负载附带的原始 URL。六步验收 `cc28e18a-0863-445a-b6a9-4060f1e817fb` 通过，包含 133 项 Python 回归、2 项原格式导入测试及工作台。两台 iPhone 前后均就绪，版本保持 16.6 和 18.5。现场没有授权刷新标签，真实双机刷新和正式线上部署仍待验收。截图为 `D:/CodexData/CodexDownloads/autovinted-ios-0124-refresh-last-check/refresh-status/shared-refresh-readback.png`，未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0124/AutoVinted-iOS-Setup-0.1.24.exe`。
 
+0.1.24 打包工作台的「官方重装」已在 USB 连接的 iPhone 11（iOS 18.5）上通过。桌面队列只为所选设备创建这一项任务。手机 Recorder `4ef8f0dd-e93f-4e77-a853-3688e311c0d2` 的 33 步均通过，包括确认初始安装、关闭代理、卸载、从官方 App Store 重新下载、关闭 Wi-Fi，以及在全量应用清单中确认 Vinted 仍已安装。桌面工作台与 Recorder 均显示完成。验收运行 `4e35a939-7e94-439e-843b-3c45cad162da` 的五步也均通过，验收前后两台手机仍为 iOS 16.6 和 18.5。首轮测试脚本误用账号任务的下拉菜单，未发出手机任务。改用工作台「重装用 iPhone」和「排队重装」后通过。结果和工作台截图在 `D:/CodexData/CodexDownloads/autovinted-ios-0124-official-reinstall-recheck`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。
