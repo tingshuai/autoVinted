@@ -92,6 +92,8 @@
 
 0.1.10 验收 `0f52f52f-6dbf-465b-8ca9-c7378c4d639f` 的七步记录均已读回通过。原 VT-bit 和新 VT iOS 对应的资源清单均有 101 个文件。已查看 iOS 品牌预览、横幅及侧栏。逐字节比对验证安装包及其嵌入的卸载程序均包含新的 150 × 57 横幅及 164 × 314 侧栏（卸载包记录 `220f6e57-df5f-4625-a623-c4debc92dd3f`）。116 项 Python 回归、2 项导入测试及打包工作台通过。安装向导图片通过解包核验，本轮未安装或卸载应用。
 
+双应用并存验收 `b9c16fe0-387f-4d99-aa60-318e1851aece` 的三步记录均已读回通过。同一台 Windows 同时运行 AutoVinted-bit 0.1.3 和 AutoVinted-iOS 0.1.10 的打包程序。原应用连接一次性本机 HTTPS 服务与独立 PostgreSQL，iOS 应用使用新建的本机 SQLite。原应用停用其合成账号，iOS 界面导入并保留另一条合成账号，两边分别保存测试刷新配置。关闭并重新打开两套程序后，账号启用状态和刷新配置逐项读回一致，两边 Recorder 文件位于各自的测试目录。现场截图为 `D:/CodexData/CodexDownloads/autovinted-coexist-restart-1798365192/bit-workspace.png` 和 `ios-workspace.png`。测试使用独立配置目录，未连接生产库、触发实际刷新或提交手机任务。两台手机前后只读核验均就绪，iOS 版本分别保持 16.6 和 18.5。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。
