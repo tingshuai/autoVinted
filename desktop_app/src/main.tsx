@@ -239,7 +239,7 @@ function App() {
           <div className="page-title"><div><h1>邮箱账号</h1><p>{data.accounts.length} 个账号 · 已选 {selectedRows.length} 个</p></div>
             <button className="primary" disabled={pending} onClick={() => void perform(async () => {
               const result = await window.desktop.importFile(country);
-              return result ? `新增 ${result.added} 个账号，跳过 ${result.skipped} 条重复记录。` : '';
+              return result ? `新增 ${result.added} 个账号，跳过 ${result.skipped} 条重复记录。${result.xinlanStatus ?? ''}` : '';
             })}><FolderDown size={18}/> 导入账号</button></div>
           <section className="panel"><div className="toolbar">
             <input aria-label="筛选账号" placeholder="查询邮箱、店铺名、编号或来源" value={search} onChange={e => setSearch(e.target.value)}/>
@@ -301,7 +301,9 @@ function App() {
                 })}>结束手动处理</button>}
                 {row.appeal_receipt_at ? <div title={clock(row.appeal_receipt_at)}>官方申诉回执已核实</div>
                   : row.appeal_opened_at && <div title={clock(row.appeal_opened_at)}>已打开官方申诉页</div>}</td>
-              <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td><td>{row.xinlan_group ? '已核对' : '未归组'}</td><td>{row.filename}</td>
+              <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td>
+              <td title={row.xinlan_group ?? undefined}>{row.xinlan_group ? '已核对'
+                : row.xinlan_inventory_confirmed ? '待归组' : '待同步'}</td><td>{row.filename}</td>
               <td>{row.review_result ? <span title={reviewLabel(row.review_result)}>{reviewLabel(row.review_result)}</span> : '—'}
                 {row.latest_public_check?.state === 'unverified' && <div title={
                   [clock(row.latest_public_check.checkedAt), row.latest_public_check.reason].filter(Boolean).join(' · ')

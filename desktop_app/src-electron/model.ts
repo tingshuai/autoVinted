@@ -20,7 +20,7 @@ export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' |
 export type Account = {
   id: number; email: string; enabled: number; filename: string; created_at: string;
   shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
-  xinlan_group: string | null; payment_method: string | null; review_result: string | null;
+  xinlan_group: string | null; xinlan_inventory_confirmed: boolean; payment_method: string | null; review_result: string | null;
   latest_public_check: (PublicReviewResult & { source: 'manual' | 'scheduled' }) | null;
   mobile_reviewed_at: string | null; registration_ui_submitted_at: string | null;
   first_ban_detected_at: string | null;
@@ -43,7 +43,7 @@ export type PublicReviewResult = { state: 'visible' | 'not-found' | 'unverified'
 
 export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
-  importFile(country: Country): Promise<{ added: number; skipped: number } | null>;
+  importFile(country: Country): Promise<{ added: number; skipped: number; xinlanStatus?: string } | null>;
   enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string): Promise<string[]>;
   enqueueAppealReceipt(country: Country, id: number, device: string, noticeUrl: string, body: string): Promise<string[]>;
   enqueueAppealOpen(country: Country, id: number, device: string, noticeUrl: string): Promise<string[]>;

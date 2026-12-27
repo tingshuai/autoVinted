@@ -81,6 +81,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     registration_ui_submitted_at TEXT,
     UNIQUE(country, email)
 );
+CREATE TABLE IF NOT EXISTS xinlan_receipts (
+    account_id INTEGER NOT NULL REFERENCES accounts(id), scope TEXT NOT NULL,
+    inventory_confirmed INTEGER NOT NULL, group_name TEXT, checked_at TEXT NOT NULL,
+    PRIMARY KEY(account_id,scope)
+);
 CREATE TABLE IF NOT EXISTS refresh_links (
     id TEXT PRIMARY KEY, country TEXT NOT NULL, label TEXT NOT NULL,
     selector TEXT NOT NULL UNIQUE, cooldown_seconds INTEGER NOT NULL,
@@ -198,19 +203,36 @@ class DesktopStore:
 
     def account(self, account_id, country):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?", (account_id, country)).fetchone()
+            row = db.execute("""SELECT a.*,i.filename FROM accounts a JOIN imports i ON i.id=a.import_id
+                                WHERE a.id=? AND a.country=?""", (account_id, country)).fetchone()
         if row is None:
             raise DesktopReviewRequired("找不到该国家下选中的邮箱账号")
+        return self._private_account(row)
+
+    @staticmethod
+    def _private_account(row):
         data = dict(row)
         data["fields"] = {**json.loads(data["fields"]),
                           **json.loads(_dpapi(data.pop("credentials"), decrypt=True))}
         return data
 
-    def snapshot(self, country):
+    def xinlan_accounts(self, country, ids):
+        with self.connection() as db:
+            rows = db.execute("""SELECT a.id,a.email,a.fields,a.credentials,i.filename
+                                 FROM accounts a JOIN imports i ON i.id=a.import_id
+                                 WHERE a.country=? AND a.enabled=1 AND a.id IN (SELECT value FROM json_each(?))
+                                 ORDER BY a.id""", (country, json.dumps(ids))).fetchall()
+        if len(rows) != len(set(ids)):
+            raise DesktopReviewRequired("有账号在此国家下不存在或已停用")
+        return [self._private_account(row) for row in rows]
+
+    def snapshot(self, country, xinlan_scope=None):
         with self.connection() as db:
             accounts = [dict(row) for row in db.execute(
                 """SELECT a.id,a.email,a.enabled,a.shop_name,a.device_number,a.registration_state,
-                          a.shop_status,a.xinlan_group,a.review_result,a.fields,i.filename,i.created_at,
+                          a.shop_status,CASE WHEN ? IS NULL THEN a.xinlan_group ELSE x.group_name END AS xinlan_group,
+                          COALESCE(x.inventory_confirmed,0) AS xinlan_inventory_confirmed,
+                          a.review_result,a.fields,i.filename,i.created_at,
                           a.registration_ui_submitted_at,
                           (SELECT MAX(opened_at) FROM appeal_cases
                            WHERE account_id=a.id AND country=a.country) AS appeal_opened_at,
@@ -225,11 +247,14 @@ class DesktopStore:
                            ORDER BY id DESC LIMIT 1) AS mobile_reviewed_at,
                           (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id AND account_status='已封禁'
                            ORDER BY id LIMIT 1) AS first_ban_detected_at
-                   FROM accounts a JOIN imports i ON i.id=a.import_id WHERE a.country=? ORDER BY a.id DESC""",
-                (country,))]
+                   FROM accounts a JOIN imports i ON i.id=a.import_id
+                   LEFT JOIN xinlan_receipts x ON x.account_id=a.id AND x.scope=?
+                   WHERE a.country=? ORDER BY a.id DESC""",
+                (xinlan_scope, xinlan_scope, country))]
             for row in accounts:
                 fields = json.loads(row.pop("fields"))
                 row["payment_method"] = fields.get("payment_method")
+                row["xinlan_inventory_confirmed"] = bool(row["xinlan_inventory_confirmed"])
                 if previous := row["review_result"]:
                     reviewed_name = json.loads(previous).get("username")
                     if reviewed_name and reviewed_name != row["shop_name"]:
@@ -257,9 +282,43 @@ class DesktopStore:
         with self.connection(write=True) as db:
             db.execute("UPDATE accounts SET enabled=? WHERE country=? AND id=?", (enabled, country, account_id))
 
-    def set_group(self, country, account_id, group):
+    def pending_xinlan_batch(self, country, import_id, scope):
+        with self.connection() as db:
+            rows = db.execute("""SELECT a.id FROM accounts a
+                                 LEFT JOIN xinlan_receipts x ON x.account_id=a.id AND x.scope=?
+                                 WHERE a.country=? AND a.import_id=? AND a.enabled=1
+                                 AND (x.group_name IS NULL OR x.inventory_confirmed=0) ORDER BY a.id""",
+                              (scope, country, import_id))
+            return [row["id"] for row in rows]
+
+    def record_xinlan_inventory(self, country, scope, ids, verified_ids):
+        account_ids = set(ids)
+        confirmed = set(verified_ids)
+        if not confirmed <= account_ids:
+            raise DesktopReviewRequired("心蓝读回的账号与本次范围不一致")
         with self.connection(write=True) as db:
-            db.execute("UPDATE accounts SET xinlan_group=? WHERE country=? AND id=?", (group, country, account_id))
+            matching = {row["id"] for row in db.execute("""SELECT id FROM accounts WHERE country=? AND enabled=1
+                                                          AND id IN (SELECT value FROM json_each(?))""",
+                                                       (country, json.dumps(list(account_ids))))}
+            if matching != account_ids:
+                raise DesktopReviewRequired("本次心蓝同步的账号已变化")
+            now = _now()
+            db.executemany("""INSERT INTO xinlan_receipts(account_id,scope,inventory_confirmed,checked_at)
+                              VALUES (?,?,?,?) ON CONFLICT(account_id,scope) DO UPDATE SET
+                              inventory_confirmed=excluded.inventory_confirmed,group_name=NULL,
+                              checked_at=excluded.checked_at""",
+                           [(identity, scope, int(identity in confirmed), now) for identity in account_ids])
+
+    def record_xinlan_group(self, country, scope, ids, group):
+        account_ids = set(ids)
+        with self.connection(write=True) as db:
+            changed = db.execute("""UPDATE xinlan_receipts SET group_name=?,checked_at=? WHERE scope=?
+                                    AND inventory_confirmed=1 AND account_id IN (
+                                        SELECT id FROM accounts WHERE country=? AND enabled=1
+                                        AND id IN (SELECT value FROM json_each(?))
+                                    )""", (group, _now(), scope, country, json.dumps(list(account_ids)))).rowcount
+            if changed != len(account_ids):
+                raise DesktopReviewRequired("心蓝归组回执与本次已核实账号不一致")
 
     def add_link(self, country, label, selector, cooldown, device):
         if len(selector) != 64 or any(char not in "0123456789abcdef" for char in selector):

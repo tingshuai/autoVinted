@@ -261,7 +261,7 @@ def dispatch(store, request):
     if country not in SITES:
         raise DesktopReviewRequired("请选择受支持的 Vinted 国家")
     if command == "snapshot":
-        snapshot = store.snapshot(country)
+        snapshot = store.snapshot(country, request.get("xinlanScope"))
         for job in snapshot["jobs"]:
             job["has_evidence"] = (bool(job.pop("can_show_evidence"))
                                    and _job_evidence(job["recorder_id"]) is not None)
@@ -275,8 +275,14 @@ def dispatch(store, request):
         return store.account(request["id"], country)
     if command == "enable":
         return store.set_enabled(country, request["id"], bool(request["enabled"]))
-    if command == "set-group":
-        return store.set_group(country, request["id"], request["group"])
+    if command == "xinlan-pending-batch":
+        return store.pending_xinlan_batch(country, request["importId"], request["scope"])
+    if command == "xinlan-accounts":
+        return store.xinlan_accounts(country, request["ids"])
+    if command == "xinlan-inventory":
+        return store.record_xinlan_inventory(country, request["scope"], request["ids"], request["verifiedIds"])
+    if command == "xinlan-group":
+        return store.record_xinlan_group(country, request["scope"], request["ids"], request["group"])
     if command == "enqueue":
         return store.enqueue(country, request["action"], request["ids"], request.get("device"), request.get("linkId"))
     if command == "appeal-receipt":

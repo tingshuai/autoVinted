@@ -61,6 +61,32 @@ class DesktopStoreTests(unittest.TestCase):
     def link(self, number, device):
         self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300, device)
 
+    def test_xinlan_resumes_original_batch_and_keeps_receipts_scoped_to_authorization(self):
+        archive = self.archive(["one@example.test", "two@example.test"])
+        first, second = archive["ids"]
+        batch_id = archive["importId"]
+        scope, other_scope = "a" * 64, "b" * 64
+        original = b"one@example.test----FixtureMailboxSecret9!----recovery@example.test\ntwo@example.test----FixtureMailboxSecret9!----recovery@example.test"
+        renamed = self.store.archive("GB", "renamed.txt", original, [])
+        self.assertEqual(renamed["importId"], batch_id)
+        self.assertEqual(self.store.xinlan_accounts("GB", [first])[0]["filename"], "fixture.txt")
+
+        self.store.record_xinlan_inventory("GB", scope, [first, second], [first])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_xinlan_group("GB", scope, [first, second], "[iOS][GB] fixture.txt")
+        self.store.record_xinlan_group("GB", scope, [first], "[iOS][GB] fixture.txt")
+        self.store = DesktopStore(self.path)
+        self.assertEqual(self.store.pending_xinlan_batch("GB", batch_id, scope), [second])
+        self.assertEqual(self.store.pending_xinlan_batch("GB", batch_id, other_scope), [first, second])
+        self.assertEqual(self.store.pending_xinlan_batch("FR", batch_id, scope), [])
+        rows = {row["id"]: row for row in self.store.snapshot("GB", scope)["accounts"]}
+        self.assertTrue(rows[first]["xinlan_inventory_confirmed"])
+        self.assertEqual(rows[first]["xinlan_group"], "[iOS][GB] fixture.txt")
+        self.assertFalse(rows[second]["xinlan_inventory_confirmed"])
+        self.assertTrue(all(row["xinlan_group"] is None for row in self.store.snapshot("GB", other_scope)["accounts"]))
+        self.store.set_enabled("GB", second, False)
+        self.assertEqual(self.store.pending_xinlan_batch("GB", batch_id, scope), [])
+
     def test_import_consolidates_file_and_email_duplicates_with_country_isolation(self):
         first = self.archive(["first@example.test", "FIRST@example.test"])
         self.assertEqual((first["added"], first["skipped"]), (1, 1))

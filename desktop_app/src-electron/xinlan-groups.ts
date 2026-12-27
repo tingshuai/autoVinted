@@ -1,5 +1,7 @@
 import { BhMailerApi } from './bhmailer-api.js';
 
+export class XinlanSourceGroupMissing extends Error {}
+
 export function xinlanSourceGroup(country: string, filename: string) {
   if (!/^[A-Z]{2}$/.test(country) || !filename || /[|\r\n]/.test(filename)) throw new Error('无效的心蓝来源分组名称');
   return `[iOS][${country}] ${filename}`;
@@ -9,7 +11,9 @@ export async function assignXinlanSourceGroup(emails: string[], name: string, ap
   if (!api) throw new Error('未配置心蓝 API');
   const groups = await api.groups();
   const targets = groups.filter(group => group.name === name && group.parentId === 0);
-  if (targets.length !== 1 || groups.filter(group => group.name === name).length !== 1) throw new Error('心蓝来源分组不存在或重名');
+  const matching = groups.filter(group => group.name === name);
+  if (!matching.length) throw new XinlanSourceGroupMissing('心蓝来源分组不存在');
+  if (targets.length !== 1 || matching.length !== 1) throw new Error('心蓝来源分组不唯一或位于其他分组下');
   const target = targets[0];
   const names = new Map(groups.map(group => [group.id, group.name]));
   const before = await api.accountRecords();

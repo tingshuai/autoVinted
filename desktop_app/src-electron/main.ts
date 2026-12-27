@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell, Tray } from 'electron';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promises as fs, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +10,7 @@ import type { Account, Action, Country, Device, Job, Region, Snapshot } from './
 import { validateEmailImport } from './email-import-format.js';
 import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
 import type { BhMailerConfig } from './bhmailer-api.js';
-import { assignXinlanSourceGroup, xinlanSourceGroup } from './xinlan-groups.js';
+import { assignXinlanSourceGroup, XinlanSourceGroupMissing, xinlanSourceGroup } from './xinlan-groups.js';
 import { checkPublicMember } from './public-review.js';
 
 const project = app.isPackaged ? path.join(process.resourcesPath, 'automation')
@@ -117,7 +118,58 @@ function localHandler(channel: string, handler: (...args: any[]) => unknown) {
 }
 
 type Claimed = Job & { country: Country; device: string };
-type PrivateAccount = Account & { fields: Record<string, string> };
+type PrivateAccount = Pick<Account, 'id' | 'email' | 'filename'> & { fields: Record<string, string> };
+type ArchivedImport = { importId: number | null; added: number; skipped: number };
+
+function xinlanScope(api: BhMailerApi) {
+  return createHash('sha256').update(JSON.stringify([api.config.base, api.config.uid])).digest('hex');
+}
+
+async function syncArchivedXinlan(country: Country, ids: number[], api: BhMailerApi) {
+  if (syncing) throw new Error('心蓝同步正在执行');
+  const scope = xinlanScope(api);
+  syncing = true;
+  try {
+    const accounts = await bridge<PrivateAccount[]>('xinlan-accounts', { country, ids });
+    const current = await api.accountEmails();
+    const missing = accounts.filter(account => !current.has(account.email));
+    for (const account of missing) {
+      const fields = account.fields;
+      try {
+        await api.setAccount({ email: account.email, pass: fields.shop_email_password, tfakey: fields.two_factor_auth,
+          proofemail: fields.recovery_email, ...parseMailboxOAuth(fields.login_credentials) });
+      } catch {
+        // The readback determines whether the provider kept a write after a network interruption.
+        break;
+      }
+    }
+    const verified = missing.length ? await api.accountEmails() : current;
+    const confirmed = accounts.filter(account => verified.has(account.email));
+    await bridge('xinlan-inventory', { country, scope, ids, verifiedIds: confirmed.map(account => account.id) });
+    const groups = new Map<string, PrivateAccount[]>();
+    for (const account of confirmed) {
+      const name = xinlanSourceGroup(country, account.filename);
+      groups.set(name, [...(groups.get(name) ?? []), account]);
+    }
+    let assigned = 0;
+    const missingGroups: string[] = [];
+    for (const [name, members] of groups) {
+      try {
+        await assignXinlanSourceGroup(members.map(account => account.email), name, api);
+        await bridge('xinlan-group', { country, scope, ids: members.map(account => account.id), group: name });
+        assigned += members.length;
+      } catch (error) {
+        if (error instanceof XinlanSourceGroupMissing) missingGroups.push(name);
+      }
+    }
+    const result = `心蓝读回 ${confirmed.length}/${accounts.length} 个账号，分组核对 ${assigned}/${confirmed.length} 个。`;
+    if (missingGroups.length) return `${result}请在心蓝建立根分组：${missingGroups.join('、')}。`;
+    if (assigned < accounts.length) return result + '其余账号仍待同步，可继续核对。';
+    return result;
+  } finally {
+    syncing = false;
+  }
+}
 type ScheduledReview = { id: number; country: Country; username: string };
 
 async function refreshQueue() {
@@ -166,7 +218,9 @@ async function runPhone(job: Claimed) {
 }
 
 localHandler('snapshot', async raw => {
-  const result = await bridge<Omit<Snapshot, 'devices' | 'deviceError' | 'xinlan'>>('snapshot', { country: countryCode(raw) });
+  const result = await bridge<Omit<Snapshot, 'devices' | 'deviceError' | 'xinlan'>>('snapshot', {
+    country: countryCode(raw), xinlanScope: xinlan ? xinlanScope(xinlan) : null,
+  });
   for (const job of result.jobs) {
     if (job.status === 'running' && !activeWorkers.has(job.id)) job.pending_verification = true;
   }
@@ -188,7 +242,15 @@ localHandler('import', async raw => {
   const contents = await fs.readFile(selected.filePaths[0]);
   const buffer = new Uint8Array(contents).buffer;
   const rows = validateEmailImport(filename, buffer);
-  return bridge('archive', { country, filename, rows, original: contents.toString('base64') });
+  const archive = await bridge<ArchivedImport>('archive', { country, filename, rows, original: contents.toString('base64') });
+  const api = xinlan;
+  if (!archive.importId || !api) return archive;
+  try {
+    const ids = await bridge<number[]>('xinlan-pending-batch', { country, importId: archive.importId, scope: xinlanScope(api) });
+    return ids.length ? { ...archive, xinlanStatus: await syncArchivedXinlan(country, ids, api) } : archive;
+  } catch {
+    return { ...archive, xinlanStatus: '已保留本机存档。心蓝核对尚未完成，可重导同一文件继续同步。' };
+  }
 });
 localHandler('enqueue', (country, action: Action, ids, device, linkId) => {
   if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error('选择有效任务');
@@ -247,6 +309,7 @@ localHandler('xinlan-connect', async (region: Region, uid, sign) => {
   if (!Object.hasOwn(xinlanRegions, region) || typeof uid !== 'string' || typeof sign !== 'string' ||
       !uid.trim() || !sign.trim()) throw new Error('请填写心蓝授权 ID 和 API Key');
   if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 凭据加密不可用');
+  if (syncing) throw new Error('请等本次心蓝同步完成后切换连接');
   const config = { base: xinlanRegions[region], uid: uid.trim(), sign: sign.trim() };
   const api = new BhMailerApi(config);
   if ((await api.getApiInfo()).code !== 0) throw new Error('心蓝授权核验失败');
@@ -257,37 +320,7 @@ localHandler('xinlan-sync', async (rawCountry, rawIds) => {
   const country = countryCode(rawCountry);
   const ids = accountIds(rawIds);
   if (!xinlan || !ids.length) throw new Error('请连接心蓝并选择要同步的账号');
-  if (syncing) throw new Error('心蓝同步正在执行');
-  const api = xinlan;
-  syncing = true;
-  try {
-    const accounts = await Promise.all(ids.map(id => bridge<PrivateAccount>('account', { country, id })));
-    const current = await api.accountEmails();
-    for (const account of accounts) {
-      if (current.has(account.email)) continue;
-      const fields = account.fields;
-      await api.setAccount({ email: account.email, pass: fields.shop_email_password, tfakey: fields.two_factor_auth,
-        proofemail: fields.recovery_email, ...parseMailboxOAuth(fields.login_credentials) });
-    }
-    const verified = await api.accountEmails();
-    const groups = new Map<string, PrivateAccount[]>();
-    for (const account of accounts.filter(account => verified.has(account.email))) {
-      const name = xinlanSourceGroup(country, account.filename);
-      groups.set(name, [...(groups.get(name) ?? []), account]);
-    }
-    let assigned = 0;
-    for (const [name, members] of groups) {
-      try {
-        await assignXinlanSourceGroup(members.map(account => account.email), name, api);
-        for (const account of members) await bridge('set-group', { country, id: account.id, group: name });
-        assigned += members.length;
-      } catch { /* Accounts already verified remain available for a group retry. */ }
-    }
-    const count = accounts.filter(account => verified.has(account.email)).length;
-    return `心蓝读回 ${count}/${accounts.length} 个账号，分组核对 ${assigned}/${count} 个。缺少分组时请在心蓝建立对应的 [iOS][国家] 来源文件分组。`;
-  } finally {
-    syncing = false;
-  }
+  return syncArchivedXinlan(country, ids, xinlan);
 });
 localHandler('public-review', async (rawCountry, requestedId) => {
   const country = countryCode(rawCountry);
