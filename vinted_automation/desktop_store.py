@@ -10,13 +10,15 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from .actions.appeal_receipt import body_digest, inbox_conversation
+
 
 PHONE_ACTIONS = {
     "vinted.reinstall", "environment.refresh", "vinted.google_register",
-    "vinted.safari_register", "vinted.password_number", "vinted.account_review",
+    "vinted.safari_register", "vinted.password_number", "vinted.account_review", "vinted.appeal_receipt",
 }
 ACCOUNT_ACTIONS = PHONE_ACTIONS - {"vinted.reinstall", "environment.refresh"}
-DEVICE_SELECTION_ACTIONS = {"vinted.reinstall", "vinted.password_number", "vinted.account_review"}
+DEVICE_SELECTION_ACTIONS = {"vinted.reinstall", "vinted.password_number", "vinted.account_review", "vinted.appeal_receipt"}
 REGISTRATION_ACTIONS = {"vinted.google_register", "vinted.safari_register"}
 NETWORK_ACTIONS = REGISTRATION_ACTIONS | {"environment.refresh"}
 TERMINAL = {"passed", "failed", "blocked", "cancelled"}
@@ -83,11 +85,17 @@ CREATE TABLE IF NOT EXISTS refresh_links (
     selector TEXT NOT NULL UNIQUE, cooldown_seconds INTEGER NOT NULL,
     ready_after INTEGER NOT NULL DEFAULT 0, result TEXT, assigned_device TEXT
 );
+CREATE TABLE IF NOT EXISTS appeal_cases (
+    id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+    country TEXT NOT NULL, conversation TEXT NOT NULL, body_digest TEXT NOT NULL,
+    verified_at TEXT, recorder_id TEXT, UNIQUE(country,conversation)
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, country TEXT NOT NULL, action TEXT NOT NULL,
     account_id INTEGER REFERENCES accounts(id), device TEXT, link_id TEXT REFERENCES refresh_links(id),
     status TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT,
-    recorder_id TEXT, detail TEXT, execution_tracked INTEGER NOT NULL DEFAULT 0
+    recorder_id TEXT, detail TEXT, execution_tracked INTEGER NOT NULL DEFAULT 0,
+    appeal_case_id INTEGER REFERENCES appeal_cases(id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_account ON jobs(account_id) WHERE status = 'running';
 CREATE UNIQUE INDEX IF NOT EXISTS active_device ON jobs(device) WHERE status = 'running';
@@ -126,6 +134,8 @@ class DesktopStore:
             fields = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
             if "execution_tracked" not in fields:
                 db.execute("ALTER TABLE jobs ADD COLUMN execution_tracked INTEGER NOT NULL DEFAULT 0")
+            if "appeal_case_id" not in fields:
+                db.execute("ALTER TABLE jobs ADD COLUMN appeal_case_id INTEGER REFERENCES appeal_cases(id)")
             fields = {row["name"] for row in db.execute("PRAGMA table_info(accounts)")}
             if "registration_ui_submitted_at" not in fields:
                 db.execute("ALTER TABLE accounts ADD COLUMN registration_ui_submitted_at TEXT")
@@ -192,6 +202,8 @@ class DesktopStore:
                 """SELECT a.id,a.email,a.enabled,a.shop_name,a.device_number,a.registration_state,
                           a.shop_status,a.xinlan_group,a.review_result,a.fields,i.filename,i.created_at,
                           a.registration_ui_submitted_at,
+                          (SELECT verified_at FROM appeal_cases WHERE account_id=a.id AND country=a.country
+                           AND verified_at IS NOT NULL ORDER BY verified_at DESC LIMIT 1) AS appeal_receipt_at,
                           (SELECT json_object('state',c.state,'checkedAt',c.checked_at,'source',c.source,'reason',c.reason)
                            FROM public_review_checks c WHERE c.account_id=a.id AND c.username=a.shop_name
                            ORDER BY c.id DESC LIMIT 1) AS latest_public_check,
@@ -247,6 +259,8 @@ class DesktopStore:
                           VALUES (?,?,?,?,?,?)""", (str(uuid4()), country, label, selector, cooldown, device))
 
     def enqueue(self, country, action, ids, device=None, link_id=None):
+        if action == "vinted.appeal_receipt":
+            raise DesktopReviewRequired("请填写官方通知链接及已提交的申诉正文")
         if action not in PHONE_ACTIONS or (action in ACCOUNT_ACTIONS) != bool(ids):
             raise DesktopReviewRequired("所选任务与账号范围不匹配")
         if action == "vinted.account_review" and (country != "GB" or len(ids) != 1):
@@ -289,6 +303,44 @@ class DesktopStore:
                            (job, country, action, account_id, device, link_id, _now()))
                 added.append(job)
         return added
+
+    def enqueue_appeal_receipt(self, country, account_id, device, notice_url, body):
+        if country != "GB":
+            raise DesktopReviewRequired("官方申诉回执复查当前支持英国站")
+        if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
+            raise DesktopReviewRequired("请选择要执行本任务的 iPhone")
+        try:
+            conversation = inbox_conversation(notice_url)
+            digest = body_digest(body)
+        except (TypeError, ValueError) as exc:
+            raise DesktopReviewRequired(str(exc)) from None
+        with self.connection(write=True) as db:
+            account = db.execute("""SELECT id FROM accounts a WHERE a.id=? AND a.country=? AND a.enabled=1
+                                 AND a.shop_name IS NOT NULL AND a.shop_status='已封禁'
+                                 AND EXISTS(SELECT 1 FROM mobile_reviews m WHERE m.account_id=a.id AND m.account_status='已封禁')""",
+                                 (account_id, country)).fetchone()
+            if account is None:
+                raise DesktopReviewRequired("请先通过 App 账号复查确认此店铺已封禁")
+            case = db.execute("SELECT * FROM appeal_cases WHERE country=? AND conversation=?",
+                              (country, conversation)).fetchone()
+            if case and case["account_id"] != account_id:
+                raise DesktopReviewRequired("这条官方通知已绑定另一店铺")
+            if case and case["verified_at"]:
+                raise DesktopReviewRequired("这条官方通知的回执已经核实")
+            if db.execute("""SELECT 1 FROM jobs WHERE account_id=? AND action='vinted.appeal_receipt'
+                             AND status IN ('queued','running')""", (account_id,)).fetchone():
+                return []
+            if case is None:
+                case_id = db.execute("""INSERT INTO appeal_cases(account_id,country,conversation,body_digest)
+                                       VALUES (?,?,?,?)""", (account_id, country, conversation, digest)).lastrowid
+            else:
+                case_id = case["id"]
+                db.execute("UPDATE appeal_cases SET body_digest=? WHERE id=?", (digest, case_id))
+            job_id = str(uuid4())
+            db.execute("""INSERT INTO jobs(id,country,action,account_id,device,status,created_at,appeal_case_id)
+                          VALUES (?,?,'vinted.appeal_receipt',?,?,'queued',?,?)""",
+                       (job_id, country, account_id, device, _now(), case_id))
+        return [job_id]
 
     def claim(self, devices, now):
         with self.connection(write=True) as db:
@@ -364,6 +416,31 @@ class DesktopStore:
     def bind_recorder(self, job_id, run_id):
         with self.connection(write=True) as db:
             db.execute("UPDATE jobs SET recorder_id=? WHERE id=? AND status='running'", (run_id, job_id))
+
+    def appeal_receipt_subject(self, country, job_id):
+        with self.connection() as db:
+            row = db.execute("""SELECT c.conversation,c.body_digest,a.shop_name FROM jobs j JOIN appeal_cases c ON c.id=j.appeal_case_id
+                                JOIN accounts a ON a.id=j.account_id
+                                WHERE j.id=? AND j.country=? AND j.country=c.country AND j.country=a.country
+                                AND c.account_id=a.id AND a.enabled=1 AND a.shop_status='已封禁' AND a.shop_name IS NOT NULL
+                                AND j.action='vinted.appeal_receipt' AND j.status='running' AND c.verified_at IS NULL""",
+                             (job_id, country)).fetchone()
+        if row is None:
+            raise DesktopReviewRequired("官方通知或店铺状态已变更")
+        return dict(row)
+
+    def record_appeal_receipt(self, country, job_id, run_id, shop_name):
+        with self.connection(write=True) as db:
+            changed = db.execute("""UPDATE appeal_cases SET verified_at=?,recorder_id=?
+                                    WHERE verified_at IS NULL AND country=? AND id=(
+                                        SELECT j.appeal_case_id FROM jobs j JOIN accounts a ON a.id=j.account_id
+                                        JOIN appeal_cases c ON c.id=j.appeal_case_id
+                                        WHERE j.id=? AND j.country=? AND j.country=a.country AND j.country=c.country
+                                        AND c.account_id=a.id AND a.enabled=1 AND a.shop_status='已封禁' AND a.shop_name=?
+                                        AND j.action='vinted.appeal_receipt' AND j.status='running' AND j.recorder_id=?)""",
+                                 (_now(), run_id, country, job_id, country, shop_name, run_id)).rowcount
+            if changed != 1:
+                raise DesktopReviewRequired("无法核对回执所属的店铺和运行记录")
 
     def evidence_job_run(self, country, job_id):
         with self.connection() as db:

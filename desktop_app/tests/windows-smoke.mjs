@@ -471,6 +471,38 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
       business.close();
     }
   }
+  if (process.env.AUTOVINTED_TEST_DESKTOP_APPEAL_RECEIPT === '1') {
+    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    try {
+      const devices = await page.evaluate(async () => (await window.desktop.snapshot('GB')).devices.filter(device => device.ready));
+      const available = devices.find(device =>
+        business.prepare("SELECT 1 AS n FROM jobs WHERE device=? AND status='running' AND execution_tracked=0").get(device.id));
+      assert.ok(available, 'The phone must be held by an isolated fixture before queuing a receipt check.');
+      await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
+      await page.getByRole('checkbox', { name: '选择 fixture@example.test' }).check();
+      await page.getByRole('combobox', { name: '选择任务' }).selectOption('vinted.appeal_receipt');
+      await page.getByRole('combobox', { name: '回执复查用 iPhone' }).selectOption(available.id);
+      const enqueue = page.getByRole('button', { name: '加入队列' });
+      assert.ok(await enqueue.isDisabled());
+      const body = 'A synthetic appeal for the original case.';
+      await page.getByLabel('官方封禁通知或申诉链接').fill('https://www.vinted.co.uk/inbox/fixture-decision');
+      await page.getByLabel('已提交的完整申诉正文').fill(body);
+      await enqueue.click();
+      await page.getByRole('status').filter({ hasText: '新增 1 项回执复查' }).waitFor();
+      const caseRow = business.prepare('SELECT conversation,body_digest,verified_at FROM appeal_cases').get();
+      assert.equal(caseRow.conversation, 'fixture-decision');
+      assert.equal(caseRow.body_digest, createHash('sha256').update(body).digest('hex'));
+      assert.equal(caseRow.verified_at, null);
+      const queued = business.prepare("SELECT device,status,recorder_id FROM jobs WHERE action='vinted.appeal_receipt'").get();
+      assert.deepEqual([queued.device, queued.status, queued.recorder_id], [available.id, 'queued', null]);
+      await page.getByRole('button', { name: '工作台', exact: true }).click();
+      await page.getByRole('button', { name: '取消待运行', exact: true }).click();
+      await page.getByRole('status').filter({ hasText: '已取消待运行任务' }).waitFor();
+      console.log('The workbench bound the official receipt check to its account and iPhone without persisting the appeal text.');
+    } finally {
+      business.close();
+    }
+  }
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));
   console.log('Desktop branding, import, duplicate prevention, queue, country isolation and independent Recorder verified.');

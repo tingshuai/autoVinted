@@ -387,3 +387,45 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(row["mobile_reviewed_at"], second_notice)
         self.assertEqual(row["shop_status"], "已封禁")
         self.assertIsNone(row["registration_ui_submitted_at"])
+
+    def test_appeal_receipt_requires_a_verified_ban_and_the_original_case_and_recorder(self):
+        account_id, other_id = self.archive(["first@example.test", "other@example.test"])["ids"]
+        phone = "a" * 24
+        notice = "https://www.vinted.co.uk/inbox/test-original-notice"
+        text = "Synthetic appeal for the original moderation decision."
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text)
+        for row_id, shop in [(account_id, "fixture.shop"), (other_id, "other.shop")]:
+            binding = AccountBinding(self.store, "GB", row_id, "vinted.google_register")
+            binding.update(binding.slot, store_name=shop, store_password=None, expected_store_password=None,
+                           device_number=None, expected_device_number=None)
+            job, = self.store.enqueue("GB", "vinted.account_review", [row_id], phone)
+            self.store.claim([phone], 100)
+            run_id = f"fixture-ban-{row_id}"
+            self.store.bind_recorder(job, run_id)
+            self.store.record_mobile_review("GB", job, shop, run_id, "已封禁", None)
+            self.store.finish(job, "passed", None)
+
+        job, = self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text)
+        self.assertEqual(self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text), [])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue_appeal_receipt("GB", other_id, phone, notice, text)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue_appeal_receipt("FR", account_id, phone, notice, text)
+        self.assertEqual(self.store.claim([phone], 100)["id"], job)
+        subject = self.store.appeal_receipt_subject("GB", job)
+        self.assertEqual(subject["conversation"], "test-original-notice")
+        self.assertEqual(subject["body_digest"], hashlib.sha256(text.encode()).hexdigest())
+        self.store.bind_recorder(job, "fixture-receipt")
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_appeal_receipt("GB", job, "another-run", "fixture.shop")
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_appeal_receipt("GB", job, "fixture-receipt", "other.shop")
+        self.store.record_appeal_receipt("GB", job, "fixture-receipt", "fixture.shop")
+        self.store.finish(job, "passed", None)
+        accounts = {row["id"]: row for row in self.store.snapshot("GB")["accounts"]}
+        self.assertIsNotNone(accounts[account_id]["appeal_receipt_at"])
+        self.assertEqual(accounts[account_id]["shop_status"], "已封禁")
+        self.assertIsNone(accounts[other_id]["appeal_receipt_at"])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text)

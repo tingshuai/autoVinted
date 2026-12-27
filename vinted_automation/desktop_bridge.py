@@ -157,9 +157,11 @@ def _execute_phone_job(store, job, country, mailbox):
     action = job["action"]
     review_name, review_email = (store.mobile_review_identity(country, job["id"], device["id"])
                                  if action == "vinted.account_review" else (None, None))
+    appeal_subject = (store.appeal_receipt_subject(country, job["id"])
+                      if action == "vinted.appeal_receipt" else None)
     binding = (AccountBinding(store, country, job["account_id"], action, mailbox,
                               f"no-reply@{SITES[country].removeprefix('www.')}")
-               if job["account_id"] and review_name is None else None)
+               if job["account_id"] and review_name is None and appeal_subject is None else None)
     account = binding.registration_credential() if binding and action in REGISTRATION_ACTIONS else None
     if account is not None and not account.password:
         raise DesktopReviewRequired("所选账号没有可用于当前注册入口的邮箱密码")
@@ -182,19 +184,25 @@ def _execute_phone_job(store, job, country, mailbox):
             store.record_mobile_review(country, job["id"], review_name, run_id,
                                        result["account_status"], result["payment_method"])
 
+        def receipt_verified(run_id):
+            store.record_appeal_receipt(country, job["id"], run_id, appeal_subject["shop_name"])
+
         result = execute_action(
             action, udid=device["udid"], account=account, desktop_device=True,
             google_account_source="desktop", account_row=binding.slot if binding else None,
             on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None,
             on_refresh_state=refresh_state if action == "environment.refresh" else None,
             review_shop_name=review_name, review_email=review_email,
-            on_review_result=reviewed if review_name else None)
+            on_review_result=reviewed if review_name else None, appeal_subject=appeal_subject,
+            on_appeal_receipt=receipt_verified if appeal_subject else None)
     finally:
         active_account.reset(scope)
     detail = result.get("page") or result.get("result")
     if review_name and result["status"] == "passed":
         detail = " · ".join(value for value in ("已核对当前店铺身份", result["account_status"],
                                                    result["payment_method"]) if value)
+    if result.get("appeal_receipt"):
+        detail = "已核对官方通知、申诉正文和回执"
     return {"status": result["status"], "detail": detail,
             "evidence": result.get("screenshot_path")}
 
@@ -266,6 +274,8 @@ def dispatch(store, request):
         return store.set_group(country, request["id"], request["group"])
     if command == "enqueue":
         return store.enqueue(country, request["action"], request["ids"], request.get("device"), request.get("linkId"))
+    if command == "appeal-receipt":
+        return store.enqueue_appeal_receipt(country, request["id"], request["device"], request["noticeUrl"], request["body"])
     if command == "claim":
         return store.claim(request["devices"], int(time.time()))
     if command == "recover-interrupted":

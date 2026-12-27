@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from .actions import account_review, environment_refresh, google_signup, reinstall, safari_register, wlan
+from .actions import account_review, appeal_receipt, environment_refresh, google_signup, reinstall, safari_register, wlan
 from .actions.errors import HumanRequired
 from .ios_version_guard import assert_ios_version_unchanged
 from .paths import blocked_evidence_path
@@ -37,6 +37,8 @@ ACTION_CONFIG = {
                                "vinted-password-number-v6", "vinted.password_number"),
     "vinted.account_review": ("Vinted mobile account review", google_signup.VINTED_BUNDLE_ID,
                               account_review.run, "vinted-mobile-profile-v1", "vinted.account_review"),
+    "vinted.appeal_receipt": ("Vinted official appeal receipt review", appeal_receipt.SAFARI,
+                               appeal_receipt.run, "vinted-safari-appeal-receipt-v1", "vinted.appeal_receipt"),
 }
 
 
@@ -101,7 +103,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    mailbox_code: str | None = None, on_recorded=None,
                    refresh_selector: str | None = None, desktop_device: bool = False,
                    on_refresh_state=None, review_shop_name: str | None = None,
-                   review_email: str | None = None, on_review_result=None):
+                   review_email: str | None = None, on_review_result=None,
+                   appeal_subject=None, on_appeal_receipt=None):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
     if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
@@ -112,6 +115,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     if action_id == "vinted.account_review" and (
             not desktop_device or not review_shop_name or not review_email or on_review_result is None):
         raise ValueError("The mobile account review requires a selected desktop account and iPhone")
+    if action_id == "vinted.appeal_receipt" and (
+            not desktop_device or not appeal_subject or on_appeal_receipt is None):
+        raise ValueError("The receipt review requires a selected appeal and iPhone")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     if browser_mode is None:
         browser_mode = "windows-uia" if os.name == "nt" else "apple-script"
@@ -185,6 +191,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                             "vinted.safari_register",
                                                             "vinted.password_number",
                                                             "vinted.account_review",
+                                                            "vinted.appeal_receipt",
                                                         }))
                 client.udid = lease.udid
             with action_run.step("Record device region locale for localization diagnostics",
@@ -211,6 +218,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             elif action_id == "vinted.account_review":
                 result = action_fn(action_run, client, bundle_id=bundle_id,
                                    store_name=review_shop_name, email=review_email)
+            elif action_id == "vinted.appeal_receipt":
+                result = action_fn(action_run, client, conversation=appeal_subject["conversation"],
+                                   digest=appeal_subject["body_digest"], shop_name=appeal_subject["shop_name"])
             elif action_id == "vinted.safari_register":
                 if resume_registration and account_row is None:
                     raise ValueError("Resuming Task 3.1 requires the explicit --account-row")
@@ -242,6 +252,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             if action_id == "vinted.account_review":
                 with action_run.step("Save the verified mobile account review to the desktop business database"):
                     on_review_result(result, action_run.run_id)
+            if action_id == "vinted.appeal_receipt":
+                with action_run.step("Save the verified official receipt to the selected account"):
+                    on_appeal_receipt(action_run.run_id)
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}

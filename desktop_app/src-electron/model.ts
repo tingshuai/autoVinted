@@ -12,6 +12,7 @@ export const actions = {
   'vinted.safari_register': { label: 'Safari 注册', hint: '在 Safari 隐身模式注册所选账号', account: true, requiresDevice: false },
   'vinted.password_number': { label: '密码与编号', hint: '维护所选账号及 AMG 当前备份', account: true, requiresDevice: true },
   'vinted.account_review': { label: 'App 账号复查', hint: '核对指定 iPhone 当前登录的店铺、验证状态和支付服务商', account: true, requiresDevice: true },
+  'vinted.appeal_receipt': { label: '申诉回执复查', hint: '在指定 iPhone 核对官方通知中的已有申诉回执', account: true, requiresDevice: true },
 } as const;
 export type Action = keyof typeof actions;
 export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
@@ -22,6 +23,7 @@ export type Account = {
   latest_public_check: (PublicReviewResult & { source: 'manual' | 'scheduled' }) | null;
   mobile_reviewed_at: string | null; registration_ui_submitted_at: string | null;
   first_ban_detected_at: string | null;
+  appeal_receipt_at: string | null;
 };
 export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
@@ -40,6 +42,7 @@ export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
   importFile(country: Country): Promise<{ added: number; skipped: number } | null>;
   enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string): Promise<string[]>;
+  enqueueAppealReceipt(country: Country, id: number, device: string, noticeUrl: string, body: string): Promise<string[]>;
   cancelQueue(country: Country): Promise<void>;
   enable(country: Country, id: number, enabled: boolean): Promise<void>;
   steps(id: string): Promise<Step[]>;

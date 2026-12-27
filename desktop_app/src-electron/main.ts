@@ -201,6 +201,15 @@ localHandler('enqueue', (country, action: Action, ids, device, linkId) => {
   return bridge('enqueue', { country: countryCode(country), action, ids: accountIds(ids), device, linkId });
 });
 localHandler('cancel', country => bridge('cancel-queued', { country: countryCode(country) }));
+localHandler('appeal-receipt', (country, id, device, noticeUrl, body) => {
+  if (!devices.some(item => item.id === device && item.ready)) {
+    throw new Error('请选择执行本任务的已就绪 iPhone');
+  }
+  if (typeof noticeUrl !== 'string' || noticeUrl.length > 2048 || typeof body !== 'string' || body.length > 10000) {
+    throw new Error('请检查官方通知链接和申诉正文');
+  }
+  return bridge('appeal-receipt', { country: countryCode(country), id: accountIds([id])[0], device, noticeUrl, body });
+});
 localHandler('enable', (country, id, enabled) => bridge('enable', {
   country: countryCode(country), id: accountIds([id])[0], enabled: enabled === true,
 }));

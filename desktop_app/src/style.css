@@ -6,8 +6,8 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
-button, select, input { font: inherit; color: inherit; }
-button, select, input:not([type="checkbox"]) {
+button, select, input, textarea { font: inherit; color: inherit; }
+button, select, textarea, input:not([type="checkbox"]) {
   min-height: 36px;
   border: 1px solid #d4ded8;
   border-radius: 7px;
@@ -89,6 +89,9 @@ td { padding: 9px 11px; border-top: 1px solid #e7ede8; }
 tr:hover td { background: #f8fbf9; }
 .toolbar { padding: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .toolbar > input { width: 245px; }
+.appeal-fields { display: grid; gap: 8px; padding: 0 12px 12px; }
+.appeal-fields label { display: grid; gap: 4px; }
+.appeal-fields textarea { resize: vertical; }
 .spacer { flex: 1; }
 .settings-layout { display: grid; grid-template-columns: minmax(280px, .85fr) minmax(330px, 1.15fr); gap: 14px; align-items: start; }
 .settings form, .settings-inner { display: grid; gap: 10px; padding: 14px; justify-items: start; }

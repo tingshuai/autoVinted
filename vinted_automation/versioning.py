@@ -27,6 +27,7 @@ ACTION_FILES = {
                                'actions/amg_backup_rename.py', 'workflow_config.py',
                                'clipboard.py', 'actions/account_review.py'),
     'vinted.account_review': ('actions/account_review.py', 'offline_ocr.py'),
+    'vinted.appeal_receipt': ('actions/appeal_receipt.py',),
 }
 
 @lru_cache(maxsize=1)
