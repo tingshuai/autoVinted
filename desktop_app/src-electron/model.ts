@@ -1,0 +1,46 @@
+export const countries = {
+  GB: ['英国', 'www.vinted.co.uk'], US: ['美国', 'www.vinted.com'], FR: ['法国', 'www.vinted.fr'],
+  DE: ['德国', 'www.vinted.de'], IT: ['意大利', 'www.vinted.it'], ES: ['西班牙', 'www.vinted.es'],
+  NL: ['荷兰', 'www.vinted.nl'], BE: ['比利时', 'www.vinted.be'], PL: ['波兰', 'www.vinted.pl'], PT: ['葡萄牙', 'www.vinted.pt'],
+} as const;
+export type Country = keyof typeof countries;
+
+export const actions = {
+  'vinted.reinstall': { label: '官方重装', hint: '从 App Store 重装 Vinted', account: false },
+  'environment.refresh': { label: '更新环境', hint: '核对代理、刷新链接和 AMG 备份', account: false },
+  'vinted.google_register': { label: 'App 注册', hint: '在 Vinted App 注册所选账号', account: true },
+  'vinted.safari_register': { label: 'Safari 注册', hint: '在 Safari 隐身模式注册所选账号', account: true },
+  'vinted.password_number': { label: '密码与编号', hint: '维护所选账号及 AMG 当前备份', account: true },
+} as const;
+export type Action = keyof typeof actions;
+export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
+export type Account = {
+  id: number; email: string; enabled: number; filename: string; created_at: string;
+  shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
+  xinlan_group: string | null; payment_method: string | null; review_result: string | null;
+};
+export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
+export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
+  recorder_id: string | null; detail: string | null; device: string | null; link_id: string | null;
+  status: JobStatus; started_at: string | null; ended_at: string | null; pending_verification?: boolean };
+export type Link = { id: string; label: string; ready_after: number; result: string | null;
+  device: string | null; job_id: string | null; assigned_device: string | null; pending_verification?: boolean };
+export type Batch = { id: number; filename: string; created_at: string; count: number };
+export type Step = { seq: number; action: string; status: string; duration_ms: number | null };
+export type Snapshot = { accounts: Account[]; jobs: Job[]; links: Link[]; imports: Batch[];
+  devices: Device[]; deviceError: string | null; xinlan: boolean };
+export type Region = 'mainland' | 'hongkong';
+
+export interface Desktop {
+  snapshot(country: Country): Promise<Snapshot>;
+  importFile(country: Country): Promise<{ added: number; skipped: number } | null>;
+  enqueue(country: Country, action: Action, ids: number[]): Promise<string[]>;
+  cancelQueue(country: Country): Promise<void>;
+  enable(country: Country, id: number, enabled: boolean): Promise<void>;
+  steps(id: string): Promise<Step[]>;
+  connectXinlan(region: Region, uid: string, sign: string): Promise<void>;
+  syncXinlan(country: Country, ids: number[]): Promise<string>;
+  review(country: Country, id: number): Promise<{ state: 'visible' | 'not-found'; checkedAt: string }>;
+  listTabs(): Promise<string[]>;
+  addLink(country: Country, label: string, selector: string, cooldown: number, device: string): Promise<void>;
+}

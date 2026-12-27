@@ -1,0 +1,307 @@
+"""Local business data and transactional queue for the Windows iOS desktop app."""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import ctypes
+from ctypes import wintypes
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+
+PHONE_ACTIONS = {
+    "vinted.reinstall", "environment.refresh", "vinted.google_register",
+    "vinted.safari_register", "vinted.password_number",
+}
+ACCOUNT_ACTIONS = PHONE_ACTIONS - {"vinted.reinstall", "environment.refresh"}
+REGISTRATION_ACTIONS = {"vinted.google_register", "vinted.safari_register"}
+NETWORK_ACTIONS = REGISTRATION_ACTIONS | {"environment.refresh"}
+TERMINAL = {"passed", "failed", "blocked", "cancelled"}
+PRIVATE_FIELDS = {"shop_email_password", "shop_password", "two_factor_auth", "login_credentials", "recovery_email"}
+
+
+class DesktopReviewRequired(ValueError):
+    """Business data requires explicit review before another external action."""
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _dpapi(data: bytes, *, decrypt: bool = False) -> bytes:
+    buffer = ctypes.create_string_buffer(data)
+    source = _DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
+    result = _DataBlob()
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    operation = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
+    operation.argtypes = [ctypes.POINTER(_DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DataBlob)]
+    operation.restype = wintypes.BOOL
+    if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise OSError(ctypes.get_last_error(), "Windows could not access the iOS application's protected data")
+    release = ctypes.WinDLL("kernel32").LocalFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_void_p
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        release(result.data)
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS imports (
+    id INTEGER PRIMARY KEY, country TEXT NOT NULL, filename TEXT NOT NULL,
+    digest TEXT NOT NULL, original BLOB NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(country, digest)
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY, country TEXT NOT NULL, email TEXT NOT NULL COLLATE NOCASE,
+    import_id INTEGER NOT NULL REFERENCES imports(id), source_row INTEGER NOT NULL,
+    fields TEXT NOT NULL, credentials BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    shop_name TEXT, device_number TEXT UNIQUE, registration_state TEXT NOT NULL DEFAULT 'new',
+    shop_status TEXT NOT NULL DEFAULT '未注册', xinlan_group TEXT, review_result TEXT,
+    UNIQUE(country, email)
+);
+CREATE TABLE IF NOT EXISTS refresh_links (
+    id TEXT PRIMARY KEY, country TEXT NOT NULL, label TEXT NOT NULL,
+    selector TEXT NOT NULL UNIQUE, cooldown_seconds INTEGER NOT NULL,
+    ready_after INTEGER NOT NULL DEFAULT 0, result TEXT, assigned_device TEXT
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, country TEXT NOT NULL, action TEXT NOT NULL,
+    account_id INTEGER REFERENCES accounts(id), device TEXT, link_id TEXT REFERENCES refresh_links(id),
+    status TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT,
+    recorder_id TEXT, detail TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_account ON jobs(account_id) WHERE status = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS active_device ON jobs(device) WHERE status = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS active_link ON jobs(link_id) WHERE status = 'running';
+CREATE TABLE IF NOT EXISTS public_reviews (
+    id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+    username TEXT NOT NULL, due_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+    result TEXT, UNIQUE(account_id,username,due_at)
+);
+"""
+
+
+class DesktopStore:
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(SCHEMA)
+        with self.connection(write=True) as db:
+            fields = {row["name"] for row in db.execute("PRAGMA table_info(refresh_links)")}
+            if "assigned_device" not in fields:
+                db.execute("ALTER TABLE refresh_links ADD COLUMN assigned_device TEXT")
+
+    @contextmanager
+    def connection(self, *, write=False):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        try:
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def archive(self, country, filename, original: bytes, rows):
+        digest = hashlib.sha256(original).hexdigest()
+        with self.connection(write=True) as db:
+            batch = db.execute("SELECT id FROM imports WHERE country=? AND digest=?",
+                               (country, digest)).fetchone()
+            if batch:
+                return {"importId": batch["id"], "added": 0, "skipped": len(rows), "ids": []}
+            existing = {row["email"].casefold() for row in db.execute(
+                "SELECT email FROM accounts WHERE country=?", (country,))}
+            pending = []
+            for row in rows:
+                email = row["fields"]["shop_email"].strip().casefold()
+                if email not in existing:
+                    existing.add(email)
+                    pending.append((email, row))
+            if not pending:
+                return {"importId": None, "added": 0, "skipped": len(rows), "ids": []}
+            batch_id = db.execute(
+                "INSERT INTO imports(country,filename,digest,original,created_at) VALUES (?,?,?,?,?)",
+                (country, filename, digest, _dpapi(original), _now())).lastrowid
+            ids = []
+            for email, row in pending:
+                values = {key: value for key, value in row["fields"].items() if value is not None}
+                secrets = {key: values.pop(key) for key in PRIVATE_FIELDS if key in values}
+                account = db.execute(
+                    "INSERT INTO accounts(country,email,import_id,source_row,fields,credentials) VALUES (?,?,?,?,?,?)",
+                    (country, email, batch_id, row["row"], json.dumps(values), _dpapi(json.dumps(secrets).encode())))
+                ids.append(account.lastrowid)
+            return {"importId": batch_id, "added": len(ids), "skipped": len(rows) - len(ids), "ids": ids}
+
+    def account(self, account_id, country):
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?", (account_id, country)).fetchone()
+        if row is None:
+            raise DesktopReviewRequired("找不到该国家下选中的邮箱账号")
+        data = dict(row)
+        data["fields"] = {**json.loads(data["fields"]),
+                          **json.loads(_dpapi(data.pop("credentials"), decrypt=True))}
+        return data
+
+    def snapshot(self, country):
+        with self.connection() as db:
+            accounts = [dict(row) for row in db.execute(
+                """SELECT a.id,a.email,a.enabled,a.shop_name,a.device_number,a.registration_state,
+                          a.shop_status,a.xinlan_group,a.review_result,a.fields,i.filename,i.created_at
+                   FROM accounts a JOIN imports i ON i.id=a.import_id WHERE a.country=? ORDER BY a.id DESC""",
+                (country,))]
+            for row in accounts:
+                fields = json.loads(row.pop("fields"))
+                row["payment_method"] = fields.get("payment_method")
+            jobs = [dict(row) for row in db.execute(
+                """SELECT id,action,account_id,status,started_at,ended_at,recorder_id,detail,device,link_id
+                   FROM jobs WHERE country=? ORDER BY rowid DESC LIMIT 250""", (country,))]
+            links = [dict(row) for row in db.execute(
+                """SELECT l.id,l.label,l.ready_after,l.result,l.assigned_device,j.device,j.id AS job_id
+                   FROM refresh_links l LEFT JOIN jobs j ON j.link_id=l.id AND j.status='running'
+                   WHERE l.country=? ORDER BY l.rowid""", (country,))]
+            imports = [dict(row) for row in db.execute(
+                """SELECT i.id,i.filename,i.created_at,count(a.id) AS count
+                   FROM imports i LEFT JOIN accounts a ON a.import_id=i.id
+                   WHERE i.country=? GROUP BY i.id ORDER BY i.id DESC""", (country,))]
+        return {"accounts": accounts, "jobs": jobs, "links": links, "imports": imports}
+
+    def set_enabled(self, country, account_id, enabled):
+        with self.connection(write=True) as db:
+            db.execute("UPDATE accounts SET enabled=? WHERE country=? AND id=?", (enabled, country, account_id))
+
+    def set_group(self, country, account_id, group):
+        with self.connection(write=True) as db:
+            db.execute("UPDATE accounts SET xinlan_group=? WHERE country=? AND id=?", (group, country, account_id))
+
+    def add_link(self, country, label, selector, cooldown, device):
+        if len(selector) != 64 or any(char not in "0123456789abcdef" for char in selector):
+            raise DesktopReviewRequired("请选取已核实的 Chrome 刷新标签")
+        if not label.strip() or not 0 <= cooldown <= 3600:
+            raise DesktopReviewRequired("刷新链接名称或冷却时间无效")
+        if len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
+            raise DesktopReviewRequired("请给刷新链接指定匹配的 iPhone")
+        with self.connection(write=True) as db:
+            db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device)
+                          VALUES (?,?,?,?,?,?)""", (str(uuid4()), country, label, selector, cooldown, device))
+
+    def enqueue(self, country, action, ids):
+        if action not in PHONE_ACTIONS or (action in ACCOUNT_ACTIONS) != bool(ids):
+            raise DesktopReviewRequired("所选任务与账号范围不匹配")
+        added = []
+        with self.connection(write=True) as db:
+            for account_id in dict.fromkeys(ids or [None]):
+                if account_id is not None:
+                    row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?",
+                                     (account_id, country)).fetchone()
+                    if row is None or not row["enabled"]:
+                        raise DesktopReviewRequired("有账号不存在或已停用")
+                    if action in REGISTRATION_ACTIONS and row["registration_state"] != "new":
+                        raise DesktopReviewRequired("有账号已登记注册或需要复核提交结果")
+                    if action == "vinted.password_number" and not row["shop_name"]:
+                        raise DesktopReviewRequired("密码与编号维护需要已核实的店铺名")
+                if db.execute("""SELECT id FROM jobs WHERE country=? AND action=? AND account_id IS ?
+                                 AND status IN ('queued','running')""", (country, action, account_id)).fetchone():
+                    continue
+                job = str(uuid4())
+                db.execute("INSERT INTO jobs(id,country,action,account_id,status,created_at) VALUES (?,?,?,?,'queued',?)",
+                           (job, country, action, account_id, _now()))
+                added.append(job)
+        return added
+
+    def claim(self, devices, now):
+        with self.connection(write=True) as db:
+            busy = list(db.execute("SELECT device,account_id,action FROM jobs WHERE status='running'"))
+            free = [device for device in devices if not any(row["device"] == device for row in busy)]
+            if not free:
+                return None
+            for job in db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY rowid").fetchall():
+                account_id = job["account_id"]
+                if account_id is not None:
+                    if any(row["account_id"] == account_id for row in busy):
+                        continue
+                    account = db.execute("SELECT enabled,registration_state FROM accounts WHERE id=?",
+                                         (account_id,)).fetchone()
+                    if not account["enabled"] or (job["action"] in REGISTRATION_ACTIONS
+                                                   and account["registration_state"] != "new"):
+                        db.execute("UPDATE jobs SET status='cancelled',ended_at=?,detail=? WHERE id=?",
+                                   (_now(), "账号已停用或需要复核注册状态", job["id"]))
+                        continue
+                link = None
+                target = free[0]
+                if job["action"] == "vinted.password_number" and any(
+                        row["action"] == "vinted.password_number" for row in busy):
+                    continue
+                if job["action"] in NETWORK_ACTIONS:
+                    cooldown_limit = now if job["action"] == "environment.refresh" else 2**62
+                    links = db.execute("""SELECT * FROM refresh_links l WHERE country=? AND ready_after<=?
+                                          AND NOT EXISTS (SELECT 1 FROM jobs WHERE link_id=l.id AND status='running')
+                                          ORDER BY l.rowid""", (job["country"], cooldown_limit))
+                    link = next((row for row in links if row["assigned_device"] in free), None)
+                    if link is None:
+                        continue
+                    target = link["assigned_device"]
+                db.execute("UPDATE jobs SET status='running',device=?,link_id=?,started_at=? WHERE id=?",
+                           (target, link["id"] if link else None, _now(), job["id"]))
+                return dict(job) | {"device": target, "link": dict(link) if link else None}
+        return None
+
+    def bind_recorder(self, job_id, run_id):
+        with self.connection(write=True) as db:
+            db.execute("UPDATE jobs SET recorder_id=? WHERE id=? AND status='running'", (run_id, job_id))
+
+    def finish(self, job_id, status, detail, now):
+        if status not in TERMINAL:
+            raise ValueError("Invalid terminal status")
+        with self.connection(write=True) as db:
+            job = db.execute("""SELECT j.link_id,j.action,l.cooldown_seconds FROM jobs j LEFT JOIN refresh_links l
+                                ON l.id=j.link_id WHERE j.id=? AND j.status='running'""", (job_id,)).fetchone()
+            if job is None:
+                return
+            db.execute("UPDATE jobs SET status=?,detail=?,ended_at=? WHERE id=?",
+                       (status, detail, _now(), job_id))
+            if job["link_id"] and job["action"] == "environment.refresh":
+                db.execute("UPDATE refresh_links SET ready_after=?,result=? WHERE id=?",
+                           (now + job["cooldown_seconds"], json.dumps({"status": status, "at": now}), job["link_id"]))
+
+    def cancel_queued(self, country):
+        with self.connection(write=True) as db:
+            db.execute("UPDATE jobs SET status='cancelled',ended_at=? WHERE country=? AND status='queued'", (_now(), country))
+
+    def save_review(self, country, account_id, result):
+        with self.connection(write=True) as db:
+            db.execute("UPDATE accounts SET review_result=? WHERE country=? AND id=?",
+                       (json.dumps(result, ensure_ascii=False), country, account_id))
+
+    def next_review(self, now):
+        with self.connection(write=True) as db:
+            row = db.execute("""SELECT r.id,a.id AS account_id,a.country,r.username
+                                FROM public_reviews r JOIN accounts a ON a.id=r.account_id
+                                WHERE r.state='pending' AND r.due_at<=? AND a.enabled=1
+                                AND r.username=a.shop_name ORDER BY r.due_at LIMIT 1""", (now,)).fetchone()
+            return dict(row) if row else None
+
+    def record_scheduled_review(self, review_id, result):
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT account_id,username,state FROM public_reviews WHERE id=?", (review_id,)).fetchone()
+            if row is None or row["state"] != "pending":
+                return
+            raw = json.dumps(result, ensure_ascii=False)
+            db.execute("UPDATE public_reviews SET state='done',result=? WHERE id=?", (raw, review_id))
+            db.execute("UPDATE accounts SET review_result=? WHERE id=? AND shop_name=?",
+                       (raw, row["account_id"], row["username"]))

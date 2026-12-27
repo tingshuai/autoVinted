@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+import hashlib
+
 import json
 import os
 from pathlib import Path
@@ -184,8 +187,11 @@ def _ready(url: str) -> bool:
 
 def ensure_wda(*, run=None, wda_url: str | None = None, udid: str | None = None,
                device_id: str | None = None, timeout: int = 120,
-               forward_amg: bool = False) -> WDALease:
+               forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
     if os.name == "nt":
+        if desktop_device:
+            return _ensure_exclusive_wda_windows(udid=udid, timeout=timeout,
+                                                 forward_amg=forward_amg, desktop_device=True)
         return _ensure_exclusive_wda_windows(udid=udid, timeout=timeout, forward_amg=forward_amg)
     core_id, device_udid, os_version = discover_device()
     if device_id:
@@ -231,24 +237,56 @@ def _windows_appium_home() -> Path:
 
 
 def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int,
-                                  forward_amg: bool = False) -> WDALease:
+                                  forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
     import msvcrt
 
-    lock_path = codex_data_dir() / "vinted-automation" / "windows-wda.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock = lock_path.open("a+b")
+    directory = codex_data_dir() / "vinted-automation"
+    directory.mkdir(parents=True, exist_ok=True)
+    locks = ExitStack()
     try:
-        lock.seek(0)
+        global_lock = locks.enter_context((directory / "windows-wda.lock").open("a+b"))
+        global_lock.seek(0)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            if desktop_device:
+                if not udid:
+                    raise WDAError("Desktop tasks require one explicitly assigned iPhone")
+                _lock_shared_windows(global_lock)
+                key = hashlib.sha256(udid.casefold().encode()).hexdigest()
+                device_lock = locks.enter_context((directory / f"windows-wda-{key}.lock").open("a+b"))
+                device_lock.seek(0)
+                msvcrt.locking(device_lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                msvcrt.locking(global_lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
-            raise WDAError("Another Windows task is already controlling the USB iPhone") from exc
-        lease = _ensure_wda_windows(udid=udid, timeout=timeout, forward_amg=forward_amg)
+            raise WDAError("Another Windows task has reserved the selected iPhone or the tunnel") from exc
+        if desktop_device:
+            lease = _ensure_wda_windows(udid=udid, timeout=timeout, forward_amg=forward_amg,
+                                        desktop_device=True)
+        else:
+            lease = _ensure_wda_windows(udid=udid, timeout=timeout, forward_amg=forward_amg)
     except BaseException:
-        lock.close()
+        locks.close()
         raise
-    lease.device_lock = lock
+    lease.device_lock = locks
     return lease
+
+
+def _lock_shared_windows(file):
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD),
+                    ("event", wintypes.HANDLE)]
+
+    lock = ctypes.WinDLL("kernel32", use_last_error=True).LockFileEx
+    lock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                     wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    lock.restype = wintypes.BOOL
+    if not lock(msvcrt.get_osfhandle(file.fileno()), 1, 0, 1, 0, ctypes.byref(Overlapped())):
+        raise OSError(ctypes.get_last_error(), "Windows tunnel is reserved")
 
 
 def _windows_device_inventory() -> list[dict]:
@@ -312,7 +350,7 @@ def _restart_windows_tunnel_task() -> bool:
 
 
 def _ensure_wda_windows(*, udid: str | None, timeout: int,
-                        forward_amg: bool = False) -> WDALease:
+                        forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
     rows = _windows_device_inventory()
     if not rows:
         raise WDAError(
@@ -333,7 +371,7 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
 
     # The device lease is already held. Task Scheduler owns elevation and receives
     # only the installed task name. Older installations can still attach directly.
-    restarted = _restart_windows_tunnel_task()
+    restarted = False if desktop_device else _restart_windows_tunnel_task()
     tunnel_registry = "http://127.0.0.1:43000/remotexpc/tunnels"
     deadline = time.monotonic() + (min(timeout, 45) if restarted else 0)
     while True:
@@ -345,6 +383,8 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
         except (OSError, ValueError):
             pass
         if time.monotonic() >= deadline:
+            if desktop_device:
+                raise WDAError("The selected iPhone has no prepared RemoteXPC tunnel")
             detail = ("The scheduled RemoteXPC task did not register the selected iPhone" if restarted
                       else "RemoteXPC did not register the selected iPhone; the automatic tunnel task is not installed")
             raise WDAError(detail)
@@ -354,7 +394,12 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     appium_entry = appium_home.parent / "node_modules" / "appium" / "index.js"
     if not appium_entry.is_file():
         raise WDAError("Windows Appium server is missing from CodexDownloads")
-    base_url = "http://127.0.0.1:4723"
+    port = 4723
+    if desktop_device:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
     owned_process = None
     try:
         with urlopen(base_url + "/status", timeout=2):
@@ -363,7 +408,7 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
         env = os.environ.copy()
         env["APPIUM_HOME"] = str(appium_home)
         owned_process = subprocess.Popen(
-            ["node", str(appium_entry), "--address", "127.0.0.1", "--port", "4723",
+            ["node", str(appium_entry), "--address", "127.0.0.1", "--port", str(port),
              "--log-level", "warn"], stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
@@ -389,6 +434,8 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     command = ["node", str(helper), device_udid, os_version]
     if forward_amg:
         command.append("--forward-amg")
+    if desktop_device:
+        command.append("--explicit-device")
     process = subprocess.Popen(
         command, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",

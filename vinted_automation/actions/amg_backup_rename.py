@@ -100,14 +100,15 @@ def _open_records(client, resources: WorkflowResources):
 
 
 def rename_current_backup(run: Recorder, client, wda_url: str, resources: WorkflowResources, *,
-                          row: int, target_name: str, task4_run_id: str | None = None) -> dict:
+                          row: int, target_name: str, task4_run_id: str | None = None,
+                          amg_api_url: str | None = None) -> dict:
     """Rename the uniquely selected current backup to an already verified Task 4 number."""
     with run.step("Open AMG backup records and uniquely identify current backup",
                   target="AMG backup records", metadata={"action_id": "vinted.password_number",
                                                          "subaction": "amg.rename"}) as sid:
         source = _open_records(client, resources)
         old_name, row_count, all_names = _selected_record_name(source)
-        api_base = re.sub(r":8100(?=/|$)", ":8080", wda_url.rstrip("/")) + "/cmd"
+        api_base = (amg_api_url or re.sub(r":8100(?=/|$)", ":8080", wda_url.rstrip("/"))) + "/cmd"
         api_name = _api_value(api_base, "getCurrentRecordName")
         if api_name.replace("\u202f", " ") != old_name.replace("\u202f", " "):
             raise RuntimeError("AMG UI selected record and official current-record API disagree")

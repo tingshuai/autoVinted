@@ -10,10 +10,11 @@ const [{ RemoteXPCFacade }, { getConnectedDevices, getOSVersion }] = await Promi
   importDriverModule('node_modules/appium-ios-device/build/lib/utilities.js'),
 ]);
 
-const [udid, expectedVersion, option] = process.argv.slice(2);
+const [udid, expectedVersion, ...options] = process.argv.slice(2);
 if (!udid || !expectedVersion) throw new Error('Device ID and expected iOS version are required');
 const devices = await getConnectedDevices();
-if (devices.length !== 1 || devices[0].toLowerCase() !== udid.toLowerCase()) {
+const matches = devices.filter(device => device.toLowerCase() === udid.toLowerCase());
+if (matches.length !== 1 || (!options.includes('--explicit-device') && devices.length !== 1)) {
   throw new Error('The selected USB iPhone is no longer the unique paired device');
 }
 const version = await getOSVersion(udid);
@@ -70,7 +71,7 @@ let ready = false;
 let amgForwarder;
 try {
   let amgPort;
-  if (option === '--forward-amg') {
+  if (options.includes('--forward-amg')) {
     amgForwarder = await facade.createDevicePortForwarder(0, 8080);
     await amgForwarder.start();
     amgPort = amgForwarder.server.address().port;

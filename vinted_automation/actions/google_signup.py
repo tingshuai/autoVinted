@@ -26,6 +26,7 @@ from ..wda import WDAClient, WDAError
 from ..localization import _xpath_literal, find_localized, has_localized
 from ..workflow_config import WorkflowResources
 from ..paths import codex_data_dir
+from ..desktop_account import mark_registration_attempt
 from ..clipboard import copy_text, paste_text
 from .reinstall import _detect_install_sheet
 from .errors import HumanRequired
@@ -45,6 +46,9 @@ TRY_ANOTHER_WAY = [
 
 
 def _task3_checkpoint_path(account_row: int) -> Path:
+    from ..desktop_account import active_account
+    if binding := active_account.get():
+        return binding.checkpoint_path(account_row)
     root = Path(os.environ.get(
         "VINTED_TASK3_CHECKPOINT_DIR",
         str(codex_data_dir() / "vinted-automation" / "task3-checkpoints"),
@@ -364,6 +368,7 @@ def _finish_vinted_username_form(run, client: WDAClient, source: str, *, action_
         try:
             continue_button = find_localized(client, "continue", timeout=3,
                                              element_types=("XCUIElementTypeButton",))
+            mark_registration_attempt()
             client.click(continue_button)
             locator = "accessibility"
         except WDAError:
@@ -371,6 +376,7 @@ def _finish_vinted_username_form(run, client: WDAClient, source: str, *, action_
             if not position:
                 raise HumanRequired("Vinted signup did not expose a unique Continue control",
                                     page="Vinted username registration")
+            mark_registration_attempt()
             client.tap_relative(*position)
             locator = "offline_ocr_exact_phrase"
         run.record_evidence(step_id, {"continue_clicked": True, "locator": locator,
@@ -1475,6 +1481,7 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
                             "google_oauth_selected": False, "username_value_recorded": False}):
         continue_button = client.find("xpath",
             "//XCUIElementTypeButton[@label='Continue' or @name='Continue']", timeout=5)
+        mark_registration_attempt()
         client.click(continue_button)
     return username
 
@@ -1499,7 +1506,7 @@ def _wait_for_existing_google_result(client: WDAClient, timeout: float = 45) -> 
 
 def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
                                   account_row: int, action_id: str,
-                                  resources: WorkflowResources) -> dict:
+                                  resources: WorkflowResources, amg_api_url: str | None = None) -> dict:
     """Run the measured Task 4 Settings > Security > Password sequence."""
     if account_row < resources.tencent_first_data_row:
         raise HumanRequired("Task 4 requires an explicitly selected workbook row",
@@ -1567,7 +1574,10 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
                   target=f"local workbook row {account_row}",
                   metadata={"action_id": action_id, "password_value_recorded": False,
                             "number_value_recorded": False}):
-        rows = _read_xlsx_sheet(workbook_path, resources.tencent_sheet_name)
+        from ..desktop_account import active_account
+        binding = active_account.get()
+        rows = (binding.password_rows(resources) if binding
+                else _read_xlsx_sheet(workbook_path, resources.tencent_sheet_name))
         row_values = rows.get(account_row, {})
         store_name = row_values.get(resources.tencent_store_name_column, "").strip()
         old_store_password = row_values.get(password_column, "").strip()
@@ -1740,7 +1750,7 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
         client.launch(resources.amg_bundle_id)
         rename_result = amg_backup_rename.rename_current_backup(
             run, client, client.base_url, resources, row=account_row,
-            target_name=next_number, task4_run_id=run.run_id)
+            target_name=next_number, task4_run_id=run.run_id, amg_api_url=amg_api_url)
         run.record_evidence(step_id, {"backup_renamed": True,
                                       "target_name_matches_incremented_number": True,
                                       "target_name_recorded": False})
@@ -2105,7 +2115,9 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         raise ValueError("Registration resume is valid only for vinted.google_register")
     if resume_registration and google_account_source in {"local-workbook", "tencent-docs"} and account_row is None:
         raise ValueError("Resuming Task 3 from the local workbook requires explicit --account-row")
-    if google_account_source not in {"temporary-file", "preliminary-keychain", "local-workbook", "tencent-docs"}:
+    if google_account_source == "desktop" and account is None:
+        raise ValueError("Desktop registration requires a bound account")
+    if google_account_source not in {"temporary-file", "preliminary-keychain", "local-workbook", "tencent-docs", "desktop"}:
         raise ValueError("Unsupported Google credential source")
     action_id = "vinted.google_register" if intent == "register" else "vinted.google_signup"
     target_account_index = account_index

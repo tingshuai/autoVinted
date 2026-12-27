@@ -1,0 +1,70 @@
+{
+  "name": "autovinted-ios",
+  "version": "0.1.0",
+  "description": "Windows workspace for independent Vinted iPhone tasks",
+  "private": true,
+  "type": "module",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "build": "tsc -b && tsc -p tsconfig.electron.json && vite build",
+    "start": "electron .",
+    "test": "node --test tests/*.test.mjs",
+    "package:windows": "electron-builder --win nsis"
+  },
+  "dependencies": {
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.1",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5"
+  },
+  "build": {
+    "appId": "com.vinted.ios.desktop",
+    "productName": "AutoVinted-iOS",
+    "afterPack": "scripts/bundle-python.cjs",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../vinted_automation",
+        "to": "automation/vinted_automation",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**"
+        ]
+      },
+      {
+        "from": "../db",
+        "to": "automation/db",
+        "filter": [
+          "*.py",
+          "schema.sql"
+        ]
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "public/VT-ios/windows/VT-ios.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "artifactName": "AutoVinted-iOS-Setup-${version}.exe",
+      "installerIcon": "public/VT-ios/windows/VT-ios.ico",
+      "uninstallerIcon": "public/VT-ios/windows/VT-ios.ico"
+    }
+  }
+}

@@ -1,0 +1,334 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, Tray } from 'electron';
+import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { promises as fs, existsSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { actions, countries } from './model.js';
+import type { Account, Action, Country, Device, Job, JobStatus, Region, Snapshot } from './model.js';
+import { validateEmailImport } from './email-import-format.js';
+import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
+import type { BhMailerConfig } from './bhmailer-api.js';
+import { assignXinlanSourceGroup, xinlanSourceGroup } from './xinlan-groups.js';
+import { reviewPublicMember } from './public-review.js';
+
+const project = app.isPackaged ? path.join(process.resourcesPath, 'automation')
+  : fileURLToPath(new URL('../..', import.meta.url));
+const appData = process.env.AUTOVINTED_IOS_DATA || path.join(process.env.VINTED_CODEX_DATA_DIR || 'D:\\CodexData', 'autovinted-ios');
+const assets = path.join(app.getAppPath(), 'dist');
+const python = process.env.AUTOVINTED_IOS_PYTHON || (app.isPackaged &&
+  existsSync(path.join(process.resourcesPath, 'python', 'python.exe'))
+    ? path.join(process.resourcesPath, 'python', 'python.exe') : 'python');
+const connectionPath = path.join(appData, 'xinlan.dat');
+const xinlanRegions: Record<Region, string> = {
+  mainland: 'https://bsh.bhdata.com:30015/bhmailer',
+  hongkong: 'https://authhk.bhdata.com:30015/bhmailer',
+};
+let window: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let recorderProcess: ChildProcess | null = null;
+let recorderUrl = '';
+let xinlan: BhMailerApi | null = null;
+let devices: Device[] = [];
+let deviceError: string | null = null;
+let ticking = false;
+let syncing = false;
+let reviewBusy = false;
+
+function bridge<T>(command: string, args: Record<string, unknown> = {}, timeout = 30000): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(python, ['-B', '-m', 'vinted_automation.desktop_bridge'], {
+      cwd: project, windowsHide: true,
+      env: { ...process.env, AUTOVINTED_IOS_DATA: appData, PYTHONIOENCODING: 'utf-8',
+        VINTED_TEST_DB_URL: recorderUrl || 'http://127.0.0.1:1' },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    let output = '';
+    const timer = timeout ? setTimeout(() => child.kill(), timeout) : null;
+    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+    child.stdin.on('error', () => {});
+    child.on('error', () => reject(new Error('无法启动 iOS 自动化运行器，请检查 Python')));
+    child.on('close', () => {
+      if (timer) clearTimeout(timer);
+      let reply: { ok: boolean; result: T; error?: string } | undefined;
+      for (const line of output.trim().split(/\r?\n/).reverse()) {
+        try {
+          const entry = JSON.parse(line);
+          if (typeof entry.ok === 'boolean') { reply = entry; break; }
+        } catch { /* The runner can emit additional diagnostic lines. */ }
+      }
+      if (reply?.ok) resolve(reply.result);
+      else reject(new Error(reply?.error || 'iOS 自动化运行器未返回完整结果'));
+    });
+    child.stdin.end(JSON.stringify({ command, ...args }));
+  });
+}
+
+async function startRecorder() {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(python, ['-B', '-u', '-m', 'db.local_service'], {
+      cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, VINTED_TEST_DB: path.join(appData, 'recorder.sqlite3'),
+        VINTED_TEST_DB_PORT: '0', VINTED_TEST_DB_HOST: '127.0.0.1' },
+    });
+    recorderProcess = child;
+    let output = '';
+    const deadline = setTimeout(() => { child.kill(); reject(new Error('独立 Recorder 数据库启动超时')); }, 10000);
+    child.stdout.setEncoding('utf8').on('data', data => {
+      output += data;
+      const match = output.match(/SQLite service listening on 127\.0\.0\.1:(\d+);/);
+      if (match) {
+        clearTimeout(deadline);
+        recorderUrl = `http://127.0.0.1:${match[1]}`;
+        resolve();
+      }
+    });
+    child.once('error', () => {
+      clearTimeout(deadline);
+      reject(new Error('独立 Recorder 无法启动'));
+    });
+    child.once('exit', () => {
+      clearTimeout(deadline);
+      recorderUrl = '';
+      recorderProcess = null;
+      reject(new Error('独立 Recorder 进程退出'));
+    });
+  });
+}
+
+function countryCode(value: unknown): Country {
+  if (typeof value !== 'string' || !Object.hasOwn(countries, value)) throw new Error('选择有效国家');
+  return value as Country;
+}
+
+function accountIds(values: unknown): number[] {
+  if (!Array.isArray(values) || values.length > 1000 ||
+      !values.every(value => Number.isSafeInteger(value) && value > 0)) throw new Error('选择有效账号');
+  return [...new Set(values)];
+}
+
+function localHandler(channel: string, handler: (...args: any[]) => unknown) {
+  ipcMain.handle(`ios:${channel}`, (event, ...args) => {
+    if (!window || event.sender.id !== window.webContents.id || event.senderFrame !== window.webContents.mainFrame) {
+      throw new Error('无法核实桌面工作台来源');
+    }
+    return handler(...args);
+  });
+}
+
+type Claimed = Job & { country: Country; device: string };
+type PrivateAccount = Account & { fields: Record<string, string> };
+type ScheduledReview = { id: number; country: Country; username: string };
+
+async function refreshQueue() {
+  if (ticking) return;
+  ticking = true;
+  try {
+    devices = await bridge<Device[]>('inventory');
+    deviceError = null;
+    for (let attempt = 0; attempt < devices.length; attempt++) {
+      const job = await bridge<Claimed | null>('claim', { devices: devices.filter(device => device.ready).map(d => d.id) });
+      if (!job) break;
+      void runPhone(job);
+    }
+  } catch (error) {
+    deviceError = error instanceof Error ? error.message : '设备检查失败';
+  } finally {
+    ticking = false;
+    updateTray();
+  }
+}
+
+async function refreshPublicReviews() {
+  if (reviewBusy) return;
+  reviewBusy = true;
+  try {
+    const due = await bridge<ScheduledReview | null>('next-review');
+    if (!due) return;
+    const result = await reviewPublicMember(due.country, due.username).catch(() => ({
+      state: 'unverified', checkedAt: new Date().toISOString(),
+    }));
+    await bridge('finish-review', { id: due.id, result });
+  } catch { /* Uncommitted reviews remain due after restart. */ }
+  finally { reviewBusy = false; }
+}
+
+const activeWorkers = new Set<string>();
+async function runPhone(job: Claimed) {
+  activeWorkers.add(job.id);
+  let terminal: { status: JobStatus; detail?: string | null };
+  try {
+    terminal = await bridge('run-phone', { country: job.country, job, mailbox: xinlan?.config }, 0);
+  } catch (error) {
+    terminal = { status: 'blocked', detail: error instanceof Error ? error.message : '手机任务受阻' };
+  }
+  try {
+    await bridge('finish', { id: job.id, status: terminal.status, detail: terminal.detail });
+  } catch {
+    deviceError = '任务已退出，记录待核实。保留设备占用以防重复执行。';
+  } finally {
+    activeWorkers.delete(job.id);
+    updateTray();
+  }
+}
+
+localHandler('snapshot', async raw => {
+  const result = await bridge<Omit<Snapshot, 'devices' | 'deviceError' | 'xinlan'>>('snapshot', { country: countryCode(raw) });
+  for (const job of result.jobs) {
+    if (job.status === 'running' && !activeWorkers.has(job.id)) job.pending_verification = true;
+  }
+  for (const link of result.links) {
+    if (link.job_id && !activeWorkers.has(link.job_id)) link.pending_verification = true;
+  }
+  return { ...result, devices, deviceError, xinlan: Boolean(xinlan) };
+});
+localHandler('import', async raw => {
+  const country = countryCode(raw);
+  const selected = await dialog.showOpenDialog(window!, {
+    title: '选择原应用支持的邮箱文件',
+    properties: ['openFile'], filters: [{ name: '邮箱账号', extensions: ['txt', 'csv', 'log'] }],
+  });
+  if (selected.canceled || !selected.filePaths[0]) return null;
+  const filename = path.basename(selected.filePaths[0]);
+  const stat = await fs.stat(selected.filePaths[0]);
+  if (stat.size > 10 * 1024 * 1024 || !stat.isFile()) throw new Error('请选择不超过 10 MB 的文本文件');
+  const contents = await fs.readFile(selected.filePaths[0]);
+  const buffer = new Uint8Array(contents).buffer;
+  const rows = validateEmailImport(filename, buffer);
+  return bridge('archive', { country, filename, rows, original: contents.toString('base64') });
+});
+localHandler('enqueue', (country, action: Action, ids) => {
+  if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error('选择有效任务');
+  return bridge('enqueue', { country: countryCode(country), action, ids: accountIds(ids) });
+});
+localHandler('cancel', country => bridge('cancel-queued', { country: countryCode(country) }));
+localHandler('enable', (country, id, enabled) => bridge('enable', {
+  country: countryCode(country), id: accountIds([id])[0], enabled: enabled === true,
+}));
+localHandler('steps', id => bridge('recorder-steps', { id }));
+localHandler('tabs', () => bridge('list-tabs'));
+localHandler('add-link', (country, label, selector, cooldown, device) => {
+  if (typeof label !== 'string' || label.length > 80 || typeof selector !== 'string' || !Number.isInteger(cooldown) ||
+      !devices.some(item => item.id === device)) {
+    throw new Error('刷新标签或冷却时间无效');
+  }
+  return bridge('add-link', { country: countryCode(country), label, selector, cooldown, device });
+});
+
+localHandler('xinlan-connect', async (region: Region, uid, sign) => {
+  if (!Object.hasOwn(xinlanRegions, region) || typeof uid !== 'string' || typeof sign !== 'string' ||
+      !uid.trim() || !sign.trim()) throw new Error('请填写心蓝授权 ID 和 API Key');
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 凭据加密不可用');
+  const config = { base: xinlanRegions[region], uid: uid.trim(), sign: sign.trim() };
+  const api = new BhMailerApi(config);
+  if ((await api.getApiInfo()).code !== 0) throw new Error('心蓝授权核验失败');
+  await fs.writeFile(connectionPath, safeStorage.encryptString(JSON.stringify(config)));
+  xinlan = api;
+});
+localHandler('xinlan-sync', async (rawCountry, rawIds) => {
+  const country = countryCode(rawCountry);
+  const ids = accountIds(rawIds);
+  if (!xinlan || !ids.length) throw new Error('请连接心蓝并选择要同步的账号');
+  if (syncing) throw new Error('心蓝同步正在执行');
+  const api = xinlan;
+  syncing = true;
+  try {
+    const accounts = await Promise.all(ids.map(id => bridge<PrivateAccount>('account', { country, id })));
+    const current = await api.accountEmails();
+    for (const account of accounts) {
+      if (current.has(account.email)) continue;
+      const fields = account.fields;
+      await api.setAccount({ email: account.email, pass: fields.shop_email_password, tfakey: fields.two_factor_auth,
+        proofemail: fields.recovery_email, ...parseMailboxOAuth(fields.login_credentials) });
+    }
+    const verified = await api.accountEmails();
+    const groups = new Map<string, PrivateAccount[]>();
+    for (const account of accounts.filter(account => verified.has(account.email))) {
+      const name = xinlanSourceGroup(country, account.filename);
+      groups.set(name, [...(groups.get(name) ?? []), account]);
+    }
+    let assigned = 0;
+    for (const [name, members] of groups) {
+      try {
+        await assignXinlanSourceGroup(members.map(account => account.email), name, api);
+        for (const account of members) await bridge('set-group', { country, id: account.id, group: name });
+        assigned += members.length;
+      } catch { /* Accounts already verified remain available for a group retry. */ }
+    }
+    const count = accounts.filter(account => verified.has(account.email)).length;
+    return `心蓝读回 ${count}/${accounts.length} 个账号，分组核对 ${assigned}/${count} 个。缺少分组时请在心蓝建立对应的 [iOS][国家] 来源文件分组。`;
+  } finally {
+    syncing = false;
+  }
+});
+localHandler('public-review', async (rawCountry, requestedId) => {
+  const country = countryCode(rawCountry);
+  const id = accountIds([requestedId])[0];
+  if (reviewBusy) throw new Error('已有公开会员复查正在运行');
+  reviewBusy = true;
+  try {
+    const snapshot = await bridge<Snapshot>('snapshot', { country });
+    const username = snapshot.accounts.find(row => row.id === id)?.shop_name;
+    if (!username) throw new Error('需要已核实的店铺名才能进行公开复查');
+    const result = await reviewPublicMember(country, username);
+    await bridge('save-review', { country, id, result });
+    return result;
+  } finally {
+    reviewBusy = false;
+  }
+});
+
+function openWindow() {
+  window = new BrowserWindow({ title: 'AutoVinted-iOS', width: 1280, height: 840, minWidth: 970, minHeight: 650,
+    icon: path.join(assets, 'VT-ios', 'windows', 'VT-ios.ico'), backgroundColor: '#f5f7f4',
+    webPreferences: { preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)), sandbox: true,
+      contextIsolation: true, nodeIntegration: false },
+  });
+  window.setMenuBarVisibility(false);
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  void window.loadFile(path.join(assets, 'index.html'));
+  window.on('close', event => {
+    if (activeWorkers.size) { event.preventDefault(); window?.hide(); }
+  });
+  window.on('closed', () => { window = null; });
+}
+
+function updateTray() {
+  if (!tray) return;
+  const state = activeWorkers.size ? 'running' : deviceError ? 'error' :
+    devices.some(device => device.ready) ? 'idle' : 'offline';
+  tray.setImage(path.join(assets, 'VT-ios', 'tray', `${state}.ico`));
+  tray.setToolTip(activeWorkers.size ? `AutoVinted-iOS · ${activeWorkers.size} 项任务运行中` : 'AutoVinted-iOS');
+}
+
+app.setName('AutoVinted-iOS');
+mkdirSync(path.join(appData, 'profile'), { recursive: true });
+app.setPath('userData', path.join(appData, 'profile'));
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('second-instance', () => { if (window) { window.show(); window.focus(); } });
+  app.on('window-all-closed', () => app.quit());
+  app.on('will-quit', () => recorderProcess?.kill());
+  void app.whenReady().then(async () => {
+    await fs.mkdir(appData, { recursive: true });
+    try {
+      const file = await fs.readFile(connectionPath);
+      xinlan = new BhMailerApi(JSON.parse(safeStorage.decryptString(file)) as BhMailerConfig);
+    } catch { xinlan = null; }
+    openWindow();
+    const trayPath = path.join(assets, 'VT-ios', 'tray', 'offline.ico');
+    if (existsSync(trayPath)) {
+      tray = new Tray(trayPath);
+      const show = () => { window?.show(); window?.focus(); };
+      tray.on('click', show);
+      tray.setContextMenu(Menu.buildFromTemplate([{ label: '打开工作台', click: show },
+        { label: '退出', click: () => { if (!activeWorkers.size) app.quit(); } }]));
+    }
+    try { await startRecorder(); }
+    catch (error) { deviceError = error instanceof Error ? error.message : 'Recorder 无法启动'; }
+    await refreshQueue();
+    setInterval(() => void refreshQueue(), 3500).unref();
+    setInterval(() => void refreshPublicReviews(), 12000).unref();
+  });
+}

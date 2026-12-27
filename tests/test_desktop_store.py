@@ -1,0 +1,84 @@
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from vinted_automation.desktop_account import AccountBinding
+from vinted_automation.desktop_store import DesktopReviewRequired, DesktopStore
+
+
+@unittest.skipUnless(os.name == "nt", "The desktop store uses Windows DPAPI")
+class DesktopStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = self.enterContext(tempfile.TemporaryDirectory(
+            prefix="desktop-ios-store-", dir=os.environ.get("AUTOVINTED_IOS_TEST_ROOT")))
+        self.path = Path(self.temp) / "business.sqlite3"
+        self.store = DesktopStore(self.path)
+
+    def archive(self, emails, country="GB"):
+        raw = "\n".join(f"{email}----FixtureMailboxSecret9!----recovery@example.test" for email in emails)
+        rows = [{"row": index, "fields": {"shop_email": email, "shop_email_password": "FixtureMailboxSecret9!",
+                                         "recovery_email": "recovery@example.test"}}
+                for index, email in enumerate(emails, 1)]
+        return self.store.archive(country, "fixture.txt", raw.encode(), rows)
+
+    def link(self, number, device):
+        self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300, device)
+
+    def test_import_consolidates_file_and_email_duplicates_with_country_isolation(self):
+        first = self.archive(["first@example.test", "FIRST@example.test"])
+        self.assertEqual((first["added"], first["skipped"]), (1, 1))
+        self.assertEqual(self.archive(["first@example.test", "FIRST@example.test"])["importId"], first["importId"])
+        account = self.store.account(first["ids"][0], "GB")
+        self.assertEqual(account["fields"]["shop_email_password"], "FixtureMailboxSecret9!")
+        self.assertNotIn(b"FixtureMailboxSecret9!", self.path.read_bytes())
+        self.assertNotIn("shop_email_password", self.store.snapshot("GB")["accounts"][0])
+        self.assertEqual(self.archive(["first@example.test"], "FR")["added"], 1)
+        self.assertEqual(len(self.store.snapshot("GB")["accounts"]), 1)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.account(account["id"], "FR")
+
+    def test_two_iPhones_and_two_links_run_separate_accounts(self):
+        one, two, three = "a" * 24, "b" * 24, "c" * 24
+        first, second, third = self.archive([f"{x}@example.test" for x in ("first", "second", "third")])["ids"]
+        self.link(1, one)
+        self.link(2, two)
+        self.store.enqueue("GB", "vinted.google_register", [first, second, third])
+        a = self.store.claim([one, two, three], 100)
+        b = self.store.claim([one, two, three], 100)
+        self.assertEqual((a["account_id"], a["device"]), (first, one))
+        self.assertEqual((b["account_id"], b["device"]), (second, two))
+        self.assertNotEqual(a["link"]["id"], b["link"]["id"])
+        self.assertIsNone(self.store.claim([one, two, three], 100))
+        self.store.finish(a["id"], "blocked", "Fixture", 101)
+        self.assertEqual(self.store.claim([one, two, three], 102)["account_id"], third)
+
+    def test_cooldown_prevents_reuse_and_applies_to_bound_device(self):
+        one, two = "a" * 24, "b" * 24
+        self.link(1, two)
+        self.store.enqueue("GB", "environment.refresh", [])
+        self.assertIsNone(self.store.claim([one], 100))
+        running = self.store.claim([one, two], 100)
+        self.assertEqual(running["device"], two)
+        self.store.finish(running["id"], "passed", None, 101)
+        self.store.enqueue("GB", "environment.refresh", [])
+        self.assertIsNone(self.store.claim([one, two], 400))
+        self.assertEqual(self.store.claim([one, two], 401)["device"], two)
+
+    def test_uncertain_registration_needs_review_and_writeback_is_account_bound(self):
+        account_id = self.archive(["first@example.test"])["ids"][0]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        safari = AccountBinding(self.store, "GB", account_id, "vinted.safari_register")
+        self.assertNotEqual(binding.checkpoint_path(binding.slot), safari.checkpoint_path(safari.slot))
+        binding.mark_submitted()
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.safari_register", [account_id])
+        with self.assertRaises(DesktopReviewRequired):
+            binding.update(binding.slot + 1, store_name="fixture", store_password=None,
+                           expected_store_password=None, device_number=None, expected_device_number=None)
+        binding.update(binding.slot, store_name="fixture", store_password=None,
+                       expected_store_password=None, device_number=None, expected_device_number=None)
+        self.assertEqual(self.store.account(account_id, "GB")["registration_state"], "confirmed")
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM public_reviews").fetchone()[0], 4)

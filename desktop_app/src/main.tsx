@@ -1,0 +1,290 @@
+import { useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Activity, ChevronRight, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
+import { actions, countries } from '../src-electron/model';
+import type { Account, Action, Country, Desktop, Job, JobStatus, Region, Snapshot, Step } from '../src-electron/model';
+import './style.css';
+
+declare global { interface Window { desktop: Desktop } }
+const statusLabels: Record<JobStatus, string> = {
+  queued: '待运行', running: '运行中', passed: '已完成', failed: '失败', blocked: '待处理', cancelled: '已取消',
+};
+const empty: Snapshot = { accounts: [], devices: [], jobs: [], links: [], imports: [], deviceError: null, xinlan: false };
+type View = 'workbench' | 'accounts' | 'imports' | 'settings';
+const navigation = [
+  { id: 'workbench', title: '工作台', icon: Activity },
+  { id: 'accounts', title: '邮箱账号', icon: Mail },
+  { id: 'imports', title: '导入记录', icon: FolderDown },
+  { id: 'settings', title: '系统配置', icon: Settings },
+] as const;
+const actionKeys = Object.keys(actions) as Action[];
+const clock = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false });
+
+function reviewLabel(value: string | null) {
+  if (!value) return '—';
+  const review = JSON.parse(value) as { state: string; checkedAt: string };
+  const label = review.state === 'visible' ? '公开可见' : review.state === 'not-found' ? '公开未找到' : '未核实';
+  return `${label} · ${clock(review.checkedAt)}`;
+}
+
+function App() {
+  const [country, setCountry] = useState<Country>('GB');
+  const [view, setView] = useState<View>('workbench');
+  const [data, setData] = useState<Snapshot>(empty);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [search, setSearch] = useState('');
+  const [accountStatus, setAccountStatus] = useState('');
+  const [action, setAction] = useState<Action>('vinted.google_register');
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState(false);
+  const [job, setJob] = useState<Job | null>(null);
+  const [steps, setSteps] = useState<Step[]>([]);
+  const [region, setRegion] = useState<Region>('mainland');
+  const [uid, setUid] = useState('');
+  const [key, setKey] = useState('');
+  const [selectors, setSelectors] = useState<string[]>([]);
+  const [selector, setSelector] = useState('');
+  const [linkDevice, setLinkDevice] = useState('');
+  const [linkLabel, setLinkLabel] = useState('');
+  const [cooldown, setCooldown] = useState(300);
+  const currentCountry = useRef(country);
+  const countriesList = Object.entries(countries) as [Country, (typeof countries)[Country]][];
+
+  async function refresh(scope: Country) {
+    const snapshot = await window.desktop.snapshot(scope);
+    if (currentCountry.current === scope) setData(snapshot);
+  }
+
+  useEffect(() => {
+    const tick = () => { void refresh(country).catch(error => setNotice(stripIpcError(error))); };
+    tick();
+    const clockId = setInterval(tick, 2500);
+    return () => clearInterval(clockId);
+  }, [country]);
+
+  useEffect(() => {
+    const runId = data.jobs.find(item => item.id === job?.id)?.recorder_id || job?.recorder_id;
+    if (!runId) return;
+    let mounted = true;
+    const read = () => void window.desktop.steps(runId).then(items => {
+      if (mounted) setSteps(items);
+    }).catch(() => { if (mounted) setSteps([]); });
+    read();
+    const timer = setInterval(read, 1800);
+    return () => { mounted = false; clearInterval(timer); };
+  }, [job, data.jobs.find(item => item.id === job?.id)?.recorder_id]);
+
+  async function perform(operation: () => Promise<string | void>) {
+    setPending(true);
+    try {
+      setNotice(await operation() || '');
+      await refresh(country);
+    } catch (error) {
+      setNotice(stripIpcError(error));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function changeCountry(value: Country) {
+    currentCountry.current = value;
+    setData(empty);
+    setCountry(value);
+    setSelected([]);
+    setAccountStatus('');
+    setNotice('');
+    setJob(null);
+  }
+
+  function checkAccount(row: Account, checked: boolean) {
+    setSelected(current => checked ? [...new Set([...current, row.id])] : current.filter(id => id !== row.id));
+  }
+
+  const filtered = data.accounts.filter(row => {
+    const query = search.trim().toLowerCase();
+    return (!accountStatus || row.shop_status === accountStatus) && (!query ||
+      [String(row.id), row.email, row.shop_name, row.device_number, row.filename].some(value => value?.toLowerCase().includes(query)));
+  });
+  const selectedRows = data.accounts.filter(item => selected.includes(item.id) && item.enabled);
+  const counts = {
+    ready: data.devices.filter(device => device.ready).length,
+    queued: data.jobs.filter(item => item.status === 'queued').length,
+    running: data.jobs.filter(item => item.status === 'running').length,
+    completed: data.jobs.filter(item => item.status === 'passed').length,
+  };
+  const focusedJob = data.jobs.find(item => item.id === job?.id) || job;
+
+  return <div className="workspace">
+    <aside className="sidebar">
+      <div className="brand">
+        <img alt="VT ios" src="./VT-ios/ui/on-dark.svg" />
+        <strong>AutoVinted</strong>
+      </div>
+      <nav aria-label="主导航">{navigation.map(({ id, title, icon: Icon }) =>
+        <button key={id} className={view === id ? 'nav selected' : 'nav'} onClick={() => setView(id)}>
+          <Icon size={18}/>{title}<ChevronRight size={15} className="nav-arrow"/>
+        </button>)}</nav>
+      <div className="sidebar-status"><span className="dot"/><span>本机数据库</span></div>
+    </aside>
+    <div className="body">
+      <header className="topbar">
+        <div className="breadcrumbs">AutoVinted-iOS <ChevronRight size={15}/> {navigation.find(item => item.id === view)?.title}</div>
+        <label className="country">国家站点 <select value={country} onChange={event => changeCountry(event.target.value as Country)}>
+          {countriesList.map(([code, [label]]) => <option key={code} value={code}>{label} · {code}</option>)}
+        </select></label>
+      </header>
+      <main>
+        {notice && <div className="notice" role="status"><span>{notice}</span><button className="text-button" onClick={() => setNotice('')}>关闭</button></div>}
+        {view === 'workbench' && <>
+          <div className="page-title"><div><h1>工作台</h1><p>查看真机、任务队列和执行记录</p></div>
+            <button onClick={() => setView('accounts')}>选择账号 <ChevronRight size={16}/></button></div>
+          <div className="metrics">
+            {[['隧道已就绪', counts.ready], ['待运行', counts.queued], ['运行中', counts.running], ['已完成', counts.completed]]
+              .map(([label, value]) => <div key={label} className="metric"><span>{label}</span><strong>{value}</strong></div>)}
+          </div>
+          <section className="panel"><div className="section-head"><h2><Smartphone size={18}/> 已连接的 iPhone</h2></div>
+            {data.deviceError ? <p className="empty">{data.deviceError}</p> : data.devices.length
+              ? <div className="device-list">{data.devices.map(device => <article className="device" key={device.id}>
+                <div className="device-icon"><Smartphone size={20}/></div><div><strong>{device.label}</strong><span>iOS {device.ios}</span></div>
+                <span className={device.ready ? 'tag success' : 'tag'}>{device.reason}</span>
+              </article>)}</div> : <p className="empty">暂无通过 USBMUX 识别的 iPhone</p>}
+          </section>
+          <section className="panel"><div className="section-head"><h2><ListTodo size={18}/> 独立任务</h2></div>
+            <div className="task-options">{actionKeys.map(id => <article className="task" key={id}>
+              <div><strong>{actions[id].label}</strong><p>{actions[id].hint}</p></div>
+              <button disabled={pending} onClick={() => {
+                if (actions[id].account) { setAction(id); setView('accounts'); }
+                else void perform(async () => {
+                  await window.desktop.enqueue(country, id, []);
+                  return `${actions[id].label}已加入队列。`;
+                });
+              }}>{actions[id].account ? '选账号' : '排队'}</button>
+            </article>)}</div>
+          </section>
+          <section className="panel"><div className="section-head"><h2>任务队列</h2>
+            <button disabled={pending || !counts.queued} onClick={() => void perform(async () => {
+              await window.desktop.cancelQueue(country); return '已取消待运行任务。';
+            })}>取消待运行</button></div>
+            <div className="table-scroll"><table><thead><tr><th>任务</th><th>账号</th><th>状态</th><th>开始时间</th><th>详情</th></tr></thead>
+              <tbody>{data.jobs.map(item => <tr key={item.id}>
+                <td>{actions[item.action].label}</td><td>{item.account_id || '—'}</td>
+                <td><span className={`tag ${item.pending_verification ? 'blocked' : item.status}`}>
+                  {item.pending_verification ? '待核实' : statusLabels[item.status]}</span></td>
+                <td>{item.started_at ? clock(item.started_at) : '—'}</td>
+                <td><button className="text-button" onClick={() => { setSteps([]); setJob(item); }}>查看</button></td>
+              </tr>)}</tbody></table></div>
+            {!data.jobs.length && <p className="empty">暂无任务记录</p>}
+          </section>
+        </>}
+        {view === 'accounts' && <>
+          <div className="page-title"><div><h1>邮箱账号</h1><p>{data.accounts.length} 个账号 · 已选 {selectedRows.length} 个</p></div>
+            <button className="primary" disabled={pending} onClick={() => void perform(async () => {
+              const result = await window.desktop.importFile(country);
+              return result ? `新增 ${result.added} 个账号，跳过 ${result.skipped} 条重复记录。` : '';
+            })}><FolderDown size={18}/> 导入账号</button></div>
+          <section className="panel"><div className="toolbar">
+            <input aria-label="筛选账号" placeholder="查询邮箱、店铺名、编号或来源" value={search} onChange={e => setSearch(e.target.value)}/>
+            <select aria-label="店铺状态" value={accountStatus} onChange={e => setAccountStatus(e.target.value)}>
+              <option value="">全部状态</option>{[...new Set(data.accounts.map(row => row.shop_status))].map(status => <option key={status}>{status}</option>)}
+            </select>
+            <div className="spacer"/>
+            <button disabled={pending || !selectedRows.length || !data.xinlan} onClick={() => void perform(() =>
+              window.desktop.syncXinlan(country, selectedRows.map(row => row.id)))}>同步心蓝</button>
+            <select aria-label="选择任务" value={action} onChange={e => setAction(e.target.value as Action)}>
+              {actionKeys.filter(id => actions[id].account).map(id => <option key={id} value={id}>{actions[id].label}</option>)}
+            </select>
+            <button className="primary" disabled={pending || !selectedRows.length} onClick={() => void perform(async () => {
+              const jobs = await window.desktop.enqueue(country, action, selectedRows.map(row => row.id));
+              return `新增 ${jobs.length} 项任务。`;
+            })}>加入队列</button>
+          </div>
+          <div className="table-scroll"><table><thead><tr><th><input type="checkbox" aria-label="全选可见账号"
+            checked={filtered.length > 0 && filtered.filter(row => row.enabled).every(row => selected.includes(row.id))}
+            onChange={event => {
+              const visible = filtered.filter(row => row.enabled).map(row => row.id);
+              setSelected(current => event.target.checked ? [...new Set([...current, ...visible])] : current.filter(id => !visible.includes(id)));
+            }}/></th><th>ID</th><th>邮箱</th><th>店铺名</th><th>店铺状态</th><th>AD/手机编号</th><th>支付方式</th><th>心蓝</th><th>来源</th><th>公开复查</th><th>启用</th></tr></thead>
+            <tbody>{filtered.map(row => <tr key={row.id}><td><input type="checkbox" aria-label={`选择 ${row.email}`}
+              checked={selected.includes(row.id)} disabled={!row.enabled} onChange={event => checkAccount(row, event.target.checked)}/></td>
+              <td>{row.id}</td><td>{row.email}</td><td>{row.shop_name || '—'}</td><td><span className="tag">{row.shop_status}</span></td>
+              <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td><td>{row.xinlan_group ? '已核对' : '未归组'}</td><td>{row.filename}</td>
+              <td>{row.review_result ? <span title={reviewLabel(row.review_result)}>{reviewLabel(row.review_result)}</span> : '—'}
+                {row.shop_name && <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
+                  const result = await window.desktop.review(country, row.id);
+                  return result.state === 'visible' ? '公开会员搜索可见。' : '公开会员搜索未找到，店铺封禁状态待复核。';
+                })}>复查</button>}</td>
+              <td><input type="checkbox" aria-label={`启用 ${row.email}`} checked={Boolean(row.enabled)} disabled={pending}
+                onChange={event => void perform(() => window.desktop.enable(country, row.id, event.target.checked))}/></td>
+            </tr>)}</tbody></table></div>
+            {!filtered.length && <p className="empty">{data.accounts.length ? '没有符合筛选条件的账号' : '从 TXT、CSV 或 LOG 导入账号'}</p>}
+          </section>
+        </>}
+        {view === 'imports' && <>
+          <div className="page-title"><div><h1>导入记录</h1><p>按国家查看来源文件和账号批次</p></div></div>
+          <section className="panel"><div className="table-scroll"><table><thead><tr><th>批次</th><th>来源文件</th><th>账号数</th><th>导入时间</th></tr></thead>
+            <tbody>{data.imports.map(batch => <tr key={batch.id}><td>{batch.id}</td><td>{batch.filename}</td><td>{batch.count}</td><td>{clock(batch.created_at)}</td></tr>)}</tbody></table></div>
+            {!data.imports.length && <p className="empty">暂无导入记录</p>}
+          </section>
+        </>}
+        {view === 'settings' && <>
+          <div className="page-title"><div><h1>系统配置</h1><p>配置心蓝以及当前国家的授权刷新链接</p></div></div>
+          <div className="settings-layout">
+            <section className="panel settings"><div className="section-head"><h2><Mail size={18}/> 心蓝邮箱助手</h2>
+              <span className={data.xinlan ? 'tag success' : 'tag'}>{data.xinlan ? '已连接' : '未连接'}</span></div>
+              <form onSubmit={event => { event.preventDefault(); void perform(async () => {
+                await window.desktop.connectXinlan(region, uid, key); setUid(''); setKey(''); return '已核实心蓝授权。';
+              }); }}>
+                <label>登录区域<select value={region} onChange={event => setRegion(event.target.value as Region)}>
+                  <option value="mainland">中国大陆</option><option value="hongkong">中国香港</option></select></label>
+                <label>授权 ID<input required value={uid} onChange={event => setUid(event.target.value)} /></label>
+                <label>API Key<input required type="password" value={key} onChange={event => setKey(event.target.value)} /></label>
+                <button className="primary" disabled={pending}>核验并连接</button>
+              </form>
+            </section>
+            <section className="panel settings"><div className="section-head"><h2><RefreshCw size={18}/> 刷新链接</h2></div>
+              <div className="settings-inner"><p>在 Chrome 选中已授权的刷新标签，再读取并绑定。</p>
+                <button disabled={pending} onClick={() => void perform(async () => {
+                  const found = await window.desktop.listTabs(); setSelectors(found); setSelector(found[0] ?? '');
+                  return found.length ? `已识别 ${found.length} 个刷新标签。` : '未找到可核实的授权标签。';
+                })}>读取当前标签</button>
+                <form onSubmit={event => { event.preventDefault(); void perform(async () => {
+                  await window.desktop.addLink(country, linkLabel, selector, cooldown, linkDevice);
+                  setLinkLabel(''); return '刷新标签已绑定。';
+                }); }}>
+                  <label>已识别标签<select value={selector} required onChange={event => setSelector(event.target.value)}>
+                    <option value="">选择标签</option>{selectors.map(value => <option key={value} value={value}>标签 {value.slice(0, 8)}</option>)}</select></label>
+                  <label>显示名称<input required value={linkLabel} onChange={event => setLinkLabel(event.target.value)}/></label>
+                  <label>对应 iPhone<select value={linkDevice} required onChange={event => setLinkDevice(event.target.value)}>
+                    <option value="">选择手机</option>{data.devices.map(device => <option key={device.id} value={device.id}>{device.label} · iOS {device.ios}</option>)}</select></label>
+                  <label>冷却时间（秒）<input type="number" min={0} max={3600} value={cooldown} onChange={event => setCooldown(Number(event.target.value))}/></label>
+                  <button className="primary" disabled={pending || !selector || !linkDevice}>绑定刷新链接</button>
+                </form>
+              </div>
+              <div className="link-list">{data.links.map(link => <div key={link.id}>
+                <strong>{link.label}</strong><span>{data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}</span>
+                <span className="tag">{link.pending_verification ? '待核实' : link.job_id ? '占用中' : link.ready_after * 1000 > Date.now()
+                  ? `冷却至 ${clock(new Date(link.ready_after * 1000).toISOString())}` : '空闲'}</span>
+              </div>)}</div>
+            </section>
+          </div>
+        </>}
+      </main>
+    </div>
+    {focusedJob && <aside className="detail" aria-label="任务详情">
+      <div className="section-head"><h2><HardDrive size={18}/> 任务详情</h2><button onClick={() => setJob(null)}>关闭</button></div>
+      <div className="detail-body"><h3>{actions[focusedJob.action].label}</h3><p>{statusLabels[focusedJob.status]}</p>
+        {focusedJob.detail && <p>{focusedJob.detail}</p>}
+        {focusedJob.recorder_id && <p className="run-id">{focusedJob.recorder_id}</p>}
+        {steps.length ? <ol className="steps">{steps.map(step => <li key={step.seq}><span>{step.action}</span>
+          <small>{step.status}{step.duration_ms == null ? '' : ` · ${step.duration_ms} ms`}</small></li>)}</ol>
+          : <p>暂无步骤记录</p>}
+      </div>
+    </aside>}
+  </div>;
+}
+
+function stripIpcError(error: unknown) {
+  return (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': Error: /, '');
+}
+
+createRoot(document.getElementById('root')!).render(<App/>);

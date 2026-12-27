@@ -621,6 +621,17 @@ def update_store_record(*, document_name: str, account_index: int,
     if store_name is None and store_password is None and device_number is None:
         raise ValueError("At least one Vinted store field must be supplied")
 
+    from ..desktop_account import active_account
+    from ..desktop_store import DesktopReviewRequired
+    if binding := active_account.get():
+        try:
+            return binding.update(
+                account_row, store_name=store_name, store_password=store_password,
+                expected_store_password=expected_store_password, device_number=device_number,
+                expected_device_number=expected_device_number)
+        except DesktopReviewRequired as exc:
+            raise TencentDocsReviewRequired(str(exc)) from exc
+
     resources = WorkflowResources()
     if not resources.tencent_local_workbook_path:
         raise TencentDocsReviewRequired("Task 3 requires its configured local workbook; cloud UI fallback is disabled")

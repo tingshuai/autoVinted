@@ -231,7 +231,10 @@ def _fill_email_signup(run: Recorder, client: WDAClient, *, account, username: s
         for _ in range(3):
             for name in ("Continue", "Sign up", "Register", "Create account", "继续", "注册"):
                 try:
-                    client.click(_unique_button(client, name, timeout=1.5))
+                    control = _unique_button(client, name, timeout=1.5)
+                    from ..desktop_account import mark_registration_attempt
+                    mark_registration_attempt()
+                    client.click(control)
                     submitted = True
                     break
                 except WDAError:

@@ -1,0 +1,170 @@
+"""Private stdin/stdout interface between Electron and the existing iOS task runner."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+from .desktop_account import AccountBinding, active_account
+from .desktop_store import DesktopReviewRequired, DesktopStore, REGISTRATION_ACTIONS
+from .paths import codex_data_dir
+from .wda_bootstrap import _windows_device_inventory
+from .workflow_config import WorkflowResources
+
+
+SITES = {
+    "GB": "www.vinted.co.uk", "US": "www.vinted.com", "FR": "www.vinted.fr",
+    "DE": "www.vinted.de", "IT": "www.vinted.it", "ES": "www.vinted.es",
+    "NL": "www.vinted.nl", "BE": "www.vinted.be", "PL": "www.vinted.pl",
+    "PT": "www.vinted.pt",
+}
+
+
+def _output(data):
+    print(json.dumps(data, ensure_ascii=True), flush=True)
+
+
+def _device_key(udid):
+    return hashlib.sha256(udid.casefold().encode()).hexdigest()[:24]
+
+
+def _inventory():
+    devices = []
+    for index, device in enumerate(_windows_device_inventory(), 1):
+        udid, version = device.get("udid"), device.get("osVersion")
+        if not udid or not version:
+            continue
+        ready, reason = False, "当前 Windows 真机驱动尚未验证该 iOS 版本"
+        if version == "18.5":
+            try:
+                with urlopen(f"http://127.0.0.1:43000/remotexpc/tunnels/{udid}?waitMs=200", timeout=1) as response:
+                    ready = bool(json.load(response).get("address"))
+            except (OSError, ValueError):
+                pass
+            reason = "隧道已注册" if ready else "RemoteXPC 隧道未注册"
+        devices.append({"id": _device_key(udid), "udid": udid, "ios": version,
+                        "label": f"iPhone {index}", "ready": ready, "reason": reason})
+    return devices
+
+
+def _select_refresh_tab():
+    resources = WorkflowResources()
+    helper = Path(__file__).resolve().parent / "native" / "chrome_ip_page_status.ps1"
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(helper), "-ListSelectors",
+         "-TargetHost", resources.ip_refresh_host, "-TargetPath", resources.ip_refresh_path],
+        capture_output=True, check=True, encoding="utf-8", timeout=20,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    return json.loads(result.stdout)
+
+
+def _run_phone(store, request, country):
+    job = request["job"]
+    device = next((row for row in _inventory() if row["id"] == job["device"] and row["ready"]), None)
+    if device is None:
+        raise DesktopReviewRequired("执行前目标 iPhone 或其 RemoteXPC 隧道已失去连接")
+    action = job["action"]
+    binding = (AccountBinding(store, country, job["account_id"], action, request.get("mailbox"),
+                              f"no-reply@{SITES[country].removeprefix('www.')}")
+               if job["account_id"] else None)
+    account = binding.registration_credential() if binding and action in REGISTRATION_ACTIONS else None
+    if account is not None and not account.password:
+        raise DesktopReviewRequired("所选账号没有可用于当前注册入口的邮箱密码")
+    if action == "vinted.safari_register":
+        os.environ["VINTED_SAFARI_SIGNUP_URL"] = f"https://{SITES[country]}/member/signup/select_type"
+    if action in {"vinted.google_register", "vinted.password_number"} and country != "GB":
+        raise DesktopReviewRequired("当前原生 Vinted 任务仅验证了英国站的页面和账号归属")
+    from .runner import execute_action
+
+    scope = active_account.set(binding)
+    try:
+        def recorded(run_id):
+            store.bind_recorder(job["id"], run_id)
+            _output({"event": "recorder", "id": run_id})
+
+        result = execute_action(
+            action, udid=device["udid"], account=account, desktop_device=True,
+            google_account_source="desktop", account_row=binding.slot if binding else None,
+            on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None)
+    finally:
+        active_account.reset(scope)
+    return {"status": result["status"], "detail": result.get("page") or result.get("result"),
+            "evidence": result.get("screenshot_path")}
+
+
+def _recorder_steps(run_id):
+    from uuid import UUID
+    identity = str(UUID(run_id))
+    base = os.environ.get("VINTED_TEST_DB_URL", "http://127.0.0.1:8765")
+    with urlopen(base.rstrip("/") + "/steps?" + urlencode({"run_id": identity}), timeout=4) as response:
+        return [{key: row[key] for key in ("seq", "action", "status", "duration_ms")} for row in json.load(response)]
+
+
+def dispatch(store, request):
+    command = request["command"]
+    country = request.get("country", "GB")
+    if country not in SITES:
+        raise DesktopReviewRequired("请选择受支持的 Vinted 国家")
+    if command == "snapshot":
+        return store.snapshot(country)
+    if command == "inventory":
+        return [{key: value for key, value in row.items() if key != "udid"} for row in _inventory()]
+    if command == "archive":
+        return store.archive(country, request["filename"], base64.b64decode(request["original"], validate=True),
+                             request["rows"])
+    if command == "account":
+        return store.account(request["id"], country)
+    if command == "enable":
+        return store.set_enabled(country, request["id"], bool(request["enabled"]))
+    if command == "set-group":
+        return store.set_group(country, request["id"], request["group"])
+    if command == "enqueue":
+        return store.enqueue(country, request["action"], request["ids"])
+    if command == "claim":
+        return store.claim(request["devices"], int(time.time()))
+    if command == "finish":
+        return store.finish(request["id"], request["status"], request.get("detail"), int(time.time()))
+    if command == "cancel-queued":
+        return store.cancel_queued(country)
+    if command == "run-phone":
+        return _run_phone(store, request, country)
+    if command == "recorder-steps":
+        return _recorder_steps(request["id"])
+    if command == "list-tabs":
+        return _select_refresh_tab()
+    if command == "add-link":
+        return store.add_link(country, request["label"], request["selector"], request["cooldown"], request["device"])
+    if command == "save-review":
+        return store.save_review(country, request["id"], request["result"])
+    if command == "next-review":
+        return store.next_review(int(time.time()))
+    if command == "finish-review":
+        return store.record_scheduled_review(request["id"], request["result"])
+    raise DesktopReviewRequired("不支持的桌面操作")
+
+
+def main():
+    try:
+        directory = Path(os.environ.get("AUTOVINTED_IOS_DATA", codex_data_dir() / "autovinted-ios"))
+        store = DesktopStore(directory / "business.sqlite3")
+        result = dispatch(store, json.load(sys.stdin))
+        _output({"ok": True, "result": result})
+        return 0
+    except DesktopReviewRequired as exc:
+        _output({"ok": False, "error": str(exc)})
+    except Exception as exc:
+        # Exception messages from automation and mail providers can contain input data.
+        _output({"ok": False, "error": f"执行失败（{type(exc).__name__}），请查看运行记录"})
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

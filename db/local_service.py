@@ -141,5 +141,7 @@ if __name__ == "__main__":
     with sqlite3.connect(DB_PATH) as db:
         db.executescript(SCHEMA_PATH.read_text())
     DB_PATH.chmod(0o600)
-    print(f"SQLite service listening on 127.0.0.1:8765; database={DB_PATH}", flush=True)
-    HTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+    port = int(os.environ.get("VINTED_TEST_DB_PORT", "8765"))
+    with HTTPServer(("127.0.0.1", port), Handler) as server:
+        print(f"SQLite service listening on 127.0.0.1:{server.server_port}; database={DB_PATH}", flush=True)
+        server.serve_forever()

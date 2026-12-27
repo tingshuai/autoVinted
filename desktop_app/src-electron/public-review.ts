@@ -1,0 +1,48 @@
+import { BrowserWindow } from 'electron';
+import type { Country } from './model.js';
+import { countries } from './model.js';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+
+/** Inspect only Vinted's public members search, in a fresh, signed-out partition. */
+export async function reviewPublicMember(country: Country, username: string) {
+  const target = new URL(`https://${countries[country][1]}/member/general/search`);
+  target.searchParams.set('search_text', username);
+  const browser = new BrowserWindow({
+    show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false,
+      partition: `autovinted-ios-review-${randomUUID()}` },
+  });
+  const contents = browser.webContents;
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  contents.session.setPermissionRequestHandler((_web, _permission, decide) => decide(false));
+  contents.on('will-redirect', (event, url) => { if (new URL(url).origin !== target.origin) event.preventDefault(); });
+  contents.on('will-navigate', (event, url) => { if (new URL(url).origin !== target.origin) event.preventDefault(); });
+  const timeout = setTimeout(() => { if (!browser.isDestroyed()) browser.destroy(); }, 30000);
+  try {
+    await browser.loadURL(target.href);
+    for (let attempt = 0; attempt < 22; attempt++) {
+      const current = new URL(contents.getURL());
+      if (current.origin !== target.origin || current.pathname !== target.pathname ||
+          current.searchParams.get('search_text') !== username) {
+        throw new Error('Vinted 公开搜索跳转到了其他页面');
+      }
+      const result = await contents.executeJavaScript(`({
+        names: [...document.querySelectorAll('[data-testid="user-search-grid-item--title"] [data-testid="profile-username"]')]
+          .map(element => element.textContent.trim()),
+        empty: [...document.querySelectorAll('h1,h2,h3,p,[data-testid]')].some(element =>
+          /^(No members found|Aucun membre trouvé|Keine Mitglieder gefunden|Nessun utente trovato|No se han encontrado miembros)$/i.test(element.textContent.trim())
+          && element.getClientRects().length > 0)
+      })`) as { names: string[]; empty: boolean };
+      if (result.names.includes(username) || result.empty && result.names.length === 0) {
+        return { state: result.names.includes(username) ? 'visible' as const : 'not-found' as const,
+                 checkedAt: new Date().toISOString() };
+      }
+      await delay(650);
+    }
+    throw new Error('公开搜索未返回可核实的目标会员结果');
+  } finally {
+    clearTimeout(timeout);
+    if (!browser.isDestroyed()) browser.destroy();
+  }
+}

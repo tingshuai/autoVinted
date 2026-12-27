@@ -1,0 +1,17 @@
+const { contextBridge, ipcRenderer }: typeof import('electron') = require('electron');
+import type { Desktop } from './model.js';
+
+const api: Desktop = {
+  snapshot: country => ipcRenderer.invoke('ios:snapshot', country),
+  importFile: country => ipcRenderer.invoke('ios:import', country),
+  enqueue: (country, action, ids) => ipcRenderer.invoke('ios:enqueue', country, action, ids),
+  cancelQueue: country => ipcRenderer.invoke('ios:cancel', country),
+  enable: (country, id, enabled) => ipcRenderer.invoke('ios:enable', country, id, enabled),
+  steps: id => ipcRenderer.invoke('ios:steps', id),
+  connectXinlan: (region, uid, sign) => ipcRenderer.invoke('ios:xinlan-connect', region, uid, sign),
+  syncXinlan: (country, ids) => ipcRenderer.invoke('ios:xinlan-sync', country, ids),
+  review: (country, id) => ipcRenderer.invoke('ios:public-review', country, id),
+  listTabs: () => ipcRenderer.invoke('ios:tabs'),
+  addLink: (country, label, selector, cooldown, device) => ipcRenderer.invoke('ios:add-link', country, label, selector, cooldown, device),
+};
+contextBridge.exposeInMainWorld('desktop', api);

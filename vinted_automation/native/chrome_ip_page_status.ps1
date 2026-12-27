@@ -1,7 +1,9 @@
 ﻿param(
     [Parameter(Mandatory)][string]$TargetHost,
     [Parameter(Mandatory)][string]$TargetPath,
-    [switch]$InspectOnly
+    [switch]$InspectOnly,
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$TargetSelector,
+    [switch]$ListSelectors
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,15 +29,29 @@ $result = @{
     outcome = 'not_found'
 }
 
+function Get-AuthorizedSelector($page) {
+    if ($page.Current.IsOffscreen) { return }
+    $value = $null
+    if (!$page.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$value)) { return }
+    $uri = $null
+    if (![uri]::TryCreate($value.Current.Value, [UriKind]::Absolute, [ref]$uri) -or
+        $uri.Scheme -ne 'https' -or $uri.IdnHost -ne $TargetHost -or !$uri.IsDefaultPort -or
+        $uri.AbsolutePath -cne $TargetPath -or $uri.UserInfo) { return }
+    $license = [regex]::Match($uri.Query, '(?:^\?|&)license=([^&]+)')
+    if (!$license.Success) { return }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes([uri]::UnescapeDataString($license.Groups[1].Value))
+        return [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $hash.Dispose()
+    }
+}
+
 function Find-Page($window) {
     $pages = @($window.FindAll($descendants, $documentCondition) | Where-Object {
-        if ($_.Current.IsOffscreen) { return $false }
-        $value = $null
-        if (!$_.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$value)) { return $false }
-        $uri = $null
-        return [uri]::TryCreate($value.Current.Value, [UriKind]::Absolute, [ref]$uri) -and
-            $uri.Scheme -eq 'https' -and $uri.IdnHost -eq $TargetHost -and $uri.IsDefaultPort -and
-            $uri.AbsolutePath -ceq $TargetPath -and !$uri.UserInfo -and $uri.Query -cmatch '(?:^\?|&)license=[^&]+'
+        $selector = Get-AuthorizedSelector $_
+        $selector -and (!$TargetSelector -or $selector -ceq $TargetSelector)
     })
     if ($pages.Count -eq 1) { return $pages[0] }
     if ($pages.Count -gt 1) { throw 'ambiguous_page' }
@@ -145,9 +161,26 @@ function Invoke-Refresh {
     $result.outcome = 'result_timeout'
 }
 
+if ($ListSelectors) {
+    $selectors = @(Get-Process chrome -ErrorAction SilentlyContinue |
+        Where-Object { $_.MainWindowHandle -ne 0 } |
+        ForEach-Object { $element::FromHandle($_.MainWindowHandle).FindAll($descendants, $documentCondition) } |
+        ForEach-Object { Get-AuthorizedSelector $_ } | Sort-Object -Unique)
+    ConvertTo-Json -InputObject $selectors -Compress
+    exit
+}
+
+$mutex = New-Object Threading.Mutex($false, 'Local\AutoVinted-iOS-ChromeRefresh')
+$held = $false
 try {
-    Invoke-Refresh
+    try { $held = $mutex.WaitOne([TimeSpan]::FromMinutes(15)) }
+    catch [Threading.AbandonedMutexException] { $held = $true }
+    if ($held) { Invoke-Refresh }
+    else { $result.outcome = 'chrome_busy' }
 } catch {
     $result.outcome = 'chrome_accessibility_failed'
+} finally {
+    if ($held) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
 }
 $result | ConvertTo-Json -Compress

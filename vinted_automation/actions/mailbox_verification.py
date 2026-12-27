@@ -14,6 +14,13 @@ def acquire_email_verification_code(run, *, account_email: str | None,
                                     supplied_code: str | None, action_id: str) -> str:
     if supplied_code:
         return supplied_code
+    from ..desktop_account import active_account
+    if binding := active_account.get():
+        with run.step("Verify the current account and retrieve a fresh Vinted email code",
+                      target="desktop account mailbox", metadata={"action_id": action_id}) as step:
+            code = binding.read_code(account_email)
+            run.record_evidence(step, {"fresh_code_received": True, "selected_account_matched": True})
+            return code
     if all(os.environ.get(key) for key in (
             "VINTED_BHMAILER_BASE_URL", "VINTED_BHMAILER_UID", "VINTED_BHMAILER_SIGN")):
         with run.step("Retrieve a fresh Vinted email code from the configured mailbox API",

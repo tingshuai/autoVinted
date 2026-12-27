@@ -306,8 +306,9 @@ return "not_found"'''
 class WindowsChromeRefresh:
     """Operate on an existing Chrome tab via Windows UI Automation."""
 
-    def __init__(self, resources: WorkflowResources | None = None):
+    def __init__(self, resources: WorkflowResources | None = None, *, selector: str | None = None):
         self.resources = resources or WorkflowResources()
+        self.selector = selector
         self.last_result = {}
         self.last_wait_seconds = 0
 
@@ -323,6 +324,8 @@ class WindowsChromeRefresh:
         command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(helper),
                    "-TargetHost", self.resources.ip_refresh_host,
                    "-TargetPath", self.resources.ip_refresh_path]
+        if self.selector:
+            command.extend(("-TargetSelector", self.selector))
         if inspect_only:
             command.append("-InspectOnly")
         self.last_result = {"refresh_request_sent": None if not inspect_only else False}

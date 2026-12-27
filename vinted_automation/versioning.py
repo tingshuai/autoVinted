@@ -49,6 +49,7 @@ def _ocr_dependency_digest():
 def action_version(action_id: str) -> str:
     digest = sha256()
     for name in ('wda.py', 'wda_bootstrap.py', 'windows_wda_host.mjs', 'ios_version_guard.py', 'paths.py',
+                 'desktop_account.py', 'desktop_store.py', 'desktop_mail.py',
                  'actions/errors.py',
                  'runner.py', '../db/client.py',
                  'native/detect_ui_language.swift', *ACTION_FILES[action_id]):

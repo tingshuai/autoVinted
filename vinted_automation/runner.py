@@ -89,7 +89,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    resume_registration: bool = False,
                    accept_terms_authorized: bool = False,
                    account_row: int | None = None,
-                   mailbox_code: str | None = None):
+                   mailbox_code: str | None = None, on_recorded=None,
+                   refresh_selector: str | None = None, desktop_device: bool = False):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
     if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
@@ -116,12 +117,15 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     device_locale = 'unknown'
     with run as action_run:
         try:
+            if on_recorded is not None:
+                on_recorded(action_run.run_id)
             with action_run.step("Discover iPhone and ensure WDA is ready", target="connected iPhone 11",
                                  metadata={"action_id": label, "strategy_id": strategy_id,
                                            "device_identifiers_redacted": True}):
                 from .wda_bootstrap import ensure_wda
                 lease = ensure_wda(wda_url=wda_url, udid=udid, device_id=device_id,
-                                   forward_amg=action_id == "environment.refresh")
+                                   forward_amg=action_id in {"environment.refresh", "vinted.password_number"},
+                                   desktop_device=desktop_device)
                 action_run.update_context(
                     device_id=f"iphone11-ios{lease.os_version}",
                     metadata={"environment_fingerprint": lease.environment_fingerprint,
@@ -146,7 +150,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 if browser_mode == "cua":
                     browser = environment_refresh.CUARefreshAck()
                 elif browser_mode == "windows-uia":
-                    browser = environment_refresh.WindowsChromeRefresh()
+                    browser = environment_refresh.WindowsChromeRefresh(selector=refresh_selector)
                 result = action_fn(action_run, wda_url=lease.url, udid=lease.udid,
                                    device_id=lease.device_id, browser=browser,
                                    client_factory=lambda _: client,
@@ -187,7 +191,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             elif action_id == "vinted.password_number":
                 result = google_signup.set_vinted_password_for_task4(
                     action_run, client, account_index=account_index, account_row=account_row,
-                    action_id=label, resources=WorkflowResources())
+                    action_id=label, resources=WorkflowResources(), amg_api_url=lease.amg_api_url)
             elif action_id == "vinted.safari_register":
                 if resume_registration and account_row is None:
                     raise ValueError("Resuming Task 3.1 requires the explicit --account-row")
@@ -276,5 +280,5 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     # App Store can replace its accessibility session during
                     # an OS-managed authentication/download transition.
                     pass
-            if lease and not preserve:
+            if lease and (desktop_device or not preserve):
                 lease.close()

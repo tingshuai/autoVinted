@@ -4,3 +4,7 @@ docs/temporary-google-test-accounts.md
 reports/
 .vinted-automation-state.json
 /.codex-attachments/
+/desktop_app/node_modules/
+/desktop_app/dist/
+/desktop_app/dist-electron/
+/desktop_app/release/
