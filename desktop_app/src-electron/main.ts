@@ -6,12 +6,14 @@ import { promises as fs, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { actions, countries } from './model.js';
-import type { Account, Action, Country, Device, Job, Region, Snapshot } from './model.js';
+import type { Account, Action, Country, Device, Job, Region, SharedRefreshStatus, Snapshot } from './model.js';
 import { validateEmailImport } from './email-import-format.js';
 import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
 import type { BhMailerConfig } from './bhmailer-api.js';
 import { assignXinlanSourceGroup, XinlanSourceGroupMissing, xinlanSourceGroup } from './xinlan-groups.js';
 import { checkPublicMember } from './public-review.js';
+import { exchangeRefreshStatus, statusBase, statusScope } from './refresh-status.js';
+import type { StatusConnection, StatusProjection } from './refresh-status.js';
 
 const project = app.isPackaged ? path.join(process.resourcesPath, 'automation')
   : fileURLToPath(new URL('../..', import.meta.url));
@@ -21,6 +23,7 @@ const python = process.env.AUTOVINTED_IOS_PYTHON || (app.isPackaged &&
   existsSync(path.join(process.resourcesPath, 'python', 'python.exe'))
     ? path.join(process.resourcesPath, 'python', 'python.exe') : 'python');
 const connectionPath = path.join(appData, 'xinlan.dat');
+const statusConnectionPath = path.join(appData, 'refresh-status.dat');
 const xinlanRegions: Record<Region, string> = {
   mainland: 'https://bsh.bhdata.com:30015/bhmailer',
   hongkong: 'https://authhk.bhdata.com:30015/bhmailer',
@@ -35,6 +38,9 @@ let deviceError: string | null = null;
 let ticking = false;
 let syncing = false;
 let reviewBusy = false;
+let statusConnection: StatusConnection | null = null;
+let sharedRefresh: SharedRefreshStatus = { publisher: null, links: [], error: null };
+let statusSync: Promise<void> | null = null;
 
 function bridge<T>(command: string, args: Record<string, unknown> = {}, timeout = 30000): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -204,6 +210,26 @@ async function refreshPublicReviews() {
   finally { reviewBusy = false; }
 }
 
+function syncSharedRefresh() {
+  const connection = statusConnection;
+  if (!connection) return Promise.resolve();
+  if (statusSync) return statusSync;
+  statusSync = (async () => {
+    try {
+      const projection = await bridge<StatusProjection>('refresh-status-projection', { scope: statusScope(connection) });
+      if (connection !== statusConnection) return;
+      const reply = await exchangeRefreshStatus(connection.base, connection.token, projection);
+      if (reply.publisher !== connection.publisher) throw new Error('刷新状态服务的发布端身份已变化');
+      if (connection === statusConnection) sharedRefresh = { ...reply, error: null };
+    } catch (error) {
+      if (connection === statusConnection) {
+        sharedRefresh = { ...sharedRefresh, error: error instanceof Error ? error.message : '刷新状态同步失败' };
+      }
+    }
+  })().finally(() => { statusSync = null; });
+  return statusSync;
+}
+
 const activeWorkers = new Set<string>();
 async function runPhone(job: Claimed) {
   activeWorkers.add(job.id);
@@ -218,7 +244,7 @@ async function runPhone(job: Claimed) {
 }
 
 localHandler('snapshot', async raw => {
-  const result = await bridge<Omit<Snapshot, 'devices' | 'deviceError' | 'xinlan'>>('snapshot', {
+  const result = await bridge<Omit<Snapshot, 'devices' | 'deviceError' | 'xinlan' | 'sharedRefresh'>>('snapshot', {
     country: countryCode(raw), xinlanScope: xinlan ? xinlanScope(xinlan) : null,
   });
   for (const job of result.jobs) {
@@ -227,7 +253,7 @@ localHandler('snapshot', async raw => {
   for (const link of result.links) {
     if (link.job_id && !activeWorkers.has(link.job_id)) link.pending_verification = true;
   }
-  return { ...result, devices, deviceError, xinlan: Boolean(xinlan) };
+  return { ...result, devices, deviceError, xinlan: Boolean(xinlan), sharedRefresh };
 });
 localHandler('import', async raw => {
   const country = countryCode(raw);
@@ -304,6 +330,30 @@ localHandler('verify-link', (country, id) => {
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择刷新链接');
   return bridge('verify-link', { country: countryCode(country), id });
 });
+localHandler('refresh-status-connect', async (server, secret) => {
+  if (typeof server !== 'string' || typeof secret !== 'string') throw new Error('请填写刷新状态服务地址和连接密钥');
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 凭据加密不可用');
+  const base = statusBase(server);
+  const token = secret.trim();
+  const reply = await exchangeRefreshStatus(base, token);
+  const connection = { base, token, publisher: reply.publisher };
+  await fs.writeFile(statusConnectionPath, safeStorage.encryptString(JSON.stringify(connection)));
+  await statusSync;
+  statusConnection = connection;
+  sharedRefresh = { ...reply, error: null };
+  await syncSharedRefresh();
+  if (sharedRefresh.error) throw new Error(sharedRefresh.error);
+});
+localHandler('refresh-status-sync', async () => {
+  if (!statusConnection) throw new Error('请先连接刷新状态服务');
+  await syncSharedRefresh();
+  if (sharedRefresh.error) throw new Error(sharedRefresh.error);
+});
+localHandler('refresh-status-stop', async () => {
+  await fs.rm(statusConnectionPath, { force: true });
+  statusConnection = null;
+  sharedRefresh = { publisher: null, links: [], error: null };
+});
 
 localHandler('xinlan-connect', async (region: Region, uid, sign) => {
   if (!Object.hasOwn(xinlanRegions, region) || typeof uid !== 'string' || typeof sign !== 'string' ||
@@ -377,6 +427,12 @@ else {
       const file = await fs.readFile(connectionPath);
       xinlan = new BhMailerApi(JSON.parse(safeStorage.decryptString(file)) as BhMailerConfig);
     } catch { xinlan = null; }
+    try {
+      const file = await fs.readFile(statusConnectionPath);
+      const connection = JSON.parse(safeStorage.decryptString(file)) as StatusConnection;
+      statusConnection = { ...connection, base: statusBase(connection.base) };
+      sharedRefresh = { publisher: connection.publisher, links: [], error: null };
+    } catch { statusConnection = null; }
     openWindow();
     const trayPath = path.join(assets, 'VT-ios', 'tray', 'offline.ico');
     if (existsSync(trayPath)) {
@@ -391,5 +447,7 @@ else {
     await refreshQueue();
     setInterval(() => void refreshQueue(), 3500).unref();
     setInterval(() => void refreshPublicReviews(), 12000).unref();
+    void syncSharedRefresh();
+    setInterval(() => void syncSharedRefresh(), 12000).unref();
   });
 }

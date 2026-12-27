@@ -61,6 +61,33 @@ class DesktopStoreTests(unittest.TestCase):
     def link(self, number, device):
         self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300, device)
 
+    def test_refresh_status_projection_is_scoped_and_excludes_local_link_details(self):
+        device = "a" * 24
+        selector = "b" * 64
+        scope = "c" * 64
+        self.store.add_link("GB", "private label", selector, 300, device)
+        link_id = self.store.snapshot("GB")["links"][0]["id"]
+        initial = self.store.refresh_status_projection(scope, 100)
+        self.assertEqual(initial["revision"], 1)
+        status, = initial["links"]
+        self.assertEqual((status["country"], status["state"], status["remainingSeconds"]), ("GB", "available", 0))
+        self.assertNotEqual(status["id"], selector)
+        self.assertNotEqual(status["id"], link_id)
+        self.assertEqual(set(status), {"id", "country", "state", "remainingSeconds"})
+        job, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_id)
+        self.assertEqual(self.store.claim([device], 100)["id"], job)
+        self.assertEqual(self.store.refresh_status_projection(scope, 100)["links"][0]["state"], "busy")
+        self.store.record_refresh_state(job, "pending", 100, 0)
+        self.assertEqual(self.store.refresh_status_projection(scope, 100)["links"][0]["state"], "pending")
+        self.store.record_refresh_state(job, "verified", 100, 35)
+        self.store.finish(job, "passed", None)
+        reopened = DesktopStore(self.store.path)
+        cooling = reopened.refresh_status_projection(scope, 103)
+        self.assertEqual(cooling["revision"], 4)
+        self.assertEqual(cooling["links"][0]["remainingSeconds"], 297)
+        self.assertEqual(cooling["links"][0]["state"], "cooldown")
+        self.assertEqual(reopened.refresh_status_projection("d" * 64, 500)["revision"], 1)
+
     def test_xinlan_resumes_original_batch_and_keeps_receipts_scoped_to_authorization(self):
         archive = self.archive(["one@example.test", "two@example.test"])
         first, second = archive["ids"]

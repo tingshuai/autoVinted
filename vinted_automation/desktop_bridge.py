@@ -312,6 +312,8 @@ def dispatch(store, request):
         return store.add_link(country, request["label"], request["selector"], request["cooldown"], request["device"])
     if command == "verify-link":
         return _verify_refresh_link(store, country, request["id"])
+    if command == "refresh-status-projection":
+        return store.refresh_status_projection(request["scope"], int(time.time()))
     if command == "save-review":
         return store.save_review(country, request["id"], request["username"], request["result"])
     if command == "next-review":

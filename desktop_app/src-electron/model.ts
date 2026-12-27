@@ -36,8 +36,11 @@ export type Link = { id: string; label: string; ready_after: number; result: str
   device: string | null; job_id: string | null; assigned_device: string | null; pending_verification: boolean };
 export type Batch = { id: number; filename: string; created_at: string; count: number };
 export type Step = { seq: number; action: string; status: string; duration_ms: number | null };
+export type SharedRefreshLink = { id: string; country: Country; publisher: string; observedAt: string; stale: boolean;
+  state: 'available' | 'busy' | 'cooldown' | 'pending' | 'unknown'; remainingSeconds: number };
+export type SharedRefreshStatus = { publisher: string | null; links: SharedRefreshLink[]; error: string | null };
 export type Snapshot = { accounts: Account[]; jobs: Job[]; links: Link[]; imports: Batch[];
-  devices: Device[]; deviceError: string | null; xinlan: boolean };
+  devices: Device[]; deviceError: string | null; xinlan: boolean; sharedRefresh: SharedRefreshStatus };
 export type Region = 'mainland' | 'hongkong';
 export type PublicReviewResult = { state: 'visible' | 'not-found' | 'unverified'; checkedAt: string; reason?: string | null };
 
@@ -58,4 +61,7 @@ export interface Desktop {
   listTabs(): Promise<string[]>;
   addLink(country: Country, label: string, selector: string, cooldown: number, device: string): Promise<void>;
   verifyLink(country: Country, id: string): Promise<void>;
+  connectRefreshStatus(server: string, token: string): Promise<void>;
+  stopRefreshStatus(): Promise<void>;
+  syncRefreshStatus(): Promise<void>;
 }

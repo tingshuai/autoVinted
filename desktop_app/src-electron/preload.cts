@@ -18,5 +18,8 @@ const api: Desktop = {
   listTabs: () => ipcRenderer.invoke('ios:tabs'),
   addLink: (country, label, selector, cooldown, device) => ipcRenderer.invoke('ios:add-link', country, label, selector, cooldown, device),
   verifyLink: (country, id) => ipcRenderer.invoke('ios:verify-link', country, id),
+  connectRefreshStatus: (server, token) => ipcRenderer.invoke('ios:refresh-status-connect', server, token),
+  stopRefreshStatus: () => ipcRenderer.invoke('ios:refresh-status-stop'),
+  syncRefreshStatus: () => ipcRenderer.invoke('ios:refresh-status-sync'),
 };
 contextBridge.exposeInMainWorld('desktop', api);

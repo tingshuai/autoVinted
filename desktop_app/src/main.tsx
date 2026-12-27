@@ -2,14 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ChevronRight, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
 import { actions, countries } from '../src-electron/model';
-import type { Account, Action, Country, Desktop, Job, JobStatus, Region, Snapshot, Step } from '../src-electron/model';
+import type { Account, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step } from '../src-electron/model';
 import './style.css';
 
 declare global { interface Window { desktop: Desktop } }
 const statusLabels: Record<JobStatus, string> = {
   queued: '待运行', running: '运行中', passed: '已完成', failed: '失败', blocked: '待处理', cancelled: '已取消',
 };
-const empty: Snapshot = { accounts: [], devices: [], jobs: [], links: [], imports: [], deviceError: null, xinlan: false };
+const empty: Snapshot = { accounts: [], devices: [], jobs: [], links: [], imports: [], deviceError: null, xinlan: false,
+  sharedRefresh: { publisher: null, links: [], error: null } };
 type View = 'workbench' | 'accounts' | 'imports' | 'settings';
 const navigation = [
   { id: 'workbench', title: '工作台', icon: Activity },
@@ -19,6 +20,9 @@ const navigation = [
 ] as const;
 const actionKeys = Object.keys(actions) as Action[];
 const clock = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false });
+const sharedLabels: Record<SharedRefreshLink['state'], string> = {
+  available: '空闲', busy: '占用中', cooldown: '冷却中', pending: '待核实', unknown: '状态过期',
+};
 
 function reviewLabel(value: string | null) {
   if (!value) return '—';
@@ -59,6 +63,8 @@ function App() {
   const [region, setRegion] = useState<Region>('mainland');
   const [uid, setUid] = useState('');
   const [key, setKey] = useState('');
+  const [statusServer, setStatusServer] = useState('');
+  const [statusToken, setStatusToken] = useState('');
   const [selectors, setSelectors] = useState<string[]>([]);
   const [selector, setSelector] = useState('');
   const [linkDevice, setLinkDevice] = useState('');
@@ -370,6 +376,46 @@ function App() {
                     return '已读回授权页面的可刷新状态。';
                   })}>核实状态</button>}
               </div>)}</div>
+            </section>
+            <section className="panel settings shared-refresh">
+              <div className="section-head"><h2><RefreshCw size={18}/> 刷新状态同步</h2>
+                <span className="tag">{data.sharedRefresh.error ? '同步待核实'
+                  : data.sharedRefresh.publisher ? `已连接 · ${data.sharedRefresh.publisher}` : '未连接'}</span></div>
+              {!data.sharedRefresh.publisher && <form onSubmit={event => {
+                event.preventDefault();
+                void perform(async () => {
+                  try {
+                    await window.desktop.connectRefreshStatus(statusServer, statusToken);
+                    return '已连接独立 iOS 刷新状态服务。';
+                  } finally {
+                    setStatusToken('');
+                  }
+                });
+              }}>
+                <label>状态服务地址<input required type="url" value={statusServer} onChange={event => setStatusServer(event.target.value)}/></label>
+                <label>此电脑的连接密钥<input required type="password" value={statusToken} onChange={event => setStatusToken(event.target.value)}/></label>
+                <button className="primary" disabled={pending}>连接状态服务</button>
+              </form>}
+              {data.sharedRefresh.publisher && <>
+                <div className="toolbar">
+                  <button disabled={pending} onClick={() => void perform(async () => {
+                    await window.desktop.syncRefreshStatus();
+                    return '已更新线上刷新状态。';
+                  })}>立即同步</button>
+                  <button disabled={pending} onClick={() => void perform(async () => {
+                    await window.desktop.stopRefreshStatus();
+                    return '已停用本机状态同步。';
+                  })}>停用同步</button>
+                  {data.sharedRefresh.error && <p>{data.sharedRefresh.error}</p>}
+                </div>
+                <div className="table-scroll"><table><thead><tr><th>发布端</th><th>链接标识</th><th>线上状态</th><th>更新时间</th></tr></thead>
+                  <tbody>{data.sharedRefresh.links.filter(link => link.country === country).map(link =>
+                    <tr key={`${link.publisher}-${link.id}`}><td>{link.publisher}</td><td>{link.id.slice(0, 8)}</td>
+                      <td>{data.sharedRefresh.error ? '待更新' : sharedLabels[link.state]}
+                        {!data.sharedRefresh.error && link.state === 'cooldown' && ` · ${link.remainingSeconds} 秒`}</td>
+                      <td>{clock(link.observedAt)}</td></tr>)}</tbody></table></div>
+                {!data.sharedRefresh.links.some(link => link.country === country) && <p className="empty">当前站点暂无同步状态</p>}
+              </>}
             </section>
           </div>
         </>}

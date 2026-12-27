@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS refresh_links (
     selector TEXT NOT NULL UNIQUE, cooldown_seconds INTEGER NOT NULL,
     ready_after INTEGER NOT NULL DEFAULT 0, result TEXT, assigned_device TEXT
 );
+CREATE TABLE IF NOT EXISTS refresh_status_revisions (
+    scope TEXT PRIMARY KEY, revision INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS appeal_cases (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
     country TEXT NOT NULL, conversation TEXT NOT NULL, body_digest TEXT NOT NULL,
@@ -620,6 +623,30 @@ class DesktopStore:
             ready_after = max(link["ready_after"], now + cooldown) if cooldown else link["ready_after"]
             db.execute("UPDATE refresh_links SET ready_after=?,result=? WHERE id=?",
                        (ready_after, json.dumps({"status": state, "job": job_id, "at": now}), link["id"]))
+
+    def refresh_status_projection(self, scope, now):
+        if not isinstance(scope, str) or len(scope) != 64 or any(char not in "0123456789abcdef" for char in scope):
+            raise ValueError("Invalid status publisher")
+        with self.connection(write=True) as db:
+            revision, = db.execute("""INSERT INTO refresh_status_revisions(scope,revision) VALUES (?,1)
+                                      ON CONFLICT(scope) DO UPDATE SET revision=revision+1 RETURNING revision""",
+                                   (scope,)).fetchone()
+            links = []
+            for row in db.execute("""SELECT l.country,l.selector,l.ready_after,l.result,j.id AS active_job
+                                     FROM refresh_links l LEFT JOIN jobs j ON j.link_id=l.id AND j.status='running'
+                                     ORDER BY l.rowid"""):
+                remaining = max(0, min(604800, row["ready_after"] - now))
+                result = json.loads(row["result"] or "{}")
+                if result.get("status") == "pending":
+                    state = "pending"
+                elif row["active_job"] is not None:
+                    state = "busy"
+                else:
+                    state = "cooldown" if remaining else "available"
+                opaque = hashlib.sha256(("ios-refresh-status-v1:" + row["selector"]).encode()).hexdigest()
+                links.append({"id": opaque, "country": row["country"], "state": state,
+                              "remainingSeconds": remaining if state == "cooldown" else 0})
+        return {"revision": revision, "links": links}
 
     def refresh_link_for_review(self, country, link_id):
         with self.connection() as db:
