@@ -5,7 +5,7 @@ import { promises as fs, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { actions, countries } from './model.js';
-import type { Account, Action, Country, Device, Job, JobStatus, Region, Snapshot } from './model.js';
+import type { Account, Action, Country, Device, Job, Region, Snapshot } from './model.js';
 import { validateEmailImport } from './email-import-format.js';
 import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
 import type { BhMailerConfig } from './bhmailer-api.js';
@@ -124,6 +124,7 @@ async function refreshQueue() {
   if (ticking) return;
   ticking = true;
   try {
+    await bridge('recover-interrupted', { activeJobs: [...activeWorkers] });
     devices = await bridge<Device[]>('inventory');
     deviceError = null;
     for (let attempt = 0; attempt < devices.length; attempt++) {
@@ -156,16 +157,10 @@ async function refreshPublicReviews() {
 const activeWorkers = new Set<string>();
 async function runPhone(job: Claimed) {
   activeWorkers.add(job.id);
-  let terminal: { status: JobStatus; detail?: string | null };
   try {
-    terminal = await bridge('run-phone', { country: job.country, job, mailbox: xinlan?.config }, 0);
+    await bridge('run-phone', { country: job.country, id: job.id, mailbox: xinlan?.config }, 0);
   } catch (error) {
-    terminal = { status: 'blocked', detail: error instanceof Error ? error.message : '手机任务受阻' };
-  }
-  try {
-    await bridge('finish', { id: job.id, status: terminal.status, detail: terminal.detail });
-  } catch {
-    deviceError = '任务已退出，记录待核实。保留设备占用以防重复执行。';
+    deviceError = error instanceof Error ? error.message : '手机任务记录待核实';
   } finally {
     activeWorkers.delete(job.id);
     updateTray();

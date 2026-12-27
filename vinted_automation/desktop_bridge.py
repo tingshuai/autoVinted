@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import base64
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 from stat import S_ISREG
 import subprocess
 import sys
 import time
 from urllib.parse import urlencode
 from urllib.request import urlopen
+from uuid import UUID
 
 from .desktop_account import AccountBinding, active_account
-from .desktop_store import DesktopReviewRequired, DesktopStore, REGISTRATION_ACTIONS
+from .desktop_store import DesktopReviewRequired, DesktopStore, REGISTRATION_ACTIONS, TERMINAL
 from .paths import blocked_evidence_path, codex_data_dir
 from .wda_bootstrap import _windows_device_inventory, _windows_legacy_xctest_tool
 from .workflow_config import WorkflowResources
@@ -75,15 +79,85 @@ def _select_refresh_tab():
     return json.loads(result.stdout)
 
 
+@contextmanager
+def _execution_lock(store, job_id):
+    import msvcrt
+
+    # A byte-range lock survives desktop relaunches while its worker lives.
+    # It needs no heartbeats, and Windows releases it if the worker exits.
+    offset = UUID(job_id).int & ((1 << 48) - 1)
+    with (store.path.parent / "desktop-execution.lock").open("a+b") as lock:
+        lock.seek(offset)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+_INTERRUPTED_DETAIL = "执行进程已退出，任务已停止。请核实已执行的步骤。"
+
+
+def _recover_recorder(store, run_id):
+    if not run_id:
+        return "blocked", _INTERRUPTED_DETAIL
+    uri = (store.path.parent / "recorder.sqlite3").resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as recorder, recorder:
+        recorder.execute("BEGIN IMMEDIATE")
+        row = recorder.execute("SELECT status,result_code FROM test_runs WHERE id=?", (run_id,)).fetchone()
+        if row and row[0] in TERMINAL and row[1] != "desktop_worker_interrupted":
+            return row[0], "已从 Recorder 核对原任务结果。"
+        if row and row[0] == "running":
+            ended = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            recorder.execute("""UPDATE test_steps SET status='blocked',ended_at=?,error_type='WorkerInterrupted',
+                                 error_message=? WHERE run_id=? AND status='running'""",
+                             (ended, _INTERRUPTED_DETAIL, run_id))
+            recorder.execute("""UPDATE test_runs SET status='blocked',ended_at=?,result_code='desktop_worker_interrupted',
+                                 summary=? WHERE id=? AND status='running'""", (ended, _INTERRUPTED_DETAIL, run_id))
+    return "blocked", _INTERRUPTED_DETAIL
+
+
+def _recover_interrupted(store, active_jobs):
+    for job_id in store.tracked_running_jobs():
+        if job_id in active_jobs:
+            continue
+        with _execution_lock(store, job_id) as acquired:
+            if not acquired:
+                continue
+            job = store.tracked_running_job(job_id)
+            if job is None:
+                continue
+            try:
+                status, detail = _recover_recorder(store, job["recorder_id"])
+            except sqlite3.Error:
+                # Leave the reservation intact until the original Recorder can be checked.
+                continue
+            store.finish(job_id, status, detail)
+
+
 def _run_phone(store, request, country):
-    job = store.claimed_job(country, request["job"]["id"])
+    job_id = request["id"]
+    with _execution_lock(store, job_id) as acquired:
+        if not acquired:
+            raise DesktopReviewRequired("该任务已有运行进程")
+        job = store.claimed_job(country, job_id)
+        try:
+            result = _execute_phone_job(store, job, country, request.get("mailbox"))
+        except DesktopReviewRequired as exc:
+            result = {"status": "blocked", "detail": str(exc)}
+        store.finish(job_id, result["status"], result.get("detail"))
+        return result
+
+
+def _execute_phone_job(store, job, country, mailbox):
     device = next((row for row in _inventory() if row["id"] == job["device"] and row["ready"]), None)
     if device is None:
         raise DesktopReviewRequired("执行前目标 iPhone 的隧道或 XCTest 服务未就绪")
     action = job["action"]
     review_name = (store.mobile_review_name(country, job["id"], device["id"])
                    if action == "vinted.account_review" else None)
-    binding = (AccountBinding(store, country, job["account_id"], action, request.get("mailbox"),
+    binding = (AccountBinding(store, country, job["account_id"], action, mailbox,
                               f"no-reply@{SITES[country].removeprefix('www.')}")
                if job["account_id"] and review_name is None else None)
     account = binding.registration_credential() if binding and action in REGISTRATION_ACTIONS else None
@@ -125,7 +199,6 @@ def _run_phone(store, request, country):
 
 
 def _recorder_steps(run_id):
-    from uuid import UUID
     identity = str(UUID(run_id))
     base = os.environ.get("VINTED_TEST_DB_URL", "http://127.0.0.1:8765")
     with urlopen(base.rstrip("/") + "/steps?" + urlencode({"run_id": identity}), timeout=4) as response:
@@ -194,8 +267,8 @@ def dispatch(store, request):
         return store.enqueue(country, request["action"], request["ids"], request.get("device"), request.get("linkId"))
     if command == "claim":
         return store.claim(request["devices"], int(time.time()))
-    if command == "finish":
-        return store.finish(request["id"], request["status"], request.get("detail"))
+    if command == "recover-interrupted":
+        return _recover_interrupted(store, set(request["activeJobs"]))
     if command == "cancel-queued":
         return store.cancel_queued(country)
     if command == "run-phone":

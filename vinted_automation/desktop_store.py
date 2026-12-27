@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, country TEXT NOT NULL, action TEXT NOT NULL,
     account_id INTEGER REFERENCES accounts(id), device TEXT, link_id TEXT REFERENCES refresh_links(id),
     status TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT,
-    recorder_id TEXT, detail TEXT
+    recorder_id TEXT, detail TEXT, execution_tracked INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_account ON jobs(account_id) WHERE status = 'running';
 CREATE UNIQUE INDEX IF NOT EXISTS active_device ON jobs(device) WHERE status = 'running';
@@ -107,6 +107,9 @@ class DesktopStore:
             fields = {row["name"] for row in db.execute("PRAGMA table_info(refresh_links)")}
             if "assigned_device" not in fields:
                 db.execute("ALTER TABLE refresh_links ADD COLUMN assigned_device TEXT")
+            fields = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "execution_tracked" not in fields:
+                db.execute("ALTER TABLE jobs ADD COLUMN execution_tracked INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def connection(self, *, write=False):
@@ -297,10 +300,20 @@ class DesktopStore:
                     if link is None:
                         continue
                     target = link["assigned_device"]
-                db.execute("UPDATE jobs SET status='running',device=?,link_id=?,started_at=? WHERE id=?",
+                db.execute("""UPDATE jobs SET status='running',device=?,link_id=?,started_at=?,execution_tracked=1
+                              WHERE id=?""",
                            (target, link["id"] if link else None, _now(), job["id"]))
                 return dict(job) | {"device": target, "link": dict(link) if link else None}
         return None
+
+    def tracked_running_jobs(self):
+        with self.connection() as db:
+            return [row["id"] for row in db.execute("SELECT id FROM jobs WHERE status='running' AND execution_tracked=1")]
+
+    def tracked_running_job(self, job_id):
+        with self.connection() as db:
+            return db.execute("""SELECT recorder_id FROM jobs WHERE id=? AND status='running' AND execution_tracked=1""",
+                              (job_id,)).fetchone()
 
     def claimed_job(self, country, job_id):
         with self.connection() as db:

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -44,14 +46,15 @@ await fs.mkdir(data, { recursive: true });
 const fixture = path.join(data, 'fixture.txt');
 await fs.writeFile(fixture, 'fixture@example.test----example-secret----backup@example.test\n');
 const packaged = process.env.AUTOVINTED_TEST_DESKTOP_EXE;
-const electron = await playwright._electron.launch({
+const launch = () => playwright._electron.launch({
   executablePath: packaged || path.join(project, 'node_modules', 'electron', 'dist', 'electron.exe'),
   args: packaged ? [] : [project],
   env: { ...process.env, AUTOVINTED_IOS_DATA: data },
   timeout: 20000,
 });
+let electron = await launch();
 try {
-  const page = await electron.firstWindow({ timeout: 15000 });
+  let page = await electron.firstWindow({ timeout: 15000 });
   await page.getByRole('heading', { name: '工作台' }).waitFor();
   await page.getByAltText('VT ios').waitFor();
   assert.match(await page.title(), /AutoVinted-iOS/);
@@ -294,6 +297,80 @@ try {
       assert.ok(crossCountryDenied);
       console.log('The workbench opened the byte-identical fixture PNG and rejected another country.');
     } finally {
+      business.close();
+    }
+  }
+  if (process.env.AUTOVINTED_TEST_DESKTOP_RECOVERY === '1') {
+    const jobId = randomUUID();
+    const runId = randomUUID();
+    const completedId = randomUUID();
+    const completedRunId = randomUUID();
+    const oldId = randomUUID();
+    const stepId = randomUUID();
+    const linkId = randomUUID();
+    const resources = packaged && path.join(path.dirname(packaged), 'resources');
+    const python = resources ? path.join(resources, 'python', 'python.exe') : 'python';
+    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    const recorder = new DatabaseSync(path.join(data, 'recorder.sqlite3'));
+    const worker = spawn(python, ['-B', '-u', '-c', `
+from pathlib import Path
+import sys
+from vinted_automation.desktop_bridge import _execution_lock
+from vinted_automation.desktop_store import DesktopStore
+with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.argv[2]) as acquired:
+    assert acquired
+    print('LOCK_HELD', flush=True)
+    sys.stdin.read(1)
+`, data, jobId], { cwd: resources ? path.join(resources, 'automation') : path.dirname(project), windowsHide: true });
+    worker.stdin.on('error', () => {});
+    let stdout = '';
+    worker.stdout.on('data', chunk => { stdout += chunk; });
+    try {
+      await waitForValue(() => stdout.includes('LOCK_HELD'), 10000, 'The isolated worker could not hold its execution lock.');
+      const timestamp = new Date().toISOString();
+      const relatedResult = JSON.stringify({ status: 'pending', job: jobId });
+      business.prepare(`INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device,result)
+                        VALUES (?,'GB','中断测试链接',?,300,?,?)`)
+        .run(linkId, createHash('sha256').update(linkId).digest('hex'), 'a'.repeat(24), relatedResult);
+      business.prepare(`INSERT INTO jobs(id,country,action,device,link_id,status,created_at,started_at,recorder_id,execution_tracked)
+                        VALUES (?,'GB','environment.refresh',?,?,'running',?,?,?,1)`)
+        .run(jobId, 'a'.repeat(24), linkId, timestamp, timestamp, runId);
+      business.prepare(`INSERT INTO jobs(id,country,action,device,status,created_at,started_at,recorder_id,execution_tracked)
+                        VALUES (?,'GB','vinted.account_review',?,'running',?,?,?,1)`)
+        .run(completedId, 'b'.repeat(24), timestamp, timestamp, completedRunId);
+      business.prepare(`INSERT INTO jobs(id,country,action,device,status,created_at) VALUES (?,'GB','vinted.account_review',?,'running',?)`)
+        .run(oldId, 'c'.repeat(24), timestamp);
+      recorder.prepare("INSERT INTO test_runs(id,project,flow_name,status) VALUES (?,'isolated','refresh fixture','running')").run(runId);
+      recorder.prepare("INSERT INTO test_runs(id,project,flow_name,status,result_code) VALUES (?,'isolated','completed fixture','passed','fixture_completed')")
+        .run(completedRunId);
+      recorder.prepare("INSERT INTO test_steps(id,run_id,seq,action,status) VALUES (?,?,1,'refresh fixture','running')").run(stepId, runId);
+      await electron.close();
+      electron = await launch();
+      page = await electron.firstWindow({ timeout: 15000 });
+      await page.getByRole('heading', { name: '工作台' }).waitFor();
+      await waitForValue(() => business.prepare('SELECT status FROM jobs WHERE id=?').get(completedId)?.status === 'passed',
+        15000, 'The restarted workbench did not restore the completed Recorder result.');
+      assert.equal(business.prepare('SELECT status FROM jobs WHERE id=?').get(jobId).status, 'running');
+      assert.equal(recorder.prepare('SELECT status FROM test_runs WHERE id=?').get(runId).status, 'running');
+      const exiting = once(worker, 'exit');
+      worker.kill();
+      await exiting;
+      await waitForValue(() => business.prepare('SELECT status FROM jobs WHERE id=?').get(jobId)?.status === 'blocked',
+        15000, 'An exited worker continued to hold its device and refresh link.');
+      const link = await page.evaluate(async id => (await window.desktop.snapshot('GB')).links.find(item => item.id === id), linkId);
+      assert.equal(link.pending_verification, true);
+      assert.equal(link.job_id, null);
+      assert.equal(link.result, relatedResult);
+      assert.equal(recorder.prepare('SELECT result_code FROM test_runs WHERE id=?').get(runId).result_code, 'desktop_worker_interrupted');
+      assert.equal(recorder.prepare('SELECT status FROM test_steps WHERE id=?').get(stepId).status, 'blocked');
+      assert.equal(recorder.prepare('SELECT result_code FROM test_runs WHERE id=?').get(completedRunId).result_code, 'fixture_completed');
+      assert.equal(business.prepare('SELECT status FROM jobs WHERE id=?').get(oldId).status, 'running');
+      assert.equal(business.prepare('SELECT count(*) AS n FROM jobs WHERE link_id=?').get(linkId).n, 1);
+      console.log('Desktop restart preserved a live worker, restored a completed result, and released an exited worker while retaining pending refresh verification.');
+    } finally {
+      if (worker.exitCode == null && worker.signalCode == null) worker.kill();
+      worker.stdin.end();
+      recorder.close();
       business.close();
     }
   }

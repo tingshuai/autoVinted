@@ -1,7 +1,9 @@
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -167,6 +169,52 @@ class DesktopStoreTests(unittest.TestCase):
             png.write_bytes(b"not a PNG")
             with self.assertRaises(DesktopReviewRequired):
                 dispatch(self.store, {"command": "job-evidence", "country": "GB", "id": job})
+
+    def test_worker_persists_the_result_before_releasing_the_assignment(self):
+        phone = "a" * 24
+        job, = self.store.enqueue("GB", "vinted.reinstall", [], phone)
+        self.store.claim([phone], 100)
+        request = {"command": "run-phone", "country": "GB", "id": job}
+        with patch("vinted_automation.desktop_bridge._execute_phone_job", return_value={"status": "passed"}) as execute:
+            self.assertEqual(dispatch(self.store, request), {"status": "passed"})
+            with self.assertRaises(DesktopReviewRequired):
+                dispatch(self.store, request)
+        execute.assert_called_once()
+        self.assertEqual(self.store.snapshot("GB")["jobs"][0]["status"], "passed")
+
+    def test_interrupted_refresh_keeps_the_link_pending_and_preserves_legacy_jobs(self):
+        first, second = "a" * 24, "b" * 24
+        self.link(1, first)
+        link = self.store.snapshot("GB")["links"][0]["id"]
+        job, = self.store.enqueue("GB", "environment.refresh", [], link_id=link)
+        self.store.claim([first], 100)
+        self.store.record_refresh_state(job, "pending", 100, 0)
+        schema = Path(__file__).resolve().parents[1] / "db" / "schema.sql"
+        run_id = "98fa5643-b212-4cb7-a6c7-164bc346e03c"
+        with closing(sqlite3.connect(self.path.parent / "recorder.sqlite3")) as recorder, recorder:
+            recorder.executescript(schema.read_text(encoding="utf-8"))
+            recorder.execute("INSERT INTO test_runs(id,project,flow_name,status) VALUES (?, 'fixture', 'refresh', 'running')",
+                             (run_id,))
+            recorder.execute("INSERT INTO test_steps(id,run_id,seq,action,status) VALUES ('step', ?, 1, 'refresh', 'running')",
+                             (run_id,))
+        self.store.bind_recorder(job, run_id)
+        with self.store.connection(write=True) as db:
+            db.execute("""INSERT INTO jobs(id,country,action,device,status,created_at)
+                           VALUES ('old','GB','vinted.reinstall',?,'running','2026-12-27')""", (second,))
+        dispatch(self.store, {"command": "recover-interrupted", "activeJobs": [job]})
+        self.assertEqual(self.store.claimed_job("GB", job)["status"], "running")
+        dispatch(self.store, {"command": "recover-interrupted", "activeJobs": []})
+        dispatch(self.store, {"command": "recover-interrupted", "activeJobs": []})
+        records = self.store.snapshot("GB")
+        self.assertEqual({row["id"]: row["status"] for row in records["jobs"]}, {"old": "running", job: "blocked"})
+        self.assertTrue(records["links"][0]["pending_verification"])
+        self.assertEqual(records["links"][0]["ready_after"], 0)
+        self.assertIsNone(records["links"][0]["job_id"])
+        with closing(sqlite3.connect(self.path.parent / "recorder.sqlite3")) as recorder:
+            self.assertEqual(recorder.execute("SELECT status,result_code FROM test_runs").fetchone(),
+                             ("blocked", "desktop_worker_interrupted"))
+            self.assertEqual(recorder.execute("SELECT status,error_type FROM test_steps").fetchone(),
+                             ("blocked", "WorkerInterrupted"))
 
     def test_pending_refresh_blocks_only_its_link_until_the_provider_page_is_read_back(self):
         one, two = "a" * 24, "b" * 24
