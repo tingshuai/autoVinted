@@ -304,23 +304,9 @@ def _windows_device_inventory(*, include_legacy_runner=False) -> list[dict]:
               / "node_modules" / "appium-ios-device" / "build" / "lib" / "utilities.js")
     if not module.is_file():
         raise WDAError("Windows Appium XCUITest tools are missing from CodexDownloads")
-    script = (
-        "const u=require(process.argv[1]);"
-        "const s=require(require('node:path').join(require('node:path').dirname(process.argv[1]),'services.js'));"
-        "u.getConnectedDevices()"
-        ".then(async ids=>{const a=[];for(const id of ids){"
-        "const info=await u.getDeviceInfo(id);"
-        "const row={udid:id,osVersion:info.ProductVersion,productType:info.ProductType};"
-        "if(row.osVersion==='16.6'&&process.argv[2]){let proxy;"
-        "try{proxy=await s.startInstallationProxyService(id);"
-        "const apps=await proxy.listApplications({returnAttributes:['CFBundleIdentifier']});"
-        "row.legacyWdaInstalled=Boolean(apps[process.argv[2]]);"
-        "}catch{row.legacyWdaInstalled=false;}finally{proxy?.close();}}a.push(row);"
-        "}process.stdout.write(JSON.stringify(a))})"
-        ".catch(e=>{process.stderr.write(e.name);process.exitCode=1});"
-    )
+    script = Path(__file__).with_name("windows_usb_inventory.cjs")
     runner = f"{RUNNER_BUNDLE}.xctrunner" if include_legacy_runner else ""
-    result = subprocess.run(["node", "-e", script, str(module), runner], capture_output=True,
+    result = subprocess.run(["node", str(script), str(module), runner], capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=40)
     if result.returncode:
         raise WDAError("Windows USB device inventory could not be read")

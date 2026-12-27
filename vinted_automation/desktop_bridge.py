@@ -41,9 +41,11 @@ def _inventory():
     legacy_tool = _windows_legacy_xctest_tool().is_file()
     for device in _windows_device_inventory(include_legacy_runner=legacy_tool):
         udid, version = device.get("udid"), device.get("osVersion")
-        if not udid or not version:
+        if not udid:
             continue
         ready, reason = False, "当前 Windows 真机驱动尚未验证该 iOS 版本"
+        if not version:
+            reason = "已通过 USBMUX 识别，暂时无法读取 iOS 版本"
         if version == "16.6":
             ready = legacy_tool and device.get("legacyWdaInstalled", False)
             reason = "USB XCTest 已配置" if ready else "需要旧版 USB 工具和已安装的签名 WDA"

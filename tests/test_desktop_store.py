@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -13,9 +14,40 @@ from uuid import uuid4
 from vinted_automation.desktop_account import AccountBinding
 from vinted_automation.desktop_bridge import _inventory, _verify_refresh_link, dispatch
 from vinted_automation.desktop_store import DesktopReviewRequired, DesktopStore
+from vinted_automation.wda_bootstrap import desktop_device_key
 
 
 class DesktopInventoryTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Windows USB inventory requires Node")
+    def test_unreadable_phone_does_not_hide_other_paired_phones(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="desktop-ios-inventory-", dir=os.environ.get("AUTOVINTED_IOS_TEST_ROOT"))))
+        modules = (home / "node_modules/appium-xcuitest-driver/node_modules/appium-ios-device/build/lib")
+        modules.mkdir(parents=True)
+        (modules / "utilities.js").write_text("""
+exports.getConnectedDevices = async () => ['missing-version', 'usable-phone'];
+exports.getDeviceInfo = async id => {
+    if (id === 'missing-version') throw new Error('Lockdown did not respond');
+    return { ProductVersion: '16.6', ProductType: 'iPhone10,4' };
+};
+""", encoding="utf-8")
+        (modules / "services.js").write_text("""
+exports.startInstallationProxyService = async () => ({
+    listApplications: async () => ({ [process.argv[3]]: {} }),
+    close() {},
+});
+""", encoding="utf-8")
+        with patch.dict(os.environ, {"APPIUM_HOME": str(home)}), \
+             patch("vinted_automation.desktop_bridge._windows_legacy_xctest_tool") as tool:
+            tool.return_value.is_file.return_value = True
+            unavailable, ready = _inventory()
+        self.assertEqual(unavailable["id"], desktop_device_key("missing-version"))
+        self.assertIsNone(unavailable["ios"])
+        self.assertFalse(unavailable["ready"])
+        self.assertEqual(ready["id"], desktop_device_key("usable-phone"))
+        self.assertEqual(ready["ios"], "16.6")
+        self.assertTrue(ready["ready"])
+
     def test_registered_tunnel_without_developer_service_is_not_queueable(self):
         phones = [{"udid": "phone1", "osVersion": "18.5"}, {"udid": "phone2", "osVersion": "18.5"}]
         first, second = MagicMock(), MagicMock()

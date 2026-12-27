@@ -54,7 +54,7 @@ export type AccountHistoryEntry = {
 export type AccountHistoryPage = {
   account: Pick<Account, 'id' | 'email'>; entries: AccountHistoryEntry[]; next: AccountHistoryCursor | null;
 };
-export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
+export type Device = { id: string; ios: string | null; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
   recorder_id: string | null; detail: string | null; device: string | null; link_id: string | null;
   status: JobStatus; started_at: string | null; ended_at: string | null; pending_verification?: boolean; has_evidence?: boolean };

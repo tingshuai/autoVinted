@@ -177,6 +177,8 @@
 
 0.1.30 修复心蓝客户端状态识别。0.1.29 的现场验收从工作台启动了本机签名版心蓝客户端 1.0.0.636，实际已出现窗口，工作台仍显示位置待核对。0.1.30 通过 Windows 的有限进程查询权限读取程序路径并核验厂商签名。现场验收 `c1b66105-698e-4b04-81b7-67dbcf8828a7` 确认工作台显示「心蓝客户端已运行」，iPhone 11 系统版本前后均为 iOS 18.5。140 项 Python 回归、2 项导入测试、构建及打包工作台冒烟测试通过。心蓝打包回归首轮因测试夹具使用了不同的路径分隔符失败，改用 Windows 路径后，签名校验和模拟心蓝 API 的导入续跑复测 `b7c29c2e-b825-4d34-b4d2-ce03a2dc4801` 通过。iOS 版心蓝 API 尚未配置真实授权，实际邮箱同步待验收。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0130/AutoVinted-iOS-Setup-0.1.30.exe`。
 
+0.1.31 将 USBMUX 枚举与各台 iPhone 的版本读取分开。已枚举但查询超时的设备会显示「iOS 版本待核实」，只有已就绪的设备能接收任务。打包验收 `bdff7601-673d-49e6-9b91-0c38cade91b5` 模拟两台手机，其中一台连接不返回且保留打开的套接字。工作台展示两台，只把正常设备加入可选列表，SQLite 没有新增任务。截图为 `D:/CodexData/CodexDownloads/autovinted-ios-0131-inventory-acceptance/two-usbmux-rows-fixture.png`。本机验收前后，Windows 识别到两台 USB iPhone，USBMUX 实际只返回已就绪的 iPhone 11，版本仍为 iOS 18.5。第二台未返回配对信息，未发现已授权的刷新标签。141 项 Python 回归、2 项原格式导入测试、Windows 安装包构建和打包工作台验收均通过。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0131/AutoVinted-iOS-Setup-0.1.31.exe`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。

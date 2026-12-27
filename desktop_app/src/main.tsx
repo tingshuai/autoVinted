@@ -21,6 +21,7 @@ const navigation = [
 ] as const;
 const actionKeys = Object.keys(actions) as Action[];
 const clock = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false });
+const deviceVersion = (device: Device) => device.ios ? `iOS ${device.ios}` : 'iOS 版本待核实';
 const sharedLabels: Record<SharedRefreshLink['state'], string> = {
   available: '空闲', busy: '占用中', cooldown: '冷却中', pending: '待核实', unknown: '状态过期',
 };
@@ -87,7 +88,7 @@ function RefreshLinkEditor({ link, devices, pending, onSave, onClose }: {
       <label>对应 iPhone<select value={device} required onChange={event => setDevice(event.target.value)}>
         <option value="">选择手机</option>
         {offlineDevice && <option value={offlineDevice}>当前绑定的 iPhone 离线</option>}
-        {devices.map(item => <option key={item.id} value={item.id}>{item.label} · iOS {item.ios}</option>)}
+        {devices.map(item => <option key={item.id} value={item.id}>{item.label} · {deviceVersion(item)}</option>)}
       </select></label>
       <label>冷却时间（秒）<input type="number" min="0" max="3600" required value={cooldown}
         onChange={event => setCooldown(event.target.value)}/></label>
@@ -397,7 +398,7 @@ function App() {
           <section className="panel"><div className="section-head"><h2><Smartphone size={18}/> 已连接的 iPhone</h2></div>
             {data.deviceError ? <p className="empty">{data.deviceError}</p> : data.devices.length
               ? <div className="device-list">{data.devices.map(device => <article className="device" key={device.id}>
-                <div className="device-icon"><Smartphone size={20}/></div><div><strong>{device.label}</strong><span>iOS {device.ios}</span></div>
+                <div className="device-icon"><Smartphone size={20}/></div><div><strong>{device.label}</strong><span>{deviceVersion(device)}</span></div>
                 <span className={device.ready ? 'tag success' : 'tag'}>{device.reason}</span>
               </article>)}</div> : <p className="empty">暂无通过 USBMUX 识别的 iPhone</p>}
           </section>
@@ -420,7 +421,7 @@ function App() {
                     </select> :
                     <select aria-label="重装用 iPhone" value={selectedReinstall?.id || ''} onChange={event => setReinstallDevice(event.target.value)}>
                       <option value="">选择要重装的 iPhone</option>
-                      {readyDevices.map(device => <option value={device.id} key={device.id}>{device.label} · iOS {device.ios}</option>)}
+                      {readyDevices.map(device => <option value={device.id} key={device.id}>{device.label} · {deviceVersion(device)}</option>)}
                     </select>}
                   <button disabled={pending || !target} onClick={() => void perform(async () => {
                     if (!target) return;
@@ -473,7 +474,7 @@ function App() {
               value={accountDevice} onChange={e => setAccountDevice(e.target.value)}>
               <option value="">选择已登录对应店铺的 iPhone</option>
               {readyDevices.map(device => <option key={device.id} value={device.id}>
-                {device.label} · iOS {device.ios}</option>)}
+                {device.label} · {deviceVersion(device)}</option>)}
             </select>}
             <button className="primary" disabled={pending || !canEnqueue} onClick={() => void perform(async () => {
               if (openingAppeal) {
@@ -632,7 +633,7 @@ function App() {
                     <option value="">选择标签</option>{selectors.map(value => <option key={value} value={value}>标签 {value.slice(0, 8)}</option>)}</select></label>
                   <label>显示名称<input required value={linkLabel} onChange={event => setLinkLabel(event.target.value)}/></label>
                   <label>对应 iPhone<select value={linkDevice} required onChange={event => setLinkDevice(event.target.value)}>
-                    <option value="">选择手机</option>{data.devices.map(device => <option key={device.id} value={device.id}>{device.label} · iOS {device.ios}</option>)}</select></label>
+                    <option value="">选择手机</option>{data.devices.map(device => <option key={device.id} value={device.id}>{device.label} · {deviceVersion(device)}</option>)}</select></label>
                   <label>冷却时间（秒）<input type="number" min={0} max={3600} value={cooldown} onChange={event => setCooldown(Number(event.target.value))}/></label>
                   <button className="primary" disabled={pending || !selector || !linkDevice}>绑定刷新链接</button>
                 </form>
