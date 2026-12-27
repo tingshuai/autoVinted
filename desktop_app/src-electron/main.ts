@@ -16,7 +16,7 @@ import { locateXinlanClient } from './xinlan-client.js';
 import { checkPublicMember } from './public-review.js';
 import { exchangeRefreshStatus, statusBase, statusScope } from './refresh-status.js';
 import type { StatusConnection, StatusProjection } from './refresh-status.js';
-import { authorizedRefreshUrl, refreshIpInBackground } from './ip-refresh.js';
+import { authorizedRefreshUrl, refreshIpInBackground, socks5Configuration } from './ip-refresh.js';
 import type { RefreshReceipt } from './ip-refresh.js';
 
 const project = app.isPackaged ? path.join(process.resourcesPath, 'automation')
@@ -136,7 +136,18 @@ function localHandler(channel: string, handler: (...args: any[]) => unknown) {
   });
 }
 
-type Claimed = Job & { country: Country; device: string; link: { encrypted_url: string | null } | null };
+type Claimed = Job & { country: Country; device: string; link: { refresh_url: string | null } | null };
+
+async function migrateSavedRefreshUrls() {
+  const rows = await bridge<{ id: string; encrypted_url: string }[]>('legacy-refresh-urls');
+  for (const row of rows) {
+    let url;
+    try {
+      url = authorizedRefreshUrl(safeStorage.decryptString(Buffer.from(row.encrypted_url, 'base64')));
+    } catch { continue; }
+    await bridge('migrate-refresh-url', { id: row.id, encrypted_url: row.encrypted_url, refreshUrl: url.href });
+  }
+}
 type PrivateAccount = Pick<Account, 'id' | 'email' | 'filename'> & { fields: Record<string, string> };
 type ArchivedImport = { importId: number | null; added: number; skipped: number };
 
@@ -263,9 +274,9 @@ const activeWorkers = new Set<string>();
 async function runPhone(job: Claimed) {
   activeWorkers.add(job.id);
   try {
-    const encrypted = job.link?.encrypted_url;
-    const refresh = job.action === 'environment.refresh' && encrypted
-      ? async () => refreshIpInBackground(safeStorage.decryptString(Buffer.from(encrypted, 'base64'))) : undefined;
+    const url = job.link?.refresh_url;
+    const refresh = job.action === 'environment.refresh' && url
+      ? async () => refreshIpInBackground(url) : undefined;
     await bridge('run-phone', { country: job.country, id: job.id, mailbox: xinlan?.config,
       desktop_refresh: job.action === 'environment.refresh',
       stop_at_email_verification: process.env.AUTOVINTED_IOS_ACCEPT_EMAIL_VERIFICATION === '1',
@@ -341,12 +352,17 @@ localHandler('import-drop', (raw, filename, contents) => {
 });
 localHandler('enqueue', (country, action: Action, ids, device, linkId, reviewCandidate) => {
   if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error('选择有效任务');
-  if (actions[action].requiresDevice && !devices.some(item => item.id === device && item.ready)) {
+  const ready = devices.filter(item => item.ready);
+  const usesNetwork = ['environment.refresh', 'vinted.google_register', 'vinted.safari_register'].includes(action);
+  if (usesNetwork && !device && ready.length === 1) device = ready[0].id;
+  if ((actions[action].requiresDevice || usesNetwork && ready.length > 1 || device != null) &&
+      !ready.some(item => item.id === device)) {
     throw new Error('请选择执行本任务的已就绪 iPhone');
   }
   if (action === 'environment.refresh' && (typeof linkId !== 'string' || !/^[0-9a-f-]{36}$/.test(linkId))) {
-    throw new Error('请选择要更新的刷新链接');
+    throw new Error('请选择要使用的网络配置');
   }
+  if (linkId != null && (typeof linkId !== 'string' || !/^[0-9a-f-]{36}$/.test(linkId))) throw new Error('请选择有效的网络配置');
   return bridge('enqueue', { country: countryCode(country), action, ids: accountIds(ids), device, linkId, reviewCandidate });
 });
 localHandler('cancel', country => bridge('cancel-queued', { country: countryCode(country) }));
@@ -396,24 +412,25 @@ localHandler('job-evidence', async (country, id) => {
   const png = await bridge<string>('job-evidence', { country: countryCode(country), id });
   if (await shell.openPath(png)) throw new Error('无法打开原始截图，请检查 Windows 的图片查看器');
 });
-localHandler('add-link', (country, label, rawUrl, cooldown, device) => {
-  if (typeof label !== 'string' || label.length > 80 || typeof rawUrl !== 'string' || rawUrl.length > 4096 || !Number.isInteger(cooldown) ||
-      !devices.some(item => item.id === device)) {
-    throw new Error('刷新链接、设备或冷却时间无效');
+function networkPairInput(rawUrl: unknown, socks: unknown) {
+  if (typeof rawUrl !== 'string' || rawUrl.length > 4096 || typeof socks !== 'string' || socks.length > 2048) {
+    throw new Error('请填写刷新链接和 SOCKS5');
   }
   const url = authorizedRefreshUrl(rawUrl);
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 凭据加密不可用');
   const selector = createHash('sha256').update(url.searchParams.get('license')!).digest('hex');
-  const encrypted_url = safeStorage.encryptString(url.href).toString('base64');
-  return bridge('add-link', { country: countryCode(country), label, selector, cooldown, device, encrypted_url });
+  return { selector, refreshUrl: url.href, socks5: socks5Configuration(socks) };
+}
+
+localHandler('add-link', (country, label, rawUrl, socks5, cooldown) =>
+  bridge('add-link', { country: countryCode(country), label, cooldown, ...networkPairInput(rawUrl, socks5) }));
+localHandler('saved-network-pair', (country, id) => {
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择网络配置');
+  return bridge('saved-network-pair', { country: countryCode(country), id });
 });
-localHandler('update-link', async (rawCountry, id, label, cooldown, device) => {
+localHandler('update-link', (rawCountry, id, label, rawUrl, socks5, cooldown) => {
   const country = countryCode(rawCountry);
-  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择刷新链接');
-  const link = (await bridge<Snapshot>('snapshot', { country })).links.find(row => row.id === id);
-  if (!link) throw new Error('找不到该国家下选中的刷新链接');
-  if (!devices.some(item => item.id === device) && link.assigned_device !== device) throw new Error('请选择已连接的 iPhone');
-  return bridge('update-link', { country, id, label, cooldown, device });
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择网络配置');
+  return bridge('update-link', { country, id, label, cooldown, ...networkPairInput(rawUrl, socks5) });
 });
 localHandler('remove-link', async (rawCountry, id) => {
   const country = countryCode(rawCountry);
@@ -423,9 +440,9 @@ localHandler('remove-link', async (rawCountry, id) => {
   if (!link) throw new Error('找不到该国家下选中的刷新链接');
   if (!owner || owner.isDestroyed()) return false;
   const answer = await dialog.showMessageBox(owner, {
-    type: 'warning', buttons: ['取消', '移除绑定'], defaultId: 0, cancelId: 0,
-    message: `移除${countries[country][0]}站刷新链接「${link.label}」的绑定？`,
-    detail: '此链接将从本机工作台和下一次状态同步中移除。',
+    type: 'warning', buttons: ['取消', '移除配置'], defaultId: 0, cancelId: 0,
+    message: `移除${countries[country][0]}站网络配置「${link.label}」？`,
+    detail: '此配置将从本机工作台和下一次状态同步中移除。',
   });
   if (answer.response !== 1) return false;
   await bridge('remove-link', { country, id });
@@ -565,6 +582,7 @@ else {
       statusConnection = { ...connection, base: statusBase(connection.base) };
       sharedRefresh = { publisher: connection.publisher, links: [], error: null };
     } catch { statusConnection = null; }
+    await migrateSavedRefreshUrls();
     openWindow();
     const trayPath = path.join(assets, 'VT-ios', 'tray', 'offline.ico');
     if (existsSync(trayPath)) {

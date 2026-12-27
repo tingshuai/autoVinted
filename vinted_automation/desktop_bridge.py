@@ -158,8 +158,8 @@ def _execute_phone_job(store, job, country, mailbox, *, use_desktop_refresh=Fals
     action = job["action"]
     background_refresh = None
     if use_desktop_refresh and action == "environment.refresh":
-        if not job["link"] or not job["link"].get("encrypted_url"):
-            raise DesktopReviewRequired("请先在系统配置保存该 iPhone 的授权刷新链接")
+        if not job["link"] or not job["link"].get("refresh_url") or not job["link"].get("socks5"):
+            raise DesktopReviewRequired("请先在系统配置保存刷新链接和 SOCKS5")
 
         def background_refresh():
             _output({"event": "refresh-ip"})
@@ -342,10 +342,17 @@ def dispatch(store, request):
     if command == "list-tabs":
         return _select_refresh_tab()
     if command == "add-link":
-        return store.add_link(country, request["label"], request["selector"], request["cooldown"], request["device"],
-                              encrypted_url=request.get("encrypted_url"))
+        return store.add_link(country, request["label"], request["selector"], request["cooldown"],
+                              refresh_url=request.get("refreshUrl"), socks5=request.get("socks5"))
     if command == "update-link":
-        return store.update_link(country, request["id"], request["label"], request["cooldown"], request["device"])
+        return store.update_link(country, request["id"], request["label"], request["cooldown"],
+                                 selector=request.get("selector"), refresh_url=request.get("refreshUrl"), socks5=request.get("socks5"))
+    if command == "saved-network-pair":
+        return store.saved_network_pair(country, request["id"])
+    if command == "legacy-refresh-urls":
+        return store.legacy_refresh_urls()
+    if command == "migrate-refresh-url":
+        return store.migrate_refresh_url(request["id"], request["encrypted_url"], request["refreshUrl"])
     if command == "remove-link":
         return store.remove_link(country, request["id"], int(time.time()))
     if command == "verify-link":

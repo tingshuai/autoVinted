@@ -15,6 +15,18 @@ export function authorizedRefreshUrl(value: string) {
   return url;
 }
 
+export function socks5Configuration(value: string) {
+  const input = value.trim();
+  const address = input.replace(/^socks5:(?:\/\/)?/i, '');
+  const uri = address.match(/^(?:([^:@\s]+):([^@\s]+)@)?(\[[^\]]+\]|[^:/\s]+):(\d{1,5})$/);
+  const legacy = address.match(/^(\[[^\]]+\]|[^:/\s]+):(\d{1,5}):([^:\s]+):([^\r\n]+)$/);
+  const port = Number(uri?.[4] ?? legacy?.[2]);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error('SOCKS5 格式应为 host:port、host:port:user:password 或 user:password@host:port');
+  }
+  return input;
+}
+
 export type RefreshReceipt = { state: 'verified' | 'not-sent' | 'unknown'; cooldown: number };
 
 export function readRefreshStatus(text: string) {

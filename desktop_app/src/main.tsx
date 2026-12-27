@@ -71,30 +71,29 @@ function ImportFormatDialog({ reason, onClose }: { reason: string; onClose: () =
   </dialog>;
 }
 
-function RefreshLinkEditor({ link, devices, pending, onSave, onClose }: {
-  link: Link; devices: Device[]; pending: boolean;
-  onSave: (label: string, cooldown: number, device: string) => void; onClose: () => void;
+type EditableNetwork = Link & { refresh_url: string | null; socks5: string | null };
+
+function RefreshLinkEditor({ link, pending, onSave, onClose }: {
+  link: EditableNetwork; pending: boolean;
+  onSave: (label: string, url: string, socks5: string, cooldown: number) => void; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [label, setLabel] = useState(link.label);
-  const [cooldown, setCooldown] = useState(String(link.cooldown_seconds));
-  const [device, setDevice] = useState(link.assigned_device ?? '');
-  const offlineDevice = devices.some(item => item.id === link.assigned_device) ? null : link.assigned_device;
+  const [interval, setInterval] = useState(String(Math.max(1, Math.ceil(link.cooldown_seconds / 60))));
+  const [url, setUrl] = useState(link.refresh_url ?? '');
+  const [proxy, setProxy] = useState(link.socks5 ?? '');
   useEffect(() => { dialog.current?.showModal(); }, []);
   return <dialog ref={dialog} className="import-format refresh-link-editor" aria-labelledby="refresh-link-edit-title" onClose={onClose}>
-    <h2 id="refresh-link-edit-title">编辑刷新绑定</h2>
-    <form onSubmit={event => { event.preventDefault(); onSave(label, Number(cooldown), device); }}>
+    <h2 id="refresh-link-edit-title">编辑网络配置</h2>
+    <form onSubmit={event => { event.preventDefault(); onSave(label, url, proxy, Number(interval) * 60); }}>
       <label>显示名称<input value={label} maxLength={80} required onChange={event => setLabel(event.target.value)}/></label>
-      <label>对应 iPhone<select value={device} required onChange={event => setDevice(event.target.value)}>
-        <option value="">选择手机</option>
-        {offlineDevice && <option value={offlineDevice}>当前绑定的 iPhone 离线</option>}
-        {devices.map(item => <option key={item.id} value={item.id}>{item.label} · {deviceVersion(item)}</option>)}
-      </select></label>
-      <label>冷却时间（秒）<input type="number" min="0" max="3600" required value={cooldown}
-        onChange={event => setCooldown(event.target.value)}/></label>
+      <label>授权刷新链接<input type="password" autoComplete="off" value={url} required onChange={event => setUrl(event.target.value)}/></label>
+      <label>SOCKS5<input type="password" autoComplete="off" value={proxy} required onChange={event => setProxy(event.target.value)}/></label>
+      <label>刷新间隔（分钟）<input type="number" min="1" max="1440" required value={interval}
+        onChange={event => setInterval(event.target.value)}/></label>
       <div className="refresh-link-editor-actions">
         <button type="button" disabled={pending} onClick={() => dialog.current?.close()}>取消</button>
-        <button className="primary" disabled={pending || !label.trim() || !device}>保存绑定</button>
+        <button className="primary" disabled={pending || !label.trim() || !url.trim() || !proxy.trim()}>保存配置</button>
       </div>
     </form>
   </dialog>;
@@ -167,7 +166,7 @@ function App() {
   const [job, setJob] = useState<Job | null>(null);
   const [accountDetails, setAccountDetails] = useState<AccountCopyOptions | null>(null);
   const [accountHistory, setAccountHistory] = useState<AccountHistoryPage | null>(null);
-  const [editingLink, setEditingLink] = useState<Link | null>(null);
+  const [editingLink, setEditingLink] = useState<EditableNetwork | null>(null);
   const [steps, setSteps] = useState<Step[]>([]);
   const [region, setRegion] = useState<Region>('mainland');
   const [uid, setUid] = useState('');
@@ -176,9 +175,11 @@ function App() {
   const [statusServer, setStatusServer] = useState('');
   const [statusToken, setStatusToken] = useState('');
   const [refreshUrl, setRefreshUrl] = useState('');
-  const [linkDevice, setLinkDevice] = useState('');
+  const [socks5, setSocks5] = useState('');
+  const [refreshDevice, setRefreshDevice] = useState('');
+  const [registrationLink, setRegistrationLink] = useState('');
   const [linkLabel, setLinkLabel] = useState('');
-  const [cooldown, setCooldown] = useState(300);
+  const [refreshInterval, setRefreshInterval] = useState(5);
   const currentCountry = useRef(country);
   const dragDepth = useRef(0);
   const importing = useRef(false);
@@ -325,6 +326,10 @@ function App() {
     xinlanBatches.set(account.import_id, batch);
   }
   const readyDevices = data.devices.filter(device => device.ready);
+  const networkPairs = data.links.filter(link => link.configured);
+  const registering = action === 'vinted.google_register' || action === 'vinted.safari_register';
+  const selectedRegistrationLink = networkPairs.length === 1 ? networkPairs[0].id :
+    networkPairs.find(link => link.id === registrationLink)?.id;
   const reviewingInApp = action === 'vinted.account_review';
   const awaitingShop = reviewingInApp && country === 'GB' && selectedRows.length === 1 &&
     selectedRows[0].registration_state === 'review' && !selectedRows[0].shop_name;
@@ -332,12 +337,13 @@ function App() {
   const openingAppeal = action === 'vinted.appeal_open';
   const checkingReceipt = action === 'vinted.appeal_receipt';
   const usingAppeal = openingAppeal || checkingReceipt;
-  const requiresAccountDevice = actions[action].requiresDevice;
+  const requiresAccountDevice = actions[action].requiresDevice || registering && readyDevices.length > 1;
   const canEnqueue = selectedRows.length > 0 && (!reviewingInApp || (country === 'GB' && selectedRows.length === 1 &&
     Boolean(selectedRows[0].shop_name || candidate.trim()))) && (!usingAppeal || (country === 'GB' && selectedRows.length === 1 &&
     selectedRows[0].shop_status === '已封禁' && Boolean(selectedRows[0].first_ban_detected_at) &&
     Boolean(appealNotice.trim()) && (!checkingReceipt || Boolean(appealBody.trim())))) &&
-    (!requiresAccountDevice || readyDevices.some(device => device.id === accountDevice));
+    (!requiresAccountDevice || readyDevices.some(device => device.id === accountDevice)) &&
+    (!registering || networkPairs.length < 2 || Boolean(selectedRegistrationLink));
   const counts = {
     ready: readyDevices.length,
     queued: data.jobs.filter(item => item.status === 'queued').length,
@@ -345,7 +351,8 @@ function App() {
     completed: data.jobs.filter(item => item.status === 'passed').length,
   };
   const focusedJob = data.jobs.find(item => item.id === job?.id) || job;
-  const selectedRefresh = data.links.find(link => link.id === refreshLink && link.assigned_device);
+  const selectedRefresh = networkPairs.find(link => link.id === refreshLink);
+  const selectedRefreshDevice = readyDevices.length === 1 ? readyDevices[0] : readyDevices.find(device => device.id === refreshDevice);
   const selectedReinstall = readyDevices.find(device => device.id === reinstallDevice);
 
   return <div className="workspace">
@@ -413,18 +420,21 @@ function App() {
                 }}>选账号</button> : <div className="task-target-controls">
                   {refreshTask ?
                     <select aria-label="环境更新刷新链接" value={selectedRefresh?.id || ''} onChange={event => setRefreshLink(event.target.value)}>
-                      <option value="">选择已绑定的链接</option>
-                      {data.links.filter(link => link.assigned_device && link.configured).map(link => <option value={link.id} key={link.id}>
-                        {link.label} · {data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}
-                      </option>)}
+                      <option value="">选择网络配置</option>
+                      {networkPairs.map(link => <option value={link.id} key={link.id}>{link.label}</option>)}
                     </select> :
                     <select aria-label="重装用 iPhone" value={selectedReinstall?.id || ''} onChange={event => setReinstallDevice(event.target.value)}>
                       <option value="">选择要重装的 iPhone</option>
                       {readyDevices.map(device => <option value={device.id} key={device.id}>{device.label} · {deviceVersion(device)}</option>)}
                     </select>}
-                  <button disabled={pending || !target} onClick={() => void perform(async () => {
+                  {refreshTask && readyDevices.length > 1 && <select aria-label="环境更新用 iPhone"
+                    value={selectedRefreshDevice?.id ?? ''} onChange={event => setRefreshDevice(event.target.value)}>
+                    <option value="">选择本次使用的 iPhone</option>
+                    {readyDevices.map(device => <option key={device.id} value={device.id}>{device.label}</option>)}
+                  </select>}
+                  <button disabled={pending || !target || (refreshTask && !selectedRefreshDevice)} onClick={() => void perform(async () => {
                     if (!target) return;
-                    const jobs = await window.desktop.enqueue(country, id, [], refreshTask ? undefined : target.id,
+                    const jobs = await window.desktop.enqueue(country, id, [], refreshTask ? selectedRefreshDevice?.id : target.id,
                       refreshTask ? target.id : undefined);
                     return jobs.length ? `${target.label} 已加入队列。` : `${target.label} 已有待运行或正在运行的任务。`;
                   })}>{refreshTask ? '更新所选链接' : '排队重装'}</button>
@@ -469,11 +479,16 @@ function App() {
                 disabled={['vinted.account_review', 'vinted.appeal_open', 'vinted.appeal_receipt'].includes(id) && country !== 'GB'}>{actions[id].label}</option>)}
             </select>
             {requiresAccountDevice && <select aria-label={openingAppeal ? '申诉用 iPhone'
-              : checkingReceipt ? '回执复查用 iPhone' : reviewingInApp ? '复查用 iPhone' : '密码与编号用 iPhone'}
+              : checkingReceipt ? '回执复查用 iPhone' : reviewingInApp ? '复查用 iPhone' : registering ? '注册用 iPhone' : '密码与编号用 iPhone'}
               value={accountDevice} onChange={e => setAccountDevice(e.target.value)}>
-              <option value="">选择已登录对应店铺的 iPhone</option>
+              <option value="">{registering ? '选择本次使用的 iPhone' : '选择已登录对应店铺的 iPhone'}</option>
               {readyDevices.map(device => <option key={device.id} value={device.id}>
                 {device.label} · {deviceVersion(device)}</option>)}
+            </select>}
+            {registering && networkPairs.length > 1 && <select aria-label="注册用网络配置"
+              value={selectedRegistrationLink ?? ''} onChange={event => setRegistrationLink(event.target.value)}>
+              <option value="">选择本次使用的网络配置</option>
+              {networkPairs.map(link => <option key={link.id} value={link.id}>{link.label}</option>)}
             </select>}
             <button className="primary" disabled={pending || !canEnqueue} onClick={() => void perform(async () => {
               if (openingAppeal) {
@@ -489,7 +504,8 @@ function App() {
                 return `新增 ${jobs.length} 项回执复查。`;
               }
               const jobs = await window.desktop.enqueue(country, action, selectedRows.map(row => row.id),
-                requiresAccountDevice ? accountDevice : undefined, undefined, awaitingShop ? candidate.trim() : undefined);
+                requiresAccountDevice ? accountDevice : undefined, registering ? selectedRegistrationLink : undefined,
+                awaitingShop ? candidate.trim() : undefined);
               if (awaitingShop) setReviewCandidate(null);
               return `新增 ${jobs.length} 项任务。`;
             })}>加入队列</button>
@@ -618,31 +634,35 @@ function App() {
                 <button className="primary" disabled={pending}>核验并连接</button>
               </form>
             </section>
-            <section className="panel settings"><div className="section-head"><h2><RefreshCw size={18}/> 刷新链接</h2></div>
-              <div className="settings-inner"><p>绑定与该 iPhone 上的 Shadowrocket 代理对应的授权刷新链接。</p>
+            <section className="panel settings"><div className="section-head"><h2><RefreshCw size={18}/> 网络配置</h2></div>
+              <div className="settings-inner"><p>每条配置保存一条刷新链接和对应的 SOCKS5，供一台设备运行任务时使用。</p>
                 <form onSubmit={event => { event.preventDefault(); void perform(async () => {
-                  await window.desktop.addLink(country, linkLabel, refreshUrl, cooldown, linkDevice);
-                  setRefreshUrl(''); setLinkLabel(''); return '刷新链接已加密绑定。';
+                  await window.desktop.addLink(country, linkLabel, refreshUrl, socks5, refreshInterval * 60);
+                  setRefreshUrl(''); setLinkLabel(''); setSocks5(''); return '网络配置已保存。';
                 }); }}>
                   <label>授权刷新链接<input type="password" autoComplete="off" required value={refreshUrl}
                     onChange={event => setRefreshUrl(event.target.value)}/></label>
                   <label>显示名称<input required value={linkLabel} onChange={event => setLinkLabel(event.target.value)}/></label>
-                  <label>对应 iPhone<select value={linkDevice} required onChange={event => setLinkDevice(event.target.value)}>
-                    <option value="">选择手机</option>{data.devices.map(device => <option key={device.id} value={device.id}>{device.label} · {deviceVersion(device)}</option>)}</select></label>
-                  <label>冷却时间（秒）<input type="number" min={0} max={3600} value={cooldown} onChange={event => setCooldown(Number(event.target.value))}/></label>
-                  <button className="primary" disabled={pending || !refreshUrl.trim() || !linkDevice}>绑定刷新链接</button>
+                  <label>SOCKS5<input type="password" autoComplete="off" required value={socks5} onChange={event => setSocks5(event.target.value)}/></label>
+                  <label>刷新间隔（分钟）<input type="number" min={1} max={1440} value={refreshInterval}
+                    required onChange={event => setRefreshInterval(Number(event.target.value))}/></label>
+                  <button className="primary" disabled={pending || !refreshUrl.trim() || !socks5.trim()}>保存网络配置</button>
                 </form>
               </div>
               <div className="link-list">{data.links.map(link => <div key={link.id}>
                 <div><strong>{link.label}</strong>{link.lastCheck && <div>{refreshCheckText(link.lastCheck)}</div>}</div>
-                <span>{data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}</span>
+                {link.device && <span>{data.devices.find(device => device.id === link.device)?.label ?? '任务设备'}</span>}
                 <span className="tag">{link.pending_verification ? '待核实' : !link.configured ? '待配置' : link.job_id ? '占用中' : link.ready_after * 1000 > Date.now()
                   ? `冷却至 ${clock(new Date(link.ready_after * 1000).toISOString())}` : '空闲'}</span>
                 <button className="text-button" disabled={pending || !!link.job_id || link.pending_verification}
-                  aria-label={`编辑 ${link.label}`} onClick={() => setEditingLink(link)}>编辑</button>
+                  aria-label={`编辑 ${link.label}`} onClick={() => void perform(async () => {
+                    const pair = await window.desktop.savedNetworkPair(country, link.id);
+                    setEditingLink({ ...link, ...pair });
+                    return '';
+                  })}>编辑</button>
                 <button className="text-button" disabled={pending || !!link.job_id || link.pending_verification || link.ready_after * 1000 > Date.now()}
                   aria-label={`移除 ${link.label}`} onClick={() => void perform(async () => {
-                    if (await window.desktop.removeLink(country, link.id)) return '已移除刷新链接绑定。';
+                    if (await window.desktop.removeLink(country, link.id)) return '已移除网络配置。';
                   })}>移除</button>
               </div>)}</div>
             </section>
@@ -694,11 +714,11 @@ function App() {
       {accountDetails && <AccountDetailsDialog details={accountDetails} onClose={() => setAccountDetails(null)}
         copyField={field => window.desktop.copyAccountField(country, accountDetails.id, field)}/>}
       {accountHistory && <AccountHistoryDialog country={country} firstPage={accountHistory} close={() => setAccountHistory(null)}/>}
-      {editingLink && <RefreshLinkEditor link={editingLink} devices={data.devices} pending={pending}
-        onClose={() => setEditingLink(null)} onSave={(label, cooldown, device) => void perform(async () => {
-          await window.desktop.updateLink(country, editingLink.id, label, cooldown, device);
+      {editingLink && <RefreshLinkEditor link={editingLink} pending={pending}
+        onClose={() => setEditingLink(null)} onSave={(label, url, proxy, cooldown) => void perform(async () => {
+          await window.desktop.updateLink(country, editingLink.id, label, url, proxy, cooldown);
           setEditingLink(null);
-          return '已更新刷新链接绑定。';
+          return '已更新网络配置。';
         })}/>}
     </div>
     {focusedJob && <aside className="detail" aria-label="任务详情">

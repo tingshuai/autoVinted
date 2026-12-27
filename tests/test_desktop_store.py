@@ -91,8 +91,10 @@ class DesktopStoreTests(unittest.TestCase):
                 for index, email in enumerate(emails, 1)]
         return self.store.archive(country, "fixture.txt", raw.encode(), rows)
 
-    def link(self, number, device):
-        self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300, device)
+    def link(self, number):
+        self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300,
+                            refresh_url=f"https://rotate.changeip.cloud/backend/api_v1/proxy/change-ip?license=fixture-{number}",
+                            socks5=f"proxy{number}.example.test:1080")
 
     def seed_public_review(self, account_id, username, *times):
         with self.store.connection(write=True) as db:
@@ -161,7 +163,7 @@ class DesktopStoreTests(unittest.TestCase):
         device = "a" * 24
         selector = "b" * 64
         scope = "c" * 64
-        self.store.add_link("GB", "private label", selector, 300, device)
+        self.store.add_link("GB", "private label", selector, 300)
         link_id = self.store.snapshot("GB")["links"][0]["id"]
         initial = self.store.refresh_status_projection(scope, 100)
         self.assertEqual(initial["revision"], 1)
@@ -190,15 +192,18 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(expired["links"][0]["state"], "available")
         self.assertEqual(expired["links"][0]["lastCheck"], self.store.snapshot("GB")["links"][0]["lastCheck"])
 
-    def test_link_binding_changes_preserve_cooldown_and_respect_task_ownership(self):
-        one, two = "a" * 24, "b" * 24
-        self.link(1, one)
+    def test_network_configuration_edits_preserve_cooldown_and_respect_task_ownership(self):
+        one = "a" * 24
+        self.link(1)
         link_id = self.store.snapshot("GB")["links"][0]["id"]
+        pair = self.store.saved_network_pair("GB", link_id)
+        self.assertEqual(pair["socks5"], "proxy1.example.test:1080")
+        self.assertIsNone(self.store.snapshot("GB")["links"][0]["device"])
         with self.assertRaises(DesktopReviewRequired):
-            self.store.update_link("FR", link_id, "Renamed", 60, two)
+            self.store.update_link("FR", link_id, "Renamed", 60)
         job, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_id)
         with self.assertRaises(DesktopReviewRequired):
-            self.store.update_link("GB", link_id, "Renamed", 60, two)
+            self.store.update_link("GB", link_id, "Renamed", 60)
         self.assertEqual(self.store.claim([one], 100)["id"], job)
         self.store.record_refresh_state(job, "pending", 100, 0)
         self.store.finish(job, "blocked", "Fixture")
@@ -206,10 +211,11 @@ class DesktopStoreTests(unittest.TestCase):
             self.store.remove_link("GB", link_id, 101)
         pending = self.store.refresh_link_for_review("GB", link_id)
         self.store.confirm_refresh_availability("GB", link_id, pending["result"], 101, 299)
-        self.store.update_link("GB", link_id, " Renamed ", 60, two)
+        self.store.update_link("GB", link_id, " Renamed ", 60, socks5="proxy.example.test:1081")
         link, = self.store.snapshot("GB")["links"]
-        self.assertEqual((link["label"], link["assigned_device"], link["cooldown_seconds"], link["ready_after"]),
-                         ("Renamed", two, 60, 400))
+        self.assertEqual((link["label"], link["device"], link["cooldown_seconds"], link["ready_after"]),
+                         ("Renamed", None, 60, 400))
+        self.assertEqual(self.store.saved_network_pair("GB", link_id), {**pair, "socks5": "proxy.example.test:1081"})
         self.assertEqual(link["lastCheck"], {"status": "inspected", "at": 101})
         with self.assertRaises(DesktopReviewRequired):
             self.store.remove_link("GB", link_id, 399)
@@ -261,7 +267,7 @@ class DesktopStoreTests(unittest.TestCase):
     def test_delete_account_checks_country_and_tasks_without_reusing_the_id(self):
         device = "a" * 24
         account_id, = self.archive(["delete@example.test"])["ids"]
-        self.link(1, device)
+        self.link(1)
         job, = self.store.enqueue("GB", "vinted.google_register", [account_id])
         with self.assertRaises(DesktopReviewRequired):
             self.store.delete_account("FR", account_id)
@@ -323,8 +329,8 @@ class DesktopStoreTests(unittest.TestCase):
     def test_two_iPhones_and_two_links_run_separate_accounts(self):
         one, two, three = "a" * 24, "b" * 24, "c" * 24
         first, second, third = self.archive([f"{x}@example.test" for x in ("first", "second", "third")])["ids"]
-        self.link(1, one)
-        self.link(2, two)
+        self.link(1)
+        self.link(2)
         self.store.enqueue("GB", "vinted.google_register", [first, second, third])
         a = self.store.claim([one, two, three], 100)
         b = self.store.claim([one, two, three], 100)
@@ -335,10 +341,10 @@ class DesktopStoreTests(unittest.TestCase):
         self.store.finish(a["id"], "blocked", "Fixture")
         self.assertEqual(self.store.claim([one, two, three], 102)["account_id"], third)
 
-    def test_cooldown_prevents_reuse_and_applies_to_bound_device(self):
+    def test_cooldown_prevents_reuse_even_on_another_device(self):
         one, two = "a" * 24, "b" * 24
-        self.link(1, two)
-        self.store.enqueue("GB", "environment.refresh", [])
+        self.link(1)
+        self.store.enqueue("GB", "environment.refresh", [], two)
         self.assertIsNone(self.store.claim([one], 100))
         running = self.store.claim([one, two], 100)
         self.assertEqual(running["device"], two)
@@ -347,19 +353,19 @@ class DesktopStoreTests(unittest.TestCase):
         self.store.finish(running["id"], "blocked", "Device follow-up failed after the verified refresh")
         self.store.enqueue("GB", "environment.refresh", [])
         self.assertIsNone(self.store.claim([one, two], 400))
-        self.assertEqual(self.store.claim([one, two], 401)["device"], two)
+        self.assertEqual(self.store.claim([one, two], 401)["device"], one)
 
     def test_explicit_refresh_links_queue_independently_and_do_not_move_to_another_phone(self):
         first, second = "a" * 24, "b" * 24
-        self.link(1, first)
-        self.link(2, second)
+        self.link(1)
+        self.link(2)
         link_a, link_b = [row["id"] for row in self.store.snapshot("GB")["links"]]
         with self.assertRaises(DesktopReviewRequired):
             self.store.enqueue("FR", "environment.refresh", [], link_id=link_a)
         with self.assertRaises(DesktopReviewRequired):
             self.store.enqueue("GB", "vinted.reinstall", [], first, link_id=link_a)
-        job_a, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_a)
-        job_b, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_b)
+        job_a, = self.store.enqueue("GB", "environment.refresh", [], first, link_id=link_a)
+        job_b, = self.store.enqueue("GB", "environment.refresh", [], second, link_id=link_b)
         self.assertEqual(self.store.enqueue("GB", "environment.refresh", [], link_id=link_a), [])
         claimed_b = self.store.claim([second], 100)
         self.assertEqual((claimed_b["id"], claimed_b["device"], claimed_b["link"]["id"]), (job_b, second, link_b))
@@ -431,7 +437,7 @@ class DesktopStoreTests(unittest.TestCase):
 
     def test_interrupted_refresh_keeps_the_link_pending_and_preserves_legacy_jobs(self):
         first, second = "a" * 24, "b" * 24
-        self.link(1, first)
+        self.link(1)
         link = self.store.snapshot("GB")["links"][0]["id"]
         job, = self.store.enqueue("GB", "environment.refresh", [], link_id=link)
         self.store.claim([first], 100)
@@ -465,8 +471,8 @@ class DesktopStoreTests(unittest.TestCase):
 
     def test_pending_refresh_blocks_only_its_link_until_the_provider_page_is_read_back(self):
         one, two = "a" * 24, "b" * 24
-        self.link(1, one)
-        self.link(2, two)
+        self.link(1)
+        self.link(2)
         self.store.enqueue("GB", "environment.refresh", [])
         job_a = self.store.claim([one, two], 100)
         self.store.record_refresh_state(job_a["id"], "pending", 100, 0)
@@ -476,7 +482,8 @@ class DesktopStoreTests(unittest.TestCase):
 
         job_b_id, = self.store.enqueue("GB", "environment.refresh", [])
         job_b = self.store.claim([one, two], 101)
-        self.assertEqual((job_b["id"], job_b["device"]), (job_b_id, two))
+        self.assertEqual(job_b["id"], job_b_id)
+        self.assertNotEqual(job_b["link"]["id"], job_a["link"]["id"])
         self.store.record_refresh_state(job_b_id, "pending", 101, 0)
         self.store.record_refresh_state(job_b_id, "not-sent", 102, 0)
         self.store.finish(job_b_id, "blocked", "Page was not loaded")
@@ -501,7 +508,7 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(json.loads(link_a["result"])["job"], job_a["id"])
         self.assertFalse(link_b["pending_verification"])
         self.assertEqual(link_b["ready_after"], 0)
-        self.store.enqueue("GB", "environment.refresh", [])
+        self.store.enqueue("GB", "environment.refresh", [], link_id=link_a["id"])
         self.assertIsNone(self.store.claim([one], 132))
         self.assertEqual(self.store.claim([one], 133)["device"], one)
 

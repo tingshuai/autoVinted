@@ -25,8 +25,10 @@ const api: Desktop = {
   resumeXinlanBatch: (country, importId) => ipcRenderer.invoke('ios:xinlan-batch-resume', country, importId),
   syncXinlan: (country, ids) => ipcRenderer.invoke('ios:xinlan-sync', country, ids),
   review: (country, id) => ipcRenderer.invoke('ios:public-review', country, id),
-  addLink: (country, label, url, cooldown, device) => ipcRenderer.invoke('ios:add-link', country, label, url, cooldown, device),
-  updateLink: (country, id, label, cooldown, device) => ipcRenderer.invoke('ios:update-link', country, id, label, cooldown, device),
+  addLink: (country, label, url, socks5, cooldown) => ipcRenderer.invoke('ios:add-link', country, label, url, socks5, cooldown),
+  savedNetworkPair: (country, id) => ipcRenderer.invoke('ios:saved-network-pair', country, id),
+  updateLink: (country, id, label, url, socks5, cooldown) =>
+    ipcRenderer.invoke('ios:update-link', country, id, label, url, socks5, cooldown),
   removeLink: (country, id) => ipcRenderer.invoke('ios:remove-link', country, id),
   connectRefreshStatus: (server, token) => ipcRenderer.invoke('ios:refresh-status-connect', server, token),
   stopRefreshStatus: () => ipcRenderer.invoke('ios:refresh-status-stop'),

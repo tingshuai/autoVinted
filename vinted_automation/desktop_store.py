@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS xinlan_receipts (
 CREATE TABLE IF NOT EXISTS refresh_links (
     id TEXT PRIMARY KEY, country TEXT NOT NULL, label TEXT NOT NULL,
     selector TEXT NOT NULL UNIQUE, cooldown_seconds INTEGER NOT NULL,
-    ready_after INTEGER NOT NULL DEFAULT 0, result TEXT, assigned_device TEXT, encrypted_url TEXT
+    ready_after INTEGER NOT NULL DEFAULT 0, result TEXT, refresh_url TEXT, socks5 TEXT, encrypted_url TEXT
 );
 CREATE TABLE IF NOT EXISTS refresh_status_revisions (
     scope TEXT PRIMARY KEY, revision INTEGER NOT NULL
@@ -168,10 +168,14 @@ class DesktopStore:
             db.executescript(SCHEMA)
         with self.connection(write=True) as db:
             fields = {row["name"] for row in db.execute("PRAGMA table_info(refresh_links)")}
-            if "assigned_device" not in fields:
-                db.execute("ALTER TABLE refresh_links ADD COLUMN assigned_device TEXT")
+            if "assigned_device" in fields:
+                db.execute("ALTER TABLE refresh_links DROP COLUMN assigned_device")
             if "encrypted_url" not in fields:
                 db.execute("ALTER TABLE refresh_links ADD COLUMN encrypted_url TEXT")
+            if "refresh_url" not in fields:
+                db.execute("ALTER TABLE refresh_links ADD COLUMN refresh_url TEXT")
+            if "socks5" not in fields:
+                db.execute("ALTER TABLE refresh_links ADD COLUMN socks5 TEXT")
             fields = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
             if "execution_tracked" not in fields:
                 db.execute("ALTER TABLE jobs ADD COLUMN execution_tracked INTEGER NOT NULL DEFAULT 0")
@@ -433,8 +437,8 @@ class DesktopStore:
                            {_JOB_CAN_SHOW_EVIDENCE} AS can_show_evidence
                     FROM jobs j WHERE country=? ORDER BY rowid DESC LIMIT 250""", (country,))]
             links = [dict(row) for row in db.execute(
-                """SELECT l.id,l.label,l.ready_after,l.cooldown_seconds,l.result,l.assigned_device,j.device,j.id AS job_id,
-                          (l.encrypted_url IS NOT NULL) AS configured,
+                """SELECT l.id,l.label,l.ready_after,l.cooldown_seconds,l.result,j.device,j.id AS job_id,
+                          (l.refresh_url IS NOT NULL AND l.socks5 IS NOT NULL) AS configured,
                           (j.id IS NULL AND COALESCE(json_extract(l.result,'$.status')='pending',0)) AS pending_verification
                    FROM refresh_links l LEFT JOIN jobs j ON j.link_id=l.id AND j.status='running'
                    WHERE l.country=? ORDER BY l.rowid""", (country,))]
@@ -513,19 +517,38 @@ class DesktopStore:
                 raise DesktopReviewRequired("心蓝归组回执与本次已核实账号不一致")
 
     @staticmethod
-    def _validate_refresh_configuration(label, cooldown, device):
-        if not isinstance(label, str) or not label.strip() or len(label) > 80 or type(cooldown) is not int or not 0 <= cooldown <= 3600:
+    def _validate_refresh_configuration(label, cooldown):
+        if not isinstance(label, str) or not label.strip() or len(label) > 80 or type(cooldown) is not int or not 0 <= cooldown <= 86400:
             raise DesktopReviewRequired("刷新链接名称或冷却时间无效")
-        if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
-            raise DesktopReviewRequired("请给刷新链接指定匹配的 iPhone")
 
-    def add_link(self, country, label, selector, cooldown, device, encrypted_url=None):
+    def add_link(self, country, label, selector, cooldown, refresh_url=None, socks5=None):
         if not isinstance(selector, str) or len(selector) != 64 or any(char not in "0123456789abcdef" for char in selector):
-            raise DesktopReviewRequired("请选取已核实的 Chrome 刷新标签")
-        self._validate_refresh_configuration(label, cooldown, device)
+            raise DesktopReviewRequired("请填写有效的授权刷新链接")
+        self._validate_refresh_configuration(label, cooldown)
         with self.connection(write=True) as db:
-            db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device,encrypted_url)
-                          VALUES (?,?,?,?,?,?,?)""", (str(uuid4()), country, label.strip(), selector, cooldown, device, encrypted_url))
+            if db.execute("SELECT 1 FROM refresh_links WHERE selector=?", (selector,)).fetchone():
+                raise DesktopReviewRequired("该刷新链接已保存在系统配置")
+            db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,refresh_url,socks5)
+                          VALUES (?,?,?,?,?,?,?)""", (str(uuid4()), country, label.strip(), selector, cooldown, refresh_url, socks5))
+
+    def saved_network_pair(self, country, link_id):
+        with self.connection() as db:
+            row = db.execute("SELECT refresh_url,socks5 FROM refresh_links WHERE id=? AND country=?",
+                             (link_id, country)).fetchone()
+        if row is None:
+            raise DesktopReviewRequired("找不到该国家下选中的网络配置")
+        return dict(row)
+
+    def legacy_refresh_urls(self):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""SELECT id,encrypted_url FROM refresh_links
+                WHERE encrypted_url IS NOT NULL AND refresh_url IS NULL""")]
+
+    def migrate_refresh_url(self, link_id, encrypted_url, refresh_url):
+        with self.connection(write=True) as db:
+            db.execute("""UPDATE refresh_links SET refresh_url=?,encrypted_url=NULL
+                          WHERE id=? AND encrypted_url=? AND refresh_url IS NULL""",
+                       (refresh_url, link_id, encrypted_url))
 
     @staticmethod
     def _link_for_configuration(db, country, link_id):
@@ -538,12 +561,18 @@ class DesktopStore:
             raise DesktopReviewRequired("请先结束该链接的任务并核实刷新状态")
         return row
 
-    def update_link(self, country, link_id, label, cooldown, device):
-        self._validate_refresh_configuration(label, cooldown, device)
+    def update_link(self, country, link_id, label, cooldown, *, selector=None, refresh_url=None, socks5=None):
+        self._validate_refresh_configuration(label, cooldown)
         with self.connection(write=True) as db:
             self._link_for_configuration(db, country, link_id)
-            db.execute("""UPDATE refresh_links SET label=?,cooldown_seconds=?,assigned_device=?
-                          WHERE id=? AND country=?""", (label.strip(), cooldown, device, link_id, country))
+            if selector is not None and db.execute("SELECT 1 FROM refresh_links WHERE selector=? AND id<>?",
+                                                   (selector, link_id)).fetchone():
+                raise DesktopReviewRequired("该刷新链接已保存在系统配置")
+            db.execute("""UPDATE refresh_links SET label=?,cooldown_seconds=?,selector=COALESCE(?,selector),
+                          refresh_url=COALESCE(?,refresh_url),socks5=COALESCE(?,socks5),
+                          encrypted_url=CASE WHEN ? IS NULL THEN encrypted_url ELSE NULL END
+                          WHERE id=? AND country=?""",
+                       (label.strip(), cooldown, selector, refresh_url, socks5, refresh_url, link_id, country))
 
     def remove_link(self, country, link_id, now):
         with self.connection(write=True) as db:
@@ -566,21 +595,20 @@ class DesktopStore:
                     any(char.isspace() for char in review_candidate.strip())):
                 raise DesktopReviewRequired("请输入 iPhone 个人主页显示的待核实店铺名")
             review_candidate = review_candidate.strip()
-        if action in DEVICE_SELECTION_ACTIONS:
+        if action in DEVICE_SELECTION_ACTIONS or (action in NETWORK_ACTIONS and device is not None):
             if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
                 raise DesktopReviewRequired("请选择要执行本任务的 iPhone")
         elif device is not None:
-            raise DesktopReviewRequired("该任务按关联设备自动分配")
-        if link_id is not None and action != "environment.refresh":
-            raise DesktopReviewRequired("只有环境更新可以指定刷新链接")
+            raise DesktopReviewRequired("该任务不支持指定设备")
+        if link_id is not None and action not in NETWORK_ACTIONS:
+            raise DesktopReviewRequired("该任务不使用刷新链接")
         added = []
         with self.connection(write=True) as db:
             if link_id is not None:
-                link = db.execute("SELECT assigned_device FROM refresh_links WHERE id=? AND country=?",
+                link = db.execute("SELECT id FROM refresh_links WHERE id=? AND country=?",
                                   (link_id, country)).fetchone()
-                if link is None or not link["assigned_device"]:
-                    raise DesktopReviewRequired("请选择当前国家已绑定 iPhone 的刷新链接")
-                device = link["assigned_device"]
+                if link is None:
+                    raise DesktopReviewRequired("请选择当前国家系统配置中的刷新链接")
             for account_id in dict.fromkeys(ids or [None]):
                 if account_id is not None:
                     row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?",
@@ -679,6 +707,8 @@ class DesktopStore:
                     continue
                 if not available or job["device"] is not None and job["device"] not in available:
                     continue
+                if configured_refresh_only and len(devices) > 1 and job["action"] in NETWORK_ACTIONS and job["device"] is None:
+                    continue
                 account_id = job["account_id"]
                 if account_id is not None:
                     if any(row["account_id"] == account_id for row in busy):
@@ -697,18 +727,15 @@ class DesktopStore:
                     continue
                 if job["action"] in NETWORK_ACTIONS:
                     cooldown_limit = now if job["action"] == "environment.refresh" else 2**62
-                    links = db.execute("""SELECT * FROM refresh_links l WHERE country=? AND ready_after<=?
+                    link = db.execute("""SELECT * FROM refresh_links l WHERE country=? AND ready_after<=?
                                           AND (? IS NULL OR l.id=?)
-                                          AND (NOT ? OR l.encrypted_url IS NOT NULL)
+                                          AND (NOT ? OR (l.refresh_url IS NOT NULL AND l.socks5 IS NOT NULL))
                                           AND COALESCE(json_extract(l.result,'$.status'),'')<>'pending'
                                           AND NOT EXISTS (SELECT 1 FROM jobs WHERE link_id=l.id AND status='running')
-                                          ORDER BY l.rowid""", (job["country"], cooldown_limit,
-                                                                 job["link_id"], job["link_id"], configured_refresh_only))
-                    link = next((row for row in links if row["assigned_device"] in available
-                                 and job["device"] in (None, row["assigned_device"])), None)
+                                          ORDER BY l.rowid LIMIT 1""", (job["country"], cooldown_limit,
+                                                                         job["link_id"], job["link_id"], configured_refresh_only)).fetchone()
                     if link is None:
                         continue
-                    target = link["assigned_device"]
                 db.execute("""UPDATE jobs SET status='running',device=?,link_id=?,started_at=?,execution_tracked=1
                               WHERE id=?""",
                            (target, link["id"] if link else None, _now(), job["id"]))
@@ -735,8 +762,8 @@ class DesktopStore:
                 raise DesktopReviewRequired("该任务已无运行中的 iPhone 分配")
             link = None
             if job["action"] in NETWORK_ACTIONS:
-                link = db.execute("SELECT * FROM refresh_links WHERE id=? AND country=? AND assigned_device=?",
-                                  (job["link_id"], country, job["device"])).fetchone()
+                link = db.execute("SELECT * FROM refresh_links WHERE id=? AND country=?",
+                                  (job["link_id"], country)).fetchone()
                 if link is None:
                     raise DesktopReviewRequired("任务的 iPhone 与刷新链接不再匹配")
         return dict(job) | {"link": dict(link) if link else None}
