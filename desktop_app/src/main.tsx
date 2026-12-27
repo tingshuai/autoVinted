@@ -5,6 +5,7 @@ import { Activity, ChevronRight, Copy, FolderDown, HardDrive, ListTodo, Mail, Re
 import { accountCopyFields, actions, countries } from '../src-electron/model';
 import type { Account, AccountCopyField, AccountCopyOptions, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
 import { emailImportMaxBytes, emailImportSizeError } from '../src-electron/email-import-format';
+import { AccountFilterBar, accountPageSize, emptyAccountFilters, filterAccounts } from './account-filters';
 import './style.css';
 
 declare global { interface Window { desktop: Desktop } }
@@ -111,9 +112,8 @@ function App() {
   const [view, setView] = useState<View>('workbench');
   const [data, setData] = useState<Snapshot>(empty);
   const [selected, setSelected] = useState<number[]>([]);
-  const [search, setSearch] = useState('');
-  const [accountStatus, setAccountStatus] = useState('');
-  const [sourceBatch, setSourceBatch] = useState('');
+  const [accountFilters, setAccountFilters] = useState(emptyAccountFilters);
+  const [accountPage, setAccountPage] = useState(1);
   const [importFormat, setImportFormat] = useState<string | null>(null);
   const [draggingFile, setDraggingFile] = useState(false);
   const [action, setAction] = useState<Action>('vinted.google_register');
@@ -227,8 +227,8 @@ function App() {
     setAccountDevice('');
     setReinstallDevice('');
     setRefreshLink('');
-    setAccountStatus('');
-    setSourceBatch('');
+    setAccountFilters(emptyAccountFilters);
+    setAccountPage(1);
     setNotice('');
     setJob(null);
     setAccountDetails(null);
@@ -243,16 +243,27 @@ function App() {
     });
   }
 
+  function updateAccountFilters(changes: Partial<typeof emptyAccountFilters>) {
+    setAccountFilters(filters => ({ ...filters, ...changes }));
+    setSelected([]);
+    setAccountPage(1);
+  }
+
+  function locateTaskAccount(id: number) {
+    updateAccountFilters({ ...emptyAccountFilters, id: String(id) });
+    setJob(null);
+    setView('accounts');
+  }
+
   function checkAccount(row: Account, checked: boolean) {
     setSelected(current => checked ? [...new Set([...current, row.id])] : current.filter(id => id !== row.id));
   }
 
-  const filtered = data.accounts.filter(row => {
-    const query = search.trim().toLowerCase();
-    return (!sourceBatch || String(row.import_id) === sourceBatch) &&
-      (!accountStatus || row.shop_status === accountStatus) && (!query ||
-      [String(row.id), row.email, row.shop_name, row.device_number, row.filename].some(value => value?.toLowerCase().includes(query)));
-  });
+  const filtered = filterAccounts(data.accounts, accountFilters);
+  const pageCount = Math.max(1, Math.ceil(filtered.length / accountPageSize));
+  const shownPage = Math.min(accountPage, pageCount);
+  const visibleAccounts = filtered.slice((shownPage - 1) * accountPageSize, shownPage * accountPageSize);
+  const selectable = visibleAccounts.filter(row => row.enabled).map(row => row.id);
   const selectedRows = data.accounts.filter(item => selected.includes(item.id) && item.enabled);
   const xinlanBatches = new Map<number, { enabled: number; verified: number }>();
   for (const account of data.accounts) {
@@ -374,8 +385,8 @@ function App() {
             <div className="table-scroll"><table><thead><tr><th>任务</th><th>账号</th><th>执行目标</th><th>状态</th><th>开始时间</th><th>详情</th></tr></thead>
               <tbody>{data.jobs.map(item => <tr key={item.id}>
                 <td>{actions[item.action].label}</td><td>{item.account_id === null ? '—' :
-                  <button type="button" className="text-button" disabled={pending} aria-label={`查看账号 ${item.account_id} 的资料`}
-                    onClick={() => openAccountDetails(item.account_id!)}>{item.account_id}</button>}</td>
+                  <button type="button" className="text-button" aria-label={`定位账号 ${item.account_id}`}
+                    onClick={() => locateTaskAccount(item.account_id!)}>{item.account_id}</button>}</td>
                 <td>{[item.device ? data.devices.find(device => device.id === item.device)?.label || '设备待连接' : '',
                   data.links.find(link => link.id === item.link_id)?.label].filter(Boolean).join(' · ') || '—'}</td>
                 <td><span className={`tag ${item.pending_verification ? 'blocked' : item.status}`}>
@@ -393,19 +404,10 @@ function App() {
               <button className="text-button" onClick={() => setImportFormat('')}>格式示例</button>
               <button className="primary" disabled={pending} onClick={() => void importEmail()}><FolderDown size={18}/> 导入账号</button>
             </div></div>
-          <section className="panel"><div className="toolbar">
-            <input aria-label="筛选账号" placeholder="查询邮箱、店铺名、编号或来源" value={search} onChange={e => setSearch(e.target.value)}/>
-            <select className="source-batch" aria-label="来源文件" value={sourceBatch}
-              title={data.imports.find(item => String(item.id) === sourceBatch)?.filename}
-              onChange={event => { setSourceBatch(event.target.value); setSelected([]); }}>
-              <option value="">全部来源文件</option>{data.imports.map(batch => <option key={batch.id} value={batch.id}>
-                {batch.filename} · {batch.count} 个{data.imports.some(other => other.id !== batch.id && other.filename === batch.filename) ? ` · 批次 ${batch.id}` : ''}
-              </option>)}
-            </select>
-            <select aria-label="店铺状态" value={accountStatus} onChange={e => setAccountStatus(e.target.value)}>
-              <option value="">全部状态</option>{[...new Set(data.accounts.map(row => row.shop_status))].map(status => <option key={status}>{status}</option>)}
-            </select>
-            <div className="spacer"/>
+          <section className="panel">
+          <AccountFilterBar key={country} accounts={data.accounts} sources={data.imports} filters={accountFilters}
+            update={updateAccountFilters} clear={() => updateAccountFilters(emptyAccountFilters)}/>
+          <div className="toolbar">
             <button disabled={pending || !selectedRows.length || !data.xinlan} onClick={() => void perform(() =>
               window.desktop.syncXinlan(country, selectedRows.map(row => row.id)))}>同步心蓝</button>
             <select aria-label="选择任务" value={action} onChange={e => { setAction(e.target.value as Action); setAccountDevice(''); }}>
@@ -443,12 +445,21 @@ function App() {
               onChange={event => setAppealBody(event.target.value)}/></label>}
           </div>}
           <div className="table-scroll"><table><thead><tr><th><input type="checkbox" aria-label="全选可见账号"
-            checked={filtered.length > 0 && filtered.filter(row => row.enabled).every(row => selected.includes(row.id))}
+            checked={selectable.length > 0 && selectable.every(id => selected.includes(id))}
+            disabled={!selectable.length}
+            ref={input => {
+              if (input) input.indeterminate = !input.checked && selectable.some(id => selected.includes(id));
+            }}
             onChange={event => {
-              const visible = filtered.filter(row => row.enabled).map(row => row.id);
-              setSelected(current => event.target.checked ? [...new Set([...current, ...visible])] : current.filter(id => !visible.includes(id)));
-            }}/></th><th>ID</th><th>邮箱</th><th>店铺名</th><th>店铺状态</th><th>AD/手机编号</th><th>支付方式</th><th>心蓝</th><th>来源</th><th>公开复查</th><th>启用</th><th>资料</th></tr></thead>
-            <tbody>{filtered.map(row => <tr key={row.id}><td><input type="checkbox" aria-label={`选择 ${row.email}`}
+              const checked = event.target.checked;
+              setSelected(current => checked ? [...new Set([...current, ...selectable])] : current.filter(id => !selectable.includes(id)));
+            }}/></th><th>ID</th><th>邮箱</th><th>店铺名</th><th>店铺状态</th><th>AD/手机编号</th><th>支付方式</th><th>心蓝</th><th>来源</th><th>导入时间</th><th>公开复查</th><th>启用</th><th>资料</th></tr></thead>
+            <tbody>{visibleAccounts.map(row => <tr key={row.id} data-selectable={Boolean(row.enabled)} data-selected={selected.includes(row.id)}
+              onClick={event => {
+                if (!row.enabled || (event.target as Element).closest('button,input,select,textarea,label,a') ||
+                    window.getSelection()?.toString()) return;
+                checkAccount(row, !selected.includes(row.id));
+              }}><td><input type="checkbox" aria-label={`选择 ${row.email}`}
               checked={selected.includes(row.id)} disabled={!row.enabled} onChange={event => checkAccount(row, event.target.checked)}/></td>
               <td>{row.id}</td><td>{row.email}</td><td>{row.shop_name || '—'}</td><td><span className="tag">{row.shop_status}</span>
                 {row.first_ban_detected_at ? <div title={clock(row.first_ban_detected_at)}>
@@ -462,7 +473,7 @@ function App() {
                   : row.appeal_opened_at && <div title={clock(row.appeal_opened_at)}>已打开官方申诉页</div>}</td>
               <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td>
               <td title={row.xinlan_group ?? undefined}>{row.xinlan_group ? '已核对'
-                : row.xinlan_inventory_confirmed ? '待归组' : '待同步'}</td><td>{row.filename}</td>
+                : row.xinlan_inventory_confirmed ? '待归组' : '待同步'}</td><td>{row.filename}</td><td>{clock(row.created_at)}</td>
               <td>{row.review_result ? <span title={reviewLabel(row.review_result)}>{reviewLabel(row.review_result)}</span> : '—'}
                 {row.latest_public_check?.state === 'unverified' && <div title={
                   [clock(row.latest_public_check.checkedAt), row.latest_public_check.reason].filter(Boolean).join(' · ')
@@ -478,6 +489,12 @@ function App() {
                 onClick={() => openAccountDetails(row.id)}>查看资料</button></td>
             </tr>)}</tbody></table></div>
             {!filtered.length && <p className="empty">{data.accounts.length ? '没有符合筛选条件的账号' : '从 TXT、CSV 或 LOG 导入账号'}</p>}
+            {filtered.length > 0 && <nav className="toolbar account-pagination" aria-label="账号分页">
+              <span>{filtered.length} 个匹配账号 · 第 {shownPage} / {pageCount} 页</span>
+              <div className="spacer"/>
+              <button type="button" disabled={shownPage <= 1} onClick={() => setAccountPage(shownPage - 1)}>上一页</button>
+              <button type="button" disabled={shownPage >= pageCount} onClick={() => setAccountPage(shownPage + 1)}>下一页</button>
+            </nav>}
           </section>
         </>}
         {view === 'imports' && <>

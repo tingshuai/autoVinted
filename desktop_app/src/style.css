@@ -111,6 +111,16 @@ td { padding: 9px 11px; border-top: 1px solid #e7ede8; }
 tr:hover td { background: #f8fbf9; }
 .toolbar { padding: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .toolbar > input { width: 245px; }
+.account-filter-bar { border-bottom: 1px solid #e6ece7; }
+.account-filter-bar .account-id-filter { width: 92px; }
+.account-filter-bar .device-number-filter { width: 154px; }
+.account-pagination { border-top: 1px solid #e6ece7; }
+tr[data-selectable="true"] > td { cursor: pointer; }
+tr[data-selected="true"] > td { background: #e8f4ee; }
+.date-range form { display: grid; gap: 14px; }
+.date-range-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.date-range-fields label { display: grid; gap: 4px; }
+.date-range-actions { display: flex; justify-content: end; gap: 8px; }
 .source-batch { width: clamp(180px, 24vw, 305px); text-overflow: ellipsis; }
 .appeal-fields { display: grid; gap: 8px; padding: 0 12px 12px; }
 .appeal-fields label { display: grid; gap: 4px; }
