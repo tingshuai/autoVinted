@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +10,17 @@ import { DatabaseSync } from 'node:sqlite';
 const require = createRequire(import.meta.url);
 const playwright = require(process.env.AUTOVINTED_TEST_PLAYWRIGHT || 'playwright');
 const project = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
+
+async function waitForValue(read, timeout, failure) {
+  const deadline = Date.now() + timeout;
+  do {
+    const result = await read();
+    if (result) return result;
+    await delay(500);
+  } while (Date.now() < deadline);
+  throw new Error(failure);
+}
+
 const data = process.env.AUTOVINTED_TEST_DESKTOP_DATA;
 if (!data || !path.isAbsolute(data)) throw new Error('Set AUTOVINTED_TEST_DESKTOP_DATA to an isolated absolute directory.');
 await fs.mkdir(data, { recursive: true });
@@ -26,10 +38,11 @@ try {
   await page.getByRole('heading', { name: '工作台' }).waitFor();
   await page.getByAltText('VT ios').waitFor();
   assert.match(await page.title(), /AutoVinted-iOS/);
-  if (process.env.AUTOVINTED_TEST_DESKTOP_EXPECT_READY_IOS) {
-    await page.waitForFunction(async version => (await window.desktop.snapshot('GB')).devices
-      .some(device => device.ios === version && device.ready),
-    process.env.AUTOVINTED_TEST_DESKTOP_EXPECT_READY_IOS, { timeout: 20000 });
+  for (const version of [process.env.AUTOVINTED_TEST_DESKTOP_EXPECT_READY_IOS,
+    process.env.AUTOVINTED_TEST_DESKTOP_SECOND_IOS].filter(Boolean)) {
+    await waitForValue(() => page.evaluate(async version => (await window.desktop.snapshot('GB')).devices
+      .some(device => device.ios === version && device.ready), version),
+    20000, `The workbench did not mark iOS ${version} ready.`);
   }
   await electron.evaluate(({ dialog }, filePath) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
@@ -87,6 +100,31 @@ try {
       assert.equal(saved.shop_status, '已注册');
       assert.equal(JSON.parse(saved.review_result).state, 'not-found');
       console.log('Background public review verified: exact match, explicit absence, and HTTP 429 preserved account status.');
+      if (process.env.AUTOVINTED_TEST_DESKTOP_EXPECT_READY_IOS) {
+        await page.getByRole('checkbox', { name: '选择 fixture@example.test' }).check();
+        await page.getByRole('combobox', { name: '选择任务' }).selectOption('vinted.account_review');
+        await page.getByRole('button', { name: '加入队列' }).waitFor();
+        assert.ok(await page.getByRole('button', { name: '加入队列' }).isDisabled());
+        const ready = await page.evaluate(async version => (await window.desktop.snapshot('GB')).devices
+          .find(device => device.ready && device.ios === version), process.env.AUTOVINTED_TEST_DESKTOP_EXPECT_READY_IOS);
+        assert.ok(ready);
+        await page.getByRole('combobox', { name: '复查用 iPhone' }).selectOption(ready.id);
+        assert.ok(await page.getByRole('button', { name: '加入队列' }).isEnabled());
+        console.log('App account review requires an explicitly selected ready iPhone.');
+        if (process.env.AUTOVINTED_TEST_DESKTOP_MOBILE_PROBE === '1') {
+          await page.getByRole('button', { name: '加入队列' }).click();
+          const job = await waitForValue(() => page.evaluate(async device => (await window.desktop.snapshot('GB')).jobs
+            .find(job => job.action === 'vinted.account_review' && job.device === device && job.status === 'blocked'), ready.id),
+          95000, 'The physical App account review did not reach its expected safe stop.');
+          assert.ok(job.recorder_id);
+          const steps = await page.evaluate(id => window.desktop.steps(id), job.recorder_id);
+          assert.ok(steps.some(step => step.action === 'Create target iOS automation session' && step.status === 'passed'));
+          assert.ok(steps.some(step => step.action === 'Verify iOS system version remained unchanged' && step.status === 'passed'));
+          assert.equal(db.prepare('SELECT count(*) AS n FROM mobile_reviews').get().n, 0);
+          assert.equal(db.prepare("SELECT shop_status FROM accounts WHERE email='fixture@example.test'").get().shop_status, '已注册');
+          console.log(`The packaged App review reached the real iPhone and stopped without saving an unverified account result. Recorder ${job.recorder_id}`);
+        }
+      }
     } else {
       const result = await page.evaluate(async () => {
         try {

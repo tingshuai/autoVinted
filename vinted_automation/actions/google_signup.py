@@ -1611,30 +1611,19 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
                   metadata={"action_id": action_id, "account_identifier_recorded": False}) as step_id:
         click_named(("Profile", "个人主页", "个人资料"), "Vinted Profile tab", timeout=60)
         from ..offline_ocr import BINARY
+        from .account_review import profile_username_from_image, username_key
         if not BINARY.is_file():
             raise HumanRequired("Local OCR is unavailable to verify the selected Vinted profile",
                                 page="Task 4 account identity", options=["restore_offline_ocr"])
-        def folded_identity(value):
-            return "".join(char for char in unicodedata.normalize("NFKC", value).casefold()
-                           if char.isalnum())
-        expected_identity = folded_identity(store_name)
+        expected_identity = username_key(store_name)
         matched = False
         for _ in range(12):
-            screenshot = base64.b64decode(
-                client.request("GET", client._session_path("/screenshot")).get("value", ""))
             try:
-                recognized = subprocess.run(
-                    [str(BINARY), "stdin", "stdout", "-l", "eng", "--psm", "6"],
-                    input=screenshot, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    timeout=30, check=False)
+                matched = profile_username_from_image(client, BINARY, expected_identity)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise HumanRequired("Local OCR could not verify the selected Vinted profile",
                                     page="Task 4 account identity",
                                     options=["review_profile_screen"]) from exc
-            ocr_text = recognized.stdout.decode("utf-8", errors="replace") if recognized.returncode == 0 else ""
-            matched_lines = [line for line in ocr_text.splitlines()
-                             if folded_identity(line) == expected_identity]
-            matched = bool(expected_identity and len(matched_lines) == 1)
             if matched:
                 break
             time.sleep(0.5)

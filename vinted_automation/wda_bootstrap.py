@@ -15,7 +15,7 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-from .paths import codex_data_dir
+from .paths import codex_data_dir, codex_downloads_dir
 from .wda import WDAError
 
 TEAM_ID = "FG3WQSHC46"
@@ -236,6 +236,11 @@ def _windows_appium_home() -> Path:
     ))
 
 
+def _windows_legacy_xctest_tool() -> Path:
+    return Path(os.environ.get("VINTED_GO_IOS_EXECUTABLE") or
+                codex_downloads_dir() / "go-ios-1.3.2" / "bin" / "ios.exe")
+
+
 def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int,
                                   forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
     import msvcrt
@@ -289,19 +294,27 @@ def _lock_shared_windows(file):
         raise OSError(ctypes.get_last_error(), "Windows tunnel is reserved")
 
 
-def _windows_device_inventory() -> list[dict]:
+def _windows_device_inventory(*, include_legacy_runner=False) -> list[dict]:
     module = (_windows_appium_home() / "node_modules" / "appium-xcuitest-driver"
               / "node_modules" / "appium-ios-device" / "build" / "lib" / "utilities.js")
     if not module.is_file():
         raise WDAError("Windows Appium XCUITest tools are missing from CodexDownloads")
     script = (
-        "const u=require(process.argv[1]);u.getConnectedDevices()"
+        "const u=require(process.argv[1]);"
+        "const s=require(require('node:path').join(require('node:path').dirname(process.argv[1]),'services.js'));"
+        "u.getConnectedDevices()"
         ".then(async ids=>{const a=[];for(const id of ids){"
-        "a.push({udid:id,name:await u.getDeviceName(id),osVersion:await u.getOSVersion(id)});"
+        "const row={udid:id,name:await u.getDeviceName(id),osVersion:await u.getOSVersion(id)};"
+        "if(row.osVersion==='16.6'&&process.argv[2]){let proxy;"
+        "try{proxy=await s.startInstallationProxyService(id);"
+        "const apps=await proxy.listApplications({returnAttributes:['CFBundleIdentifier']});"
+        "row.legacyWdaInstalled=Boolean(apps[process.argv[2]]);"
+        "}catch{row.legacyWdaInstalled=false;}finally{proxy?.close();}}a.push(row);"
         "}process.stdout.write(JSON.stringify(a))})"
         ".catch(e=>{process.stderr.write(e.name);process.exitCode=1});"
     )
-    result = subprocess.run(["node", "-e", script, str(module)], capture_output=True,
+    runner = f"{RUNNER_BUNDLE}.xctrunner" if include_legacy_runner else ""
+    result = subprocess.run(["node", "-e", script, str(module), runner], capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=40)
     if result.returncode:
         raise WDAError("Windows USB device inventory could not be read")
@@ -351,7 +364,8 @@ def _restart_windows_tunnel_task() -> bool:
 
 def _ensure_wda_windows(*, udid: str | None, timeout: int,
                         forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
-    rows = _windows_device_inventory()
+    legacy_tool = _windows_legacy_xctest_tool()
+    rows = _windows_device_inventory(include_legacy_runner=desktop_device and legacy_tool.is_file())
     if not rows:
         raise WDAError(
             "Windows detected no USB-paired iPhone. Reconnect the iPhone to this PC, "
@@ -369,26 +383,30 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     if not device_udid or not os_version:
         raise WDAError("Windows USB inventory did not report the device identity and iOS version")
 
-    # The device lease is already held. Task Scheduler owns elevation and receives
-    # only the installed task name. Older installations can still attach directly.
-    restarted = False if desktop_device else _restart_windows_tunnel_task()
-    tunnel_registry = "http://127.0.0.1:43000/remotexpc/tunnels"
-    deadline = time.monotonic() + (min(timeout, 45) if restarted else 0)
-    while True:
-        try:
-            with urlopen(f"{tunnel_registry}/{device_udid}?waitMs=1000", timeout=3) as response:
-                tunnel = json.loads(response.read())
-            if isinstance(tunnel, dict) and tunnel.get("address"):
-                break
-        except (OSError, ValueError):
-            pass
-        if time.monotonic() >= deadline:
-            if desktop_device:
-                raise WDAError("The selected iPhone has no prepared RemoteXPC tunnel")
-            detail = ("The scheduled RemoteXPC task did not register the selected iPhone" if restarted
-                      else "RemoteXPC did not register the selected iPhone; the automatic tunnel task is not installed")
-            raise WDAError(detail)
-        time.sleep(0.5)
+    legacy_usb = desktop_device and os_version == "16.6"
+    if legacy_usb:
+        if not legacy_tool.is_file() or not row.get("legacyWdaInstalled"):
+            raise WDAError("The selected iOS 16.6 iPhone requires the legacy USB tool and a preinstalled signed WDA")
+    else:
+        # The device lease is already held. Task Scheduler owns elevation.
+        restarted = False if desktop_device else _restart_windows_tunnel_task()
+        tunnel_registry = "http://127.0.0.1:43000/remotexpc/tunnels"
+        deadline = time.monotonic() + (min(timeout, 45) if restarted else 0)
+        while True:
+            try:
+                with urlopen(f"{tunnel_registry}/{device_udid}?waitMs=1000", timeout=3) as response:
+                    tunnel = json.loads(response.read())
+                if isinstance(tunnel, dict) and tunnel.get("address"):
+                    break
+            except (OSError, ValueError):
+                pass
+            if time.monotonic() >= deadline:
+                if desktop_device:
+                    raise WDAError("The selected iPhone has no prepared RemoteXPC tunnel")
+                detail = ("The scheduled RemoteXPC task did not register the selected iPhone" if restarted
+                          else "RemoteXPC did not register the selected iPhone; the automatic tunnel task is not installed")
+                raise WDAError(detail)
+            time.sleep(0.5)
 
     appium_home = _windows_appium_home()
     appium_entry = appium_home.parent / "node_modules" / "appium" / "index.js"
@@ -431,6 +449,8 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
         raise WDAError("Windows RemoteXPC XCTest host helper is missing from the project")
     env = os.environ.copy()
     env["APPIUM_HOME"] = str(appium_home)
+    if legacy_usb:
+        env["VINTED_GO_IOS_EXECUTABLE"] = str(legacy_tool.resolve())
     command = ["node", str(helper), device_udid, os_version]
     if forward_amg:
         command.append("--forward-amg")

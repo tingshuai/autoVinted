@@ -22,6 +22,6 @@ exports.default = async ({ electronPlatformName, arch, appOutDir }) => {
     await fs.appendFile(config, '\n..\\automation\n');
   }
   execFileSync(path.join(destination, 'python.exe'), ['-B', '-c',
-    'import sqlite3, ctypes; from PIL import Image; from vinted_automation.desktop_bridge import dispatch'],
+    'from vinted_automation.runner import execute_action; from vinted_automation.desktop_bridge import dispatch; import sqlite3, ctypes'],
   { windowsHide: true, cwd: resources, stdio: 'inherit' });
 };

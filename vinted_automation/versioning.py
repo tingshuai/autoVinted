@@ -25,7 +25,8 @@ ACTION_FILES = {
                                'actions/mailbox_code_provider.py'),
     'vinted.password_number': ('actions/google_signup.py', 'actions/tencent_docs.py',
                                'actions/amg_backup_rename.py', 'workflow_config.py',
-                               'clipboard.py'),
+                               'clipboard.py', 'actions/account_review.py'),
+    'vinted.account_review': ('actions/account_review.py', 'offline_ocr.py'),
 }
 
 @lru_cache(maxsize=1)
@@ -55,6 +56,6 @@ def action_version(action_id: str) -> str:
                  'native/detect_ui_language.swift', *ACTION_FILES[action_id]):
         digest.update(name.encode())
         digest.update((ROOT / name).resolve().read_bytes())
-    if action_id in {'vinted.reinstall', 'vinted.google_signup', 'vinted.google_register'}:
+    if action_id in {'vinted.reinstall', 'vinted.google_signup', 'vinted.google_register', 'vinted.account_review'}:
         digest.update(_ocr_dependency_digest())
     return digest.hexdigest()[:16]

@@ -1,0 +1,44 @@
+from contextlib import nullcontext
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from vinted_automation.actions.account_review import run, username_key
+from vinted_automation.actions.errors import HumanRequired
+
+
+def button(name):
+    return (f'<XCUIElementTypeButton name="{name}" visible="true" enabled="true" '
+            'x="30" y="40" width="90" height="42"/>')
+
+
+def label(value, visible=True):
+    return f'<XCUIElementTypeStaticText label="{value}" visible="{str(visible).lower()}"/>'
+
+
+class MobileAccountReviewTests(TestCase):
+    def test_profile_and_current_wallet_disclosure_are_verified_before_returning_a_provider(self):
+        client = Mock()
+        client.source.side_effect = [
+            f'<tree>{button("Profile, 5 of 5")}</tree>',
+            f'<tree>{label("my.shop")}{button("Settings")}{button("Vinted Balance")}</tree>',
+            f'<tree>{label("Vinted Balance")}{label("Vinted Balance is managed by Vinted Pay")}'
+            f'{label("Vinted Balance is managed by MangoPay", visible=False)}'
+            f'{label("Verify your identity")}{button("Activate balance")}</tree>',
+        ]
+        recorder = Mock(step=Mock(side_effect=lambda *args: nullcontext("step")))
+        result = run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop")
+        self.assertEqual(result, {"account_status": None, "payment_method": "VintedPay"})
+        self.assertEqual(client.request.call_count, 2)
+
+    def test_profile_with_different_punctuation_cannot_authorize_review(self):
+        client = Mock()
+        client.source.side_effect = [f'<tree>{button("Profile")}</tree>'] + [
+            f'<tree>{label("myshop")}{button("Settings")}{button("Vinted Balance")}</tree>'] * 5
+        recorder = Mock(step=Mock(side_effect=lambda *args: nullcontext("step")))
+        with patch("vinted_automation.actions.account_review.time.monotonic", side_effect=range(20)), \
+             patch("vinted_automation.actions.account_review.profile_username_from_image", return_value=False):
+            with self.assertRaises(HumanRequired):
+                run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop", timeout=3,
+                    sleep=lambda _: None)
+        self.assertNotEqual(username_key("my.shop"), username_key("myshop"))
+        self.assertEqual(client.request.call_count, 1)

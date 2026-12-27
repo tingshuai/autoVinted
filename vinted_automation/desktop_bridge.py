@@ -16,7 +16,7 @@ from urllib.request import urlopen
 from .desktop_account import AccountBinding, active_account
 from .desktop_store import DesktopReviewRequired, DesktopStore, REGISTRATION_ACTIONS
 from .paths import codex_data_dir
-from .wda_bootstrap import _windows_device_inventory
+from .wda_bootstrap import _windows_device_inventory, _windows_legacy_xctest_tool
 from .workflow_config import WorkflowResources
 
 
@@ -38,11 +38,15 @@ def _device_key(udid):
 
 def _inventory():
     devices = []
-    for index, device in enumerate(_windows_device_inventory(), 1):
+    legacy_tool = _windows_legacy_xctest_tool().is_file()
+    for index, device in enumerate(_windows_device_inventory(include_legacy_runner=legacy_tool), 1):
         udid, version = device.get("udid"), device.get("osVersion")
         if not udid or not version:
             continue
         ready, reason = False, "当前 Windows 真机驱动尚未验证该 iOS 版本"
+        if version == "16.6":
+            ready = legacy_tool and device.get("legacyWdaInstalled", False)
+            reason = "USB XCTest 已配置" if ready else "需要旧版 USB 工具和已安装的签名 WDA"
         if version == "18.5":
             reason = "RemoteXPC 隧道未注册"
             try:
@@ -75,9 +79,11 @@ def _run_phone(store, request, country):
     if device is None:
         raise DesktopReviewRequired("执行前目标 iPhone 的隧道或 XCTest 服务未就绪")
     action = job["action"]
+    review_name = (store.mobile_review_name(country, job["id"], device["id"])
+                   if action == "vinted.account_review" else None)
     binding = (AccountBinding(store, country, job["account_id"], action, request.get("mailbox"),
                               f"no-reply@{SITES[country].removeprefix('www.')}")
-               if job["account_id"] else None)
+               if job["account_id"] and review_name is None else None)
     account = binding.registration_credential() if binding and action in REGISTRATION_ACTIONS else None
     if account is not None and not account.password:
         raise DesktopReviewRequired("所选账号没有可用于当前注册入口的邮箱密码")
@@ -96,14 +102,23 @@ def _run_phone(store, request, country):
         def refresh_state(state, provider_cooldown):
             store.record_refresh_state(job["id"], state, int(time.time()), provider_cooldown)
 
+        def reviewed(result, run_id):
+            store.record_mobile_review(country, job["id"], review_name, run_id,
+                                       result["account_status"], result["payment_method"])
+
         result = execute_action(
             action, udid=device["udid"], account=account, desktop_device=True,
             google_account_source="desktop", account_row=binding.slot if binding else None,
             on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None,
-            on_refresh_state=refresh_state if action == "environment.refresh" else None)
+            on_refresh_state=refresh_state if action == "environment.refresh" else None,
+            review_shop_name=review_name, on_review_result=reviewed if review_name else None)
     finally:
         active_account.reset(scope)
-    return {"status": result["status"], "detail": result.get("page") or result.get("result"),
+    detail = result.get("page") or result.get("result")
+    if review_name and result["status"] == "passed":
+        detail = " · ".join(value for value in ("已核对当前店铺身份", result["account_status"],
+                                                   result["payment_method"]) if value)
+    return {"status": result["status"], "detail": detail,
             "evidence": result.get("screenshot_path")}
 
 
@@ -154,7 +169,7 @@ def dispatch(store, request):
     if command == "set-group":
         return store.set_group(country, request["id"], request["group"])
     if command == "enqueue":
-        return store.enqueue(country, request["action"], request["ids"])
+        return store.enqueue(country, request["action"], request["ids"], request.get("device"))
     if command == "claim":
         return store.claim(request["devices"], int(time.time()))
     if command == "finish":

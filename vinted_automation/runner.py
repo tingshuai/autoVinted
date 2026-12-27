@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from .actions import environment_refresh, google_signup, reinstall, safari_register, wlan
+from .actions import account_review, environment_refresh, google_signup, reinstall, safari_register, wlan
 from .actions.errors import HumanRequired
 from .ios_version_guard import assert_ios_version_unchanged
 from .paths import codex_data_dir
@@ -35,6 +35,8 @@ ACTION_CONFIG = {
     "vinted.password_number": ("Vinted password and AD/phone number maintenance",
                                google_signup.VINTED_BUNDLE_ID, google_signup.run,
                                "vinted-password-number-v6", "vinted.password_number"),
+    "vinted.account_review": ("Vinted mobile account review", google_signup.VINTED_BUNDLE_ID,
+                              account_review.run, "vinted-mobile-profile-v1", "vinted.account_review"),
 }
 
 
@@ -91,7 +93,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    account_row: int | None = None,
                    mailbox_code: str | None = None, on_recorded=None,
                    refresh_selector: str | None = None, desktop_device: bool = False,
-                   on_refresh_state=None):
+                   on_refresh_state=None, review_shop_name: str | None = None, on_review_result=None):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
     if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
@@ -99,6 +101,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     if action_id == "vinted.password_number" and (
             account_row is None or account_row < WorkflowResources().tencent_first_data_row):
         raise ValueError("vinted.password_number requires a valid explicit --account-row")
+    if action_id == "vinted.account_review" and (not desktop_device or not review_shop_name or on_review_result is None):
+        raise ValueError("The mobile account review requires a selected desktop account and iPhone")
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     if browser_mode is None:
         browser_mode = "windows-uia" if os.name == "nt" else "apple-script"
@@ -171,6 +175,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                             "vinted.google_register",
                                                             "vinted.safari_register",
                                                             "vinted.password_number",
+                                                            "vinted.account_review",
                                                         }))
                 client.udid = lease.udid
             with action_run.step("Record device region locale for localization diagnostics",
@@ -194,6 +199,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = google_signup.set_vinted_password_for_task4(
                     action_run, client, account_index=account_index, account_row=account_row,
                     action_id=label, resources=WorkflowResources(), amg_api_url=lease.amg_api_url)
+            elif action_id == "vinted.account_review":
+                result = action_fn(action_run, client, bundle_id=bundle_id, store_name=review_shop_name)
             elif action_id == "vinted.safari_register":
                 if resume_registration and account_row is None:
                     raise ValueError("Resuming Task 3.1 requires the explicit --account-row")
@@ -217,6 +224,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                        action_id == "vinted.google_register"),
                                    mailbox_code=mailbox_code)
             _verify_ios_version(action_run, lease)
+            if action_id == "vinted.account_review":
+                with action_run.step("Save the verified mobile account review to the desktop business database"):
+                    on_review_result(result, action_run.run_id)
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}

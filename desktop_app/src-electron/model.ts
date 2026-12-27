@@ -11,6 +11,7 @@ export const actions = {
   'vinted.google_register': { label: 'App 注册', hint: '在 Vinted App 注册所选账号', account: true },
   'vinted.safari_register': { label: 'Safari 注册', hint: '在 Safari 隐身模式注册所选账号', account: true },
   'vinted.password_number': { label: '密码与编号', hint: '维护所选账号及 AMG 当前备份', account: true },
+  'vinted.account_review': { label: 'App 账号复查', hint: '核对指定 iPhone 当前登录的店铺和支付服务商', account: true },
 } as const;
 export type Action = keyof typeof actions;
 export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
@@ -18,6 +19,7 @@ export type Account = {
   id: number; email: string; enabled: number; filename: string; created_at: string;
   shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
   xinlan_group: string | null; payment_method: string | null; review_result: string | null;
+  mobile_reviewed_at: string | null;
 };
 export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
@@ -34,7 +36,7 @@ export type Region = 'mainland' | 'hongkong';
 export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
   importFile(country: Country): Promise<{ added: number; skipped: number } | null>;
-  enqueue(country: Country, action: Action, ids: number[]): Promise<string[]>;
+  enqueue(country: Country, action: Action, ids: number[], device?: string): Promise<string[]>;
   cancelQueue(country: Country): Promise<void>;
   enable(country: Country, id: number, enabled: boolean): Promise<void>;
   steps(id: string): Promise<Step[]>;

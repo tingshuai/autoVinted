@@ -197,9 +197,12 @@ localHandler('import', async raw => {
   const rows = validateEmailImport(filename, buffer);
   return bridge('archive', { country, filename, rows, original: contents.toString('base64') });
 });
-localHandler('enqueue', (country, action: Action, ids) => {
+localHandler('enqueue', (country, action: Action, ids, device) => {
   if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error('选择有效任务');
-  return bridge('enqueue', { country: countryCode(country), action, ids: accountIds(ids) });
+  if (action === 'vinted.account_review' && !devices.some(item => item.id === device && item.ready)) {
+    throw new Error('请选择已就绪且登录对应店铺的 iPhone');
+  }
+  return bridge('enqueue', { country: countryCode(country), action, ids: accountIds(ids), device });
 });
 localHandler('cancel', country => bridge('cancel-queued', { country: countryCode(country) }));
 localHandler('enable', (country, id, enabled) => bridge('enable', {

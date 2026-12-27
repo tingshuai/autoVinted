@@ -35,6 +35,7 @@ function App() {
   const [search, setSearch] = useState('');
   const [accountStatus, setAccountStatus] = useState('');
   const [action, setAction] = useState<Action>('vinted.google_register');
+  const [reviewDevice, setReviewDevice] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
   const [job, setJob] = useState<Job | null>(null);
@@ -91,6 +92,7 @@ function App() {
     setData(empty);
     setCountry(value);
     setSelected([]);
+    setReviewDevice('');
     setAccountStatus('');
     setNotice('');
     setJob(null);
@@ -106,6 +108,9 @@ function App() {
       [String(row.id), row.email, row.shop_name, row.device_number, row.filename].some(value => value?.toLowerCase().includes(query)));
   });
   const selectedRows = data.accounts.filter(item => selected.includes(item.id) && item.enabled);
+  const reviewingInApp = action === 'vinted.account_review';
+  const canEnqueue = selectedRows.length > 0 && (!reviewingInApp || (country === 'GB' && selectedRows.length === 1 &&
+    Boolean(selectedRows[0].shop_name) && data.devices.some(device => device.id === reviewDevice && device.ready)));
   const counts = {
     ready: data.devices.filter(device => device.ready).length,
     queued: data.jobs.filter(item => item.status === 'queued').length,
@@ -190,11 +195,18 @@ function App() {
             <div className="spacer"/>
             <button disabled={pending || !selectedRows.length || !data.xinlan} onClick={() => void perform(() =>
               window.desktop.syncXinlan(country, selectedRows.map(row => row.id)))}>同步心蓝</button>
-            <select aria-label="选择任务" value={action} onChange={e => setAction(e.target.value as Action)}>
-              {actionKeys.filter(id => actions[id].account).map(id => <option key={id} value={id}>{actions[id].label}</option>)}
+            <select aria-label="选择任务" value={action} onChange={e => { setAction(e.target.value as Action); setReviewDevice(''); }}>
+              {actionKeys.filter(id => actions[id].account).map(id => <option key={id} value={id}
+                disabled={id === 'vinted.account_review' && country !== 'GB'}>{actions[id].label}</option>)}
             </select>
-            <button className="primary" disabled={pending || !selectedRows.length} onClick={() => void perform(async () => {
-              const jobs = await window.desktop.enqueue(country, action, selectedRows.map(row => row.id));
+            {reviewingInApp && <select aria-label="复查用 iPhone" value={reviewDevice} onChange={e => setReviewDevice(e.target.value)}>
+              <option value="">选择已登录对应店铺的 iPhone</option>
+              {data.devices.filter(device => device.ready).map(device => <option key={device.id} value={device.id}>
+                {device.label} · iOS {device.ios}</option>)}
+            </select>}
+            <button className="primary" disabled={pending || !canEnqueue} onClick={() => void perform(async () => {
+              const jobs = await window.desktop.enqueue(country, action, selectedRows.map(row => row.id),
+                reviewingInApp ? reviewDevice : undefined);
               return `新增 ${jobs.length} 项任务。`;
             })}>加入队列</button>
           </div>
@@ -206,7 +218,8 @@ function App() {
             }}/></th><th>ID</th><th>邮箱</th><th>店铺名</th><th>店铺状态</th><th>AD/手机编号</th><th>支付方式</th><th>心蓝</th><th>来源</th><th>公开复查</th><th>启用</th></tr></thead>
             <tbody>{filtered.map(row => <tr key={row.id}><td><input type="checkbox" aria-label={`选择 ${row.email}`}
               checked={selected.includes(row.id)} disabled={!row.enabled} onChange={event => checkAccount(row, event.target.checked)}/></td>
-              <td>{row.id}</td><td>{row.email}</td><td>{row.shop_name || '—'}</td><td><span className="tag">{row.shop_status}</span></td>
+              <td>{row.id}</td><td>{row.email}</td><td>{row.shop_name || '—'}</td><td><span className="tag">{row.shop_status}</span>
+                {row.mobile_reviewed_at && <div title={clock(row.mobile_reviewed_at)}>已核对 App 店铺</div>}</td>
               <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td><td>{row.xinlan_group ? '已核对' : '未归组'}</td><td>{row.filename}</td>
               <td>{row.review_result ? <span title={reviewLabel(row.review_result)}>{reviewLabel(row.review_result)}</span> : '—'}
                 {row.shop_name && <button className="text-button" disabled={pending} onClick={() => void perform(async () => {

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 PHONE_ACTIONS = {
     "vinted.reinstall", "environment.refresh", "vinted.google_register",
-    "vinted.safari_register", "vinted.password_number",
+    "vinted.safari_register", "vinted.password_number", "vinted.account_review",
 }
 ACCOUNT_ACTIONS = PHONE_ACTIONS - {"vinted.reinstall", "environment.refresh"}
 REGISTRATION_ACTIONS = {"vinted.google_register", "vinted.safari_register"}
@@ -86,6 +86,11 @@ CREATE TABLE IF NOT EXISTS public_reviews (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
     username TEXT NOT NULL, due_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
     result TEXT, UNIQUE(account_id,username,due_at)
+);
+CREATE TABLE IF NOT EXISTS mobile_reviews (
+    id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+    run_id TEXT NOT NULL UNIQUE, checked_at TEXT NOT NULL,
+    account_status TEXT, payment_method TEXT
 );
 """
 
@@ -162,7 +167,9 @@ class DesktopStore:
         with self.connection() as db:
             accounts = [dict(row) for row in db.execute(
                 """SELECT a.id,a.email,a.enabled,a.shop_name,a.device_number,a.registration_state,
-                          a.shop_status,a.xinlan_group,a.review_result,a.fields,i.filename,i.created_at
+                          a.shop_status,a.xinlan_group,a.review_result,a.fields,i.filename,i.created_at,
+                          (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id
+                           ORDER BY id DESC LIMIT 1) AS mobile_reviewed_at
                    FROM accounts a JOIN imports i ON i.id=a.import_id WHERE a.country=? ORDER BY a.id DESC""",
                 (country,))]
             for row in accounts:
@@ -203,9 +210,16 @@ class DesktopStore:
             db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device)
                           VALUES (?,?,?,?,?,?)""", (str(uuid4()), country, label, selector, cooldown, device))
 
-    def enqueue(self, country, action, ids):
+    def enqueue(self, country, action, ids, device=None):
         if action not in PHONE_ACTIONS or (action in ACCOUNT_ACTIONS) != bool(ids):
             raise DesktopReviewRequired("所选任务与账号范围不匹配")
+        if action == "vinted.account_review":
+            if country != "GB" or len(ids) != 1:
+                raise DesktopReviewRequired("App 账号复查当前支持单个英国站账号")
+            if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
+                raise DesktopReviewRequired("请选择已登录所选店铺的 iPhone")
+        elif device is not None:
+            raise DesktopReviewRequired("该任务按关联设备自动分配")
         added = []
         with self.connection(write=True) as db:
             for account_id in dict.fromkeys(ids or [None]):
@@ -216,14 +230,15 @@ class DesktopStore:
                         raise DesktopReviewRequired("有账号不存在或已停用")
                     if action in REGISTRATION_ACTIONS and row["registration_state"] != "new":
                         raise DesktopReviewRequired("有账号已登记注册或需要复核提交结果")
-                    if action == "vinted.password_number" and not row["shop_name"]:
-                        raise DesktopReviewRequired("密码与编号维护需要已核实的店铺名")
+                    if action in {"vinted.password_number", "vinted.account_review"} and not row["shop_name"]:
+                        raise DesktopReviewRequired("此任务需要已核实的店铺名")
                 if db.execute("""SELECT id FROM jobs WHERE country=? AND action=? AND account_id IS ?
                                  AND status IN ('queued','running')""", (country, action, account_id)).fetchone():
                     continue
                 job = str(uuid4())
-                db.execute("INSERT INTO jobs(id,country,action,account_id,status,created_at) VALUES (?,?,?,?,'queued',?)",
-                           (job, country, action, account_id, _now()))
+                db.execute("""INSERT INTO jobs(id,country,action,account_id,device,status,created_at)
+                              VALUES (?,?,?,?,?,'queued',?)""",
+                           (job, country, action, account_id, device, _now()))
                 added.append(job)
         return added
 
@@ -234,6 +249,8 @@ class DesktopStore:
             if not free:
                 return None
             for job in db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY rowid").fetchall():
+                if job["device"] is not None and job["device"] not in free:
+                    continue
                 account_id = job["account_id"]
                 if account_id is not None:
                     if any(row["account_id"] == account_id for row in busy):
@@ -246,7 +263,7 @@ class DesktopStore:
                                    (_now(), "账号已停用或需要复核注册状态", job["id"]))
                         continue
                 link = None
-                target = free[0]
+                target = job["device"] or free[0]
                 if job["action"] == "vinted.password_number" and any(
                         row["action"] == "vinted.password_number" for row in busy):
                     continue
@@ -268,6 +285,36 @@ class DesktopStore:
     def bind_recorder(self, job_id, run_id):
         with self.connection(write=True) as db:
             db.execute("UPDATE jobs SET recorder_id=? WHERE id=? AND status='running'", (run_id, job_id))
+
+    def mobile_review_name(self, country, job_id, device):
+        with self.connection() as db:
+            row = db.execute("""SELECT a.shop_name FROM jobs j JOIN accounts a ON a.id=j.account_id
+                                WHERE j.id=? AND j.country=? AND a.country=j.country AND a.enabled=1
+                                AND j.device=? AND j.status='running' AND j.action='vinted.account_review'""",
+                             (job_id, country, device)).fetchone()
+        if row is None or not row["shop_name"]:
+            raise DesktopReviewRequired("选中的复查任务缺少已核实的店铺名")
+        return row["shop_name"]
+
+    def record_mobile_review(self, country, job_id, shop_name, run_id, status, payment):
+        if status not in {None, "待验证邮箱", "待验证手机号", "待验证身份ID", "已封禁"}:
+            raise ValueError("Unknown Vinted account status")
+        if payment not in {None, "MangoPay", "VintedPay"}:
+            raise ValueError("Unknown Vinted wallet provider")
+        with self.connection(write=True) as db:
+            row = db.execute("""SELECT a.id,a.fields FROM jobs j JOIN accounts a ON a.id=j.account_id
+                                WHERE j.id=? AND j.country=? AND j.country=a.country AND a.enabled=1
+                                AND a.shop_name=? AND j.recorder_id=? AND j.status='running'
+                                AND j.action='vinted.account_review'""", (job_id, country, shop_name, run_id)).fetchone()
+            if row is None:
+                raise DesktopReviewRequired("店铺或任务绑定已变化，未保存复查结果")
+            fields = json.loads(row["fields"])
+            if payment:
+                fields["payment_method"] = payment
+            db.execute("UPDATE accounts SET fields=?,shop_status=COALESCE(?,shop_status) WHERE id=?",
+                       (json.dumps(fields, ensure_ascii=False), status, row["id"]))
+            db.execute("""INSERT INTO mobile_reviews(account_id,run_id,checked_at,account_status,payment_method)
+                          VALUES (?,?,?,?,?)""", (row["id"], run_id, _now(), status, payment))
 
     def finish(self, job_id, status, detail):
         if status not in TERMINAL:

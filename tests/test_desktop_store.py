@@ -26,6 +26,19 @@ class DesktopInventoryTests(unittest.TestCase):
         self.assertIn("XCTest", not_ready["reason"])
         self.assertTrue(ready["ready"])
 
+    def test_legacy_phone_uses_usb_only_after_the_signed_runner_is_found(self):
+        phones = [{"udid": "phone1", "osVersion": "16.6", "legacyWdaInstalled": False},
+                  {"udid": "phone2", "osVersion": "16.6", "legacyWdaInstalled": True}]
+        with patch("vinted_automation.desktop_bridge._windows_device_inventory", return_value=phones) as inventory, \
+             patch("vinted_automation.desktop_bridge._windows_legacy_xctest_tool") as tool, \
+             patch("vinted_automation.desktop_bridge.urlopen") as remote:
+            tool.return_value.is_file.return_value = True
+            not_ready, ready = _inventory()
+        self.assertFalse(not_ready["ready"])
+        self.assertTrue(ready["ready"])
+        inventory.assert_called_once_with(include_legacy_runner=True)
+        remote.assert_not_called()
+
 
 @unittest.skipUnless(os.name == "nt", "The desktop store uses Windows DPAPI")
 class DesktopStoreTests(unittest.TestCase):
@@ -164,3 +177,32 @@ class DesktopStoreTests(unittest.TestCase):
             row = db.execute("SELECT state,result FROM public_reviews WHERE id=?", (pending["id"],)).fetchone()
         self.assertEqual(row["state"], "done")
         self.assertIn('"unverified"', row["result"])
+
+    def test_mobile_review_is_bound_to_the_selected_phone_account_and_recorder(self):
+        target, alternate = "a" * 24, "b" * 24
+        account_id, other_id = self.archive(["first@example.test", "second@example.test"])["ids"]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        binding.update(binding.slot, store_name="my.shop", store_password=None, expected_store_password=None,
+                       device_number=None, expected_device_number=None)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.account_review", [account_id])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.account_review", [account_id, other_id], target)
+        job_id, = self.store.enqueue("GB", "vinted.account_review", [account_id], target)
+        self.assertIsNone(self.store.claim([alternate], 100))
+        self.assertEqual(self.store.claim([alternate, target], 100)["device"], target)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.mobile_review_name("GB", job_id, alternate)
+        self.assertEqual(self.store.mobile_review_name("GB", job_id, target), "my.shop")
+        self.store.bind_recorder(job_id, "fixture-run")
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_mobile_review("GB", job_id, "myshop", "fixture-run", "已封禁", None)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_mobile_review("GB", job_id, "my.shop", "other-run", None, "MangoPay")
+        self.store.record_mobile_review("GB", job_id, "my.shop", "fixture-run", None, "VintedPay")
+        self.store.finish(job_id, "passed", "fixture")
+        rows = {row["id"]: row for row in self.store.snapshot("GB")["accounts"]}
+        self.assertEqual(rows[account_id]["shop_status"], "已注册")
+        self.assertEqual(rows[account_id]["payment_method"], "VintedPay")
+        self.assertTrue(rows[account_id]["mobile_reviewed_at"])
+        self.assertIsNone(rows[other_id]["mobile_reviewed_at"])
