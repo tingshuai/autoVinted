@@ -175,6 +175,8 @@
 
 0.1.29 的六步验收 `a67c3c7b-0163-413c-9628-712a8d2f71ed` 通过。打包界面验证待核实店铺名输入只对选中的待复核账号显示，且要求显式选择就绪的 iPhone。合成页面和数据库回归验证了店铺名与已验证邮箱均匹配后写回、邮箱不匹配时保留待复核、其他账号已占用同一个店铺名时停止保存。140 项 Python 回归、2 项导入测试、打包工作台和独立刷新状态同步均通过。现场只读确认 iPhone 11 仍为 iOS 18.5，未发现授权刷新标签。已登录的真实测试店铺仍待联调。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0129/AutoVinted-iOS-Setup-0.1.29.exe`。
 
+0.1.30 修复心蓝客户端状态识别。0.1.29 的现场验收从工作台启动了本机签名版心蓝客户端 1.0.0.636，实际已出现窗口，工作台仍显示位置待核对。0.1.30 通过 Windows 的有限进程查询权限读取程序路径并核验厂商签名。现场验收 `c1b66105-698e-4b04-81b7-67dbcf8828a7` 确认工作台显示「心蓝客户端已运行」，iPhone 11 系统版本前后均为 iOS 18.5。140 项 Python 回归、2 项导入测试、构建及打包工作台冒烟测试通过。心蓝打包回归首轮因测试夹具使用了不同的路径分隔符失败，改用 Windows 路径后，签名校验和模拟心蓝 API 的导入续跑复测 `b7c29c2e-b825-4d34-b4d2-ce03a2dc4801` 通过。iOS 版心蓝 API 尚未配置真实授权，实际邮箱同步待验收。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0130/AutoVinted-iOS-Setup-0.1.30.exe`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。

@@ -11,6 +11,44 @@ $env:PSModulePath = Join-Path $PSHOME 'Modules'
 $product = -join (0x5fc3,0x84dd | ForEach-Object { [char]$_ })
 $publisher = $product + (-join (0x6570,0x636e | ForEach-Object { [char]$_ }))
 $running = @(Get-Process -Name BHMailer -ErrorAction SilentlyContinue)
+function Find-RunningXinlanPath($process) {
+  if ($process.Path) { return $process.Path }
+  try {
+    if (!('AutoVintedProcessPath' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class AutoVintedProcessPath {
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder result, ref uint length);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static string Read(uint processId) {
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (handle == IntPtr.Zero) return null;
+        try {
+            StringBuilder result = new StringBuilder(32768);
+            uint length = (uint)result.Capacity;
+            return QueryFullProcessImageName(handle, 0, result, ref length) ? result.ToString() : null;
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+}
+'@
+    }
+    [AutoVintedProcessPath]::Read($process.Id)
+  } catch {
+    # An inaccessible or exited process cannot confirm which executable is running.
+  }
+}
+$runningPaths = @($running | ForEach-Object { Find-RunningXinlanPath $_ } | Where-Object { $_ })
 function Find-InstalledXinlan {
   foreach ($hive in 'CurrentUser','LocalMachine') {
     foreach ($view in 'Registry64','Registry32') {
@@ -37,7 +75,7 @@ function Find-InstalledXinlan {
   }
 }
 $requested = $env:AUTOVINTED_IOS_XINLAN_CANDIDATE
-$candidates = if ($requested) { @($requested) } else { @($running | ForEach-Object { $_.Path }) + @(Find-InstalledXinlan) }
+$candidates = if ($requested) { @($requested) } else { $runningPaths + @(Find-InstalledXinlan) }
 $valid = @(
   foreach ($file in ($candidates | Where-Object { $_ } | Sort-Object -Unique)) {
     if (![IO.Path]::IsPathRooted($file) -or [IO.Path]::GetFileName($file) -ine 'BHMailer.exe') { continue }
@@ -45,12 +83,11 @@ $valid = @(
     if (!$installed -or $installed.PSIsContainer) { continue }
     $signature = Get-AuthenticodeSignature -LiteralPath $installed.FullName
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne $publisher) { continue }
-    $runningPaths = @($running | ForEach-Object { $_.Path } | Where-Object { $_ })
     @{ path = $installed.FullName; version = $installed.VersionInfo.FileVersion;
        running = ($runningPaths -contains $installed.FullName) }
   }
 )
-@{ candidates = $valid; processPathUnavailable = ($running.Count -ne @($running | Where-Object { $_.Path }).Count) } |
+@{ candidates = $valid; processPathUnavailable = ($running.Count -ne $runningPaths.Count) } |
   ConvertTo-Json -Depth 4 -Compress
 `, 'utf16le').toString('base64');
 
