@@ -2,6 +2,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shel
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import { promises as fs, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,8 @@ import { locateXinlanClient } from './xinlan-client.js';
 import { checkPublicMember } from './public-review.js';
 import { exchangeRefreshStatus, statusBase, statusScope } from './refresh-status.js';
 import type { StatusConnection, StatusProjection } from './refresh-status.js';
+import { authorizedRefreshUrl, refreshIpInBackground } from './ip-refresh.js';
+import type { RefreshReceipt } from './ip-refresh.js';
 
 const project = app.isPackaged ? path.join(process.resourcesPath, 'automation')
   : fileURLToPath(new URL('../..', import.meta.url));
@@ -45,32 +48,39 @@ let statusConnection: StatusConnection | null = null;
 let sharedRefresh: SharedRefreshStatus = { publisher: null, links: [], error: null };
 let statusSync: Promise<void> | null = null;
 
-function bridge<T>(command: string, args: Record<string, unknown> = {}, timeout = 30000): Promise<T> {
+function bridge<T>(command: string, args: Record<string, unknown> = {}, timeout = 30000,
+  refresh?: () => Promise<RefreshReceipt>): Promise<T> {
   return new Promise((resolve, reject) => {
     const child = spawn(python, ['-B', '-m', 'vinted_automation.desktop_bridge'], {
       cwd: project, windowsHide: true,
       env: { ...process.env, AUTOVINTED_IOS_DATA: appData, PYTHONIOENCODING: 'utf-8',
-        VINTED_TEST_DB_URL: recorderUrl || 'http://127.0.0.1:1' },
+        VINTED_TEST_DB_URL: recorderUrl || 'http://127.0.0.1:1', AUTOVINTED_REFRESH_PIPE: refresh ? '1' : '0' },
       stdio: ['pipe', 'pipe', 'ignore'],
     });
-    let output = '';
+    let reply: { ok: boolean; result: T; error?: string } | undefined;
+    let refreshRequested = false;
     const timer = timeout ? setTimeout(() => child.kill(), timeout) : null;
-    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+      try {
+        const entry = JSON.parse(line);
+        if (typeof entry.ok === 'boolean') reply = entry;
+        if (refresh && entry.event === 'refresh-ip' && !refreshRequested) {
+          refreshRequested = true;
+          void refresh().catch((): RefreshReceipt => ({ state: 'unknown', cooldown: 0 }))
+            .then(result => { if (child.stdin.writable) child.stdin.end(`${JSON.stringify(result)}\n`); });
+        }
+      } catch { /* The runner can emit additional diagnostic lines. */ }
+    });
     child.stdin.on('error', () => {});
     child.on('error', () => reject(new Error('无法启动 iOS 自动化运行器，请检查 Python')));
     child.on('close', () => {
       if (timer) clearTimeout(timer);
-      let reply: { ok: boolean; result: T; error?: string } | undefined;
-      for (const line of output.trim().split(/\r?\n/).reverse()) {
-        try {
-          const entry = JSON.parse(line);
-          if (typeof entry.ok === 'boolean') { reply = entry; break; }
-        } catch { /* The runner can emit additional diagnostic lines. */ }
-      }
       if (reply?.ok) resolve(reply.result);
       else reject(new Error(reply?.error || 'iOS 自动化运行器未返回完整结果'));
     });
-    child.stdin.end(JSON.stringify({ command, ...args }));
+    const payload = `${JSON.stringify({ command, ...args })}\n`;
+    if (refresh) child.stdin.write(payload);
+    else child.stdin.end(payload);
   });
 }
 
@@ -126,7 +136,7 @@ function localHandler(channel: string, handler: (...args: any[]) => unknown) {
   });
 }
 
-type Claimed = Job & { country: Country; device: string };
+type Claimed = Job & { country: Country; device: string; link: { encrypted_url: string | null } | null };
 type PrivateAccount = Pick<Account, 'id' | 'email' | 'filename'> & { fields: Record<string, string> };
 type ArchivedImport = { importId: number | null; added: number; skipped: number };
 
@@ -203,7 +213,9 @@ async function refreshQueue() {
     devices = await bridge<Device[]>('inventory');
     deviceError = null;
     for (let attempt = 0; attempt < devices.length; attempt++) {
-      const job = await bridge<Claimed | null>('claim', { devices: devices.filter(device => device.ready).map(d => d.id) });
+      const job = await bridge<Claimed | null>('claim', {
+        devices: devices.filter(device => device.ready).map(d => d.id), configured_refresh_only: true,
+      });
       if (!job) break;
       void runPhone(job);
     }
@@ -251,7 +263,13 @@ const activeWorkers = new Set<string>();
 async function runPhone(job: Claimed) {
   activeWorkers.add(job.id);
   try {
-    await bridge('run-phone', { country: job.country, id: job.id, mailbox: xinlan?.config }, 0);
+    const encrypted = job.link?.encrypted_url;
+    const refresh = job.action === 'environment.refresh' && encrypted
+      ? async () => refreshIpInBackground(safeStorage.decryptString(Buffer.from(encrypted, 'base64'))) : undefined;
+    await bridge('run-phone', { country: job.country, id: job.id, mailbox: xinlan?.config,
+      desktop_refresh: job.action === 'environment.refresh',
+      stop_at_email_verification: process.env.AUTOVINTED_IOS_ACCEPT_EMAIL_VERIFICATION === '1',
+    }, 0, refresh);
   } catch (error) {
     deviceError = error instanceof Error ? error.message : '手机任务记录待核实';
   } finally {
@@ -378,13 +396,16 @@ localHandler('job-evidence', async (country, id) => {
   const png = await bridge<string>('job-evidence', { country: countryCode(country), id });
   if (await shell.openPath(png)) throw new Error('无法打开原始截图，请检查 Windows 的图片查看器');
 });
-localHandler('tabs', () => bridge('list-tabs'));
-localHandler('add-link', (country, label, selector, cooldown, device) => {
-  if (typeof label !== 'string' || label.length > 80 || typeof selector !== 'string' || !Number.isInteger(cooldown) ||
+localHandler('add-link', (country, label, rawUrl, cooldown, device) => {
+  if (typeof label !== 'string' || label.length > 80 || typeof rawUrl !== 'string' || rawUrl.length > 4096 || !Number.isInteger(cooldown) ||
       !devices.some(item => item.id === device)) {
-    throw new Error('刷新标签或冷却时间无效');
+    throw new Error('刷新链接、设备或冷却时间无效');
   }
-  return bridge('add-link', { country: countryCode(country), label, selector, cooldown, device });
+  const url = authorizedRefreshUrl(rawUrl);
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 凭据加密不可用');
+  const selector = createHash('sha256').update(url.searchParams.get('license')!).digest('hex');
+  const encrypted_url = safeStorage.encryptString(url.href).toString('base64');
+  return bridge('add-link', { country: countryCode(country), label, selector, cooldown, device, encrypted_url });
 });
 localHandler('update-link', async (rawCountry, id, label, cooldown, device) => {
   const country = countryCode(rawCountry);
@@ -404,15 +425,11 @@ localHandler('remove-link', async (rawCountry, id) => {
   const answer = await dialog.showMessageBox(owner, {
     type: 'warning', buttons: ['取消', '移除绑定'], defaultId: 0, cancelId: 0,
     message: `移除${countries[country][0]}站刷新链接「${link.label}」的绑定？`,
-    detail: '此链接将从本机工作台和下一次状态同步中移除。Chrome 中打开的页面及 Recorder 运行记录会保留。',
+    detail: '此链接将从本机工作台和下一次状态同步中移除。',
   });
   if (answer.response !== 1) return false;
   await bridge('remove-link', { country, id });
   return true;
-});
-localHandler('verify-link', (country, id) => {
-  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择刷新链接');
-  return bridge('verify-link', { country: countryCode(country), id });
 });
 localHandler('refresh-status-connect', async (server, secret) => {
   if (typeof server !== 'string' || typeof secret !== 'string') throw new Error('请填写刷新状态服务地址和连接密钥');

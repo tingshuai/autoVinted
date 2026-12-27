@@ -1768,6 +1768,20 @@ def _wait_for_slider_or_registration_progress(run, client: WDAClient, *, action_
     return False
 
 
+class EmailVerificationCheckpoint(Exception):
+    """The requested desktop acceptance stopped at Vinted's verification page."""
+
+
+def _stop_at_email_checkpoint(run, client, action_id):
+    if getattr(client, "stop_at_email_verification", False):
+        mark_registration_attempt()
+        with run.step("Confirm the Vinted email verification acceptance checkpoint",
+                      target="Vinted email verification", metadata={"action_id": action_id}) as step:
+            run.record_evidence(step, {"email_verification_visible": True, "code_requested_by_test": False,
+                                       "code_submitted": False, "registration_confirmed": False})
+        raise EmailVerificationCheckpoint()
+
+
 def _complete_vinted_registration(run, client: WDAClient, *, store_password: str | None,
                                   account_index: int, action_id: str,
                                   account_row: int | None = None,
@@ -1777,12 +1791,14 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                                   mailbox_code: str | None = None) -> dict:
     """Finish only recognizable Vinted registration pages; unknown screens stop safely."""
     suggested_username = registered_username
+    source = client.source()
+    if email_verification_visible(client, source):
+        _stop_at_email_checkpoint(run, client, action_id)
 
     # Vinted suggests a username on the registration form. Preserve it verbatim;
     # never invent a replacement or record the suggested value.
     with run.step("Use Vinted's suggested username", target="Vinted username registration form",
                   metadata={"action_id": action_id, "suggested_value_recorded": False}) as step_id:
-        source = client.source()
         if email_verification_visible(client, source):
             mailbox_code = acquire_email_verification_code(
                 run, account_email=account_email, supplied_code=mailbox_code,
@@ -1834,6 +1850,7 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     for _ in range(6):
         source = client.source()
         if email_verification_visible(client, source):
+            _stop_at_email_checkpoint(run, client, action_id)
             mailbox_code = acquire_email_verification_code(
                 run, account_email=account_email, supplied_code=mailbox_code,
                 action_id=action_id)
@@ -1850,6 +1867,11 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                                     page="Vinted legal terms")
             continue
         if any(term in lower for term in ("home_tab", "profile_tab")):
+            if getattr(client, "stop_at_email_verification", False):
+                mark_registration_attempt()
+                raise HumanRequired("Vinted reached the home page before the required email verification checkpoint",
+                                    page="Vinted 主页已出现，未观察到邮箱验证页",
+                                    options=["review_current_registration_result"])
             if not suggested_username:
                 with run.step("Restore the copied username for a resumed Vinted home",
                               target="local Task 3 checkpoint",
@@ -2097,9 +2119,12 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         resume_registration: bool = False,
         account_row: int | None = None,
         accept_terms_authorized: bool = False,
-        mailbox_code: str | None = None) -> dict:
+        mailbox_code: str | None = None,
+        stop_at_email_verification: bool = False) -> dict:
     if intent not in {"login", "register"}:
         raise ValueError("intent must be login or register")
+    if stop_at_email_verification:
+        client.stop_at_email_verification = True
     if intent == "register" and use_existing_google_account:
         raise ValueError("Registration requires the explicitly selected Google account flow")
     if resume_registration and intent != "register":
@@ -2391,6 +2416,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
     if intent == "register" and account and not _google_mailbox(account.email):
         source = client.source()
         if email_verification_visible(client, source):
+            _stop_at_email_checkpoint(run, client, action_id)
             mailbox_code = acquire_email_verification_code(
                 run, account_email=account.email, supplied_code=mailbox_code,
                 action_id=action_id)
@@ -2692,6 +2718,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
     lower = source.lower()
     if has_localized(source, 'wrong_password') or any(term in lower for term in ("wrong password", "密码错误", "密码有误")):
         raise WDAError("Google rejected the supplied password")
+    if intent == "register" and email_verification_visible(client, source):
+        _stop_at_email_checkpoint(run, client, action_id)
     if has_localized(source, 'verify_identity') or has_localized(source, 'recovery_email') or any(term in lower for term in ("verify", "验证", "recovery", "恢复", "couldn’t sign you in", "couldn't sign you in")):
         raise HumanRequired("Google requires account-holder verification", page="Google identity verification")
     if any(term in lower for term in ("continue to vinted", "继续前往")):

@@ -37,6 +37,8 @@ _REVIEW_TARGET_MATCHES = """r.username=a.shop_name AND (
 )"""
 _JOB_CAN_SHOW_EVIDENCE = """(
     j.status IN ('blocked','failed') OR (
+        j.status='passed' AND j.action='vinted.google_register' AND j.detail='已到达 Vinted 邮箱验证页（初步验收）'
+    ) OR (
         j.status='passed' AND j.action='vinted.account_review' AND EXISTS (
             SELECT 1 FROM mobile_reviews m WHERE m.run_id=j.recorder_id
             AND m.account_id=j.account_id AND m.account_status='已封禁'
@@ -111,7 +113,7 @@ CREATE TABLE IF NOT EXISTS xinlan_receipts (
 CREATE TABLE IF NOT EXISTS refresh_links (
     id TEXT PRIMARY KEY, country TEXT NOT NULL, label TEXT NOT NULL,
     selector TEXT NOT NULL UNIQUE, cooldown_seconds INTEGER NOT NULL,
-    ready_after INTEGER NOT NULL DEFAULT 0, result TEXT, assigned_device TEXT
+    ready_after INTEGER NOT NULL DEFAULT 0, result TEXT, assigned_device TEXT, encrypted_url TEXT
 );
 CREATE TABLE IF NOT EXISTS refresh_status_revisions (
     scope TEXT PRIMARY KEY, revision INTEGER NOT NULL
@@ -168,6 +170,8 @@ class DesktopStore:
             fields = {row["name"] for row in db.execute("PRAGMA table_info(refresh_links)")}
             if "assigned_device" not in fields:
                 db.execute("ALTER TABLE refresh_links ADD COLUMN assigned_device TEXT")
+            if "encrypted_url" not in fields:
+                db.execute("ALTER TABLE refresh_links ADD COLUMN encrypted_url TEXT")
             fields = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
             if "execution_tracked" not in fields:
                 db.execute("ALTER TABLE jobs ADD COLUMN execution_tracked INTEGER NOT NULL DEFAULT 0")
@@ -430,10 +434,12 @@ class DesktopStore:
                     FROM jobs j WHERE country=? ORDER BY rowid DESC LIMIT 250""", (country,))]
             links = [dict(row) for row in db.execute(
                 """SELECT l.id,l.label,l.ready_after,l.cooldown_seconds,l.result,l.assigned_device,j.device,j.id AS job_id,
+                          (l.encrypted_url IS NOT NULL) AS configured,
                           (j.id IS NULL AND COALESCE(json_extract(l.result,'$.status')='pending',0)) AS pending_verification
                    FROM refresh_links l LEFT JOIN jobs j ON j.link_id=l.id AND j.status='running'
                    WHERE l.country=? ORDER BY l.rowid""", (country,))]
             for link in links:
+                link["configured"] = bool(link["configured"])
                 link["pending_verification"] = bool(link["pending_verification"])
                 if check := _refresh_check(json.loads(link["result"] or "{}")):
                     link["lastCheck"] = check
@@ -513,13 +519,13 @@ class DesktopStore:
         if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
             raise DesktopReviewRequired("请给刷新链接指定匹配的 iPhone")
 
-    def add_link(self, country, label, selector, cooldown, device):
+    def add_link(self, country, label, selector, cooldown, device, encrypted_url=None):
         if not isinstance(selector, str) or len(selector) != 64 or any(char not in "0123456789abcdef" for char in selector):
             raise DesktopReviewRequired("请选取已核实的 Chrome 刷新标签")
         self._validate_refresh_configuration(label, cooldown, device)
         with self.connection(write=True) as db:
-            db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device)
-                          VALUES (?,?,?,?,?,?)""", (str(uuid4()), country, label.strip(), selector, cooldown, device))
+            db.execute("""INSERT INTO refresh_links(id,country,label,selector,cooldown_seconds,assigned_device,encrypted_url)
+                          VALUES (?,?,?,?,?,?,?)""", (str(uuid4()), country, label.strip(), selector, cooldown, device, encrypted_url))
 
     @staticmethod
     def _link_for_configuration(db, country, link_id):
@@ -653,7 +659,7 @@ class DesktopStore:
                        (job_id, country, action, account_id, device, _now(), case_id))
         return [job_id]
 
-    def claim(self, devices, now):
+    def claim(self, devices, now, *, configured_refresh_only=False):
         with self.connection(write=True) as db:
             busy = list(db.execute("SELECT device,account_id,action FROM jobs WHERE status='running'"))
             free = [device for device in devices if not any(row["device"] == device for row in busy)]
@@ -693,10 +699,11 @@ class DesktopStore:
                     cooldown_limit = now if job["action"] == "environment.refresh" else 2**62
                     links = db.execute("""SELECT * FROM refresh_links l WHERE country=? AND ready_after<=?
                                           AND (? IS NULL OR l.id=?)
+                                          AND (NOT ? OR l.encrypted_url IS NOT NULL)
                                           AND COALESCE(json_extract(l.result,'$.status'),'')<>'pending'
                                           AND NOT EXISTS (SELECT 1 FROM jobs WHERE link_id=l.id AND status='running')
                                           ORDER BY l.rowid""", (job["country"], cooldown_limit,
-                                                                 job["link_id"], job["link_id"]))
+                                                                 job["link_id"], job["link_id"], configured_refresh_only))
                     link = next((row for row in links if row["assigned_device"] in available
                                  and job["device"] in (None, row["assigned_device"])), None)
                     if link is None:

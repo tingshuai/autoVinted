@@ -175,8 +175,7 @@ function App() {
   const [xinlanClient, setXinlanClient] = useState<XinlanClient | null>(null);
   const [statusServer, setStatusServer] = useState('');
   const [statusToken, setStatusToken] = useState('');
-  const [selectors, setSelectors] = useState<string[]>([]);
-  const [selector, setSelector] = useState('');
+  const [refreshUrl, setRefreshUrl] = useState('');
   const [linkDevice, setLinkDevice] = useState('');
   const [linkLabel, setLinkLabel] = useState('');
   const [cooldown, setCooldown] = useState(300);
@@ -415,7 +414,7 @@ function App() {
                   {refreshTask ?
                     <select aria-label="环境更新刷新链接" value={selectedRefresh?.id || ''} onChange={event => setRefreshLink(event.target.value)}>
                       <option value="">选择已绑定的链接</option>
-                      {data.links.filter(link => link.assigned_device).map(link => <option value={link.id} key={link.id}>
+                      {data.links.filter(link => link.assigned_device && link.configured).map(link => <option value={link.id} key={link.id}>
                         {link.label} · {data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}
                       </option>)}
                     </select> :
@@ -620,34 +619,25 @@ function App() {
               </form>
             </section>
             <section className="panel settings"><div className="section-head"><h2><RefreshCw size={18}/> 刷新链接</h2></div>
-              <div className="settings-inner"><p>在 Chrome 显示已授权的刷新标签。多台 iPhone 各用一个 Chrome 窗口，再读取并绑定。</p>
-                <button disabled={pending} onClick={() => void perform(async () => {
-                  const found = await window.desktop.listTabs(); setSelectors(found); setSelector(found[0] ?? '');
-                  return found.length ? `已识别 ${found.length} 个刷新标签。` : '未找到可核实的授权标签。';
-                })}>读取当前标签</button>
+              <div className="settings-inner"><p>绑定与该 iPhone 上的 Shadowrocket 代理对应的授权刷新链接。</p>
                 <form onSubmit={event => { event.preventDefault(); void perform(async () => {
-                  await window.desktop.addLink(country, linkLabel, selector, cooldown, linkDevice);
-                  setLinkLabel(''); return '刷新标签已绑定。';
+                  await window.desktop.addLink(country, linkLabel, refreshUrl, cooldown, linkDevice);
+                  setRefreshUrl(''); setLinkLabel(''); return '刷新链接已加密绑定。';
                 }); }}>
-                  <label>已识别标签<select value={selector} required onChange={event => setSelector(event.target.value)}>
-                    <option value="">选择标签</option>{selectors.map(value => <option key={value} value={value}>标签 {value.slice(0, 8)}</option>)}</select></label>
+                  <label>授权刷新链接<input type="password" autoComplete="off" required value={refreshUrl}
+                    onChange={event => setRefreshUrl(event.target.value)}/></label>
                   <label>显示名称<input required value={linkLabel} onChange={event => setLinkLabel(event.target.value)}/></label>
                   <label>对应 iPhone<select value={linkDevice} required onChange={event => setLinkDevice(event.target.value)}>
                     <option value="">选择手机</option>{data.devices.map(device => <option key={device.id} value={device.id}>{device.label} · {deviceVersion(device)}</option>)}</select></label>
                   <label>冷却时间（秒）<input type="number" min={0} max={3600} value={cooldown} onChange={event => setCooldown(Number(event.target.value))}/></label>
-                  <button className="primary" disabled={pending || !selector || !linkDevice}>绑定刷新链接</button>
+                  <button className="primary" disabled={pending || !refreshUrl.trim() || !linkDevice}>绑定刷新链接</button>
                 </form>
               </div>
               <div className="link-list">{data.links.map(link => <div key={link.id}>
                 <div><strong>{link.label}</strong>{link.lastCheck && <div>{refreshCheckText(link.lastCheck)}</div>}</div>
                 <span>{data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}</span>
-                <span className="tag">{link.pending_verification ? '待核实' : link.job_id ? '占用中' : link.ready_after * 1000 > Date.now()
+                <span className="tag">{link.pending_verification ? '待核实' : !link.configured ? '待配置' : link.job_id ? '占用中' : link.ready_after * 1000 > Date.now()
                   ? `冷却至 ${clock(new Date(link.ready_after * 1000).toISOString())}` : '空闲'}</span>
-                {Boolean(link.pending_verification && !link.job_id) &&
-                  <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
-                    await window.desktop.verifyLink(country, link.id);
-                    return '已读回授权页面的可刷新状态。';
-                  })}>核实状态</button>}
                 <button className="text-button" disabled={pending || !!link.job_id || link.pending_verification}
                   aria-label={`编辑 ${link.label}`} onClick={() => setEditingLink(link)}>编辑</button>
                 <button className="text-button" disabled={pending || !!link.job_id || link.pending_verification || link.ready_after * 1000 > Date.now()}

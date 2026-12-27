@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from vinted_automation.actions.google_signup import (
+    EmailVerificationCheckpoint,
+    _complete_vinted_registration,
     _find_vinted_form_control,
     _google_mailbox,
     _vinted_email_signup_form,
@@ -15,6 +17,21 @@ from vinted_automation.actions.google_signup import (
 
 
 class Task3RegistrationRouteTests(unittest.TestCase):
+    def test_acceptance_stops_before_retrieving_or_submitting_email_code(self):
+        client = MagicMock()
+        client.stop_at_email_verification = True
+        client.source.return_value = ('<App><Text visible="true" label="Email verification"/>'
+                                      '<Text visible="true" label="Enter verification code"/></App>')
+        run = MagicMock()
+        with patch("vinted_automation.actions.google_signup.acquire_email_verification_code") as receive, \
+             patch("vinted_automation.actions.google_signup.submit_email_verification_code") as submit:
+            with self.assertRaises(EmailVerificationCheckpoint):
+                _complete_vinted_registration(run, client, store_password=None, account_index=1,
+                                              action_id="vinted.google_register", account_row=3)
+        receive.assert_not_called()
+        submit.assert_not_called()
+        self.assertTrue(run.record_evidence.call_args.args[1]["email_verification_visible"])
+
     def test_unexpected_failure_creates_diagnostic_step_and_is_reraised(self):
         from vinted_automation.runner import execute_action
 

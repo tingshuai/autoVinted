@@ -2,9 +2,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from vinted_automation.actions.environment_refresh import (
-    ChromeRefresh, NEW_DEVICE_XPATH, WindowsChromeRefresh, run,
+    ChromeRefresh, DesktopRefresh, NEW_DEVICE_XPATH, WindowsChromeRefresh, run,
 )
 from vinted_automation.actions.errors import HumanRequired
+from vinted_automation.wda import WDAError
 
 
 class FakeRun:
@@ -71,6 +72,25 @@ class FakeBrowser:
 
 
 class EnvironmentRefreshTests(unittest.TestCase):
+    def test_desktop_refresh_runs_with_proxy_on_and_stops_before_amg_without_confirmation(self):
+        client = FakeWDA("local")
+        observe = Mock()
+
+        def refresh():
+            self.assertEqual(client.proxy, "1")
+            return {"state": "unknown", "cooldown": 0}
+
+        with self.assertRaises(WDAError):
+            run(FakeRun(), wda_url="http://127.0.0.1:4723", udid="device", device_id="device",
+                browser=DesktopRefresh(refresh, observe), client_factory=lambda _: client)
+        observe.assert_called_once_with("pending", 0)
+        self.assertEqual(client.taps, 0)
+
+    def test_desktop_verified_receipt_preserves_provider_cooldown(self):
+        observe = Mock()
+        refresh = DesktopRefresh(lambda: {"state": "verified", "cooldown": 73}, observe)
+        self.assertTrue(refresh.reload_existing())
+        self.assertEqual([c.args for c in observe.call_args_list], [("pending", 0), ("verified", 73)])
     def test_invalid_assigned_refresh_tab_stops_before_opening_the_proxy(self):
         browser = WindowsChromeRefresh(selector="a" * 64, observe=Mock())
         browser.last_result = {"page_loaded": True, "link_valid": False, "service_error_notice_present": True}

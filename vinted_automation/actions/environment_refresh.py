@@ -365,6 +365,32 @@ class WindowsChromeRefresh:
             state["link_valid"] and state["ip_changed"] and state["old_new_ipv6_distinct"])
 
 
+class DesktopRefresh:
+    """Wait for the Electron worker's sanitized receipt after enabling the proxy."""
+
+    def __init__(self, execute, observe):
+        self.execute = execute
+        self.observe = observe
+        self.last_result = {"verification_mode": "desktop_background", "refresh_request_sent": None}
+
+    def reload_existing(self) -> bool:
+        self.observe("pending", 0)
+        receipt = self.execute()
+        state, seconds = receipt.get("state"), receipt.get("cooldown")
+        if type(seconds) is not int or not 0 <= seconds <= 604800:
+            raise WDAError("桌面刷新回执无效，需核实供应商结果")
+        self.last_result["cooldown_seconds_remaining"] = seconds
+        if state == "verified":
+            self.observe("verified", seconds)
+            self.last_result.update(ip_changed=True, link_valid=True, refresh_request_sent=True)
+            return True
+        if state == "not-sent":
+            self.observe("not-sent", seconds)
+            self.last_result["ip_changed"] = False
+            raise WDAError("刷新服务未开始换 IP，请核对链接或等待服务冷却")
+        raise WDAError("桌面端未取得明确的换 IP 回执，请核实供应商结果")
+
+
 class ChromeAutomationPermissionError(WDAError):
     pass
 
@@ -500,7 +526,10 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
         client.quit()
         client = None
 
-        with run.step("Reuse matching open IP refresh tab", target="authorized Chrome tab",
+        desktop_refresh = isinstance(browser, DesktopRefresh)
+        with run.step("Refresh through the desktop worker and verify its result" if desktop_refresh else
+                      "Reuse matching open IP refresh tab",
+                      target="authorized desktop refresh link" if desktop_refresh else "authorized Chrome tab",
                       metadata={"action_id": "environment.refresh", "phase": "ip_refresh",
                                 "url_query_recorded": False}) as sid:
             try:

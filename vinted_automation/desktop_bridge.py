@@ -103,6 +103,8 @@ def _recover_recorder(store, run_id):
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as recorder, recorder:
         recorder.execute("BEGIN IMMEDIATE")
         row = recorder.execute("SELECT status,result_code FROM test_runs WHERE id=?", (run_id,)).fetchone()
+        if row and row[0] == "passed" and row[1] == "email_verification_checkpoint":
+            return "passed", "已到达 Vinted 邮箱验证页（初步验收）"
         if row and row[0] in TERMINAL and row[1] != "desktop_worker_interrupted":
             return row[0], "已从 Recorder 核对原任务结果。"
         if row and row[0] == "running":
@@ -140,18 +142,34 @@ def _run_phone(store, request, country):
             raise DesktopReviewRequired("该任务已有运行进程")
         job = store.claimed_job(country, job_id)
         try:
-            result = _execute_phone_job(store, job, country, request.get("mailbox"))
+            result = _execute_phone_job(store, job, country, request.get("mailbox"),
+                                        use_desktop_refresh=request.get("desktop_refresh") is True,
+                                        stop_at_email_verification=request.get("stop_at_email_verification") is True)
         except DesktopReviewRequired as exc:
             result = {"status": "blocked", "detail": str(exc)}
         store.finish(job_id, result["status"], result.get("detail"))
         return result
 
 
-def _execute_phone_job(store, job, country, mailbox):
+def _execute_phone_job(store, job, country, mailbox, *, use_desktop_refresh=False, stop_at_email_verification=False):
     device = next((row for row in _inventory() if row["id"] == job["device"] and row["ready"]), None)
     if device is None:
         raise DesktopReviewRequired("执行前目标 iPhone 的隧道或 XCTest 服务未就绪")
     action = job["action"]
+    background_refresh = None
+    if use_desktop_refresh and action == "environment.refresh":
+        if not job["link"] or not job["link"].get("encrypted_url"):
+            raise DesktopReviewRequired("请先在系统配置保存该 iPhone 的授权刷新链接")
+
+        def background_refresh():
+            _output({"event": "refresh-ip"})
+            try:
+                answer = json.loads(sys.stdin.readline())
+            except (ValueError, OSError) as exc:
+                raise DesktopReviewRequired("未收到桌面端刷新回执") from exc
+            if not isinstance(answer, dict):
+                raise DesktopReviewRequired("桌面端刷新回执格式无效")
+            return answer
     review_name, review_email = (store.mobile_review_identity(country, job["id"], device["id"])
                                  if action == "vinted.account_review" else (None, None))
     appeal_subject = (store.appeal_receipt_subject(country, job["id"])
@@ -187,6 +205,9 @@ def _execute_phone_job(store, job, country, mailbox):
                 return store.record_appeal_opened(country, job["id"], run_id, appeal_subject["shop_name"], notice_at)
             return store.record_appeal_receipt(country, job["id"], run_id, appeal_subject["shop_name"], notice_at)
 
+        options = {"desktop_refresh": background_refresh} if background_refresh else {}
+        if stop_at_email_verification and action == "vinted.google_register":
+            options["stop_at_email_verification"] = True
         result = execute_action(
             action, udid=device["udid"], account=account, desktop_device=True,
             google_account_source="desktop", account_row=binding.slot if binding else None,
@@ -195,7 +216,7 @@ def _execute_phone_job(store, job, country, mailbox):
             review_shop_name=review_name, review_email=review_email,
             on_review_result=reviewed if review_name else None,
             review_requires_verified_email=bool(job.get("review_candidate")), appeal_subject=appeal_subject,
-            on_appeal_result=appeal_verified if appeal_subject else None)
+            on_appeal_result=appeal_verified if appeal_subject else None, **options)
     finally:
         active_account.reset(scope)
     detail = result.get("page") or result.get("result")
@@ -303,7 +324,8 @@ def dispatch(store, request):
     if command == "release-appeal-handoff":
         return store.release_appeal_handoff(country, request["id"])
     if command == "claim":
-        return store.claim(request["devices"], int(time.time()))
+        return store.claim(request["devices"], int(time.time()),
+                           configured_refresh_only=request.get("configured_refresh_only") is True)
     if command == "recover-interrupted":
         return _recover_interrupted(store, set(request["activeJobs"]))
     if command == "cancel-queued":
@@ -320,7 +342,8 @@ def dispatch(store, request):
     if command == "list-tabs":
         return _select_refresh_tab()
     if command == "add-link":
-        return store.add_link(country, request["label"], request["selector"], request["cooldown"], request["device"])
+        return store.add_link(country, request["label"], request["selector"], request["cooldown"], request["device"],
+                              encrypted_url=request.get("encrypted_url"))
     if command == "update-link":
         return store.update_link(country, request["id"], request["label"], request["cooldown"], request["device"])
     if command == "remove-link":
@@ -342,7 +365,8 @@ def main():
     try:
         directory = Path(os.environ.get("AUTOVINTED_IOS_DATA", codex_data_dir() / "autovinted-ios"))
         store = DesktopStore(directory / "business.sqlite3")
-        result = dispatch(store, json.load(sys.stdin))
+        request = json.loads(sys.stdin.readline()) if os.environ.get("AUTOVINTED_REFRESH_PIPE") == "1" else json.load(sys.stdin)
+        result = dispatch(store, request)
         _output({"ok": True, "result": result})
         return 0
     except DesktopReviewRequired as exc:

@@ -123,7 +123,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    refresh_selector: str | None = None, desktop_device: bool = False,
                    on_refresh_state=None, review_shop_name: str | None = None,
                    review_email: str | None = None, on_review_result=None, review_requires_verified_email=False,
-                   appeal_subject=None, on_appeal_result=None):
+                   appeal_subject=None, on_appeal_result=None, desktop_refresh=None,
+                   stop_at_email_verification=False):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
     if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
@@ -183,7 +184,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
 
             if action_id == "environment.refresh":
                 browser = None
-                if browser_mode == "cua":
+                if desktop_refresh is not None:
+                    browser = environment_refresh.DesktopRefresh(desktop_refresh, on_refresh_state)
+                elif browser_mode == "cua":
                     browser = environment_refresh.CUARefreshAck()
                 elif browser_mode == "windows-uia":
                     browser = environment_refresh.WindowsChromeRefresh(selector=refresh_selector,
@@ -194,7 +197,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                    amg_api_url=lease.amg_api_url)
                 _verify_ios_version(action_run, lease)
                 action_run.finish("passed", result_code="action_passed",
-                                  summary="Proxy enabled, authorized IP tab refreshed, and AMG one-tap action checked.")
+                                  summary="Proxy enabled, authorized refresh verified, and AMG one-tap action checked.")
                 return {"status": "passed", **result}
 
             with action_run.step("Create target iOS automation session", target=bundle_id,
@@ -254,6 +257,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             else:
                 if action_id == "vinted.google_register" and resume_registration and account_row is None:
                     raise ValueError("Resuming Task 3 requires the explicit --account-row")
+                options = {"stop_at_email_verification": True} if stop_at_email_verification else {}
                 result = action_fn(action_run, client, account_index=account_index, account=account,
                                    use_existing_google_account=use_existing_google_account,
                                    intent="register" if action_id == "vinted.google_register" else "login",
@@ -263,7 +267,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                    account_row=account_row,
                                    accept_terms_authorized=(accept_terms_authorized or
                                        action_id == "vinted.google_register"),
-                                   mailbox_code=mailbox_code)
+                                   mailbox_code=mailbox_code, **options)
             if action_id == "vinted.account_review" and result["account_status"] == "已封禁":
                 try:
                     _capture_safe_blocked_screenshot(client, action_run, action_run.run_id, require_ban_notice=True)
@@ -282,6 +286,16 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}
+        except google_signup.EmailVerificationCheckpoint:
+            preserve = True
+            _verify_ios_version(action_run, lease)
+            screenshot_path = _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
+            if not screenshot_path:
+                raise WDAError("Could not obtain evidence of the Vinted email verification page")
+            action_run.finish("passed", result_code="email_verification_checkpoint",
+                              summary="Reached Vinted email verification. The acceptance run stopped before reading or submitting a code.")
+            return {"status": "passed", "run_id": action_run.run_id,
+                    "page": "已到达 Vinted 邮箱验证页（初步验收）", "screenshot_path": screenshot_path}
         except HumanRequired as exc:
             preserve = True
             if lease:
