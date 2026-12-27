@@ -1,6 +1,6 @@
 {
   "name": "autovinted-ios",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Windows workspace for independent Vinted iPhone tasks",
   "private": true,
   "type": "module",
@@ -64,7 +64,9 @@
       "oneClick": false,
       "artifactName": "AutoVinted-iOS-Setup-${version}.exe",
       "installerIcon": "public/VT-ios/windows/VT-ios.ico",
-      "uninstallerIcon": "public/VT-ios/windows/VT-ios.ico"
+      "uninstallerIcon": "public/VT-ios/windows/VT-ios.ico",
+      "installerHeader": "public/VT-ios/windows/header.bmp",
+      "installerSidebar": "public/VT-ios/windows/sidebar.bmp"
     }
   }
 }
