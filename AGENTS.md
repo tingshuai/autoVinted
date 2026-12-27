@@ -16,6 +16,7 @@ These AGENTS.md instructions replace all previously provided AGENTS.md instructi
 
 # 本项目最高优先级默认操作语义
 
+- **产品简称：**「bit 版」（`bit版`）指 `D:\work\workspace\VintedDesktop` 的 AutoVinted-bit 参考桌面端，该仓库只读。「iOS 版」（`ios版`）指 `D:\work\workspace\autoVinted` 中由 `codex/windows-ios-automation` 分支维护的 AutoVinted-iOS 桌面端，用于运行 iPhone 上的 Vinted 流程。
 - **独立产品分支隔离（本项目最高语义）：**`codex/windows-ios-automation` 是 AutoVinted-iOS 独立产品分支。该分支的提交与推送仅更新 `origin/codex/windows-ios-automation`。禁止通过合并、变基、挑拣、以主分支为目标的 PR 或其他方式将该分支内容带入 `origin/master` 或任何其他主分支。本条优先于通用 Git 集成默认规则。保留分支历史，禁止强推覆盖远端历史。
 - **禁止更新 iOS 系统（本项目最高语义）：**任何项目任务、能力验证或排障都不得发起、下载、安装、确认或自动触发 iOS 系统更新；不得进入“软件更新”页面执行更新，也不得把系统更新作为修复手段。任务开始时只读记录目标 iPhone 当前 iOS 版本；结束时再次只读核验版本完全一致。遇到系统更新提示时不点“更新”“现在安装”或“今晚更新”，保持原状态并转到任务所需的其他页面；若无法安全绕开则停止并报告。App Store 更新单个应用与 iOS 系统更新是不同操作，任务一仅允许按已定义流程安装 Vinted App。
 - **Windows iOS 流程改造授权：**用户明确要求在 `codex/windows-ios-automation` 分支把独立 iOS 任务改造为 Windows 运行。本分支该项任务允许采用 Windows Appium/XCUITest、RemoteXPC 和设备上已签名安装的 WDA；这项明确授权仅覆盖本分支的 Windows 迁移，不改变其他任务默认在 Mac 使用 WDA 真机直连的规则。Windows 不安装或启动 Xcode，不自动重签/安装 WDA；需要签名时再走已授权 Mac 工具链。仍必须遵守上一条 iOS 系统更新禁止项。

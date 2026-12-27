@@ -2,7 +2,9 @@
 
 ## 范围
 
-本应用由 `autoVinted` 的 `codex/windows-ios-automation` 分支维护。AutoVinted-bit 的工作台概念、三列导入、邮箱服务与公开会员复查作为参照。产品标识使用原 VT 标志及 iOS 字样，桌面窗口、安装包、托盘与网页资源使用 `desktop_app/public/VT-ios`。
+本文所称 **iOS 版**（`ios版`）是 `D:\work\workspace\autoVinted` 中由 `codex/windows-ios-automation` 分支维护的 AutoVinted-iOS，用于运行 iPhone 上的 Vinted 流程。**bit 版**（`bit版`）是 `D:\work\workspace\VintedDesktop` 中作为只读参考的 AutoVinted-bit 桌面端。
+
+工作台概念、三列导入、邮箱服务与公开会员复查参照 bit 版。产品标识使用原 VT 标志及 iOS 字样，桌面窗口、安装包、托盘与网页资源使用 `desktop_app/public/VT-ios`。
 
 安装向导的横幅和侧栏沿用原 Windows 安装资源的尺寸与版式，使用现有 VT iOS 标志。安装包默认选用适合各尺寸的 `VT-ios.ico`，品牌资源目录同时提供保留 iOS 字样的 `full-ios.ico` 和整套预览。
 
