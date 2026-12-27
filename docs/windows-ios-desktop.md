@@ -169,6 +169,8 @@
 
 0.1.28 的六步验收 `e53467f5-cf3f-4387-b065-3840f67af1da` 通过。打包工作台编辑合成绑定后，冷却截止时间、链接标识和最近一次核实结果均保持一致。冷却结束并确认移除后，绑定从本机工作台及另一客户端的同步列表消失。138 项 Python 回归、2 项导入测试、打包工作台和独立 PostgreSQL 刷新状态服务通过。现场控制工具可读到 iPhone 11 的 iOS 18.5，系统版本前后一致。授权刷新标签数仍为零。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0128/AutoVinted-iOS-Setup-0.1.28.exe`。
 
+0.1.28 原位升级验收 `af9400e5-e554-4eff-b2f8-89bbbdcf4cdd` 的五步通过。使用 NSIS 安装包将本机测试安装从 0.1.21 升级到 0.1.28，原有安装目录和 iOS 版 Windows 产品标识保持一致。使用隔离的合成数据副本，升级前后核对了 24 个邮箱账号、4 个导入批次、1 个历史任务、30 条公开复查结果和 1 条复查计划。旧 Recorder 的一条测试运行及步骤仍可读回，SQLite 外键检查通过。升级后两套已安装应用可同时打开，原版维持在独立测试登录页。原版安装文件、Windows 注册项和参考仓库的工作区状态及已有修改文件均比对一致。证据保存在 `D:/CodexData/CodexDownloads/autovinted-ios-installed-upgrade-0128`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。
