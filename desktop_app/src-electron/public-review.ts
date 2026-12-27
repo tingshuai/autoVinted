@@ -6,6 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 /** Inspect only Vinted's public members search, in a fresh, signed-out partition. */
 export async function reviewPublicMember(country: Country, username: string) {
+  username = username.trim();
+  if (!username) throw new Error('需要已核实的店铺名才能进行公开复查');
   const target = new URL(`https://${countries[country][1]}/member/general/search`);
   target.searchParams.set('search_text', username);
   const browser = new BrowserWindow({
@@ -18,9 +20,20 @@ export async function reviewPublicMember(country: Country, username: string) {
   contents.session.setPermissionRequestHandler((_web, _permission, decide) => decide(false));
   contents.on('will-redirect', (event, url) => { if (new URL(url).origin !== target.origin) event.preventDefault(); });
   contents.on('will-navigate', (event, url) => { if (new URL(url).origin !== target.origin) event.preventDefault(); });
+  let responseStatus: number | undefined;
+  contents.on('did-navigate', (_event, _url, status) => { responseStatus = status; });
   const timeout = setTimeout(() => { if (!browser.isDestroyed()) browser.destroy(); }, 30000);
   try {
-    await browser.loadURL(target.href);
+    try {
+      await browser.loadURL(target.href);
+    } catch {
+      if (responseStatus === undefined || responseStatus < 400) {
+        throw new Error('Vinted 官网公开搜索未能加载');
+      }
+    }
+    if (responseStatus !== undefined && responseStatus >= 400) {
+      throw new Error(`Vinted 官网公开搜索返回 HTTP ${responseStatus}，结果待复核`);
+    }
     for (let attempt = 0; attempt < 22; attempt++) {
       const current = new URL(contents.getURL());
       if (current.origin !== target.origin || current.pathname !== target.pathname ||
@@ -29,6 +42,7 @@ export async function reviewPublicMember(country: Country, username: string) {
       }
       const result = await contents.executeJavaScript(`({
         names: [...document.querySelectorAll('[data-testid="user-search-grid-item--title"] [data-testid="profile-username"]')]
+          .filter(element => element.getClientRects().length > 0)
           .map(element => element.textContent.trim()),
         empty: [...document.querySelectorAll('h1,h2,h3,p,[data-testid]')].some(element =>
           /^(No members found|Aucun membre trouvé|Keine Mitglieder gefunden|Nessun utente trovato|No se han encontrado miembros)$/i.test(element.textContent.trim())

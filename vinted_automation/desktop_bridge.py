@@ -44,12 +44,15 @@ def _inventory():
             continue
         ready, reason = False, "当前 Windows 真机驱动尚未验证该 iOS 版本"
         if version == "18.5":
+            reason = "RemoteXPC 隧道未注册"
             try:
                 with urlopen(f"http://127.0.0.1:43000/remotexpc/tunnels/{udid}?waitMs=200", timeout=1) as response:
-                    ready = bool(json.load(response).get("address"))
+                    tunnel = json.load(response)
+                if tunnel.get("address"):
+                    ready = "com.apple.dt.testmanagerd.remote" in (tunnel.get("services") or {})
+                    reason = "XCTest 服务已就绪" if ready else "隧道已注册，XCTest 开发服务未就绪"
             except (OSError, ValueError):
                 pass
-            reason = "隧道已注册" if ready else "RemoteXPC 隧道未注册"
         devices.append({"id": _device_key(udid), "udid": udid, "ios": version,
                         "label": f"iPhone {index}", "ready": ready, "reason": reason})
     return devices
@@ -70,7 +73,7 @@ def _run_phone(store, request, country):
     job = request["job"]
     device = next((row for row in _inventory() if row["id"] == job["device"] and row["ready"]), None)
     if device is None:
-        raise DesktopReviewRequired("执行前目标 iPhone 或其 RemoteXPC 隧道已失去连接")
+        raise DesktopReviewRequired("执行前目标 iPhone 的隧道或 XCTest 服务未就绪")
     action = job["action"]
     binding = (AccountBinding(store, country, job["account_id"], action, request.get("mailbox"),
                               f"no-reply@{SITES[country].removeprefix('www.')}")

@@ -242,7 +242,7 @@ function App() {
               </form>
             </section>
             <section className="panel settings"><div className="section-head"><h2><RefreshCw size={18}/> 刷新链接</h2></div>
-              <div className="settings-inner"><p>在 Chrome 选中已授权的刷新标签，再读取并绑定。</p>
+              <div className="settings-inner"><p>在 Chrome 显示已授权的刷新标签。多台 iPhone 各用一个 Chrome 窗口，再读取并绑定。</p>
                 <button disabled={pending} onClick={() => void perform(async () => {
                   const found = await window.desktop.listTabs(); setSelectors(found); setSelector(found[0] ?? '');
                   return found.length ? `已识别 ${found.length} 个刷新标签。` : '未找到可核实的授权标签。';

@@ -3,9 +3,27 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 from vinted_automation.desktop_account import AccountBinding
+from vinted_automation.desktop_bridge import _inventory
 from vinted_automation.desktop_store import DesktopReviewRequired, DesktopStore
+
+
+class DesktopInventoryTests(unittest.TestCase):
+    def test_registered_tunnel_without_developer_service_is_not_queueable(self):
+        phones = [{"udid": "phone1", "osVersion": "18.5"}, {"udid": "phone2", "osVersion": "18.5"}]
+        first, second = MagicMock(), MagicMock()
+        first.__enter__.return_value.read.return_value = '{"address":"fd00::1","services":{}}'
+        second.__enter__.return_value.read.return_value = (
+            '{"address":"fd00::2","services":{"com.apple.dt.testmanagerd.remote":{"port":123}}}'
+        )
+        with patch("vinted_automation.desktop_bridge._windows_device_inventory", return_value=phones), \
+             patch("vinted_automation.desktop_bridge.urlopen", side_effect=[first, second]):
+            not_ready, ready = _inventory()
+        self.assertFalse(not_ready["ready"])
+        self.assertIn("XCTest", not_ready["reason"])
+        self.assertTrue(ready["ready"])
 
 
 @unittest.skipUnless(os.name == "nt", "The desktop store uses Windows DPAPI")
@@ -82,3 +100,22 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(self.store.account(account_id, "GB")["registration_state"], "confirmed")
         with self.store.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM public_reviews").fetchone()[0], 4)
+
+    def test_unverified_scheduled_review_keeps_the_last_verified_result(self):
+        account_id = self.archive(["first@example.test"])["ids"][0]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        binding.update(binding.slot, store_name="fixture", store_password=None,
+                       expected_store_password=None, device_number=None, expected_device_number=None)
+        self.store.save_review("GB", account_id, {"state": "visible"})
+        now = 4_000_000_000
+        pending = self.store.next_review(now)
+        self.store.record_scheduled_review(pending["id"], {"state": "unverified"})
+        self.assertIn('"visible"', self.store.snapshot("GB")["accounts"][0]["review_result"])
+        next_pending = self.store.next_review(now)
+        self.assertNotEqual(next_pending["id"], pending["id"])
+        self.store.record_scheduled_review(next_pending["id"], {"state": "not-found"})
+        self.assertIn('"not-found"', self.store.snapshot("GB")["accounts"][0]["review_result"])
+        with self.store.connection() as db:
+            row = db.execute("SELECT state,result FROM public_reviews WHERE id=?", (pending["id"],)).fetchone()
+        self.assertEqual(row["state"], "done")
+        self.assertIn('"unverified"', row["result"])

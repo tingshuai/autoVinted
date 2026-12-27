@@ -13,6 +13,7 @@ $element = [Windows.Automation.AutomationElement]
 $documentCondition = New-Object Windows.Automation.PropertyCondition($element::AutomationIdProperty, 'RootWebArea')
 $tabCondition = New-Object Windows.Automation.PropertyCondition($element::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem)
 $reloadCondition = New-Object Windows.Automation.PropertyCondition($element::ClassNameProperty, 'ReloadButton')
+$windowCondition = New-Object Windows.Automation.PropertyCondition($element::ClassNameProperty, 'Chrome_WidgetWin_1')
 $result = @{
     page_loaded = $false
     link_valid = $false
@@ -27,6 +28,13 @@ $result = @{
     refresh_request_sent = $false
     cooldown_wait_seconds = 0
     outcome = 'not_found'
+}
+
+function Get-ChromeWindows {
+    $processIds = @(Get-Process chrome -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    if ($processIds.Count -eq 0) { return }
+    $element::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $windowCondition) |
+        Where-Object { $_.Current.ProcessId -in $processIds -and !$_.Current.IsOffscreen }
 }
 
 function Get-AuthorizedSelector($page) {
@@ -83,33 +91,23 @@ function Get-PageState($page) {
     return ($addresses -join '|')
 }
 
-function Invoke-Refresh {
-    $windows = @(Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } |
-        ForEach-Object { $element::FromHandle($_.MainWindowHandle) })
-    $window = $null
-    foreach ($candidate in $windows) {
-        if (Find-Page $candidate) { $window = $candidate; break }
-    }
-    if (!$window) {
-        foreach ($candidate in $windows) {
-            $tabs = @($candidate.FindAll($descendants, $tabCondition) | Where-Object {
-                $_.Current.ClassName -eq 'Tab' -and $_.Current.Name -match 'IP|changeip|更换'
-            })
-            foreach ($tab in $tabs) {
-                $selection = $null
-                if (!$tab.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) { continue }
-                $selection.Select()
-                for ($attempt = 0; $attempt -lt 8; $attempt++) {
-                    if (Find-Page $candidate) { $window = $candidate; break }
-                    Start-Sleep -Milliseconds 250
-                }
-                if ($window) { break }
-            }
-            if ($window) { break }
+function Select-RefreshTab($window) {
+    $tabs = @($window.FindAll($descendants, $tabCondition) | Where-Object {
+        $_.Current.ClassName -eq 'Tab' -and $_.Current.Name -match 'IP|changeip|更换'
+    })
+    foreach ($tab in $tabs) {
+        $selection = $null
+        if (!$tab.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) { continue }
+        $selection.Select()
+        for ($attempt = 0; $attempt -lt 8; $attempt++) {
+            if (Find-Page $window) { return $true }
+            Start-Sleep -Milliseconds 250
         }
     }
-    if (!$window) { return }
+    return $false
+}
 
+function Invoke-PageRefresh($window) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $readyDeadline = 60
     $before = ''
@@ -161,26 +159,44 @@ function Invoke-Refresh {
     $result.outcome = 'result_timeout'
 }
 
+function Invoke-RefreshInWindow($window, [switch]$SelectTab) {
+    $handle = $window.Current.NativeWindowHandle
+    if (!$handle) { return $false }
+    $mutex = New-Object Threading.Mutex($false, "Local\AutoVinted-iOS-ChromeRefresh-$handle")
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne([TimeSpan]::FromMinutes(15)) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { $result.outcome = 'chrome_busy'; return $true }
+        if (!(Find-Page $window) -and (!$SelectTab -or !(Select-RefreshTab $window))) { return $false }
+        Invoke-PageRefresh $window
+        return $true
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
 if ($ListSelectors) {
-    $selectors = @(Get-Process chrome -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowHandle -ne 0 } |
-        ForEach-Object { $element::FromHandle($_.MainWindowHandle).FindAll($descendants, $documentCondition) } |
+    $selectors = @(Get-ChromeWindows |
+        ForEach-Object { $_.FindAll($descendants, $documentCondition) } |
         ForEach-Object { Get-AuthorizedSelector $_ } | Sort-Object -Unique)
     ConvertTo-Json -InputObject $selectors -Compress
     exit
 }
 
-$mutex = New-Object Threading.Mutex($false, 'Local\AutoVinted-iOS-ChromeRefresh')
-$held = $false
 try {
-    try { $held = $mutex.WaitOne([TimeSpan]::FromMinutes(15)) }
-    catch [Threading.AbandonedMutexException] { $held = $true }
-    if ($held) { Invoke-Refresh }
-    else { $result.outcome = 'chrome_busy' }
+    $windows = @(Get-ChromeWindows)
+    $handled = $false
+    foreach ($window in $windows) {
+        if ((Find-Page $window) -and (Invoke-RefreshInWindow $window)) { $handled = $true; break }
+    }
+    if (!$handled -and !$TargetSelector) {
+        foreach ($window in $windows) {
+            if (Invoke-RefreshInWindow $window -SelectTab) { break }
+        }
+    }
 } catch {
     $result.outcome = 'chrome_accessibility_failed'
-} finally {
-    if ($held) { $mutex.ReleaseMutex() }
-    $mutex.Dispose()
 }
 $result | ConvertTo-Json -Compress

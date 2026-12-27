@@ -303,5 +303,7 @@ class DesktopStore:
                 return
             raw = json.dumps(result, ensure_ascii=False)
             db.execute("UPDATE public_reviews SET state='done',result=? WHERE id=?", (raw, review_id))
-            db.execute("UPDATE accounts SET review_result=? WHERE id=? AND shop_name=?",
-                       (raw, row["account_id"], row["username"]))
+            db.execute("""UPDATE accounts SET review_result=? WHERE id=? AND shop_name=?
+                          AND (? OR review_result IS NULL
+                               OR json_extract(review_result,'$.state')='unverified')""",
+                       (raw, row["account_id"], row["username"], result.get("state") in {"visible", "not-found"}))
