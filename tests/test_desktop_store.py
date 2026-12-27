@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from vinted_automation.desktop_account import AccountBinding
-from vinted_automation.desktop_bridge import _inventory, _verify_refresh_link
+from vinted_automation.desktop_bridge import _inventory, _verify_refresh_link, dispatch
 from vinted_automation.desktop_store import DesktopReviewRequired, DesktopStore
 
 
@@ -108,7 +108,7 @@ class DesktopStoreTests(unittest.TestCase):
         with self.assertRaises(DesktopReviewRequired):
             self.store.enqueue("FR", "environment.refresh", [], link_id=link_a)
         with self.assertRaises(DesktopReviewRequired):
-            self.store.enqueue("GB", "vinted.reinstall", [], link_id=link_a)
+            self.store.enqueue("GB", "vinted.reinstall", [], first, link_id=link_a)
         job_a, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_a)
         job_b, = self.store.enqueue("GB", "environment.refresh", [], link_id=link_b)
         self.assertEqual(self.store.enqueue("GB", "environment.refresh", [], link_id=link_a), [])
@@ -121,6 +121,52 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual((claimed_a["id"], claimed_a["device"], claimed_a["link"]["id"]), (job_a, first, link_a))
         self.store.finish(job_b, "blocked", "Test B stopped before refreshing")
         self.assertEqual(self.store.claimed_job("GB", job_a)["link"]["id"], link_a)
+
+    def test_reinstall_is_deduplicated_per_phone_and_never_reassigned(self):
+        first, second = "a" * 24, "b" * 24
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.reinstall", [])
+        job_a, = self.store.enqueue("GB", "vinted.reinstall", [], first)
+        job_b, = self.store.enqueue("GB", "vinted.reinstall", [], second)
+        self.assertEqual(self.store.enqueue("FR", "vinted.reinstall", [], first), [])
+        self.assertEqual(self.store.claim([second], 100)["id"], job_b)
+        self.assertIsNone(self.store.claim([second], 101))
+        self.assertEqual(self.store.claim([first, second], 102)["id"], job_a)
+
+    def test_password_maintenance_uses_the_requested_phone_and_keeps_shared_number_order(self):
+        first, second = "a" * 24, "b" * 24
+        ids = self.archive(["first@example.test", "second@example.test"])["ids"]
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET shop_name='verified-shop-' || id")
+            db.execute("""INSERT INTO jobs(id,country,action,account_id,status,created_at)
+                          VALUES ('old-unassigned','GB','vinted.password_number',?,'queued','2026-12-27')""", (ids[0],))
+        self.assertIsNone(self.store.claim([first, second], 100))
+        self.assertEqual(self.store.snapshot("GB")["jobs"][0]["status"], "blocked")
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.password_number", [ids[0]])
+        job_a, = self.store.enqueue("GB", "vinted.password_number", [ids[0]], first)
+        job_b, = self.store.enqueue("GB", "vinted.password_number", [ids[1]], second)
+        self.assertEqual(self.store.claim([second], 101)["id"], job_b)
+        self.assertIsNone(self.store.claim([first], 102))
+        self.store.finish(job_b, "blocked", "fixture")
+        self.assertEqual(self.store.claim([first], 103)["id"], job_a)
+
+    def test_legacy_blocked_job_evidence_is_scoped_to_the_job_country_and_a_png(self):
+        job, = self.store.enqueue("GB", "vinted.reinstall", [], "a" * 24)
+        self.store.claim(["a" * 24], 100)
+        self.store.bind_recorder(job, "5a01a260-e611-48e7-b690-b6a401c341bc")
+        self.store.finish(job, "blocked", "fixture")
+        png = self.path.parent / "fixture.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        with patch("vinted_automation.desktop_bridge.blocked_evidence_path", return_value=png) as locate:
+            self.assertTrue(dispatch(self.store, {"command": "snapshot", "country": "GB"})["jobs"][0]["has_evidence"])
+            with self.assertRaises(DesktopReviewRequired):
+                dispatch(self.store, {"command": "job-evidence", "country": "FR", "id": job})
+            self.assertEqual(dispatch(self.store, {"command": "job-evidence", "country": "GB", "id": job}), str(png.resolve()))
+            locate.assert_called_with("5a01a260-e611-48e7-b690-b6a401c341bc")
+            png.write_bytes(b"not a PNG")
+            with self.assertRaises(DesktopReviewRequired):
+                dispatch(self.store, {"command": "job-evidence", "country": "GB", "id": job})
 
     def test_pending_refresh_blocks_only_its_link_until_the_provider_page_is_read_back(self):
         one, two = "a" * 24, "b" * 24

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell, Tray } from 'electron';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { promises as fs, existsSync, mkdirSync } from 'node:fs';
@@ -199,8 +199,8 @@ localHandler('import', async raw => {
 });
 localHandler('enqueue', (country, action: Action, ids, device, linkId) => {
   if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error('选择有效任务');
-  if (action === 'vinted.account_review' && !devices.some(item => item.id === device && item.ready)) {
-    throw new Error('请选择已就绪且登录对应店铺的 iPhone');
+  if (actions[action].requiresDevice && !devices.some(item => item.id === device && item.ready)) {
+    throw new Error('请选择执行本任务的已就绪 iPhone');
   }
   if (action === 'environment.refresh' && (typeof linkId !== 'string' || !/^[0-9a-f-]{36}$/.test(linkId))) {
     throw new Error('请选择要更新的刷新链接');
@@ -212,6 +212,11 @@ localHandler('enable', (country, id, enabled) => bridge('enable', {
   country: countryCode(country), id: accountIds([id])[0], enabled: enabled === true,
 }));
 localHandler('steps', id => bridge('recorder-steps', { id }));
+localHandler('job-evidence', async (country, id) => {
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择任务');
+  const png = await bridge<string>('job-evidence', { country: countryCode(country), id });
+  if (await shell.openPath(png)) throw new Error('无法打开原始截图，请检查 Windows 的图片查看器');
+});
 localHandler('tabs', () => bridge('list-tabs'));
 localHandler('add-link', (country, label, selector, cooldown, device) => {
   if (typeof label !== 'string' || label.length > 80 || typeof selector !== 'string' || !Number.isInteger(cooldown) ||

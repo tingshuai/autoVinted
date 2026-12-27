@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from stat import S_ISREG
 import subprocess
 import sys
 import time
@@ -15,7 +16,7 @@ from urllib.request import urlopen
 
 from .desktop_account import AccountBinding, active_account
 from .desktop_store import DesktopReviewRequired, DesktopStore, REGISTRATION_ACTIONS
-from .paths import codex_data_dir
+from .paths import blocked_evidence_path, codex_data_dir
 from .wda_bootstrap import _windows_device_inventory, _windows_legacy_xctest_tool
 from .workflow_config import WorkflowResources
 
@@ -131,6 +132,22 @@ def _recorder_steps(run_id):
         return [{key: row[key] for key in ("seq", "action", "status", "duration_ms")} for row in json.load(response)]
 
 
+def _job_evidence(run_id, *, verify_file=False):
+    if not run_id:
+        return None
+    try:
+        path = blocked_evidence_path(run_id)
+        if not S_ISREG(path.lstat().st_mode):
+            return None
+        if verify_file:
+            with path.open("rb") as source:
+                if source.read(8) != b"\x89PNG\r\n\x1a\n":
+                    return None
+        return path
+    except (OSError, ValueError):
+        return None
+
+
 def _verify_refresh_link(store, country, link_id):
     from .actions.environment_refresh import WindowsChromeRefresh
     from .wda import WDAError
@@ -157,7 +174,11 @@ def dispatch(store, request):
     if country not in SITES:
         raise DesktopReviewRequired("请选择受支持的 Vinted 国家")
     if command == "snapshot":
-        return store.snapshot(country)
+        snapshot = store.snapshot(country)
+        for job in snapshot["jobs"]:
+            job["has_evidence"] = (job["status"] in {"blocked", "failed"}
+                                   and _job_evidence(job["recorder_id"]) is not None)
+        return snapshot
     if command == "inventory":
         return [{key: value for key, value in row.items() if key != "udid"} for row in _inventory()]
     if command == "archive":
@@ -181,6 +202,11 @@ def dispatch(store, request):
         return _run_phone(store, request, country)
     if command == "recorder-steps":
         return _recorder_steps(request["id"])
+    if command == "job-evidence":
+        path = _job_evidence(store.failed_job_run(country, request["id"]), verify_file=True)
+        if path is None:
+            raise DesktopReviewRequired("该任务没有可打开的原始截图")
+        return str(path.resolve())
     if command == "list-tabs":
         return _select_refresh_tab()
     if command == "add-link":

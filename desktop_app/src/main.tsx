@@ -35,7 +35,8 @@ function App() {
   const [search, setSearch] = useState('');
   const [accountStatus, setAccountStatus] = useState('');
   const [action, setAction] = useState<Action>('vinted.google_register');
-  const [reviewDevice, setReviewDevice] = useState('');
+  const [accountDevice, setAccountDevice] = useState('');
+  const [reinstallDevice, setReinstallDevice] = useState('');
   const [refreshLink, setRefreshLink] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
@@ -93,7 +94,8 @@ function App() {
     setData(empty);
     setCountry(value);
     setSelected([]);
-    setReviewDevice('');
+    setAccountDevice('');
+    setReinstallDevice('');
     setRefreshLink('');
     setAccountStatus('');
     setNotice('');
@@ -110,17 +112,20 @@ function App() {
       [String(row.id), row.email, row.shop_name, row.device_number, row.filename].some(value => value?.toLowerCase().includes(query)));
   });
   const selectedRows = data.accounts.filter(item => selected.includes(item.id) && item.enabled);
+  const readyDevices = data.devices.filter(device => device.ready);
   const reviewingInApp = action === 'vinted.account_review';
+  const requiresAccountDevice = actions[action].requiresDevice;
   const canEnqueue = selectedRows.length > 0 && (!reviewingInApp || (country === 'GB' && selectedRows.length === 1 &&
-    Boolean(selectedRows[0].shop_name) && data.devices.some(device => device.id === reviewDevice && device.ready)));
+    Boolean(selectedRows[0].shop_name))) && (!requiresAccountDevice || readyDevices.some(device => device.id === accountDevice));
   const counts = {
-    ready: data.devices.filter(device => device.ready).length,
+    ready: readyDevices.length,
     queued: data.jobs.filter(item => item.status === 'queued').length,
     running: data.jobs.filter(item => item.status === 'running').length,
     completed: data.jobs.filter(item => item.status === 'passed').length,
   };
   const focusedJob = data.jobs.find(item => item.id === job?.id) || job;
   const selectedRefresh = data.links.find(link => link.id === refreshLink && link.assigned_device);
+  const selectedReinstall = readyDevices.find(device => device.id === reinstallDevice);
 
   return <div className="workspace">
     <aside className="sidebar">
@@ -158,32 +163,35 @@ function App() {
               </article>)}</div> : <p className="empty">暂无通过 USBMUX 识别的 iPhone</p>}
           </section>
           <section className="panel"><div className="section-head"><h2><ListTodo size={18}/> 独立任务</h2></div>
-            <div className="task-options">{actionKeys.map(id => id === 'environment.refresh' ?
-              <article className="task task-refresh" key={id}>
-                <div><strong>{actions[id].label}</strong><p>{actions[id].hint}</p></div>
-                <div className="refresh-controls">
-                  <select aria-label="环境更新刷新链接" value={selectedRefresh?.id || ''} onChange={event => setRefreshLink(event.target.value)}>
-                    <option value="">选择已绑定的链接</option>
-                    {data.links.filter(link => link.assigned_device).map(link => <option value={link.id} key={link.id}>
-                      {link.label} · {data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}
-                    </option>)}
-                  </select>
-                  <button disabled={pending || !selectedRefresh} onClick={() => void perform(async () => {
-                    if (!selectedRefresh) return;
-                    const jobs = await window.desktop.enqueue(country, id, [], undefined, selectedRefresh.id);
-                    return jobs.length ? `${selectedRefresh.label} 已加入队列。` : `${selectedRefresh.label} 已有待运行或正在运行的任务。`;
-                  })}>更新所选链接</button>
-                </div>
-              </article> : <article className="task" key={id}>
-              <div><strong>{actions[id].label}</strong><p>{actions[id].hint}</p></div>
-              <button disabled={pending} onClick={() => {
-                if (actions[id].account) { setAction(id); setView('accounts'); }
-                else void perform(async () => {
-                  await window.desktop.enqueue(country, id, []);
-                  return `${actions[id].label}已加入队列。`;
-                });
-              }}>{actions[id].account ? '选账号' : '排队'}</button>
-            </article>)}</div>
+            <div className="task-options">{actionKeys.map(id => {
+              const task = actions[id];
+              const refreshTask = id === 'environment.refresh';
+              const target = refreshTask ? selectedRefresh : selectedReinstall;
+              return <article className={task.account ? 'task' : 'task task-with-target'} key={id}>
+                <div><strong>{task.label}</strong><p>{task.hint}</p></div>
+                {task.account ? <button disabled={pending} onClick={() => {
+                  setAction(id); setAccountDevice(''); setView('accounts');
+                }}>选账号</button> : <div className="task-target-controls">
+                  {refreshTask ?
+                    <select aria-label="环境更新刷新链接" value={selectedRefresh?.id || ''} onChange={event => setRefreshLink(event.target.value)}>
+                      <option value="">选择已绑定的链接</option>
+                      {data.links.filter(link => link.assigned_device).map(link => <option value={link.id} key={link.id}>
+                        {link.label} · {data.devices.find(device => device.id === link.assigned_device)?.label || '设备待连接'}
+                      </option>)}
+                    </select> :
+                    <select aria-label="重装用 iPhone" value={selectedReinstall?.id || ''} onChange={event => setReinstallDevice(event.target.value)}>
+                      <option value="">选择要重装的 iPhone</option>
+                      {readyDevices.map(device => <option value={device.id} key={device.id}>{device.label} · iOS {device.ios}</option>)}
+                    </select>}
+                  <button disabled={pending || !target} onClick={() => void perform(async () => {
+                    if (!target) return;
+                    const jobs = await window.desktop.enqueue(country, id, [], refreshTask ? undefined : target.id,
+                      refreshTask ? target.id : undefined);
+                    return jobs.length ? `${target.label} 已加入队列。` : `${target.label} 已有待运行或正在运行的任务。`;
+                  })}>{refreshTask ? '更新所选链接' : '排队重装'}</button>
+                </div>}
+              </article>;
+            })}</div>
           </section>
           <section className="panel"><div className="section-head"><h2>任务队列</h2>
             <button disabled={pending || !counts.queued} onClick={() => void perform(async () => {
@@ -216,18 +224,19 @@ function App() {
             <div className="spacer"/>
             <button disabled={pending || !selectedRows.length || !data.xinlan} onClick={() => void perform(() =>
               window.desktop.syncXinlan(country, selectedRows.map(row => row.id)))}>同步心蓝</button>
-            <select aria-label="选择任务" value={action} onChange={e => { setAction(e.target.value as Action); setReviewDevice(''); }}>
+            <select aria-label="选择任务" value={action} onChange={e => { setAction(e.target.value as Action); setAccountDevice(''); }}>
               {actionKeys.filter(id => actions[id].account).map(id => <option key={id} value={id}
                 disabled={id === 'vinted.account_review' && country !== 'GB'}>{actions[id].label}</option>)}
             </select>
-            {reviewingInApp && <select aria-label="复查用 iPhone" value={reviewDevice} onChange={e => setReviewDevice(e.target.value)}>
+            {requiresAccountDevice && <select aria-label={reviewingInApp ? '复查用 iPhone' : '密码与编号用 iPhone'}
+              value={accountDevice} onChange={e => setAccountDevice(e.target.value)}>
               <option value="">选择已登录对应店铺的 iPhone</option>
-              {data.devices.filter(device => device.ready).map(device => <option key={device.id} value={device.id}>
+              {readyDevices.map(device => <option key={device.id} value={device.id}>
                 {device.label} · iOS {device.ios}</option>)}
             </select>}
             <button className="primary" disabled={pending || !canEnqueue} onClick={() => void perform(async () => {
               const jobs = await window.desktop.enqueue(country, action, selectedRows.map(row => row.id),
-                reviewingInApp ? reviewDevice : undefined);
+                requiresAccountDevice ? accountDevice : undefined);
               return `新增 ${jobs.length} 项任务。`;
             })}>加入队列</button>
           </div>
@@ -314,6 +323,9 @@ function App() {
       <div className="detail-body"><h3>{actions[focusedJob.action].label}</h3><p>{statusLabels[focusedJob.status]}</p>
         {focusedJob.detail && <p>{focusedJob.detail}</p>}
         {focusedJob.recorder_id && <p className="run-id">{focusedJob.recorder_id}</p>}
+        {focusedJob.has_evidence && <button disabled={pending} onClick={() => void perform(async () => {
+          await window.desktop.openJobEvidence(country, focusedJob.id);
+        })}>查看原始截图</button>}
         {steps.length ? <ol className="steps">{steps.map(step => <li key={step.seq}><span>{step.action}</span>
           <small>{step.status}{step.duration_ms == null ? '' : ` · ${step.duration_ms} ms`}</small></li>)}</ol>
           : <p>暂无步骤记录</p>}

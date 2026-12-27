@@ -8,6 +8,7 @@ const api: Desktop = {
   cancelQueue: country => ipcRenderer.invoke('ios:cancel', country),
   enable: (country, id, enabled) => ipcRenderer.invoke('ios:enable', country, id, enabled),
   steps: id => ipcRenderer.invoke('ios:steps', id),
+  openJobEvidence: (country, id) => ipcRenderer.invoke('ios:job-evidence', country, id),
   connectXinlan: (region, uid, sign) => ipcRenderer.invoke('ios:xinlan-connect', region, uid, sign),
   syncXinlan: (country, ids) => ipcRenderer.invoke('ios:xinlan-sync', country, ids),
   review: (country, id) => ipcRenderer.invoke('ios:public-review', country, id),

@@ -6,12 +6,12 @@ export const countries = {
 export type Country = keyof typeof countries;
 
 export const actions = {
-  'vinted.reinstall': { label: '官方重装', hint: '从 App Store 重装 Vinted', account: false },
-  'environment.refresh': { label: '更新环境', hint: '核对代理、刷新链接和 AMG 备份', account: false },
-  'vinted.google_register': { label: 'App 注册', hint: '在 Vinted App 注册所选账号', account: true },
-  'vinted.safari_register': { label: 'Safari 注册', hint: '在 Safari 隐身模式注册所选账号', account: true },
-  'vinted.password_number': { label: '密码与编号', hint: '维护所选账号及 AMG 当前备份', account: true },
-  'vinted.account_review': { label: 'App 账号复查', hint: '核对指定 iPhone 当前登录的店铺和支付服务商', account: true },
+  'vinted.reinstall': { label: '官方重装', hint: '从 App Store 重装 Vinted', account: false, requiresDevice: true },
+  'environment.refresh': { label: '更新环境', hint: '核对代理、刷新链接和 AMG 备份', account: false, requiresDevice: false },
+  'vinted.google_register': { label: 'App 注册', hint: '在 Vinted App 注册所选账号', account: true, requiresDevice: false },
+  'vinted.safari_register': { label: 'Safari 注册', hint: '在 Safari 隐身模式注册所选账号', account: true, requiresDevice: false },
+  'vinted.password_number': { label: '密码与编号', hint: '维护所选账号及 AMG 当前备份', account: true, requiresDevice: true },
+  'vinted.account_review': { label: 'App 账号复查', hint: '核对指定 iPhone 当前登录的店铺和支付服务商', account: true, requiresDevice: true },
 } as const;
 export type Action = keyof typeof actions;
 export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
@@ -24,7 +24,7 @@ export type Account = {
 export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
   recorder_id: string | null; detail: string | null; device: string | null; link_id: string | null;
-  status: JobStatus; started_at: string | null; ended_at: string | null; pending_verification?: boolean };
+  status: JobStatus; started_at: string | null; ended_at: string | null; pending_verification?: boolean; has_evidence?: boolean };
 export type Link = { id: string; label: string; ready_after: number; result: string | null;
   device: string | null; job_id: string | null; assigned_device: string | null; pending_verification: boolean };
 export type Batch = { id: number; filename: string; created_at: string; count: number };
@@ -40,6 +40,7 @@ export interface Desktop {
   cancelQueue(country: Country): Promise<void>;
   enable(country: Country, id: number, enabled: boolean): Promise<void>;
   steps(id: string): Promise<Step[]>;
+  openJobEvidence(country: Country, jobId: string): Promise<void>;
   connectXinlan(region: Region, uid: string, sign: string): Promise<void>;
   syncXinlan(country: Country, ids: number[]): Promise<string>;
   review(country: Country, id: number): Promise<{ state: 'visible' | 'not-found'; checkedAt: string }>;

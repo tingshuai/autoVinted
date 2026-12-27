@@ -21,6 +21,23 @@ async function waitForValue(read, timeout, failure) {
   throw new Error(failure);
 }
 
+async function openReviewEvidence(electron, page, runId) {
+  await electron.evaluate(({ shell }) => {
+    globalThis.openedFixtureEvidence = null;
+    shell.openPath = async file => { globalThis.openedFixtureEvidence = file; return ''; };
+  });
+  await page.getByRole('button', { name: '工作台', exact: true }).click();
+  await page.getByRole('row').filter({ hasText: 'App 账号复查' }).getByRole('button', { name: '查看', exact: true }).click();
+  await page.getByRole('button', { name: '查看原始截图', exact: true }).click();
+  const opened = await waitForValue(() => electron.evaluate(() => globalThis.openedFixtureEvidence),
+    5000, 'The workbench did not open the original Recorder image.');
+  assert.equal(path.basename(opened), `blocked-${runId}.png`);
+  const png = await fs.readFile(opened);
+  assert.deepEqual(png.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  await page.getByRole('complementary', { name: '任务详情' }).getByRole('button', { name: '关闭', exact: true }).click();
+  return png;
+}
+
 const data = process.env.AUTOVINTED_TEST_DESKTOP_DATA;
 if (!data || !path.isAbsolute(data)) throw new Error('Set AUTOVINTED_TEST_DESKTOP_DATA to an isolated absolute directory.');
 await fs.mkdir(data, { recursive: true });
@@ -122,6 +139,7 @@ try {
           assert.ok(steps.some(step => step.action === 'Verify iOS system version remained unchanged' && step.status === 'passed'));
           assert.equal(db.prepare('SELECT count(*) AS n FROM mobile_reviews').get().n, 0);
           assert.equal(db.prepare("SELECT shop_status FROM accounts WHERE email='fixture@example.test'").get().shop_status, '已注册');
+          await openReviewEvidence(electron, page, job.recorder_id);
           console.log(`The packaged App review reached the real iPhone and stopped without saving an unverified account result. Recorder ${job.recorder_id}`);
         }
       }
@@ -255,6 +273,75 @@ try {
     }
   }
   await page.screenshot({ path: path.join(data, 'workbench.png') });
+  if (process.env.AUTOVINTED_TEST_DESKTOP_EVIDENCE_FIXTURE === '1') {
+    assert.equal(process.env.CODEX_DATA_DIR, path.join(data, 'audit-evidence'));
+    const root = path.join(process.env.CODEX_DATA_DIR, 'vinted-automation', 'evidence');
+    const runId = randomUUID();
+    const jobId = randomUUID();
+    const png = await page.screenshot();
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, `blocked-${runId}.png`), png);
+    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    try {
+      business.prepare(`INSERT INTO jobs(id,country,action,status,created_at,recorder_id)
+                        VALUES (?,'GB','vinted.account_review','blocked',?,?)`)
+        .run(jobId, new Date().toISOString(), runId);
+      assert.deepEqual(await openReviewEvidence(electron, page, runId), png);
+      const crossCountryDenied = await page.evaluate(async id => {
+        try { await window.desktop.openJobEvidence('FR', id); return false; }
+        catch { return true; }
+      }, jobId);
+      assert.ok(crossCountryDenied);
+      console.log('The workbench opened the byte-identical fixture PNG and rejected another country.');
+    } finally {
+      business.close();
+    }
+  }
+  if (process.env.AUTOVINTED_TEST_DESKTOP_MAINTENANCE_ROUTING === '1') {
+    const devices = await page.evaluate(async () => (await window.desktop.snapshot('GB')).devices.filter(device => device.ready));
+    assert.equal(devices.length, 2);
+    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    try {
+      // Reserve both devices in this isolated fixture DB. The maintenance jobs must stay queued.
+      for (const device of devices) {
+        business.prepare(`INSERT INTO jobs(id,country,action,device,status,created_at)
+                          VALUES (?,'GB','vinted.account_review',?,'running',?)`)
+          .run(randomUUID(), device.id, new Date().toISOString());
+      }
+      const reinstallDevice = page.getByRole('combobox', { name: '重装用 iPhone' });
+      const reinstall = page.getByRole('button', { name: '排队重装', exact: true });
+      assert.ok(await reinstall.isDisabled());
+      for (const device of devices) {
+        await reinstallDevice.selectOption(device.id);
+        await reinstall.click();
+        await page.getByRole('status').filter({ hasText: `${device.label} 已加入队列。` }).waitFor();
+      }
+      await reinstall.click();
+      await page.getByRole('status').filter({ hasText: '已有待运行或正在运行的任务。' }).waitFor();
+      await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
+      await page.getByRole('checkbox', { name: '选择 fixture@example.test' }).check();
+      await page.getByRole('combobox', { name: '选择任务' }).selectOption('vinted.password_number');
+      const enqueue = page.getByRole('button', { name: '加入队列', exact: true });
+      assert.ok(await enqueue.isDisabled());
+      await page.getByRole('combobox', { name: '密码与编号用 iPhone' }).selectOption(devices[1].id);
+      await enqueue.click();
+      await page.getByRole('status').filter({ hasText: '新增 1 项任务。' }).waitFor();
+      const maintenance = `action IN ('vinted.reinstall','vinted.password_number')`;
+      const rows = business.prepare(`SELECT action,device,status,recorder_id FROM jobs WHERE ${maintenance} ORDER BY rowid`).all();
+      assert.deepEqual(rows.map(row => [row.action, row.device, row.status, row.recorder_id]), [
+        ['vinted.reinstall', devices[0].id, 'queued', null],
+        ['vinted.reinstall', devices[1].id, 'queued', null],
+        ['vinted.password_number', devices[1].id, 'queued', null],
+      ]);
+      await page.getByRole('button', { name: '工作台', exact: true }).click();
+      await page.getByRole('button', { name: '取消待运行', exact: true }).click();
+      await page.getByRole('status').filter({ hasText: '已取消待运行任务。' }).waitFor();
+      assert.equal(business.prepare(`SELECT count(*) AS n FROM jobs WHERE ${maintenance} AND status='cancelled'`).get().n, 3);
+      console.log('Both maintenance actions retained their selected physical phone. All three jobs were cancelled before execution.');
+    } finally {
+      business.close();
+    }
+  }
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));
   console.log('Desktop branding, import, duplicate prevention, queue, country isolation and independent Recorder verified.');

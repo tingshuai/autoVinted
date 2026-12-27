@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from .actions import account_review, environment_refresh, google_signup, reinstall, safari_register, wlan
 from .actions.errors import HumanRequired
 from .ios_version_guard import assert_ios_version_unchanged
-from .paths import codex_data_dir
+from .paths import blocked_evidence_path
 from .wda import WDAClient, WDAError
 from .workflow_config import WorkflowResources
 from .versioning import action_version
@@ -69,9 +69,8 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str)
             return None
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         image = base64.b64decode(encoded, validate=True)
-        evidence_dir = codex_data_dir() / "vinted-automation" / "evidence"
-        evidence_dir.mkdir(parents=True, exist_ok=True)
-        destination = evidence_dir / f"blocked-{run_id}.png"
+        destination = blocked_evidence_path(run_id)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(image)
         destination.chmod(0o600)
         run.record_evidence(step_id, {"screenshot_saved": True,

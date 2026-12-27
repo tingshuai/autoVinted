@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from uuid import UUID
 
 
 def codex_data_dir() -> Path:
@@ -16,3 +17,7 @@ def codex_data_dir() -> Path:
 
 def codex_downloads_dir() -> Path:
     return codex_data_dir() / "CodexDownloads"
+
+
+def blocked_evidence_path(run_id: str) -> Path:
+    return codex_data_dir() / "vinted-automation" / "evidence" / f"blocked-{UUID(run_id)}.png"

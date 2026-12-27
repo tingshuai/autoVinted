@@ -16,6 +16,7 @@ PHONE_ACTIONS = {
     "vinted.safari_register", "vinted.password_number", "vinted.account_review",
 }
 ACCOUNT_ACTIONS = PHONE_ACTIONS - {"vinted.reinstall", "environment.refresh"}
+DEVICE_SELECTION_ACTIONS = {"vinted.reinstall", "vinted.password_number", "vinted.account_review"}
 REGISTRATION_ACTIONS = {"vinted.google_register", "vinted.safari_register"}
 NETWORK_ACTIONS = REGISTRATION_ACTIONS | {"environment.refresh"}
 TERMINAL = {"passed", "failed", "blocked", "cancelled"}
@@ -213,11 +214,11 @@ class DesktopStore:
     def enqueue(self, country, action, ids, device=None, link_id=None):
         if action not in PHONE_ACTIONS or (action in ACCOUNT_ACTIONS) != bool(ids):
             raise DesktopReviewRequired("所选任务与账号范围不匹配")
-        if action == "vinted.account_review":
-            if country != "GB" or len(ids) != 1:
-                raise DesktopReviewRequired("App 账号复查当前支持单个英国站账号")
+        if action == "vinted.account_review" and (country != "GB" or len(ids) != 1):
+            raise DesktopReviewRequired("App 账号复查当前支持单个英国站账号")
+        if action in DEVICE_SELECTION_ACTIONS:
             if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
-                raise DesktopReviewRequired("请选择已登录所选店铺的 iPhone")
+                raise DesktopReviewRequired("请选择要执行本任务的 iPhone")
         elif device is not None:
             raise DesktopReviewRequired("该任务按关联设备自动分配")
         if link_id is not None and action != "environment.refresh":
@@ -240,9 +241,12 @@ class DesktopStore:
                         raise DesktopReviewRequired("有账号已登记注册或需要复核提交结果")
                     if action in {"vinted.password_number", "vinted.account_review"} and not row["shop_name"]:
                         raise DesktopReviewRequired("此任务需要已核实的店铺名")
-                if db.execute("""SELECT id FROM jobs WHERE country=? AND action=? AND account_id IS ?
+                reinstall_device = device if action == "vinted.reinstall" else None
+                if db.execute("""SELECT id FROM jobs WHERE action=? AND account_id IS ?
+                                 AND (country=? OR ? IS NOT NULL) AND (? IS NULL OR device=?)
                                  AND (? IS NULL OR link_id=?) AND status IN ('queued','running')""",
-                              (country, action, account_id, link_id, link_id)).fetchone():
+                              (action, account_id, country, reinstall_device, reinstall_device,
+                               reinstall_device, link_id, link_id)).fetchone():
                     continue
                 job = str(uuid4())
                 db.execute("""INSERT INTO jobs(id,country,action,account_id,device,link_id,status,created_at)
@@ -258,6 +262,10 @@ class DesktopStore:
             if not free:
                 return None
             for job in db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY rowid").fetchall():
+                if job["action"] in DEVICE_SELECTION_ACTIONS and job["device"] is None:
+                    db.execute("UPDATE jobs SET status='blocked',ended_at=?,detail=? WHERE id=?",
+                               (_now(), "此任务未指定目标 iPhone，请选择设备后重新加入队列", job["id"]))
+                    continue
                 if job["device"] is not None and job["device"] not in free:
                     continue
                 account_id = job["account_id"]
@@ -311,6 +319,12 @@ class DesktopStore:
     def bind_recorder(self, job_id, run_id):
         with self.connection(write=True) as db:
             db.execute("UPDATE jobs SET recorder_id=? WHERE id=? AND status='running'", (run_id, job_id))
+
+    def failed_job_run(self, country, job_id):
+        with self.connection() as db:
+            row = db.execute("SELECT recorder_id FROM jobs WHERE id=? AND country=? AND status IN ('blocked','failed')",
+                             (job_id, country)).fetchone()
+        return row["recorder_id"] if row else None
 
     def mobile_review_name(self, country, job_id, device):
         with self.connection() as db:

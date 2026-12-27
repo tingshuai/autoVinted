@@ -73,9 +73,9 @@ main { padding: 23px 24px 32px; display: grid; gap: 16px; align-content: start; 
 .task-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 12px 15px; }
 .task { border: 1px solid #e3ebe5; padding: 10px; border-radius: 7px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .task p { margin-top: 3px; font-size: 13px; }
-.task-refresh { display: grid; align-content: center; }
-.refresh-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.refresh-controls select { flex: 1 1 130px; min-width: 0; max-width: 100%; }
+.task-with-target { display: grid; align-content: center; }
+.task-target-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.task-target-controls select { flex: 1 1 130px; min-width: 0; max-width: 100%; }
 .empty { padding: 17px 15px; min-height: 50px; }
 .tag { display: inline-block; background: #edf2ef; color: #315549; border-radius: 5px; padding: 3px 7px; font-size: 13px; white-space: nowrap; }
 .tag.success, .tag.passed { color: #125d3e; background: #dff0e5; }
