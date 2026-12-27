@@ -19,7 +19,8 @@ export type Account = {
   id: number; email: string; enabled: number; filename: string; created_at: string;
   shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
   xinlan_group: string | null; payment_method: string | null; review_result: string | null;
-  mobile_reviewed_at: string | null;
+  mobile_reviewed_at: string | null; registration_ui_submitted_at: string | null;
+  first_ban_detected_at: string | null;
 };
 export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;

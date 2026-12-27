@@ -1,9 +1,13 @@
+import base64
 from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from vinted_automation.actions.account_review import run, username_key
 from vinted_automation.actions.errors import HumanRequired
+from vinted_automation.runner import _capture_safe_blocked_screenshot
 
 
 def button(name):
@@ -24,6 +28,24 @@ def contact(title, value, state):
 
 
 class MobileAccountReviewTests(TestCase):
+    def test_ban_screenshot_preserves_original_only_when_the_notice_remains_visible(self):
+        image = b"\x89PNG\r\n\x1a\noriginal"
+        client = Mock()
+        client.request.return_value = {"value": base64.b64encode(image).decode()}
+        client.source.side_effect = [
+            f'<tree>{label("Your account is blocked", visible=False)}{label("Password")}</tree>',
+            f'<tree>{label("Your account is blocked")}</tree>',
+        ]
+        recorder = Mock(step=Mock(return_value=nullcontext("evidence-step")))
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "outside-proof.png"
+            with patch("vinted_automation.runner.blocked_evidence_path", return_value=path):
+                self.assertIsNone(_capture_safe_blocked_screenshot(client, recorder, "fixture", require_ban_notice=True))
+                self.assertFalse(path.exists())
+                self.assertEqual(_capture_safe_blocked_screenshot(client, recorder, "fixture", require_ban_notice=True), str(path))
+                self.assertEqual(path.read_bytes(), image)
+        client.request.assert_called_once()
+
     def test_profile_and_current_wallet_disclosure_are_verified_before_returning_a_provider(self):
         client = Mock()
         client.source.side_effect = [

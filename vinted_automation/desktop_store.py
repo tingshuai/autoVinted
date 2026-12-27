@@ -21,6 +21,14 @@ REGISTRATION_ACTIONS = {"vinted.google_register", "vinted.safari_register"}
 NETWORK_ACTIONS = REGISTRATION_ACTIONS | {"environment.refresh"}
 TERMINAL = {"passed", "failed", "blocked", "cancelled"}
 PRIVATE_FIELDS = {"shop_email_password", "shop_password", "two_factor_auth", "login_credentials", "recovery_email"}
+_JOB_CAN_SHOW_EVIDENCE = """(
+    j.status IN ('blocked','failed') OR (
+        j.status='passed' AND j.action='vinted.account_review' AND EXISTS (
+            SELECT 1 FROM mobile_reviews m WHERE m.run_id=j.recorder_id
+            AND m.account_id=j.account_id AND m.account_status='已封禁'
+        )
+    )
+)"""
 
 
 class DesktopReviewRequired(ValueError):
@@ -67,6 +75,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     fields TEXT NOT NULL, credentials BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
     shop_name TEXT, device_number TEXT UNIQUE, registration_state TEXT NOT NULL DEFAULT 'new',
     shop_status TEXT NOT NULL DEFAULT '未注册', xinlan_group TEXT, review_result TEXT,
+    registration_ui_submitted_at TEXT,
     UNIQUE(country, email)
 );
 CREATE TABLE IF NOT EXISTS refresh_links (
@@ -93,6 +102,7 @@ CREATE TABLE IF NOT EXISTS mobile_reviews (
     run_id TEXT NOT NULL UNIQUE, checked_at TEXT NOT NULL,
     account_status TEXT, payment_method TEXT
 );
+CREATE INDEX IF NOT EXISTS mobile_reviews_account ON mobile_reviews(account_id,id);
 """
 
 
@@ -110,6 +120,9 @@ class DesktopStore:
             fields = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
             if "execution_tracked" not in fields:
                 db.execute("ALTER TABLE jobs ADD COLUMN execution_tracked INTEGER NOT NULL DEFAULT 0")
+            fields = {row["name"] for row in db.execute("PRAGMA table_info(accounts)")}
+            if "registration_ui_submitted_at" not in fields:
+                db.execute("ALTER TABLE accounts ADD COLUMN registration_ui_submitted_at TEXT")
 
     @contextmanager
     def connection(self, *, write=False):
@@ -172,16 +185,20 @@ class DesktopStore:
             accounts = [dict(row) for row in db.execute(
                 """SELECT a.id,a.email,a.enabled,a.shop_name,a.device_number,a.registration_state,
                           a.shop_status,a.xinlan_group,a.review_result,a.fields,i.filename,i.created_at,
+                          a.registration_ui_submitted_at,
                           (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id
-                           ORDER BY id DESC LIMIT 1) AS mobile_reviewed_at
+                           ORDER BY id DESC LIMIT 1) AS mobile_reviewed_at,
+                          (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id AND account_status='已封禁'
+                           ORDER BY id LIMIT 1) AS first_ban_detected_at
                    FROM accounts a JOIN imports i ON i.id=a.import_id WHERE a.country=? ORDER BY a.id DESC""",
                 (country,))]
             for row in accounts:
                 fields = json.loads(row.pop("fields"))
                 row["payment_method"] = fields.get("payment_method")
             jobs = [dict(row) for row in db.execute(
-                """SELECT id,action,account_id,status,started_at,ended_at,recorder_id,detail,device,link_id
-                   FROM jobs WHERE country=? ORDER BY rowid DESC LIMIT 250""", (country,))]
+                f"""SELECT id,action,account_id,status,started_at,ended_at,recorder_id,detail,device,link_id,
+                           {_JOB_CAN_SHOW_EVIDENCE} AS can_show_evidence
+                    FROM jobs j WHERE country=? ORDER BY rowid DESC LIMIT 250""", (country,))]
             links = [dict(row) for row in db.execute(
                 """SELECT l.id,l.label,l.ready_after,l.result,l.assigned_device,j.device,j.id AS job_id,
                           (j.id IS NULL AND COALESCE(json_extract(l.result,'$.status')='pending',0)) AS pending_verification
@@ -333,9 +350,10 @@ class DesktopStore:
         with self.connection(write=True) as db:
             db.execute("UPDATE jobs SET recorder_id=? WHERE id=? AND status='running'", (run_id, job_id))
 
-    def failed_job_run(self, country, job_id):
+    def evidence_job_run(self, country, job_id):
         with self.connection() as db:
-            row = db.execute("SELECT recorder_id FROM jobs WHERE id=? AND country=? AND status IN ('blocked','failed')",
+            row = db.execute(f"""SELECT recorder_id FROM jobs j WHERE id=? AND country=?
+                                 AND {_JOB_CAN_SHOW_EVIDENCE}""",
                              (job_id, country)).fetchone()
         return row["recorder_id"] if row else None
 

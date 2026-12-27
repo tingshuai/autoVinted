@@ -250,7 +250,7 @@ def dispatch(store, request):
     if command == "snapshot":
         snapshot = store.snapshot(country)
         for job in snapshot["jobs"]:
-            job["has_evidence"] = (job["status"] in {"blocked", "failed"}
+            job["has_evidence"] = (bool(job.pop("can_show_evidence"))
                                    and _job_evidence(job["recorder_id"]) is not None)
         return snapshot
     if command == "inventory":
@@ -277,7 +277,7 @@ def dispatch(store, request):
     if command == "recorder-steps":
         return _recorder_steps(request["id"])
     if command == "job-evidence":
-        path = _job_evidence(store.failed_job_run(country, request["id"]), verify_file=True)
+        path = _job_evidence(store.evidence_job_run(country, request["id"]), verify_file=True)
         if path is None:
             raise DesktopReviewRequired("该任务没有可打开的原始截图")
         return str(path.resolve())

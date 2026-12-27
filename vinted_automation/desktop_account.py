@@ -52,6 +52,14 @@ class AccountBinding:
                           WHERE id=? AND country=? AND registration_state='new'""",
                        (self.account_id, self.country))
 
+    def record_submission(self):
+        occurred = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.store.connection(write=True) as db:
+            db.execute("""UPDATE accounts SET registration_ui_submitted_at=?
+                          WHERE id=? AND country=? AND registration_state='review'
+                          AND registration_ui_submitted_at IS NULL""",
+                       (occurred, self.account_id, self.country))
+
     def read_code(self, email):
         from .desktop_mail import desktop_code
         if email and email.strip().casefold() == self.read()["email"]:
@@ -121,3 +129,8 @@ active_account: ContextVar[AccountBinding | None] = ContextVar("desktop_account"
 def mark_registration_attempt():
     if binding := active_account.get():
         binding.mark_submitted()
+
+
+def record_registration_submission():
+    if binding := active_account.get():
+        binding.record_submission()

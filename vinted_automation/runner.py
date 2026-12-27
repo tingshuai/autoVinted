@@ -52,11 +52,14 @@ def _verify_ios_version(run, lease):
         })
 
 
-def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str) -> str | None:
+def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str, *,
+                                     require_ban_notice=False) -> str | None:
     """Save the original diagnostic image outside the repository."""
     if client is None or not client.session_id:
         return None
-    with run.step("Capture an original screenshot of the blocked page",
+    step_name = ("Capture an original screenshot of the account ban notice" if require_ban_notice
+                 else "Capture an original screenshot of the blocked page")
+    with run.step(step_name,
                   target="iPhone diagnostic screenshot",
                   metadata={"page_text_recorded": False, "screenshot_added_to_database": False,
                             "screenshot_redacted": False}) as step_id:
@@ -67,8 +70,13 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str)
             run.record_evidence(step_id, {"screenshot_saved": False,
                                           "reason": "accessibility_tree_unreadable"})
             return None
+        if require_ban_notice and not account_review.has_visible_ban_notice(root):
+            run.record_evidence(step_id, {"screenshot_saved": False, "reason": "ban_notice_no_longer_visible"})
+            return None
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         image = base64.b64decode(encoded, validate=True)
+        if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("The original iPhone screenshot was not a PNG")
         destination = blocked_evidence_path(run_id)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(image)
@@ -225,6 +233,11 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                    accept_terms_authorized=(accept_terms_authorized or
                                        action_id == "vinted.google_register"),
                                    mailbox_code=mailbox_code)
+            if action_id == "vinted.account_review" and result["account_status"] == "已封禁":
+                try:
+                    _capture_safe_blocked_screenshot(client, action_run, action_run.run_id, require_ban_notice=True)
+                except (OSError, ValueError, WDAError):
+                    pass
             _verify_ios_version(action_run, lease)
             if action_id == "vinted.account_review":
                 with action_run.step("Save the verified mobile account review to the desktop business database"):

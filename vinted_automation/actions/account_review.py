@@ -53,8 +53,11 @@ def profile_username_from_image(client, binary, expected):
 
 
 def _visible(client):
-    return [node for node in ET.fromstring(client.source()).iter()
-            if node.get("visible") in {"true", "1"}]
+    return _visible_nodes(ET.fromstring(client.source()))
+
+
+def _visible_nodes(root):
+    return [node for node in root.iter() if node.get("visible") in {"true", "1"}]
 
 
 def _labels(node):
@@ -106,6 +109,10 @@ def _notices(nodes):
     return {_ACCOUNT_NOTICES[label.rstrip(".!。")]
             for node in nodes if node.tag in {"XCUIElementTypeStaticText", "XCUIElementTypeAlert"}
             for label in _labels(node) if label.rstrip(".!。") in _ACCOUNT_NOTICES}
+
+
+def has_visible_ban_notice(root):
+    return "已封禁" in _notices(_visible_nodes(root))
 
 
 def _wallet_provider(nodes):

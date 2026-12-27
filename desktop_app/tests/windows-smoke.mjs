@@ -23,13 +23,15 @@ async function waitForValue(read, timeout, failure) {
   throw new Error(failure);
 }
 
-async function openReviewEvidence(electron, page, runId) {
+async function openReviewEvidence(electron, page, runId, status = '待处理') {
   await electron.evaluate(({ shell }) => {
     globalThis.openedFixtureEvidence = null;
     shell.openPath = async file => { globalThis.openedFixtureEvidence = file; return ''; };
   });
   await page.getByRole('button', { name: '工作台', exact: true }).click();
-  await page.getByRole('row').filter({ hasText: 'App 账号复查' }).getByRole('button', { name: '查看', exact: true }).click();
+  await page.getByRole('row').filter({ hasText: 'App 账号复查' })
+    .filter({ has: page.getByRole('cell', { name: status, exact: true }) })
+    .getByRole('button', { name: '查看', exact: true }).click();
   await page.getByRole('button', { name: '查看原始截图', exact: true }).click();
   const opened = await waitForValue(() => electron.evaluate(() => globalThis.openedFixtureEvidence),
     5000, 'The workbench did not open the original Recorder image.');
@@ -296,6 +298,34 @@ try {
       }, jobId);
       assert.ok(crossCountryDenied);
       console.log('The workbench opened the byte-identical fixture PNG and rejected another country.');
+    } finally {
+      business.close();
+    }
+  }
+  if (process.env.AUTOVINTED_TEST_DESKTOP_BAN_EVIDENCE === '1') {
+    const jobId = randomUUID();
+    const runId = randomUUID();
+    const root = path.join(process.env.CODEX_DATA_DIR, 'vinted-automation', 'evidence');
+    const png = await page.screenshot();
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, `blocked-${runId}.png`), png);
+    const business = new DatabaseSync(path.join(data, 'business.sqlite3'));
+    try {
+      const account = business.prepare("SELECT id FROM accounts WHERE country='GB' AND email=?").get('fixture@example.test').id;
+      const detectedAt = '2026-12-27T10:42:00+00:00';
+      business.prepare("UPDATE accounts SET shop_status='已封禁' WHERE id=?").run(account);
+      business.prepare(`INSERT INTO jobs(id,country,action,account_id,status,created_at,recorder_id)
+                        VALUES (?,'GB','vinted.account_review',?,'passed',?,?)`).run(jobId, account, detectedAt, runId);
+      business.prepare(`INSERT INTO mobile_reviews(account_id,run_id,checked_at,account_status)
+                        VALUES (?,?,?,'已封禁')`).run(account, runId, detectedAt);
+      await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
+      const row = page.getByRole('row').filter({ hasText: 'fixture@example.test' });
+      await row.getByText('首次发现封禁', { exact: true }).waitFor();
+      business.prepare('UPDATE accounts SET registration_ui_submitted_at=? WHERE id=?')
+        .run('2026-12-27T10:30:00+00:00', account);
+      await row.getByText('首次发现封禁 · 距提交约 12 分钟', { exact: true }).waitFor();
+      assert.deepEqual(await openReviewEvidence(electron, page, runId, '已完成'), png);
+      console.log('The account shows its first verified ban and elapsed time, and a completed review opens its original evidence.');
     } finally {
       business.close();
     }

@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -264,8 +265,15 @@ class DesktopStoreTests(unittest.TestCase):
         safari = AccountBinding(self.store, "GB", account_id, "vinted.safari_register")
         self.assertNotEqual(binding.checkpoint_path(binding.slot), safari.checkpoint_path(safari.slot))
         binding.mark_submitted()
+        self.assertIsNone(binding.read()["registration_ui_submitted_at"])
         with self.assertRaises(DesktopReviewRequired):
             self.store.enqueue("GB", "vinted.safari_register", [account_id])
+        start = datetime(2026, 12, 27, 3, 14, tzinfo=timezone.utc)
+        with patch("vinted_automation.desktop_account.datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [start, datetime(2026, 12, 27, 3, 35, tzinfo=timezone.utc)]
+            binding.record_submission()
+            safari.record_submission()
+        self.assertEqual(binding.read()["registration_ui_submitted_at"], start.isoformat())
         with self.assertRaises(DesktopReviewRequired):
             binding.update(binding.slot + 1, store_name="fixture", store_password=None,
                            expected_store_password=None, device_number=None, expected_device_number=None)
@@ -332,3 +340,27 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertEqual(rows[account_id]["shop_status"], "待验证手机号")
         self.assertEqual(rows[account_id]["payment_method"], "MongoPay")
         self.assertIsNone(rows[other_id]["payment_method"])
+
+    def test_first_mobile_ban_keeps_its_time_and_reuses_the_bound_evidence(self):
+        account_id, = self.archive(["first@example.test"])["ids"]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        binding.update(binding.slot, store_name="demo.shop", store_password=None, expected_store_password=None,
+                       device_number=None, expected_device_number=None)
+        phone = "a" * 24
+        first_notice = "2026-12-27T10:30:00+00:00"
+        second_notice = "2026-12-27T12:00:00+00:00"
+        for timestamp in (first_notice, second_notice):
+            job, = self.store.enqueue("GB", "vinted.account_review", [account_id], phone)
+            self.store.claim([phone], 100)
+            self.store.bind_recorder(job, timestamp)
+            with patch("vinted_automation.desktop_store._now", return_value=timestamp):
+                self.store.record_mobile_review("GB", job, "demo.shop", timestamp, "已封禁", None)
+            self.store.finish(job, "passed", None)
+            self.assertEqual(self.store.evidence_job_run("GB", job), timestamp)
+            self.assertIsNone(self.store.evidence_job_run("FR", job))
+        self.store.save_review("GB", account_id, {"state": "visible"})
+        row, = self.store.snapshot("GB")["accounts"]
+        self.assertEqual(row["first_ban_detected_at"], first_notice)
+        self.assertEqual(row["mobile_reviewed_at"], second_notice)
+        self.assertEqual(row["shop_status"], "已封禁")
+        self.assertIsNone(row["registration_ui_submitted_at"])

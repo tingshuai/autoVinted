@@ -26,7 +26,7 @@ from ..wda import WDAClient, WDAError
 from ..localization import _xpath_literal, find_localized, has_localized
 from ..workflow_config import WorkflowResources
 from ..paths import codex_data_dir
-from ..desktop_account import mark_registration_attempt
+from ..desktop_account import mark_registration_attempt, record_registration_submission
 from ..clipboard import copy_text, paste_text
 from .reinstall import _detect_install_sheet
 from .errors import HumanRequired
@@ -379,6 +379,7 @@ def _finish_vinted_username_form(run, client: WDAClient, source: str, *, action_
             mark_registration_attempt()
             client.tap_relative(*position)
             locator = "offline_ocr_exact_phrase"
+        record_registration_submission()
         run.record_evidence(step_id, {"continue_clicked": True, "locator": locator,
                                       "suggestion_value_recorded": False})
     deadline = time.monotonic() + 45
@@ -1483,6 +1484,7 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
             "//XCUIElementTypeButton[@label='Continue' or @name='Continue']", timeout=5)
         mark_registration_attempt()
         client.click(continue_button)
+        record_registration_submission()
     return username
 
 

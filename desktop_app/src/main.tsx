@@ -27,6 +27,18 @@ function reviewLabel(value: string | null) {
   return `${label} · ${clock(review.checkedAt)}`;
 }
 
+function banTiming(account: Account) {
+  if (!account.first_ban_detected_at || !account.registration_ui_submitted_at) return '';
+  const elapsed = Date.parse(account.first_ban_detected_at) - Date.parse(account.registration_ui_submitted_at);
+  if (!Number.isFinite(elapsed) || elapsed < 0) return '';
+  const minutes = Math.floor(elapsed / 60000);
+  if (minutes < 1) return ' · 距提交不足 1 分钟';
+  if (minutes < 60) return ` · 距提交约 ${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return ` · 距提交约 ${hours} 小时 ${minutes % 60} 分钟`;
+  return ` · 距提交约 ${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
+}
+
 function App() {
   const [country, setCountry] = useState<Country>('GB');
   const [view, setView] = useState<View>('workbench');
@@ -249,7 +261,9 @@ function App() {
             <tbody>{filtered.map(row => <tr key={row.id}><td><input type="checkbox" aria-label={`选择 ${row.email}`}
               checked={selected.includes(row.id)} disabled={!row.enabled} onChange={event => checkAccount(row, event.target.checked)}/></td>
               <td>{row.id}</td><td>{row.email}</td><td>{row.shop_name || '—'}</td><td><span className="tag">{row.shop_status}</span>
-                {row.mobile_reviewed_at && <div title={clock(row.mobile_reviewed_at)}>已核对 App 店铺</div>}</td>
+                {row.first_ban_detected_at ? <div title={clock(row.first_ban_detected_at)}>
+                  首次发现封禁{banTiming(row)}</div>
+                  : row.mobile_reviewed_at && <div title={clock(row.mobile_reviewed_at)}>已核对 App 店铺</div>}</td>
               <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td><td>{row.xinlan_group ? '已核对' : '未归组'}</td><td>{row.filename}</td>
               <td>{row.review_result ? <span title={reviewLabel(row.review_result)}>{reviewLabel(row.review_result)}</span> : '—'}
                 {row.shop_name && <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
