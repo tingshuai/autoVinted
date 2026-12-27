@@ -718,6 +718,58 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
   assert.equal(await source.inputValue(),'');
   await page.getByText(/已选 0 个/).waitFor();
   console.log('Exact identifiers, local calendar dates, combined filters, task-to-account navigation and per-page selection verified.');
+
+  const historyAccount = imported.accounts.find(row => row.email === 'fixture@example.test').id;
+  await assert.rejects(page.evaluate(id => window.desktop.accountHistory('FR', id), historyAccount), /找不到该国家/);
+  const historyDatabase = new DatabaseSync(path.join(data, 'business.sqlite3'));
+  let beforeHistory;
+  try {
+    beforeHistory = historyDatabase.prepare('SELECT shop_status,review_result FROM accounts WHERE id=?').get(historyAccount);
+    const addHistory = historyDatabase.prepare(`INSERT INTO public_review_checks(account_id,username,source,checked_at,state,reason)
+      VALUES (?,'past_fixture_member','manual','2026-12-20T00:00:00Z','unverified',?)`);
+    for (let i = 0; i < 25; i++) addHistory.run(historyAccount, `历史测试记录 ${i}`);
+  } finally {
+    historyDatabase.close();
+  }
+  await page.getByRole('combobox', {name:'国家站点'}).selectOption('GB');
+  await page.getByLabel('账号 ID',{exact:true}).fill(String(historyAccount));
+  await page.getByRole('button', {name:'查看 fixture@example.test 的账号记录'}).click();
+  const accountHistory = page.getByRole('dialog', {name:'账号记录'});
+  await accountHistory.getByText('fixture@example.test',{exact:true}).waitFor();
+  if (process.env.AUTOVINTED_TEST_PUBLIC_LIVE !== '1') {
+    await accountHistory.getByRole('heading',{name:/定时公开复查/}).waitFor();
+    await accountHistory.getByText(/HTTP 429/).waitFor();
+  }
+  assert.equal(await accountHistory.getByRole('listitem').count(),24);
+  assert.equal(await accountHistory.getByText('历史测试记录 0',{exact:true}).count(),0);
+  if (process.env.AUTOVINTED_TEST_DESKTOP_BAN_EVIDENCE === '1') {
+    const scoped = await page.evaluate(id => window.desktop.accountHistory('GB',id), historyAccount);
+    const seenBan = scoped.entries.find(entry => entry.kind === 'mobile' && entry.state === '已封禁');
+    assert.ok(seenBan?.has_evidence);
+    await electron.evaluate(({ shell }) => {
+      globalThis.openedFixtureEvidence = null;
+      shell.openPath = async file => { globalThis.openedFixtureEvidence = file; return ''; };
+    });
+    const ban = accountHistory.getByRole('listitem').filter({has:page.getByText('已封禁',{exact:true})});
+    await ban.getByRole('button',{name:'查看原始截图',exact:true}).click();
+    const opened = await waitForValue(() => electron.evaluate(() => globalThis.openedFixtureEvidence), 5000, 'Expected the original account review image.');
+    assert.equal(path.basename(opened), `blocked-${seenBan.recorder_id}.png`);
+  }
+  await accountHistory.getByRole('button',{name:'加载更早记录',exact:true}).click();
+  await accountHistory.getByText('历史测试记录 0',{exact:true}).waitFor();
+  assert.equal(await accountHistory.getByRole('button',{name:'加载更早记录',exact:true}).count(),0);
+  assert.equal(await accountHistory.getByText('历史测试记录 24',{exact:true}).count(),1);
+  assert.doesNotMatch(await accountHistory.innerText(), /example-secret|A synthetic appeal for the original case/);
+  await accountHistory.screenshot({path:path.join(data,'account-history-readback.png')});
+  await accountHistory.getByRole('button',{name:'关闭',exact:true}).click();
+  await accountHistory.waitFor({state:'detached'});
+  const finalHistoryDatabase = new DatabaseSync(path.join(data, 'business.sqlite3'), {readOnly:true});
+  try {
+    assert.deepEqual(finalHistoryDatabase.prepare('SELECT shop_status,review_result FROM accounts WHERE id=?').get(historyAccount),beforeHistory);
+  } finally {
+    finalHistoryDatabase.close();
+  }
+  console.log('The account history read review results, source, failed checks and original evidence, paginated the archive, and preserved current status.');
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));
   console.log('Desktop branding, import, duplicate prevention, queue, country isolation and independent Recorder verified.');

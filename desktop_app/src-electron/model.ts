@@ -17,6 +17,10 @@ export const actions = {
 } as const;
 export type Action = keyof typeof actions;
 export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
+export const jobStatusLabels: Record<JobStatus, string> = {
+  queued: '待运行', running: '运行中', passed: '已完成', failed: '失败', blocked: '待处理', cancelled: '已取消',
+};
+export const publicReviewLabels = { visible: '公开可见', 'not-found': '公开未找到', unverified: '未核实' };
 export type Account = {
   id: number; email: string; enabled: number; import_id: number; filename: string; created_at: string;
   shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
@@ -36,6 +40,17 @@ export const accountCopyFields = {
 export type AccountCopyField = keyof typeof accountCopyFields;
 export type AccountCopyOptions = Pick<Account, 'id' | 'email' | 'filename' | 'shop_name' | 'device_number' | 'shop_status'> & {
   copy_fields: AccountCopyField[];
+};
+export type AccountHistoryKind = 'public' | 'mobile' | 'task';
+export type AccountHistoryCursor = [number, AccountHistoryKind, string];
+export type AccountHistoryEntry = {
+  kind: AccountHistoryKind; event_id: string; happened_at: string; state: string | null;
+  source: 'manual' | 'scheduled' | null; username: string | null; summary: string | null;
+  action: Action | null; payment_method: string | null; job_id: string | null; recorder_id: string | null;
+  has_evidence: boolean;
+};
+export type AccountHistoryPage = {
+  account: Pick<Account, 'id' | 'email'>; entries: AccountHistoryEntry[]; next: AccountHistoryCursor | null;
 };
 export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
@@ -58,6 +73,7 @@ export type EmailImportResult = { added: number; skipped: number; xinlanStatus?:
 export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
   accountCopyOptions(country: Country, id: number): Promise<AccountCopyOptions>;
+  accountHistory(country: Country, id: number, before?: AccountHistoryCursor): Promise<AccountHistoryPage>;
   copyAccountField(country: Country, id: number, field: AccountCopyField): Promise<void>;
   importFile(country: Country): Promise<EmailImportResult | null>;
   importDroppedFile(country: Country, filename: string, contents: ArrayBuffer): Promise<EmailImportResult>;

@@ -277,6 +277,12 @@ def dispatch(store, request):
         return store.account_copy_options(country, request["id"])
     if command == "account-copy-value":
         return store.account_copy_value(country, request["id"], request.get("field"))
+    if command == "account-history":
+        history = store.account_history(country, request["id"], request.get("before"))
+        for entry in history["entries"]:
+            allowed = entry.pop("can_show_evidence")
+            entry["has_evidence"] = bool(allowed and entry["job_id"] and _job_evidence(entry["recorder_id"]))
+        return history
     if command == "enable":
         return store.set_enabled(country, request["id"], bool(request["enabled"]))
     if command == "xinlan-pending-batch":

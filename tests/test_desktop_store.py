@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 from vinted_automation.desktop_account import AccountBinding
 from vinted_automation.desktop_bridge import _inventory, _verify_refresh_link, dispatch
@@ -60,6 +61,43 @@ class DesktopStoreTests(unittest.TestCase):
 
     def link(self, number, device):
         self.store.add_link("GB", f"Fixture link {number}", hashlib.sha256(str(number).encode()).hexdigest(), 300, device)
+
+    def test_account_history_merges_scoped_results_and_paginates_equal_timestamps(self):
+        account_id, other_id = self.archive(["owner@example.test", "other@example.test"])["ids"]
+        review_run, review_job, blocked_job = (str(uuid4()) for _ in range(3))
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET shop_name='old_shop' WHERE id=?", (account_id,))
+            db.execute("""INSERT INTO jobs(id,country,action,account_id,status,created_at,recorder_id,detail)
+                          VALUES (?,'GB','vinted.account_review',?,'passed','2026-12-01T01:00:00Z',?,'verified')""",
+                       (review_job, account_id, review_run))
+            db.execute("""INSERT INTO mobile_reviews(account_id,run_id,checked_at,account_status,payment_method)
+                          VALUES (?,?,'2026-12-01T01:00:01Z','已封禁','MangoPay')""", (account_id, review_run))
+            db.execute("""INSERT INTO jobs(id,country,action,account_id,status,created_at,detail)
+                          VALUES (?,'GB','vinted.appeal_receipt',?,'blocked','2026-12-01T01:00:02Z','测试回执未核实')""",
+                       (blocked_job, account_id))
+            db.execute("""INSERT INTO public_review_checks(account_id,username,source,checked_at,state,reason)
+                          VALUES (?,'other_shop','manual','2026-12-01T01:00:04Z','unverified','different account')""",
+                       (other_id,))
+        with patch("vinted_automation.desktop_store._now", return_value="2026-12-01T01:00:03Z"):
+            for number in range(25):
+                self.store.save_review("GB", account_id, "old_shop", {"state": "unverified", "reason": f"check {number}"})
+        first = self.store.account_history("GB", account_id)
+        self.assertEqual(len(first["entries"]), 24)
+        self.assertEqual([entry["summary"] for entry in first["entries"]], [f"check {n}" for n in range(24, 0, -1)])
+        second = self.store.account_history("GB", account_id, first["next"])
+        self.assertIsNone(second["next"])
+        self.assertEqual([entry["kind"] for entry in second["entries"]], ["public", "task", "mobile"])
+        self.assertEqual(second["entries"][0]["username"], "old_shop")
+        self.assertEqual(second["entries"][1]["summary"], "测试回执未核实")
+        self.assertEqual(second["entries"][2]["job_id"], review_job)
+        self.assertEqual(second["entries"][2]["payment_method"], "MangoPay")
+        self.assertTrue(second["entries"][2]["can_show_evidence"])
+        self.assertNotIn("FixtureMailboxSecret9!", json.dumps(first))
+        self.assertIsNone(self.store.account(account_id, "GB")["review_result"])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.account_history("FR", account_id)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.account_history("GB", account_id, [999999999, "unknown", "abc"])
 
     def test_desktop_clipboard_exposes_options_and_a_single_confirmed_field(self):
         account_id, = self.archive(["owner@example.test"])["ids"]

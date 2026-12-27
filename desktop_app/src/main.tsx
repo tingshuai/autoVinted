@@ -2,16 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ChevronRight, Copy, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
-import { accountCopyFields, actions, countries } from '../src-electron/model';
-import type { Account, AccountCopyField, AccountCopyOptions, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
+import { accountCopyFields, actions, countries, jobStatusLabels, publicReviewLabels } from '../src-electron/model';
+import type { Account, AccountCopyField, AccountCopyOptions, AccountHistoryPage, Action, Country, Desktop, Job, PublicReviewResult, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
 import { emailImportMaxBytes, emailImportSizeError } from '../src-electron/email-import-format';
 import { AccountFilterBar, accountPageSize, emptyAccountFilters, filterAccounts } from './account-filters';
+import { AccountHistoryDialog } from './account-history';
 import './style.css';
 
 declare global { interface Window { desktop: Desktop } }
-const statusLabels: Record<JobStatus, string> = {
-  queued: '待运行', running: '运行中', passed: '已完成', failed: '失败', blocked: '待处理', cancelled: '已取消',
-};
 const empty: Snapshot = { accounts: [], devices: [], jobs: [], links: [], imports: [], deviceError: null, xinlan: false,
   sharedRefresh: { publisher: null, links: [], error: null } };
 type View = 'workbench' | 'accounts' | 'imports' | 'settings';
@@ -29,8 +27,8 @@ const sharedLabels: Record<SharedRefreshLink['state'], string> = {
 
 function reviewLabel(value: string | null) {
   if (!value) return '—';
-  const review = JSON.parse(value) as { state: string; checkedAt: string };
-  const label = review.state === 'visible' ? '公开可见' : review.state === 'not-found' ? '公开未找到' : '未核实';
+  const review = JSON.parse(value) as PublicReviewResult;
+  const label = publicReviewLabels[review.state] ?? '未核实';
   return `${label} · ${clock(review.checkedAt)}`;
 }
 
@@ -126,6 +124,7 @@ function App() {
   const [pending, setPending] = useState(false);
   const [job, setJob] = useState<Job | null>(null);
   const [accountDetails, setAccountDetails] = useState<AccountCopyOptions | null>(null);
+  const [accountHistory, setAccountHistory] = useState<AccountHistoryPage | null>(null);
   const [steps, setSteps] = useState<Step[]>([]);
   const [region, setRegion] = useState<Region>('mainland');
   const [uid, setUid] = useState('');
@@ -232,6 +231,7 @@ function App() {
     setNotice('');
     setJob(null);
     setAccountDetails(null);
+    setAccountHistory(null);
   }
 
   function openAccountDetails(id: number) {
@@ -240,6 +240,13 @@ function App() {
       if (currentCountry.current !== country) return;
       setJob(null);
       setAccountDetails(details);
+    });
+  }
+
+  function openAccountHistory(id: number) {
+    void perform(async () => {
+      const history = await window.desktop.accountHistory(country, id);
+      if (currentCountry.current === country) setAccountHistory(history);
     });
   }
 
@@ -390,7 +397,7 @@ function App() {
                 <td>{[item.device ? data.devices.find(device => device.id === item.device)?.label || '设备待连接' : '',
                   data.links.find(link => link.id === item.link_id)?.label].filter(Boolean).join(' · ') || '—'}</td>
                 <td><span className={`tag ${item.pending_verification ? 'blocked' : item.status}`}>
-                  {item.pending_verification ? '待核实' : statusLabels[item.status]}</span></td>
+                  {item.pending_verification ? '待核实' : jobStatusLabels[item.status]}</span></td>
                 <td>{item.started_at ? clock(item.started_at) : '—'}</td>
                 <td><button className="text-button" onClick={() => { setSteps([]); setJob(item); }}>查看</button></td>
               </tr>)}</tbody></table></div>
@@ -486,7 +493,9 @@ function App() {
               <td><input type="checkbox" aria-label={`启用 ${row.email}`} checked={Boolean(row.enabled)} disabled={pending}
                 onChange={event => void perform(() => window.desktop.enable(country, row.id, event.target.checked))}/></td>
               <td><button className="text-button" disabled={pending} aria-label={`查看 ${row.email} 的账号资料`}
-                onClick={() => openAccountDetails(row.id)}>查看资料</button></td>
+                onClick={() => openAccountDetails(row.id)}>查看资料</button>
+                <button className="text-button" disabled={pending} aria-label={`查看 ${row.email} 的账号记录`}
+                  onClick={() => openAccountHistory(row.id)}>记录</button></td>
             </tr>)}</tbody></table></div>
             {!filtered.length && <p className="empty">{data.accounts.length ? '没有符合筛选条件的账号' : '从 TXT、CSV 或 LOG 导入账号'}</p>}
             {filtered.length > 0 && <nav className="toolbar account-pagination" aria-label="账号分页">
@@ -621,10 +630,11 @@ function App() {
       {importFormat !== null && <ImportFormatDialog reason={importFormat} onClose={() => setImportFormat(null)}/>}
       {accountDetails && <AccountDetailsDialog details={accountDetails} onClose={() => setAccountDetails(null)}
         copyField={field => window.desktop.copyAccountField(country, accountDetails.id, field)}/>}
+      {accountHistory && <AccountHistoryDialog country={country} firstPage={accountHistory} close={() => setAccountHistory(null)}/>}
     </div>
     {focusedJob && <aside className="detail" aria-label="任务详情">
       <div className="section-head"><h2><HardDrive size={18}/> 任务详情</h2><button onClick={() => setJob(null)}>关闭</button></div>
-      <div className="detail-body"><h3>{actions[focusedJob.action].label}</h3><p>{statusLabels[focusedJob.status]}</p>
+      <div className="detail-body"><h3>{actions[focusedJob.action].label}</h3><p>{jobStatusLabels[focusedJob.status]}</p>
         {focusedJob.detail && <p>{focusedJob.detail}</p>}
         {focusedJob.recorder_id && <p className="run-id">{focusedJob.recorder_id}</p>}
         {focusedJob.has_evidence && <button disabled={pending} onClick={() => void perform(async () => {

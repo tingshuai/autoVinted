@@ -4,6 +4,7 @@ import type { Desktop } from './model.js';
 const api: Desktop = {
   snapshot: country => ipcRenderer.invoke('ios:snapshot', country),
   accountCopyOptions: (country, id) => ipcRenderer.invoke('ios:account-copy-options', country, id),
+  accountHistory: (country, id, before) => ipcRenderer.invoke('ios:account-history', country, id, before),
   copyAccountField: (country, id, field) => ipcRenderer.invoke('ios:account-copy-field', country, id, field),
   importFile: country => ipcRenderer.invoke('ios:import', country),
   importDroppedFile: (country, filename, contents) => ipcRenderer.invoke('ios:import-drop', country, filename, contents),

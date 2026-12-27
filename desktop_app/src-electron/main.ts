@@ -275,6 +275,8 @@ localHandler('snapshot', async raw => {
 
 localHandler('account-copy-options', (country, id) =>
   bridge('account-copy-options', { country: countryCode(country), id: accountIds([id])[0] }));
+localHandler('account-history', (country, id, before) =>
+  bridge('account-history', { country: countryCode(country), id: accountIds([id])[0], before }));
 localHandler('account-copy-field', async (country, id, field) => {
   if (typeof field !== 'string' || !Object.hasOwn(accountCopyFields, field)) throw new Error('此账号字段不可复制');
   const value = await bridge<string>('account-copy-value', { country: countryCode(country), id: accountIds([id])[0], field });

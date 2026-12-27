@@ -25,6 +25,7 @@ NETWORK_ACTIONS = REGISTRATION_ACTIONS | {"environment.refresh"}
 TERMINAL = {"passed", "failed", "blocked", "cancelled"}
 PRIVATE_FIELDS = {"shop_email_password", "shop_password", "two_factor_auth", "login_credentials", "recovery_email"}
 ACCOUNT_COPY_FIELDS = PRIVATE_FIELDS | {"shop_email", "shop_verification_phone", "email_verification_phone"}
+ACCOUNT_HISTORY_PAGE = 24
 _JOB_CAN_SHOW_EVIDENCE = """(
     j.status IN ('blocked','failed') OR (
         j.status='passed' AND j.action='vinted.account_review' AND EXISTS (
@@ -111,6 +112,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE UNIQUE INDEX IF NOT EXISTS active_account ON jobs(account_id) WHERE status = 'running';
 CREATE UNIQUE INDEX IF NOT EXISTS active_device ON jobs(device) WHERE status = 'running';
 CREATE UNIQUE INDEX IF NOT EXISTS active_link ON jobs(link_id) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS jobs_account_history ON jobs(country,account_id);
 CREATE TABLE IF NOT EXISTS public_reviews (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
     username TEXT NOT NULL, due_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
@@ -226,6 +228,56 @@ class DesktopStore:
         if value is None:
             raise DesktopReviewRequired("此账号字段暂无内容")
         return value
+
+    def account_history(self, country, account_id, before=None):
+        if before is not None and (
+            not isinstance(before, list) or len(before) != 3
+            or type(before[0]) not in (int, float) or not 0 <= before[0] <= 6000000
+            or before[1] not in ("public", "mobile", "task")
+            or not isinstance(before[2], str) or len(before[2]) != 20 or not before[2].isascii() or not before[2].isdigit()
+        ):
+            raise DesktopReviewRequired("复查记录分页位置无效")
+        with self.connection() as db:
+            account = db.execute("SELECT id,email FROM accounts WHERE country=? AND id=?",
+                                 (country, account_id)).fetchone()
+            if account is None:
+                raise DesktopReviewRequired("找不到该国家下选中的邮箱账号")
+            rows = [dict(row) for row in db.execute(f"""
+                WITH account_events(kind,event_id,happened_at,state,source,username,summary,
+                                    action,payment_method,job_id,recorder_id,can_show_evidence) AS (
+                  SELECT 'public',printf('%020d',c.id),c.checked_at,c.state,c.source,c.username,c.reason,
+                         NULL,NULL,NULL,NULL,0
+                    FROM public_review_checks c WHERE c.account_id=:account
+                  UNION ALL
+                  SELECT 'mobile',printf('%020d',m.id),m.checked_at,m.account_status,NULL,NULL,NULL,
+                         'vinted.account_review',m.payment_method,j.id,m.run_id,COALESCE({_JOB_CAN_SHOW_EVIDENCE},0)
+                    FROM mobile_reviews m LEFT JOIN jobs j ON j.id=(
+                         SELECT candidate.id FROM jobs candidate WHERE candidate.account_id=:account
+                         AND candidate.country=:country AND candidate.recorder_id=m.run_id
+                         AND candidate.action='vinted.account_review' ORDER BY candidate.rowid DESC LIMIT 1)
+                    WHERE m.account_id=:account
+                  UNION ALL
+                  SELECT 'task',printf('%020d',j.rowid),COALESCE(j.ended_at,j.started_at,j.created_at),
+                         j.status,NULL,NULL,j.detail,j.action,NULL,j.id,j.recorder_id,{_JOB_CAN_SHOW_EVIDENCE}
+                    FROM jobs j WHERE j.country=:country AND j.account_id=:account
+                      AND j.status IN ('passed','blocked','failed','cancelled')
+                      AND NOT (j.status='passed' AND j.action='vinted.account_review' AND EXISTS (
+                         SELECT 1 FROM mobile_reviews m WHERE m.account_id=:account AND m.run_id=j.recorder_id))
+                ), ordered AS (
+                  SELECT *,COALESCE(julianday(happened_at),0) AS sort_time FROM account_events
+                )
+                SELECT * FROM ordered WHERE :time IS NULL OR (sort_time,kind,event_id)<(:time,:kind,:event)
+                ORDER BY sort_time DESC,kind DESC,event_id DESC LIMIT :limit
+            """, dict(zip(("time", "kind", "event"), before or (None, None, None)),
+                      account=account_id, country=country, limit=ACCOUNT_HISTORY_PAGE + 1))]
+        entries = rows[:ACCOUNT_HISTORY_PAGE]
+        next_page = None
+        if len(rows) > ACCOUNT_HISTORY_PAGE:
+            last = entries[-1]
+            next_page = [last["sort_time"], last["kind"], last["event_id"]]
+        for entry in entries:
+            entry.pop("sort_time")
+        return {"account": dict(account), "entries": entries, "next": next_page}
 
     @staticmethod
     def _copyable_account_value(account, field):

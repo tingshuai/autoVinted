@@ -78,6 +78,17 @@ main { padding: 23px 24px 32px; display: grid; gap: 16px; align-content: start; 
 .account-details dt { align-self: center; color: #486357; }
 .account-details dd { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; margin: 0; overflow-wrap: anywhere; }
 .account-details-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.account-history { width: min(720px, calc(100% - 32px)); }
+.account-history-heading, .account-history-entry, .account-history-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+}
+.account-history-list { max-height: 60vh; overflow: auto; overflow-wrap: anywhere; }
+.account-history-list ol { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.account-history-list li { display: grid; gap: 4px; padding: 9px 11px; border: 1px solid #e6ece7; border-radius: 7px; }
+.account-history-entry h3 { font-size: 14px; }
+.account-history-entry time { color: #4e665d; font-size: 13px; }
+.account-history-list .text-button { justify-self: start; }
+.record-summary { white-space: pre-wrap; }
 .notice { padding: 9px 12px; background: #e6f2eb; border: 1px solid #c8e3d3; border-radius: 7px;
   display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .panel, .metric { background: #fff; border: 1px solid #dce5de; border-radius: 10px; min-width: 0; }
