@@ -155,6 +155,8 @@
 
 0.1.24 打包工作台的「官方重装」已在 USB 连接的 iPhone 11（iOS 18.5）上通过。桌面队列只为所选设备创建这一项任务。手机 Recorder `4ef8f0dd-e93f-4e77-a853-3688e311c0d2` 的 33 步均通过，包括确认初始安装、关闭代理、卸载、从官方 App Store 重新下载、关闭 Wi-Fi，以及在全量应用清单中确认 Vinted 仍已安装。桌面工作台与 Recorder 均显示完成。验收运行 `4e35a939-7e94-439e-843b-3c45cad162da` 的五步也均通过，验收前后两台手机仍为 iOS 16.6 和 18.5。首轮测试脚本误用账号任务的下拉菜单，未发出手机任务。改用工作台「重装用 iPhone」和「排队重装」后通过。结果和工作台截图在 `D:/CodexData/CodexDownloads/autovinted-ios-0124-official-reinstall-recheck`。
 
+0.1.25 的桌面任务 Recorder 使用与设备列表一致的稳定设备标识，并从配对设备读取机型代码和 iOS 版本。回归用两台同版本的合成 iPhone 验证了设备和环境记录各自独立。验收 `cb4971d7-c36a-463c-af3d-d7ec9447d1b3` 的六步通过，包含 134 项 Python 回归、2 项导入测试及打包界面。打包运行器经 WDA 只读打开 iPhone 11 设置，真机记录 `9294f4ff-77cc-40bd-8da7-b8faa5e47eb7` 读回正确的设备标识、`iPhone12,1` 和 iOS 18.5，前后版本一致。初次按双机前置条件检查时，Windows 硬件层列出两台 iPhone，Appium 和 Go-iOS 的配对清单当时仅返回 iPhone 11。本轮实测覆盖这一台。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0125/AutoVinted-iOS-Setup-0.1.25.exe`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。

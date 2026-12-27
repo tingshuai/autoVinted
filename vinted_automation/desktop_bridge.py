@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,7 +20,7 @@ from uuid import UUID
 from .desktop_account import AccountBinding, active_account
 from .desktop_store import APPEAL_ACTIONS, DesktopReviewRequired, DesktopStore, REGISTRATION_ACTIONS, TERMINAL
 from .paths import blocked_evidence_path, codex_data_dir
-from .wda_bootstrap import _windows_device_inventory, _windows_legacy_xctest_tool
+from .wda_bootstrap import _windows_device_inventory, _windows_legacy_xctest_tool, desktop_device_key
 from .workflow_config import WorkflowResources
 
 
@@ -35,10 +34,6 @@ SITES = {
 
 def _output(data):
     print(json.dumps(data, ensure_ascii=True), flush=True)
-
-
-def _device_key(udid):
-    return hashlib.sha256(udid.casefold().encode()).hexdigest()[:24]
 
 
 def _inventory():
@@ -62,7 +57,7 @@ def _inventory():
                     reason = "XCTest 服务已就绪" if ready else "隧道已注册，XCTest 开发服务未就绪"
             except (OSError, ValueError):
                 pass
-        device_id = _device_key(udid)
+        device_id = desktop_device_key(udid)
         devices.append({"id": device_id, "udid": udid, "ios": version,
                         "label": f"iPhone {device_id[-6:].upper()}", "ready": ready, "reason": reason})
     return devices

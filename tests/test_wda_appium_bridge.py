@@ -1,6 +1,9 @@
 import unittest
+from unittest.mock import Mock
 
+from vinted_automation.runner import record_device_context
 from vinted_automation.wda import WDAClient
+from vinted_automation.wda_bootstrap import WDALease, desktop_device_key
 
 
 class WDAAppiumBridgeTests(unittest.TestCase):
@@ -42,6 +45,22 @@ class WDAAppiumBridgeTests(unittest.TestCase):
             "GET", "/wda/device/info", None)
         self.assertEqual((method, path), ("POST", "/session/session-id/execute/sync"))
         self.assertEqual(payload, {"script": "mobile: deviceInfo", "args": []})
+
+    def test_desktop_recorder_distinguishes_iphones_with_the_same_os_version(self):
+        context = []
+        for udid, product in (("TEST-PHONE-ONE", "iPhone12,1"), ("test-phone-two", "iPhone10,4")):
+            lease = WDALease("http://127.0.0.1:4723", "windows-usbmux", udid, "18.5",
+                             appium_mode=True, product_type=product)
+            run = Mock()
+            record_device_context(run, lease, desktop_device=True)
+            fields = run.update_context.call_args.kwargs
+            self.assertEqual(fields["device_id"], desktop_device_key(udid.lower()))
+            self.assertEqual(fields["metadata"]["device_model"], product)
+            self.assertNotIn(udid, repr(fields))
+            context.append(fields)
+        self.assertNotEqual(context[0]["device_id"], context[1]["device_id"])
+        self.assertNotEqual(context[0]["metadata"]["environment_fingerprint"],
+                            context[1]["metadata"]["environment_fingerprint"])
 
 
 if __name__ == "__main__":

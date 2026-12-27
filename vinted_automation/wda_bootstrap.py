@@ -25,16 +25,21 @@ WDA_PROJECT = (Path.home() / "CodexData/CodexDownloads/vinted-ios/appium-home/no
                / "appium-xcuitest-driver/node_modules/appium-webdriveragent/WebDriverAgent.xcodeproj")
 
 
+def desktop_device_key(udid: str) -> str:
+    return hashlib.sha256(udid.casefold().encode()).hexdigest()[:24]
+
+
 class WDALease:
     def __init__(self, url: str, coredevice_id: str, udid: str, os_version: str, process=None,
                  appium_mode: bool = False, server_process=None, appium_wda_url: str | None = None,
-                 amg_api_url: str | None = None):
+                 amg_api_url: str | None = None, product_type: str | None = None):
         self.url, self.device_id, self.udid = url, coredevice_id, udid
         self.os_version, self.process = os_version, process
         self.appium_mode = appium_mode
         self.server_process = server_process
         self.appium_wda_url = appium_wda_url
         self.amg_api_url = amg_api_url
+        self.product_type = product_type
         self.device_lock = None
         self.environment_fingerprint = f"iphone11-ios{os_version}-wda-direct"
 
@@ -304,7 +309,8 @@ def _windows_device_inventory(*, include_legacy_runner=False) -> list[dict]:
         "const s=require(require('node:path').join(require('node:path').dirname(process.argv[1]),'services.js'));"
         "u.getConnectedDevices()"
         ".then(async ids=>{const a=[];for(const id of ids){"
-        "const row={udid:id,name:await u.getDeviceName(id),osVersion:await u.getOSVersion(id)};"
+        "const info=await u.getDeviceInfo(id);"
+        "const row={udid:id,osVersion:info.ProductVersion,productType:info.ProductType};"
         "if(row.osVersion==='16.6'&&process.argv[2]){let proxy;"
         "try{proxy=await s.startInstallationProxyService(id);"
         "const apps=await proxy.listApplications({returnAttributes:['CFBundleIdentifier']});"
@@ -475,7 +481,8 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
                 return WDALease(base_url, "windows-usbmux", device_udid, os_version,
                                 process, appium_mode=True, server_process=owned_process,
                                 appium_wda_url=f"http://127.0.0.1:{ready[1]}",
-                                amg_api_url=f"http://127.0.0.1:{ready[2]}" if forward_amg else None)
+                                amg_api_url=f"http://127.0.0.1:{ready[2]}" if forward_amg else None,
+                                product_type=row.get("productType"))
             if not line:
                 time.sleep(0.1)
         raise WDAError("Windows XCTest host did not report WDA readiness before timeout")

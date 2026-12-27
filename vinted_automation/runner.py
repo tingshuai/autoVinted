@@ -14,6 +14,7 @@ from .actions.errors import HumanRequired
 from .ios_version_guard import assert_ios_version_unchanged
 from .paths import blocked_evidence_path
 from .wda import WDAClient, WDAError
+from .wda_bootstrap import desktop_device_key
 from .workflow_config import WorkflowResources
 from .versioning import action_version
 
@@ -42,6 +43,22 @@ ACTION_CONFIG = {
     "vinted.appeal_open": ("Open Vinted's official appeal page", appeal_receipt.SAFARI,
                             appeal_receipt.open_appeal, "vinted-safari-appeal-entry-v2", "vinted.appeal_open"),
 }
+
+
+def record_device_context(run, lease, *, desktop_device: bool):
+    driver = "Appium XCUITest" if lease.appium_mode else "WDA direct"
+    if desktop_device:
+        device_id = desktop_device_key(lease.udid)
+        model = lease.product_type or "iPhone"
+        fingerprint = f"{device_id}-ios{lease.os_version}-{driver}"
+    else:
+        device_id = f"iphone11-ios{lease.os_version}"
+        model = "iPhone 11"
+        fingerprint = lease.environment_fingerprint
+    run.update_context(device_id=device_id, metadata={
+        "environment_fingerprint": fingerprint, "device_model": model,
+        "ios_version": lease.os_version, "driver": driver,
+    })
 
 
 def _verify_ios_version(run, lease):
@@ -128,7 +145,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
         if os.name == "nt" and action_id == "vinted.reinstall":
             strategy_id = "appium-appstore-windows-v1"
     script_hash = action_version(action_id)
-    run = Recorder(title, device_id="iphone11", app_name=bundle_id, flow_version=script_hash,
+    recorded_device = (desktop_device_key(udid) if udid else None) if desktop_device else "iphone11"
+    run = Recorder(title, device_id=recorded_device, app_name=bundle_id, flow_version=script_hash,
                    labels=[f"action:{label}", f"strategy:{strategy_id}",
                            ("driver:appium-xcuitest-windows" if os.name == "nt"
                             else "driver:wda-direct")] +
@@ -141,19 +159,15 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
         try:
             if on_recorded is not None:
                 on_recorded(action_run.run_id)
-            with action_run.step("Discover iPhone and ensure WDA is ready", target="connected iPhone 11",
+            with action_run.step("Discover iPhone and ensure WDA is ready",
+                                 target="selected iPhone" if desktop_device else "connected iPhone 11",
                                  metadata={"action_id": label, "strategy_id": strategy_id,
                                            "device_identifiers_redacted": True}):
                 from .wda_bootstrap import ensure_wda
                 lease = ensure_wda(wda_url=wda_url, udid=udid, device_id=device_id,
                                    forward_amg=action_id in {"environment.refresh", "vinted.password_number"},
                                    desktop_device=desktop_device)
-                action_run.update_context(
-                    device_id=f"iphone11-ios{lease.os_version}",
-                    metadata={"environment_fingerprint": lease.environment_fingerprint,
-                              "device_model": "iPhone 11", "ios_version": lease.os_version,
-                              "driver": "Appium XCUITest" if lease.appium_mode else "WDA direct"},
-                )
+                record_device_context(action_run, lease, desktop_device=desktop_device)
                 with action_run.step("Record read-only iOS system version baseline",
                                      target="connected iPhone iOS version",
                                      metadata={"ios_update_operations": 0}) as step_id:
