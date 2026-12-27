@@ -28,6 +28,7 @@ export type Account = {
   latest_public_check: (PublicReviewResult & { source: 'manual' | 'scheduled' }) | null;
   mobile_reviewed_at: string | null; registration_ui_submitted_at: string | null;
   first_ban_detected_at: string | null;
+  official_ban_notice_at: string | null;
   appeal_receipt_at: string | null;
   appeal_opened_at: string | null;
   appeal_handoff_job_id: string | null;

@@ -32,10 +32,19 @@ function reviewLabel(value: string | null) {
   return `${label} · ${clock(review.checkedAt)}`;
 }
 
-function banTiming(account: Account) {
-  if (!account.first_ban_detected_at || !account.registration_ui_submitted_at) return '';
-  const elapsed = Date.parse(account.first_ban_detected_at) - Date.parse(account.registration_ui_submitted_at);
-  if (!Number.isFinite(elapsed) || elapsed < 0) return '';
+function banTiming(account: Account, noticeAt?: string) {
+  if (!account.registration_ui_submitted_at) return noticeAt ? ' · 缺少注册提交时间' : '';
+  const elapsed = Date.parse(noticeAt ?? account.first_ban_detected_at ?? '') - Date.parse(account.registration_ui_submitted_at);
+  if (!Number.isFinite(elapsed) || elapsed < 0) return noticeAt ? ' · 间隔待核实' : '';
+  if (noticeAt) {
+    const seconds = Math.floor(elapsed / 1000);
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor(seconds % 86400 / 3600);
+    const minutes = Math.floor(seconds % 3600 / 60);
+    const duration = [days && `${days} 天`, hours && `${hours} 小时`, minutes && `${minutes} 分`,
+      `${seconds % 60} 秒`].filter(Boolean).join(' ');
+    return ` · 距提交 ${duration}`;
+  }
   const minutes = Math.floor(elapsed / 60000);
   if (minutes < 1) return ' · 距提交不足 1 分钟';
   if (minutes < 60) return ` · 距提交约 ${minutes} 分钟`;
@@ -469,8 +478,12 @@ function App() {
               }}><td><input type="checkbox" aria-label={`选择 ${row.email}`}
               checked={selected.includes(row.id)} disabled={!row.enabled} onChange={event => checkAccount(row, event.target.checked)}/></td>
               <td>{row.id}</td><td>{row.email}</td><td>{row.shop_name || '—'}</td><td><span className="tag">{row.shop_status}</span>
+                {row.official_ban_notice_at && <div>
+                  官方封禁通知{banTiming(row, row.official_ban_notice_at)}
+                  <br/><time dateTime={row.official_ban_notice_at}>{clock(row.official_ban_notice_at)}</time>
+                </div>}
                 {row.first_ban_detected_at ? <div title={clock(row.first_ban_detected_at)}>
-                  首次发现封禁{banTiming(row)}</div>
+                  首次发现封禁{!row.official_ban_notice_at && banTiming(row)}</div>
                   : row.mobile_reviewed_at && <div title={clock(row.mobile_reviewed_at)}>已核对 App 店铺</div>}
                 {row.appeal_handoff_job_id && <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
                   await window.desktop.releaseAppealHandoff(country, row.appeal_handoff_job_id!);

@@ -38,9 +38,9 @@ ACTION_CONFIG = {
     "vinted.account_review": ("Vinted mobile account review", google_signup.VINTED_BUNDLE_ID,
                               account_review.run, "vinted-mobile-profile-v1", "vinted.account_review"),
     "vinted.appeal_receipt": ("Vinted official appeal receipt review", appeal_receipt.SAFARI,
-                               appeal_receipt.run, "vinted-safari-appeal-receipt-v1", "vinted.appeal_receipt"),
+                               appeal_receipt.run, "vinted-safari-appeal-receipt-v2", "vinted.appeal_receipt"),
     "vinted.appeal_open": ("Open Vinted's official appeal page", appeal_receipt.SAFARI,
-                            appeal_receipt.open_appeal, "vinted-safari-appeal-entry-v1", "vinted.appeal_open"),
+                            appeal_receipt.open_appeal, "vinted-safari-appeal-entry-v2", "vinted.appeal_open"),
 }
 
 
@@ -259,8 +259,11 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 with action_run.step("Save the verified mobile account review to the desktop business database"):
                     on_review_result(result, action_run.run_id)
             if action_id in {"vinted.appeal_open", "vinted.appeal_receipt"}:
-                with action_run.step("Save the verified official appeal result to the selected account"):
-                    on_appeal_result(action_run.run_id)
+                with action_run.step("Save the verified official appeal result to the selected account") as step:
+                    notice_at = result.get("official_notice_at")
+                    saved = on_appeal_result(action_run.run_id, notice_at)
+                    if notice_at:
+                        action_run.record_evidence(step, {"official_notice_time_saved": saved})
             action_run.finish("passed", result_code="action_passed",
                               summary=f"{title} completed and its postcondition was checked.")
             return {"status": "passed", **result}

@@ -1,5 +1,6 @@
 """Open and review an official UK Vinted appeal in the selected iPhone's Safari."""
 
+from datetime import datetime, timezone
 import hashlib
 import re
 import time
@@ -18,6 +19,15 @@ _ADDRESS = {"tabbaritemtitle", "address", "url", "address and search", "地址",
 _SENDERS = {"vinted support", "team vinted"}
 _DECISION = re.compile(r"\b(?:account (?:banned|blocked)|blocked your account|permanently ban(?:ned)?)\b", re.I)
 _RECEIPT = re.compile(r"(?:our team has received|we have received|we['’]ve received) your appeal[.!]?", re.I)
+_ORIGINAL_DECISION = re.compile(
+    r"^(?:account (?:banned|blocked) for|we (?:have )?(?:permanently )?(?:blocked|banned) your account|"
+    r"we (?:have )?(?:decided to )?permanently ban your account|"
+    r"your account (?:has been|is) (?:permanently )?(?:blocked|banned))\b", re.I,
+)
+_ABSOLUTE_ISO = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:Z|([+-])(\d{2}):(\d{2}))")
+_ABSOLUTE_UK = re.compile(
+    r"(\d{2})/(\d{2})/(\d{4}),?\s+(\d{2}:\d{2}:\d{2})\s+(UTC|GMT|BST|[+-]\d{2}:\d{2})", re.I,
+)
 _APPEAL_PATHS = {"/dsa/appeal_education", "/dsa/notice_appeal"}
 _FORM_MARKERS = {"appeal a decision", "none of the above apply to my case", "i acknowledge and wish to continue",
                  "submit appeal"}
@@ -101,6 +111,43 @@ def _thread_messages(root):
 
 def _shop_token(shop_name):
     return re.compile(rf"(?<![\w.-]){re.escape(shop_name)}(?![\w-]|\.[\w.-])")
+
+
+def parse_official_notice_time(text):
+    if not isinstance(text, str):
+        return None
+    if match := _ABSOLUTE_UK.fullmatch(text):
+        day, month, year, clock, zone = match.groups()
+        offset = {"UTC": "+00:00", "GMT": "+00:00", "BST": "+01:00"}.get(zone.upper(), zone)
+        text = f"{year}-{month}-{day}T{clock}{offset}"
+    match = _ABSOLUTE_ISO.fullmatch(text)
+    if not match:
+        return None
+    sign, hours, minutes = match.groups()
+    if hours and (int(minutes) >= 60 or int(hours) * 60 + int(minutes) > 14 * 60
+                  or (sign == "-" and hours == minutes == "00")):
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (ValueError, OverflowError):
+        return None
+
+
+def _decision_notice_time(root, shop_name):
+    shop_token = _shop_token(shop_name)
+    decisions = [
+        texts for _, texts, senders in _thread_messages(root)
+        if senders & _SENDERS and any(_DECISION.search(text) for text in texts)
+        and any(shop_token.search(text) for text in texts)
+    ]
+    if len(decisions) != 1:
+        return None
+    texts, = decisions
+    if (not any(_ORIGINAL_DECISION.search(text) for text in texts)
+            or any(_RECEIPT.search(text) for text in texts)):
+        return None
+    qualified = {value for text in texts if (value := parse_official_notice_time(text))}
+    return next(iter(qualified)) if len(qualified) == 1 else None
 
 
 def _read_screen(root, target, digest, shop_name, address_checked=False):
@@ -209,16 +256,23 @@ def _verified_subject(conversation, shop_name):
 
 def open_appeal(run, client, *, conversation, shop_name, timeout=24, sleep=time.sleep):
     shop, target = _verified_subject(conversation, shop_name)
+
+    def inspect_decision(page):
+        link = _official_link(page, target, conversation, shop)
+        return (link, _decision_notice_time(page, shop)) if link else None
+
     with run.step("Open the existing official moderation conversation in Safari"):
         _open_safari(client, target)
     with run.step("Find the appeal link on the selected shop's official moderation message") as step:
-        link = _await_page(client, lambda address: address in {target, target + "/"},
-                           lambda page: _official_link(page, target, conversation, shop), timeout, sleep)
-        if not link:
+        decision = _await_page(client, lambda address: address in {target, target + "/"},
+                               inspect_decision, timeout, sleep)
+        if not decision:
             raise HumanRequired("No unique official appeal link matched the selected shop and decision",
                                 page="该店铺的官方申诉入口待核实",
                                 options=["review_official_moderation_conversation"])
-        run.record_evidence(step, {"official_conversation_matches": True, "decision_names_selected_shop": True})
+        link, notice_at = decision
+        run.record_evidence(step, {"official_conversation_matches": True, "decision_names_selected_shop": True,
+                                   "absolute_notice_time": notice_at})
     with run.step("Open and verify the official appeal page for the same decision") as step:
         _open_safari(client, link)
         if not _await_page(client, lambda address: _appeal_address(address, conversation),
@@ -226,24 +280,31 @@ def open_appeal(run, client, *, conversation, shop_name, timeout=24, sleep=time.
             raise HumanRequired("The official appeal form for this decision was not verified",
                                 page="官方申诉页面待核实", options=["review_official_appeal_form"])
         run.record_evidence(step, {"official_appeal_page_matches": True, "review_only": True})
-        return {"appeal_opened": True}
+        return {"appeal_opened": True, **({"official_notice_at": notice_at} if notice_at else {})}
 
 
 def run(run, client, *, conversation, digest, shop_name, timeout=24, sleep=time.sleep):
     shop_name, target = _verified_subject(conversation, shop_name)
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("Invalid appeal reference")
+
+    def inspect_receipt(page):
+        if _read_screen(page, target, digest, shop_name, address_checked=True):
+            return (_decision_notice_time(page, shop_name),)
+        return None
+
     with run.step("Open the existing official moderation conversation in Safari"):
         _open_safari(client, target)
 
     with run.step("Verify the official conversation, exact outgoing appeal and support receipt") as step:
         verified = _await_page(client, lambda address: address in {target, target + "/"},
-                               lambda page: _read_screen(page, target, digest, shop_name, address_checked=True),
-                               timeout, sleep)
+                               inspect_receipt, timeout, sleep)
         if verified:
+            notice_at, = verified
             run.record_evidence(step, {"official_conversation_matches": True, "decision_names_selected_shop": True,
-                                       "outgoing_body_matches": True, "support_acknowledgement": True})
-            return {"appeal_receipt": True}
+                                       "outgoing_body_matches": True, "support_acknowledgement": True,
+                                       "absolute_notice_time": notice_at})
+            return {"appeal_receipt": True, **({"official_notice_at": notice_at} if notice_at else {})}
         raise HumanRequired("The current Safari page did not prove this appeal and its receipt",
                             page="官方申诉回执待核实",
                             options=["review_official_moderation_conversation"])

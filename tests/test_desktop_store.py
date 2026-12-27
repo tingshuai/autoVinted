@@ -515,20 +515,37 @@ class DesktopStoreTests(unittest.TestCase):
             self.store.claim([phone], 100)
             run_id = f"fixture-ban-{row_id}"
             self.store.bind_recorder(job, run_id)
-            self.store.record_mobile_review("GB", job, shop, run_id, "已封禁", None)
+            with patch("vinted_automation.desktop_store._now", return_value="2020-01-01T00:01:00+00:00"):
+                self.store.record_mobile_review("GB", job, shop, run_id, "已封禁", None)
             self.store.finish(job, "passed", None)
 
         opening, = self.store.enqueue_appeal_open("GB", account_id, phone, notice)
         self.assertEqual(self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text), [])
+        with self.store.connection(write=True) as db:
+            for column in ("official_notice_at", "official_notice_shop", "official_notice_recorder_id"):
+                db.execute(f"ALTER TABLE appeal_cases DROP COLUMN {column}")
+        self.store = DesktopStore(self.store.path)
         self.assertEqual(self.store.claim([phone], 100)["id"], opening)
         self.store.bind_recorder(opening, "fixture-opened")
-        self.store.record_appeal_opened("GB", opening, "fixture-opened", "fixture.shop")
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET registration_ui_submitted_at='2020-01-01T00:00:00Z' WHERE id=?", (account_id,))
+        for invalid_notice in (
+            "2019-12-31T23:59:59Z", "2020-01-01T00:02:00Z", "2099-01-01T00:00:00Z", "01/01/2020 00:00:27",
+        ):
+            self.assertFalse(self.store.record_appeal_opened("GB", opening, "fixture-opened", "fixture.shop", invalid_notice))
+            row = next(row for row in self.store.snapshot("GB")["accounts"] if row["id"] == account_id)
+            self.assertIsNone(row["official_ban_notice_at"])
+        official_time = "2020-01-01T00:00:27+00:00"
+        self.assertTrue(self.store.record_appeal_opened(
+            "GB", opening, "fixture-opened", "fixture.shop", "2020-01-01T08:00:27+08:00"))
         self.store.finish(opening, "passed", None)
         self.store = DesktopStore(self.store.path)
         accounts = {row["id"]: row for row in self.store.snapshot("GB")["accounts"]}
         self.assertIsNotNone(accounts[account_id]["appeal_opened_at"])
         self.assertIsNone(accounts[account_id]["appeal_receipt_at"])
         self.assertEqual(accounts[account_id]["appeal_handoff_job_id"], opening)
+        self.assertEqual(accounts[account_id]["official_ban_notice_at"], official_time)
+        self.assertIsNone(accounts[other_id]["official_ban_notice_at"])
         with self.assertRaises(DesktopReviewRequired):
             self.store.release_appeal_handoff("FR", opening)
         other_device = "b" * 24
@@ -552,11 +569,13 @@ class DesktopStoreTests(unittest.TestCase):
             self.store.record_appeal_receipt("GB", job, "another-run", "fixture.shop")
         with self.assertRaises(DesktopReviewRequired):
             self.store.record_appeal_receipt("GB", job, "fixture-receipt", "other.shop")
-        self.store.record_appeal_receipt("GB", job, "fixture-receipt", "fixture.shop")
+        self.assertFalse(self.store.record_appeal_receipt(
+            "GB", job, "fixture-receipt", "fixture.shop", "2020-01-01T00:00:28Z"))
         self.store.finish(job, "passed", None)
         accounts = {row["id"]: row for row in self.store.snapshot("GB")["accounts"]}
         self.assertIsNotNone(accounts[account_id]["appeal_receipt_at"])
         self.assertEqual(accounts[account_id]["shop_status"], "已封禁")
+        self.assertEqual(accounts[account_id]["official_ban_notice_at"], official_time)
         self.assertIsNone(accounts[other_id]["appeal_receipt_at"])
         self.assertIsNone(accounts[account_id]["appeal_handoff_job_id"])
         self.assertEqual(self.store.claim([phone], 101)["id"], waiting)
@@ -564,3 +583,9 @@ class DesktopStoreTests(unittest.TestCase):
             self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text)
         with self.assertRaises(DesktopReviewRequired):
             self.store.enqueue_appeal_open("GB", account_id, phone, notice)
+        with self.store.connection(write=True) as db:
+            saved = db.execute("SELECT official_notice_recorder_id FROM appeal_cases").fetchone()
+            self.assertEqual(saved["official_notice_recorder_id"], "fixture-opened")
+            db.execute("UPDATE accounts SET shop_name='renamed.shop' WHERE id=?", (account_id,))
+        row = next(row for row in self.store.snapshot("GB")["accounts"] if row["id"] == account_id)
+        self.assertIsNone(row["official_ban_notice_at"])

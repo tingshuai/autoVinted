@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from .actions.appeal_receipt import body_digest, inbox_conversation
+from .actions.appeal_receipt import body_digest, inbox_conversation, parse_official_notice_time
 
 
 APPEAL_ACTIONS = {"vinted.appeal_open", "vinted.appeal_receipt"}
@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS appeal_cases (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
     country TEXT NOT NULL, conversation TEXT NOT NULL, body_digest TEXT NOT NULL,
     opened_at TEXT, handoff_device TEXT, handoff_job_id TEXT,
+    official_notice_at TEXT, official_notice_shop TEXT, official_notice_recorder_id TEXT,
     verified_at TEXT, recorder_id TEXT, UNIQUE(country,conversation)
 );
 CREATE TABLE IF NOT EXISTS jobs (
@@ -159,6 +160,9 @@ class DesktopStore:
                 db.execute("ALTER TABLE appeal_cases ADD COLUMN handoff_device TEXT")
             if "handoff_job_id" not in fields:
                 db.execute("ALTER TABLE appeal_cases ADD COLUMN handoff_job_id TEXT")
+            for column in ("official_notice_at", "official_notice_shop", "official_notice_recorder_id"):
+                if column not in fields:
+                    db.execute(f"ALTER TABLE appeal_cases ADD COLUMN {column} TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS active_appeal_handoff ON appeal_cases(handoff_device)")
 
     @contextmanager
@@ -322,6 +326,9 @@ class DesktopStore:
                            ORDER BY c.id DESC LIMIT 1) AS latest_public_check,
                           (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id
                            ORDER BY id DESC LIMIT 1) AS mobile_reviewed_at,
+                          (SELECT MIN(c.official_notice_at) FROM appeal_cases c
+                           WHERE c.account_id=a.id AND c.country=a.country AND c.official_notice_shop=a.shop_name
+                             AND c.official_notice_recorder_id IS NOT NULL) AS official_ban_notice_at,
                           (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id AND account_status='已封禁'
                            ORDER BY id LIMIT 1) AS first_ban_detected_at
                    FROM accounts a JOIN imports i ON i.id=a.import_id
@@ -602,14 +609,15 @@ class DesktopStore:
             raise DesktopReviewRequired("官方通知或店铺状态已变更")
         return dict(row)
 
-    def record_appeal_receipt(self, country, job_id, run_id, shop_name):
-        self._record_appeal_outcome(country, job_id, run_id, shop_name, "vinted.appeal_receipt")
+    def record_appeal_receipt(self, country, job_id, run_id, shop_name, notice_at=None):
+        return self._record_appeal_outcome(country, job_id, run_id, shop_name, "vinted.appeal_receipt", notice_at)
 
-    def record_appeal_opened(self, country, job_id, run_id, shop_name):
-        self._record_appeal_outcome(country, job_id, run_id, shop_name, "vinted.appeal_open")
+    def record_appeal_opened(self, country, job_id, run_id, shop_name, notice_at=None):
+        return self._record_appeal_outcome(country, job_id, run_id, shop_name, "vinted.appeal_open", notice_at)
 
-    def _record_appeal_outcome(self, country, job_id, run_id, shop_name, action):
+    def _record_appeal_outcome(self, country, job_id, run_id, shop_name, action, notice_at):
         timestamp = _now()
+        official_time = parse_official_notice_time(notice_at)
         if action == "vinted.appeal_receipt":
             update, values = "verified_at=?,recorder_id=?", (timestamp, run_id)
         else:
@@ -622,10 +630,25 @@ class DesktopStore:
                                         JOIN appeal_cases c ON c.id=j.appeal_case_id
                                         WHERE j.id=? AND j.country=? AND j.country=a.country AND j.country=c.country
                                         AND c.account_id=a.id AND a.enabled=1 AND a.shop_status='已封禁' AND a.shop_name=?
-                                        AND j.action=? AND j.status='running' AND j.recorder_id=?)""",
-                                 (*values, country, job_id, country, shop_name, action, run_id)).rowcount
-            if changed != 1:
+                                        AND j.action=? AND j.status='running' AND j.recorder_id=?)
+                                    RETURNING id""",
+                                 (*values, country, job_id, country, shop_name, action, run_id)).fetchone()
+            if changed is None:
                 raise DesktopReviewRequired("无法核对申诉通知所属的店铺和运行记录")
+            if official_time:
+                updated = db.execute("""UPDATE appeal_cases AS c
+                              SET official_notice_at=:notice,official_notice_shop=:shop,official_notice_recorder_id=:run
+                              WHERE id=:case AND official_notice_at IS NULL
+                                AND julianday(:notice)<=julianday(:now)
+                                AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=c.account_id
+                                  AND (a.registration_ui_submitted_at IS NULL
+                                       OR julianday(a.registration_ui_submitted_at)<=julianday(:notice)))
+                                AND NOT EXISTS (SELECT 1 FROM mobile_reviews m WHERE m.account_id=c.account_id
+                                  AND m.account_status='已封禁' AND julianday(m.checked_at)<julianday(:notice))""",
+                           {"notice": official_time, "shop": shop_name, "run": run_id,
+                            "case": changed["id"], "now": timestamp}).rowcount
+                return updated == 1
+        return False
 
     def release_appeal_handoff(self, country, job_id):
         with self.connection(write=True) as db:

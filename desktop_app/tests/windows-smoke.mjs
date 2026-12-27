@@ -547,6 +547,17 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
       await page.getByRole('status').filter({ hasText: '已释放申诉用 iPhone' }).waitFor();
       assert.equal(business.prepare('SELECT handoff_job_id FROM appeal_cases').get().handoff_job_id, null);
       console.log('The account workbench released only the manual appeal reservation.');
+      if (process.env.AUTOVINTED_TEST_DESKTOP_BAN_EVIDENCE === '1') {
+        const officialNotice = '2026-12-27T10:30:27+00:00';
+        business.prepare("UPDATE appeal_cases SET official_notice_at=?,official_notice_shop='fixture_member',official_notice_recorder_id='fixture-notice-run'")
+          .run(officialNotice);
+        const accountWithNotice = page.getByRole('row').filter({ hasText:'fixture@example.test' });
+        await accountWithNotice.getByText(/官方封禁通知 · 距提交 27 秒/).waitFor();
+        await accountWithNotice.locator(`time[datetime="${officialNotice}"]`).waitFor();
+        await accountWithNotice.getByText('首次发现封禁', { exact:true }).waitFor();
+        await page.locator('main').screenshot({path:path.join(data,'official-notice-readback.png')});
+        console.log('The account showed the synthetic official notice time and its exact 27-second interval alongside first detection.');
+      }
     } finally {
       business.close();
     }

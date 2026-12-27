@@ -184,11 +184,10 @@ def _execute_phone_job(store, job, country, mailbox):
             store.record_mobile_review(country, job["id"], review_name, run_id,
                                        result["account_status"], result["payment_method"])
 
-        def appeal_verified(run_id):
+        def appeal_verified(run_id, notice_at):
             if action == "vinted.appeal_open":
-                store.record_appeal_opened(country, job["id"], run_id, appeal_subject["shop_name"])
-            else:
-                store.record_appeal_receipt(country, job["id"], run_id, appeal_subject["shop_name"])
+                return store.record_appeal_opened(country, job["id"], run_id, appeal_subject["shop_name"], notice_at)
+            return store.record_appeal_receipt(country, job["id"], run_id, appeal_subject["shop_name"], notice_at)
 
         result = execute_action(
             action, udid=device["udid"], account=account, desktop_device=True,

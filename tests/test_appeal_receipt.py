@@ -4,7 +4,9 @@ from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
-from vinted_automation.actions.appeal_receipt import _official_link, _read_screen, body_digest, inbox_conversation, open_appeal, run
+from vinted_automation.actions.appeal_receipt import (
+    _official_link, _read_screen, body_digest, inbox_conversation, open_appeal, parse_official_notice_time, run,
+)
 from vinted_automation.actions.errors import HumanRequired
 
 
@@ -17,29 +19,62 @@ SHOP = "fixture.shop"
 APPEAL = f"{BASE}/dsa/appeal_education?conversation_id={CONVERSATION}"
 
 
-def message(sender, text):
+def message(sender, text, timestamp=None):
+    date = f'<XCUIElementTypeStaticText label={quoteattr(timestamp)} visible="true"/>' if timestamp else ''
     return (f'<XCUIElementTypeCell name="{sender}" visible="true">'
-            f'<XCUIElementTypeStaticText label="{text}" visible="true"/></XCUIElementTypeCell>')
+            f'<XCUIElementTypeStaticText label="{text}" visible="true"/>{date}</XCUIElementTypeCell>')
 
 
-def screen(address=TARGET, outgoing=BODY, sender="Vinted Support", *, receipt_first=False, shop=SHOP):
-    messages = [message("You", outgoing), message(sender, RECEIPT)]
+def screen(address=TARGET, outgoing=BODY, sender="Vinted Support", *, receipt_first=False, shop=SHOP,
+           decision_time=None, receipt_time=None, additional_decision=""):
+    messages = [message("You", outgoing), message(sender, RECEIPT, receipt_time)]
     if receipt_first:
         messages.reverse()
     return (f'<tree><XCUIElementTypeTextField name="URL" value="{address}" visible="true"/>'
-            f'<XCUIElementTypeWebView visible="true">{message("Vinted Support", f"Account banned for {shop}.")}'
+            f'<XCUIElementTypeWebView visible="true">{message("Vinted Support", f"Account banned for {shop}.", decision_time)}'
+            f'{additional_decision}'
             f'{"".join(messages)}</XCUIElementTypeWebView></tree>')
 
 
-def decision_page(*links, shop=SHOP):
+def decision_page(*links, shop=SHOP, timestamp=None):
     entries = "".join(f'<XCUIElementTypeLink name="Appeal" href={quoteattr(link)} visible="true"/>' for link in links)
+    date = f'<XCUIElementTypeStaticText label={quoteattr(timestamp)} visible="true"/>' if timestamp else ''
     return (f'<tree><XCUIElementTypeTextField name="URL" value="{TARGET}" visible="true"/>'
             '<XCUIElementTypeWebView visible="true"><XCUIElementTypeCell name="Vinted Support" visible="true">'
-            f'<XCUIElementTypeStaticText label="Account banned for {shop}." visible="true"/>{entries}'
+            f'<XCUIElementTypeStaticText label="Account banned for {shop}." visible="true"/>{date}{entries}'
             '</XCUIElementTypeCell></XCUIElementTypeWebView></tree>')
 
 
 class AppealReceiptTests(TestCase):
+    def test_only_absolute_explicitly_zoned_notice_times_are_normalized(self):
+        for raw, expected in [
+            ("27/12/2026, 09:16:40 GMT", "2026-12-27T09:16:40+00:00"),
+            ("27/07/2026 09:16:40 BST", "2026-07-27T08:16:40+00:00"),
+            ("2026-12-27T17:16:40+08:00", "2026-12-27T09:16:40+00:00"),
+            ("2026-12-27T09:16:40Z", "2026-12-27T09:16:40+00:00"),
+        ]:
+            self.assertEqual(parse_official_notice_time(raw), expected)
+        for raw in ("Yesterday at 09:16", "27/12/2026, 09:16:40", "31/02/2026 09:16:40 GMT",
+                    "2026-12-27T09:16:40+01:90", "2026-12-27T09:16:40-00:00"):
+            self.assertIsNone(parse_official_notice_time(raw))
+
+    def test_receipt_uses_the_original_notice_time_and_ignores_ambiguous_decisions(self):
+        recorder = Mock(step=Mock(return_value=nullcontext("step")))
+        client = Mock()
+        decision_at = "2026-12-27T09:16:40Z"
+        receipt_at = "2026-12-27T10:06:00Z"
+        client.source.return_value = screen(decision_time=decision_at, receipt_time=receipt_at)
+        args = dict(conversation=CONVERSATION, digest=body_digest(BODY), shop_name=SHOP)
+        self.assertEqual(run(recorder, client, **args),
+                         {"appeal_receipt": True, "official_notice_at": "2026-12-27T09:16:40+00:00"})
+        client.source.return_value = screen(receipt_time=receipt_at)
+        self.assertEqual(run(recorder, client, **args), {"appeal_receipt": True})
+        client.source.return_value = screen(
+            decision_time=decision_at, receipt_time=receipt_at,
+            additional_decision=message("Vinted Support", f"Review of the account blocked for {SHOP}.", receipt_at),
+        )
+        self.assertEqual(run(recorder, client, **args), {"appeal_receipt": True})
+
     def test_accepts_only_supported_official_links_with_an_unambiguous_decision(self):
         self.assertEqual(inbox_conversation(TARGET), CONVERSATION)
         self.assertEqual(inbox_conversation(f"{BASE}/dsa/notice_appeal?conversation_id={CONVERSATION}"), CONVERSATION)
@@ -114,8 +149,8 @@ class AppealReceiptTests(TestCase):
         form = (f'<tree><XCUIElementTypeTextField name="URL" value={quoteattr(APPEAL)} visible="true"/>'
                 '<XCUIElementTypeWebView visible="true"><XCUIElementTypeStaticText label="Appeal a decision" '
                 'visible="true"/></XCUIElementTypeWebView></tree>')
-        client.source.side_effect = [decision_page(APPEAL), form]
+        client.source.side_effect = [decision_page(APPEAL, timestamp="27/12/2026, 09:16:40 GMT"), form]
         self.assertEqual(open_appeal(recorder, client, conversation=CONVERSATION, shop_name=SHOP),
-                         {"appeal_opened": True})
+                         {"appeal_opened": True, "official_notice_at": "2026-12-27T09:16:40+00:00"})
         self.assertEqual([call.args[-1]['args'][0]['url'] for call in client.request.call_args_list], [TARGET, APPEAL])
         client.click.assert_not_called()
