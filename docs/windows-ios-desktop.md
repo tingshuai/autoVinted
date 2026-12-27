@@ -141,6 +141,10 @@
 
 0.1.21 的 Windows 安装验收在已安装 AutoVinted 0.1.1 的电脑上运行 NSIS。iOS 版使用独立的安装目录及卸载项，安装步骤由 `eec73371-674d-45ba-83ca-9b8d5dc8b87b` 记录。首轮重开 iOS 版时，测试脚本只查找默认页，未找到排在下一页的账号。按账号 ID 定位后，复测 `d0c776c3-50f9-4828-a140-8f09065d9fd7` 的五步均通过。两个已安装程序使用独立测试配置同时打开，原版停在登录页，iOS 版通过导入、公开复查和工作台检查，重开后读回测试账号和独立的业务库、Recorder 库。复测前后，原项目 Git 状态及 46 个已有改动文件的内容、原版安装的 79 个文件及其 Windows 注册项一致。两台 iPhone 均就绪，系统版本仍为 16.6 和 18.5，现场未发现实际刷新所需的授权标签。证据在 `D:/CodexData/CodexDownloads/autovinted-ios-install-coexist-0121-recheck`。
 
+0.1.21 的公开复查专项验收用已安装程序核对了十个站点。模拟页面的域名匹配及账号结果读回全部通过（`8719d2c3-9c47-4722-bcfb-b7c55539d591`）。真实官网使用每站一个合成店铺名逐一检查（`554e5997-b508-4eeb-aa7e-a76f792b13a5`）。英国站明确显示无结果。葡萄牙站显示葡语空结果，旧版将其标为待核实。另外八站在本轮未能读到可用结果。十站均保存对应账号的尝试记录，均保留原账号状态，未创建手机任务。首次脚本并行调用触发了应用的单项复查限制，按顺序重测后读回十条记录。真实结果在 `D:/CodexData/CodexDownloads/autovinted-ios-public-regions-0121-sequential/market-readback.json`。
+
+0.1.22 补充了葡萄牙站的葡语会员搜索标题与空结果提示。六步验收记录 `5f0eb2a2-225b-48af-874a-30ceddf910b7` 通过，包括 133 项 Python 回归、2 项导入测试和打包工作台测试。用打包程序向真实葡萄牙官网复查一个新的合成店铺名，页面返回 HTTP 200 并明确显示无结果，账号历史保存「公开未找到」，原店铺状态保持「已注册」。两台 iPhone 前后均就绪，版本仍为 16.6 和 18.5。现场授权刷新标签数为零。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0122/AutoVinted-iOS-Setup-0.1.22.exe`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。

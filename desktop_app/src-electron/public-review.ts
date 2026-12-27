@@ -59,10 +59,10 @@ async function reviewPublicMember(country: Country, username: string) {
         const text = element => element.textContent.trim();
         const main = document.querySelector('main, [role="main"]') ?? document.body;
         const heading = [...main.querySelectorAll('h1,h2,h3,[role="heading"]')].some(element =>
-          /^(Member search|Recherche de membres|Mitgliedersuche|Ricerca membri|Búsqueda de miembros)$/i.test(text(element))
+          /^(Member search|Recherche de membres|Mitgliedersuche|Ricerca membri|Búsqueda de miembros|Pesquisa de membros)$/i.test(text(element))
           && visible(element));
         const empty = heading && [...main.querySelectorAll('h1,h2,h3,p,[data-testid]')].some(element =>
-          /^(No members found|Aucun membre trouvé|Keine Mitglieder gefunden|Nessun utente trovato|No se han encontrado miembros)$/i.test(text(element))
+          /^(No members found|Aucun membre trouvé|Keine Mitglieder gefunden|Nessun utente trovato|No se han encontrado miembros|Não foram encontrados membros)$/i.test(text(element))
           && visible(element));
         const names = [...main.querySelectorAll('[data-testid="user-search-grid-item--title"] [data-testid="profile-username"]')]
           .filter(visible).map(text);

@@ -138,6 +138,10 @@ try {
           if (contents.session === workbench) return;
           contents.session.protocol.handle('https', request => {
             const url = new URL(request.url);
+            if (url.href === 'https://www.vinted.pt/member/general/search?search_text=fixture_member_pt') {
+              return new Response('<main><h1>Pesquisa de membros</h1><h2>Não foram encontrados membros</h2></main>',
+                { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+            }
             if (url.href !== 'https://www.vinted.co.uk/member/general/search?search_text=fixture_member') {
               return new Response(null, { status: 404 });
             }
@@ -170,6 +174,18 @@ try {
       assert.match(history[4].reason, /HTTP 503/);
       assert.equal(db.prepare('SELECT review_result FROM accounts WHERE id=?').get(saved.id).review_result, saved.review_result);
       console.log('Public review history retained exact matches, verified absence, and unverified manual and scheduled requests without changing account status.');
+      await page.evaluate(() => window.desktop.importDroppedFile('PT', 'portugal.txt',
+        new TextEncoder().encode('portugal@example.test----fixture----backup@example.test\n').buffer));
+      const portugal = db.prepare("SELECT id FROM accounts WHERE country='PT' AND email='portugal@example.test'").get();
+      db.prepare("UPDATE accounts SET shop_name='fixture_member_pt', registration_state='confirmed', shop_status='已注册' WHERE id=?")
+        .run(portugal.id);
+      await page.getByRole('combobox', { name: '国家站点' }).selectOption('PT');
+      await page.getByRole('row').filter({ hasText: 'portugal@example.test' }).getByRole('button', { name: '复查', exact: true }).click();
+      await page.getByRole('status').filter({ hasText: '公开会员搜索未找到' }).waitFor();
+      const portugalResult = db.prepare('SELECT review_result,shop_status FROM accounts WHERE id=?').get(portugal.id);
+      assert.equal(JSON.parse(portugalResult.review_result).state, 'not-found');
+      assert.equal(portugalResult.shop_status, '已注册');
+      await page.getByRole('combobox', { name: '国家站点' }).selectOption('GB');
       if (process.env.AUTOVINTED_TEST_DESKTOP_EXPECT_READY_IOS) {
         await page.getByRole('checkbox', { name: '选择 fixture@example.test' }).check();
         await page.getByRole('combobox', { name: '选择任务' }).selectOption('vinted.account_review');
