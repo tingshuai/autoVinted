@@ -2,8 +2,9 @@ from contextlib import nullcontext
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree
+from xml.sax.saxutils import quoteattr
 
-from vinted_automation.actions.appeal_receipt import _read_screen, body_digest, inbox_conversation, run
+from vinted_automation.actions.appeal_receipt import _official_link, _read_screen, body_digest, inbox_conversation, open_appeal, run
 from vinted_automation.actions.errors import HumanRequired
 
 
@@ -13,6 +14,7 @@ TARGET = f"{BASE}/inbox/{CONVERSATION}"
 BODY = "Fixture request to review the original decision."
 RECEIPT = "We have received your appeal."
 SHOP = "fixture.shop"
+APPEAL = f"{BASE}/dsa/appeal_education?conversation_id={CONVERSATION}"
 
 
 def message(sender, text):
@@ -27,6 +29,14 @@ def screen(address=TARGET, outgoing=BODY, sender="Vinted Support", *, receipt_fi
     return (f'<tree><XCUIElementTypeTextField name="URL" value="{address}" visible="true"/>'
             f'<XCUIElementTypeWebView visible="true">{message("Vinted Support", f"Account banned for {shop}.")}'
             f'{"".join(messages)}</XCUIElementTypeWebView></tree>')
+
+
+def decision_page(*links, shop=SHOP):
+    entries = "".join(f'<XCUIElementTypeLink name="Appeal" href={quoteattr(link)} visible="true"/>' for link in links)
+    return (f'<tree><XCUIElementTypeTextField name="URL" value="{TARGET}" visible="true"/>'
+            '<XCUIElementTypeWebView visible="true"><XCUIElementTypeCell name="Vinted Support" visible="true">'
+            f'<XCUIElementTypeStaticText label="Account banned for {shop}." visible="true"/>{entries}'
+            '</XCUIElementTypeCell></XCUIElementTypeWebView></tree>')
 
 
 class AppealReceiptTests(TestCase):
@@ -86,3 +96,26 @@ class AppealReceiptTests(TestCase):
         self.assertEqual(result, {"appeal_receipt": True})
         self.assertEqual([call.args[0] for call in client.click.call_args_list], ["address", "cancel"])
         client.request.assert_called_once()
+
+    def test_open_requires_one_link_in_the_matching_official_decision_for_the_same_case(self):
+        self.assertEqual(_official_link(ElementTree.fromstring(decision_page(APPEAL)), TARGET, CONVERSATION, SHOP), APPEAL)
+        for page in [
+            decision_page(APPEAL, shop="wrong.shop"),
+            decision_page(APPEAL, APPEAL),
+            decision_page(APPEAL.replace(CONVERSATION, "another-conversation")),
+            decision_page(APPEAL.replace(BASE, "https://example.invalid")),
+            decision_page(TARGET),
+        ]:
+            self.assertIsNone(_official_link(ElementTree.fromstring(page), TARGET, CONVERSATION, SHOP))
+
+    def test_open_leaves_the_verified_appeal_page_available_without_clicking_through(self):
+        recorder = Mock(step=Mock(side_effect=lambda *_args: nullcontext("step")))
+        client = Mock()
+        form = (f'<tree><XCUIElementTypeTextField name="URL" value={quoteattr(APPEAL)} visible="true"/>'
+                '<XCUIElementTypeWebView visible="true"><XCUIElementTypeStaticText label="Appeal a decision" '
+                'visible="true"/></XCUIElementTypeWebView></tree>')
+        client.source.side_effect = [decision_page(APPEAL), form]
+        self.assertEqual(open_appeal(recorder, client, conversation=CONVERSATION, shop_name=SHOP),
+                         {"appeal_opened": True})
+        self.assertEqual([call.args[-1]['args'][0]['url'] for call in client.request.call_args_list], [TARGET, APPEAL])
+        client.click.assert_not_called()

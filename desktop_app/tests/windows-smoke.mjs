@@ -499,6 +499,29 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
       await page.getByRole('button', { name: '取消待运行', exact: true }).click();
       await page.getByRole('status').filter({ hasText: '已取消待运行任务' }).waitFor();
       console.log('The workbench bound the official receipt check to its account and iPhone without persisting the appeal text.');
+      await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
+      await page.getByRole('checkbox', { name: '选择 fixture@example.test' }).check();
+      await page.getByRole('combobox', { name: '选择任务' }).selectOption('vinted.appeal_open');
+      await page.getByRole('combobox', { name: '申诉用 iPhone' }).selectOption(available.id);
+      assert.equal(await page.getByLabel('已提交的完整申诉正文').count(), 0);
+      assert.ok(await enqueue.isDisabled());
+      await page.getByLabel('官方封禁通知或申诉链接').fill('https://www.vinted.co.uk/inbox/fixture-decision');
+      await enqueue.click();
+      await page.getByRole('status').filter({ hasText: '新增 1 项申诉入口任务' }).waitFor();
+      const opening = business.prepare("SELECT id,device,status,recorder_id FROM jobs WHERE action='vinted.appeal_open'").get();
+      assert.deepEqual([opening.device, opening.status, opening.recorder_id], [available.id, 'queued', null]);
+      assert.equal(business.prepare('SELECT body_digest FROM appeal_cases').get().body_digest, caseRow.body_digest);
+      await page.getByRole('button', { name: '工作台', exact: true }).click();
+      await page.getByRole('button', { name: '取消待运行', exact: true }).click();
+      await page.getByRole('status').filter({ hasText: '已取消待运行任务' }).waitFor();
+      console.log('The separately queued official appeal entrance uses the same case and keeps existing receipt evidence.');
+      business.prepare('UPDATE appeal_cases SET opened_at=?,handoff_device=?,handoff_job_id=?')
+        .run(new Date().toISOString(), available.id, opening.id);
+      await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
+      await page.getByRole('button', { name: '结束手动处理', exact: true }).click();
+      await page.getByRole('status').filter({ hasText: '已释放申诉用 iPhone' }).waitFor();
+      assert.equal(business.prepare('SELECT handoff_job_id FROM appeal_cases').get().handoff_job_id, null);
+      console.log('The account workbench released only the manual appeal reservation.');
     } finally {
       business.close();
     }

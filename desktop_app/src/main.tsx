@@ -133,12 +133,14 @@ function App() {
   const selectedRows = data.accounts.filter(item => selected.includes(item.id) && item.enabled);
   const readyDevices = data.devices.filter(device => device.ready);
   const reviewingInApp = action === 'vinted.account_review';
+  const openingAppeal = action === 'vinted.appeal_open';
   const checkingReceipt = action === 'vinted.appeal_receipt';
+  const usingAppeal = openingAppeal || checkingReceipt;
   const requiresAccountDevice = actions[action].requiresDevice;
   const canEnqueue = selectedRows.length > 0 && (!reviewingInApp || (country === 'GB' && selectedRows.length === 1 &&
-    Boolean(selectedRows[0].shop_name))) && (!checkingReceipt || (country === 'GB' && selectedRows.length === 1 &&
+    Boolean(selectedRows[0].shop_name))) && (!usingAppeal || (country === 'GB' && selectedRows.length === 1 &&
     selectedRows[0].shop_status === '已封禁' && Boolean(selectedRows[0].first_ban_detected_at) &&
-    Boolean(appealNotice.trim()) && Boolean(appealBody.trim()))) &&
+    Boolean(appealNotice.trim()) && (!checkingReceipt || Boolean(appealBody.trim())))) &&
     (!requiresAccountDevice || readyDevices.some(device => device.id === accountDevice));
   const counts = {
     ready: readyDevices.length,
@@ -249,15 +251,21 @@ function App() {
               window.desktop.syncXinlan(country, selectedRows.map(row => row.id)))}>同步心蓝</button>
             <select aria-label="选择任务" value={action} onChange={e => { setAction(e.target.value as Action); setAccountDevice(''); }}>
               {actionKeys.filter(id => actions[id].account).map(id => <option key={id} value={id}
-                disabled={(id === 'vinted.account_review' || id === 'vinted.appeal_receipt') && country !== 'GB'}>{actions[id].label}</option>)}
+                disabled={['vinted.account_review', 'vinted.appeal_open', 'vinted.appeal_receipt'].includes(id) && country !== 'GB'}>{actions[id].label}</option>)}
             </select>
-            {requiresAccountDevice && <select aria-label={checkingReceipt ? '回执复查用 iPhone' : reviewingInApp ? '复查用 iPhone' : '密码与编号用 iPhone'}
+            {requiresAccountDevice && <select aria-label={openingAppeal ? '申诉用 iPhone'
+              : checkingReceipt ? '回执复查用 iPhone' : reviewingInApp ? '复查用 iPhone' : '密码与编号用 iPhone'}
               value={accountDevice} onChange={e => setAccountDevice(e.target.value)}>
               <option value="">选择已登录对应店铺的 iPhone</option>
               {readyDevices.map(device => <option key={device.id} value={device.id}>
                 {device.label} · iOS {device.ios}</option>)}
             </select>}
             <button className="primary" disabled={pending || !canEnqueue} onClick={() => void perform(async () => {
+              if (openingAppeal) {
+                const jobs = await window.desktop.enqueueAppealOpen(country, selectedRows[0].id, accountDevice, appealNotice.trim());
+                setAppealNotice('');
+                return `新增 ${jobs.length} 项申诉入口任务。`;
+              }
               if (checkingReceipt) {
                 const jobs = await window.desktop.enqueueAppealReceipt(country, selectedRows[0].id, accountDevice,
                   appealNotice.trim(), appealBody.trim());
@@ -270,10 +278,10 @@ function App() {
               return `新增 ${jobs.length} 项任务。`;
             })}>加入队列</button>
           </div>
-          {checkingReceipt && <div className="appeal-fields">
+          {usingAppeal && <div className="appeal-fields">
             <label>官方封禁通知或申诉链接<input value={appealNotice} maxLength={2048} onChange={event => setAppealNotice(event.target.value)}/></label>
-            <label>已提交的完整申诉正文<textarea value={appealBody} maxLength={10000} rows={3}
-              onChange={event => setAppealBody(event.target.value)}/></label>
+            {checkingReceipt && <label>已提交的完整申诉正文<textarea value={appealBody} maxLength={10000} rows={3}
+              onChange={event => setAppealBody(event.target.value)}/></label>}
           </div>}
           <div className="table-scroll"><table><thead><tr><th><input type="checkbox" aria-label="全选可见账号"
             checked={filtered.length > 0 && filtered.filter(row => row.enabled).every(row => selected.includes(row.id))}
@@ -287,7 +295,12 @@ function App() {
                 {row.first_ban_detected_at ? <div title={clock(row.first_ban_detected_at)}>
                   首次发现封禁{banTiming(row)}</div>
                   : row.mobile_reviewed_at && <div title={clock(row.mobile_reviewed_at)}>已核对 App 店铺</div>}
-                {row.appeal_receipt_at && <div title={clock(row.appeal_receipt_at)}>官方申诉回执已核实</div>}</td>
+                {row.appeal_handoff_job_id && <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
+                  await window.desktop.releaseAppealHandoff(country, row.appeal_handoff_job_id!);
+                  return '已释放申诉用 iPhone。';
+                })}>结束手动处理</button>}
+                {row.appeal_receipt_at ? <div title={clock(row.appeal_receipt_at)}>官方申诉回执已核实</div>
+                  : row.appeal_opened_at && <div title={clock(row.appeal_opened_at)}>已打开官方申诉页</div>}</td>
               <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td><td>{row.xinlan_group ? '已核对' : '未归组'}</td><td>{row.filename}</td>
               <td>{row.review_result ? <span title={reviewLabel(row.review_result)}>{reviewLabel(row.review_result)}</span> : '—'}
                 {row.latest_public_check?.state === 'unverified' && <div title={

@@ -406,6 +406,25 @@ class DesktopStoreTests(unittest.TestCase):
             self.store.record_mobile_review("GB", job, shop, run_id, "已封禁", None)
             self.store.finish(job, "passed", None)
 
+        opening, = self.store.enqueue_appeal_open("GB", account_id, phone, notice)
+        self.assertEqual(self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text), [])
+        self.assertEqual(self.store.claim([phone], 100)["id"], opening)
+        self.store.bind_recorder(opening, "fixture-opened")
+        self.store.record_appeal_opened("GB", opening, "fixture-opened", "fixture.shop")
+        self.store.finish(opening, "passed", None)
+        self.store = DesktopStore(self.store.path)
+        accounts = {row["id"]: row for row in self.store.snapshot("GB")["accounts"]}
+        self.assertIsNotNone(accounts[account_id]["appeal_opened_at"])
+        self.assertIsNone(accounts[account_id]["appeal_receipt_at"])
+        self.assertEqual(accounts[account_id]["appeal_handoff_job_id"], opening)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.release_appeal_handoff("FR", opening)
+        other_device = "b" * 24
+        waiting, = self.store.enqueue("GB", "vinted.reinstall", [], phone)
+        independent, = self.store.enqueue("GB", "vinted.reinstall", [], other_device)
+        self.assertEqual(self.store.claim([phone, other_device], 100)["id"], independent)
+        self.assertIsNone(self.store.claim([phone], 100))
+
         job, = self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text)
         self.assertEqual(self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text), [])
         with self.assertRaises(DesktopReviewRequired):
@@ -427,5 +446,9 @@ class DesktopStoreTests(unittest.TestCase):
         self.assertIsNotNone(accounts[account_id]["appeal_receipt_at"])
         self.assertEqual(accounts[account_id]["shop_status"], "已封禁")
         self.assertIsNone(accounts[other_id]["appeal_receipt_at"])
+        self.assertIsNone(accounts[account_id]["appeal_handoff_job_id"])
+        self.assertEqual(self.store.claim([phone], 101)["id"], waiting)
         with self.assertRaises(DesktopReviewRequired):
             self.store.enqueue_appeal_receipt("GB", account_id, phone, notice, text)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue_appeal_open("GB", account_id, phone, notice)

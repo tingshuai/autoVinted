@@ -210,6 +210,17 @@ localHandler('appeal-receipt', (country, id, device, noticeUrl, body) => {
   }
   return bridge('appeal-receipt', { country: countryCode(country), id: accountIds([id])[0], device, noticeUrl, body });
 });
+localHandler('appeal-open', (country, id, device, noticeUrl) => {
+  if (!devices.some(item => item.id === device && item.ready)) {
+    throw new Error('请选择执行本任务的已就绪 iPhone');
+  }
+  if (typeof noticeUrl !== 'string' || noticeUrl.length > 2048) throw new Error('请检查官方封禁通知链接');
+  return bridge('appeal-open', { country: countryCode(country), id: accountIds([id])[0], device, noticeUrl });
+});
+localHandler('release-appeal-handoff', (country, id) => {
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择正在手动处理的申诉');
+  return bridge('release-appeal-handoff', { country: countryCode(country), id });
+});
 localHandler('enable', (country, id, enabled) => bridge('enable', {
   country: countryCode(country), id: accountIds([id])[0], enabled: enabled === true,
 }));

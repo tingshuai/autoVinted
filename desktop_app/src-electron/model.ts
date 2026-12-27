@@ -13,6 +13,7 @@ export const actions = {
   'vinted.password_number': { label: '密码与编号', hint: '维护所选账号及 AMG 当前备份', account: true, requiresDevice: true },
   'vinted.account_review': { label: 'App 账号复查', hint: '核对指定 iPhone 当前登录的店铺、验证状态和支付服务商', account: true, requiresDevice: true },
   'vinted.appeal_receipt': { label: '申诉回执复查', hint: '在指定 iPhone 核对官方通知中的已有申诉回执', account: true, requiresDevice: true },
+  'vinted.appeal_open': { label: '打开官方申诉', hint: '核对原通知并在指定 iPhone 打开对应的官方申诉页', account: true, requiresDevice: true },
 } as const;
 export type Action = keyof typeof actions;
 export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
@@ -24,6 +25,8 @@ export type Account = {
   mobile_reviewed_at: string | null; registration_ui_submitted_at: string | null;
   first_ban_detected_at: string | null;
   appeal_receipt_at: string | null;
+  appeal_opened_at: string | null;
+  appeal_handoff_job_id: string | null;
 };
 export type Device = { id: string; ios: string; label: string; ready: boolean; reason: string };
 export type Job = { id: string; action: Action; country?: Country; account_id: number | null;
@@ -43,6 +46,8 @@ export interface Desktop {
   importFile(country: Country): Promise<{ added: number; skipped: number } | null>;
   enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string): Promise<string[]>;
   enqueueAppealReceipt(country: Country, id: number, device: string, noticeUrl: string, body: string): Promise<string[]>;
+  enqueueAppealOpen(country: Country, id: number, device: string, noticeUrl: string): Promise<string[]>;
+  releaseAppealHandoff(country: Country, jobId: string): Promise<void>;
   cancelQueue(country: Country): Promise<void>;
   enable(country: Country, id: number, enabled: boolean): Promise<void>;
   steps(id: string): Promise<Step[]>;

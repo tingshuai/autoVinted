@@ -1,10 +1,10 @@
-"""Read an existing UK Vinted appeal receipt in the selected iPhone's Safari."""
+"""Open and review an official UK Vinted appeal in the selected iPhone's Safari."""
 
 import hashlib
 import re
 import time
 import unicodedata
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 from .errors import HumanRequired
@@ -18,6 +18,9 @@ _ADDRESS = {"tabbaritemtitle", "address", "url", "address and search", "地址",
 _SENDERS = {"vinted support", "team vinted"}
 _DECISION = re.compile(r"\b(?:account (?:banned|blocked)|blocked your account|permanently ban(?:ned)?)\b", re.I)
 _RECEIPT = re.compile(r"(?:our team has received|we have received|we['’]ve received) your appeal[.!]?", re.I)
+_APPEAL_PATHS = {"/dsa/appeal_education", "/dsa/notice_appeal"}
+_FORM_MARKERS = {"appeal a decision", "none of the above apply to my case", "i acknowledge and wish to continue",
+                 "submit appeal"}
 
 
 def inbox_conversation(url):
@@ -29,7 +32,7 @@ def inbox_conversation(url):
     path = location.path.rstrip("/")
     if path.startswith("/inbox/") and not location.query:
         decision = path.removeprefix("/inbox/")
-    elif path in {"/dsa/appeal_education", "/dsa/notice_appeal"}:
+    elif path in _APPEAL_PATHS:
         values = parse_qs(location.query).get("conversation_id", [])
         decision = values[0] if len(values) == 1 else ""
     else:
@@ -61,11 +64,15 @@ def _browser_and_content(root):
     return chrome, webviews, content
 
 
+def _current_address(chrome):
+    addresses = {value for node in chrome
+                 if {value.casefold() for value in _values(node)} & _ADDRESS
+                 for value in _values(node) if value.startswith(("https://", "http://"))}
+    return next(iter(addresses)) if len(addresses) == 1 else None
+
+
 def _address_matches(chrome, target):
-    location = {value for node in chrome
-                if {value.casefold() for value in _values(node)} & _ADDRESS for value in _values(node)
-                if value.startswith(("https://", HOST + "/"))}
-    return bool(location and location <= {target, target + "/"})
+    return _current_address(chrome) in {target, target + "/"}
 
 
 def _tap_toolbar(client, chrome, name):
@@ -79,21 +86,31 @@ def _tap_toolbar(client, chrome, name):
     return True
 
 
-def _read_screen(root, target, digest, shop_name, address_checked=False):
-    chrome, webviews, _ = _browser_and_content(root)
-    if not address_checked and not _address_matches(chrome, target):
-        return False
+def _thread_messages(root):
+    _, webviews, _ = _browser_and_content(root)
     if len(webviews) != 1:
-        return False
-    shop_token = re.compile(rf"(?<![\w.-]){re.escape(shop_name)}(?![\w-]|\.[\w.-])")
-    decision_seen = False
-    outgoing_seen = False
+        return
     for group in webviews[0].iter():
         if group.tag not in {"XCUIElementTypeCell", "XCUIElementTypeOther"} or not _visible(group):
             continue
         texts = [value for node in group if node.tag == "XCUIElementTypeStaticText" and _visible(node)
                  for value in _values(node)]
         senders = {value.casefold() for value in _values(group)}
+        yield group, texts, senders
+
+
+def _shop_token(shop_name):
+    return re.compile(rf"(?<![\w.-]){re.escape(shop_name)}(?![\w-]|\.[\w.-])")
+
+
+def _read_screen(root, target, digest, shop_name, address_checked=False):
+    chrome, _, _ = _browser_and_content(root)
+    if not address_checked and not _address_matches(chrome, target):
+        return False
+    shop_token = _shop_token(shop_name)
+    decision_seen = False
+    outgoing_seen = False
+    for _, texts, senders in _thread_messages(root):
         if senders & _SENDERS and any(_DECISION.search(text) for text in texts):
             decision_seen = any(shop_token.search(text) for text in texts)
             outgoing_seen = False
@@ -104,46 +121,129 @@ def _read_screen(root, target, digest, shop_name, address_checked=False):
     return False
 
 
-def run(run, client, *, conversation, digest, shop_name, timeout=24, sleep=time.sleep):
-    shop_name = unicodedata.normalize("NFC", shop_name.strip())
-    if not shop_name or not _ID.fullmatch(conversation) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+def _appeal_address(url, conversation):
+    if not url:
+        return False
+    try:
+        return (urlsplit(url).path.rstrip("/") in _APPEAL_PATHS and
+                inbox_conversation(url) == conversation)
+    except ValueError:
+        return False
+
+
+def _official_link(root, target, conversation, shop_name):
+    decision_links = []
+    shop_token = _shop_token(shop_name)
+    for group, texts, senders in _thread_messages(root):
+        if senders & _SENDERS and any(_DECISION.search(text) for text in texts) and any(
+            shop_token.search(text) for text in texts
+        ):
+            decision_links.extend(node for node in group.iter("XCUIElementTypeLink") if _visible(node)
+                                  and any(value.casefold() == "appeal" for value in _values(node)))
+    if len(decision_links) != 1:
+        return None
+    link = decision_links[0]
+    candidates = {urljoin(target, value) for key in ("url", "href", "value") if (value := link.get(key))
+                  and value.startswith(("https://", "/dsa/"))}
+    if len(candidates) != 1:
+        return None
+    address = next(iter(candidates))
+    return address if _appeal_address(address, conversation) else None
+
+
+def _form_visible(root):
+    _, webviews, content = _browser_and_content(root)
+    return len(webviews) == 1 and any(node.tag in {
+        "XCUIElementTypeStaticText", "XCUIElementTypeButton", "XCUIElementTypeCheckBox", "XCUIElementTypeSwitch",
+    } and _visible(node) and any(value.casefold().rstrip(".") in _FORM_MARKERS for value in _values(node))
+        for node in content)
+
+
+def _await_page(client, address_ok, inspect, timeout, sleep):
+    deadline = time.monotonic() + timeout
+    next_toolbar_check = 0
+    while time.monotonic() < deadline:
+        root = ET.fromstring(client.source())
+        chrome, _, _ = _browser_and_content(root)
+        if address_ok(_current_address(chrome)):
+            if result := inspect(root):
+                return result
+        elif time.monotonic() >= next_toolbar_check:
+            next_toolbar_check = time.monotonic() + 4
+            try:
+                if _tap_toolbar(client, chrome, "TabBarItemTitle"):
+                    sleep(0.4)
+                    expanded, _, _ = _browser_and_content(ET.fromstring(client.source()))
+                    address_checked = address_ok(_current_address(expanded))
+                    if address_checked and _tap_toolbar(client, expanded, "Cancel"):
+                        sleep(0.3)
+                        page = ET.fromstring(client.source())
+                        new_chrome, _, _ = _browser_and_content(page)
+                        if (new_address := _current_address(new_chrome)) and not address_ok(new_address):
+                            continue
+                        if result := inspect(page):
+                            return result
+            except WDAError:
+                pass
+        sleep(0.5)
+    return None
+
+
+def _open_safari(client, address):
+    try:
+        client.request("POST", client._session_path("/execute/sync"), {
+            "script": "mobile: deepLink", "args": [{"url": address, "bundleId": SAFARI}],
+        })
+    except WDAError as exc:
+        raise HumanRequired("Safari did not open the UK Vinted page",
+                            page="需要在指定 iPhone 登录对应账号并打开原通知",
+                            options=["open_official_vinted_notice"]) from exc
+
+
+def _verified_subject(conversation, shop_name):
+    shop = unicodedata.normalize("NFC", shop_name.strip())
+    if not shop or not _ID.fullmatch(conversation):
         raise ValueError("Invalid appeal reference")
-    target = f"https://{HOST}/inbox/{conversation}"
+    return shop, f"https://{HOST}/inbox/{conversation}"
+
+
+def open_appeal(run, client, *, conversation, shop_name, timeout=24, sleep=time.sleep):
+    shop, target = _verified_subject(conversation, shop_name)
     with run.step("Open the existing official moderation conversation in Safari"):
-        try:
-            client.request("POST", client._session_path("/execute/sync"), {
-                "script": "mobile: deepLink", "args": [{"url": target, "bundleId": SAFARI}],
-            })
-        except WDAError as exc:
-            raise HumanRequired("Safari did not open the UK Vinted conversation",
-                                page="需要在指定 iPhone 登录对应账号并打开原通知",
-                                options=["open_official_vinted_notice"]) from exc
+        _open_safari(client, target)
+    with run.step("Find the appeal link on the selected shop's official moderation message") as step:
+        link = _await_page(client, lambda address: address in {target, target + "/"},
+                           lambda page: _official_link(page, target, conversation, shop), timeout, sleep)
+        if not link:
+            raise HumanRequired("No unique official appeal link matched the selected shop and decision",
+                                page="该店铺的官方申诉入口待核实",
+                                options=["review_official_moderation_conversation"])
+        run.record_evidence(step, {"official_conversation_matches": True, "decision_names_selected_shop": True})
+    with run.step("Open and verify the official appeal page for the same decision") as step:
+        _open_safari(client, link)
+        if not _await_page(client, lambda address: _appeal_address(address, conversation),
+                           _form_visible, timeout, sleep):
+            raise HumanRequired("The official appeal form for this decision was not verified",
+                                page="官方申诉页面待核实", options=["review_official_appeal_form"])
+        run.record_evidence(step, {"official_appeal_page_matches": True, "review_only": True})
+        return {"appeal_opened": True}
+
+
+def run(run, client, *, conversation, digest, shop_name, timeout=24, sleep=time.sleep):
+    shop_name, target = _verified_subject(conversation, shop_name)
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid appeal reference")
+    with run.step("Open the existing official moderation conversation in Safari"):
+        _open_safari(client, target)
 
     with run.step("Verify the official conversation, exact outgoing appeal and support receipt") as step:
-        deadline = time.monotonic() + timeout
-        next_toolbar_check = 0
-        while time.monotonic() < deadline:
-            root = ET.fromstring(client.source())
-            verified = _read_screen(root, target, digest, shop_name)
-            chrome, _, _ = _browser_and_content(root)
-            if not verified and not _address_matches(chrome, target) and time.monotonic() >= next_toolbar_check:
-                next_toolbar_check = time.monotonic() + 4
-                try:
-                    if _tap_toolbar(client, chrome, "TabBarItemTitle"):
-                        sleep(0.4)
-                        expanded, _, _ = _browser_and_content(ET.fromstring(client.source()))
-                        address_checked = _address_matches(expanded, target)
-                        if address_checked and _tap_toolbar(client, expanded, "Cancel"):
-                            sleep(0.3)
-                            verified = _read_screen(ET.fromstring(client.source()), target, digest, shop_name,
-                                                    address_checked=True)
-                except WDAError:
-                    pass
-            if verified:
-                run.record_evidence(step, {"official_conversation_matches": True, "decision_names_selected_shop": True,
-                                           "outgoing_body_matches": True, "support_acknowledgement": True})
-                return {"appeal_receipt": True}
-            sleep(0.5)
+        verified = _await_page(client, lambda address: address in {target, target + "/"},
+                               lambda page: _read_screen(page, target, digest, shop_name, address_checked=True),
+                               timeout, sleep)
+        if verified:
+            run.record_evidence(step, {"official_conversation_matches": True, "decision_names_selected_shop": True,
+                                       "outgoing_body_matches": True, "support_acknowledgement": True})
+            return {"appeal_receipt": True}
         raise HumanRequired("The current Safari page did not prove this appeal and its receipt",
                             page="官方申诉回执待核实",
                             options=["review_official_moderation_conversation"])
