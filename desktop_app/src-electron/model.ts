@@ -42,6 +42,7 @@ export type SharedRefreshStatus = { publisher: string | null; links: SharedRefre
 export type Snapshot = { accounts: Account[]; jobs: Job[]; links: Link[]; imports: Batch[];
   devices: Device[]; deviceError: string | null; xinlan: boolean; sharedRefresh: SharedRefreshStatus };
 export type Region = 'mainland' | 'hongkong';
+export type XinlanClient = { path: string; version: string; running: boolean | null };
 export type PublicReviewResult = { state: 'visible' | 'not-found' | 'unverified'; checkedAt: string; reason?: string | null };
 export type EmailImportResult = { added: number; skipped: number; xinlanStatus?: string } | { formatError: string };
 
@@ -58,6 +59,10 @@ export interface Desktop {
   steps(id: string): Promise<Step[]>;
   openJobEvidence(country: Country, jobId: string): Promise<void>;
   connectXinlan(region: Region, uid: string, sign: string): Promise<void>;
+  findXinlanClient(): Promise<XinlanClient | null>;
+  chooseXinlanClient(): Promise<XinlanClient | null>;
+  launchXinlanClient(): Promise<string>;
+  resumeXinlanBatch(country: Country, importId: number): Promise<string>;
   syncXinlan(country: Country, ids: number[]): Promise<string>;
   review(country: Country, id: number): Promise<PublicReviewResult>;
   listTabs(): Promise<string[]>;

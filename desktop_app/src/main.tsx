@@ -3,7 +3,7 @@ import type { DragEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ChevronRight, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
 import { actions, countries } from '../src-electron/model';
-import type { Account, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step } from '../src-electron/model';
+import type { Account, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step, XinlanClient } from '../src-electron/model';
 import { emailImportMaxBytes, emailImportSizeError } from '../src-electron/email-import-format';
 import './style.css';
 
@@ -83,6 +83,7 @@ function App() {
   const [region, setRegion] = useState<Region>('mainland');
   const [uid, setUid] = useState('');
   const [key, setKey] = useState('');
+  const [xinlanClient, setXinlanClient] = useState<XinlanClient | null>(null);
   const [statusServer, setStatusServer] = useState('');
   const [statusToken, setStatusToken] = useState('');
   const [selectors, setSelectors] = useState<string[]>([]);
@@ -196,6 +197,14 @@ function App() {
       [String(row.id), row.email, row.shop_name, row.device_number, row.filename].some(value => value?.toLowerCase().includes(query)));
   });
   const selectedRows = data.accounts.filter(item => selected.includes(item.id) && item.enabled);
+  const xinlanBatches = new Map<number, { enabled: number; verified: number }>();
+  for (const account of data.accounts) {
+    if (!account.enabled) continue;
+    const batch = xinlanBatches.get(account.import_id) ?? { enabled: 0, verified: 0 };
+    batch.enabled++;
+    if (account.xinlan_inventory_confirmed && account.xinlan_group) batch.verified++;
+    xinlanBatches.set(account.import_id, batch);
+  }
   const readyDevices = data.devices.filter(device => device.ready);
   const reviewingInApp = action === 'vinted.account_review';
   const openingAppeal = action === 'vinted.appeal_open';
@@ -412,8 +421,17 @@ function App() {
         </>}
         {view === 'imports' && <>
           <div className="page-title"><div><h1>导入记录</h1><p>按国家查看来源文件和账号批次</p></div></div>
-          <section className="panel"><div className="table-scroll"><table><thead><tr><th>批次</th><th>来源文件</th><th>账号数</th><th>导入时间</th></tr></thead>
-            <tbody>{data.imports.map(batch => <tr key={batch.id}><td>{batch.id}</td><td>{batch.filename}</td><td>{batch.count}</td><td>{clock(batch.created_at)}</td></tr>)}</tbody></table></div>
+          <section className="panel"><div className="table-scroll"><table>
+            <thead><tr><th>批次</th><th>来源文件</th><th>账号数</th><th>导入时间</th><th>心蓝</th></tr></thead>
+            <tbody>{data.imports.map(batch => {
+              const counts = xinlanBatches.get(batch.id);
+              return <tr key={batch.id}><td>{batch.id}</td><td>{batch.filename}</td><td>{batch.count}</td><td>{clock(batch.created_at)}</td>
+                <td>{!data.xinlan ? '未连接' : !counts ? '无启用账号' : `已核对 ${counts.verified}/${counts.enabled}`}
+                  {data.xinlan && counts && counts.verified < counts.enabled &&
+                    <button className="text-button" disabled={pending} onClick={() => void perform(() =>
+                      window.desktop.resumeXinlanBatch(country, batch.id))}>继续同步</button>}
+                </td></tr>;
+            })}</tbody></table></div>
             {!data.imports.length && <p className="empty">暂无导入记录</p>}
           </section>
         </>}
@@ -422,6 +440,23 @@ function App() {
           <div className="settings-layout">
             <section className="panel settings"><div className="section-head"><h2><Mail size={18}/> 心蓝邮箱助手</h2>
               <span className={data.xinlan ? 'tag success' : 'tag'}>{data.xinlan ? '已连接' : '未连接'}</span></div>
+              <div className="settings-inner xinlan-client">
+                <p title={xinlanClient?.path}>{xinlanClient
+                  ? `本机客户端 ${xinlanClient.version} · ${xinlanClient.running ? '已运行' : xinlanClient.running === null ? '位置待核对' : '未运行'}`
+                  : '本机客户端未核验'}</p>
+                <div className="xinlan-client-buttons">
+                  <button type="button" disabled={pending} onClick={() => void perform(async () => {
+                    const client = await window.desktop.findXinlanClient();
+                    setXinlanClient(client);
+                    return client ? '已核验本机心蓝客户端。' : '未找到心蓝邮箱助手，请选择程序。';
+                  })}>查找客户端</button>
+                  <button type="button" disabled={pending} onClick={() => void perform(async () => {
+                    const client = await window.desktop.chooseXinlanClient();
+                    if (client) { setXinlanClient(client); return '已保存本机心蓝客户端位置。'; }
+                  })}>选择程序</button>
+                  <button type="button" disabled={pending} onClick={() => void perform(() => window.desktop.launchXinlanClient())}>打开心蓝</button>
+                </div>
+              </div>
               <form onSubmit={event => { event.preventDefault(); void perform(async () => {
                 await window.desktop.connectXinlan(region, uid, key); setUid(''); setKey(''); return '已核实心蓝授权。';
               }); }}>

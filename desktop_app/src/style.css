@@ -115,6 +115,8 @@ tr:hover td { background: #f8fbf9; }
 .settings form, .settings-inner { display: grid; gap: 10px; padding: 14px; justify-items: start; }
 .settings-inner form { width: 100%; padding: 2px 0; }
 .settings label { display: grid; gap: 4px; width: 100%; }
+.xinlan-client { border-bottom: 1px solid #e6ece7; }
+.xinlan-client-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .link-list > div { padding: 10px 14px; border-top: 1px solid #e6ece7; display: flex; align-items: center; justify-content: space-between; }
 .detail { background: white; position: fixed; inset: 0 0 0 auto; width: min(420px, 100vw);
   border-left: 1px solid #dde7e1; box-shadow: -5px 0 22px #072a211c; overflow: auto; }

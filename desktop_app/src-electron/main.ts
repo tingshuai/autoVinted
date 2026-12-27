@@ -11,6 +11,7 @@ import { EmailImportFormatError, emailImportExtensions, emailImportMaxBytes, ema
 import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
 import type { BhMailerConfig } from './bhmailer-api.js';
 import { assignXinlanSourceGroup, XinlanSourceGroupMissing, xinlanSourceGroup } from './xinlan-groups.js';
+import { locateXinlanClient } from './xinlan-client.js';
 import { checkPublicMember } from './public-review.js';
 import { exchangeRefreshStatus, statusBase, statusScope } from './refresh-status.js';
 import type { StatusConnection, StatusProjection } from './refresh-status.js';
@@ -23,6 +24,7 @@ const python = process.env.AUTOVINTED_IOS_PYTHON || (app.isPackaged &&
   existsSync(path.join(process.resourcesPath, 'python', 'python.exe'))
     ? path.join(process.resourcesPath, 'python', 'python.exe') : 'python');
 const connectionPath = path.join(appData, 'xinlan.dat');
+const xinlanClientPath = path.join(appData, 'xinlan-client.txt');
 const statusConnectionPath = path.join(appData, 'refresh-status.dat');
 const xinlanRegions: Record<Region, string> = {
   mainland: 'https://bsh.bhdata.com:30015/bhmailer',
@@ -37,6 +39,7 @@ let devices: Device[] = [];
 let deviceError: string | null = null;
 let ticking = false;
 let syncing = false;
+let connectingXinlan = false;
 let reviewBusy = false;
 let statusConnection: StatusConnection | null = null;
 let sharedRefresh: SharedRefreshStatus = { publisher: null, links: [], error: null };
@@ -133,6 +136,7 @@ function xinlanScope(api: BhMailerApi) {
 
 async function syncArchivedXinlan(country: Country, ids: number[], api: BhMailerApi) {
   if (syncing) throw new Error('心蓝同步正在执行');
+  if (connectingXinlan || api !== xinlan) throw new Error('心蓝授权正在切换，请重新同步');
   const scope = xinlanScope(api);
   syncing = true;
   try {
@@ -175,6 +179,19 @@ async function syncArchivedXinlan(country: Country, ids: number[], api: BhMailer
   } finally {
     syncing = false;
   }
+}
+
+async function syncPendingXinlanBatch(country: Country, importId: number, api: BhMailerApi) {
+  const ids = await bridge<number[]>('xinlan-pending-batch', { country, importId, scope: xinlanScope(api) });
+  if (ids.length) return syncArchivedXinlan(country, ids, api);
+}
+
+async function currentXinlanClient() {
+  const selected = await fs.readFile(xinlanClientPath, 'utf8').catch(error => {
+    if (error?.code === 'ENOENT') return process.env.AUTOVINTED_XINLAN_EXE;
+    throw error;
+  });
+  return locateXinlanClient(selected);
 }
 type ScheduledReview = { id: number; country: Country; username: string };
 
@@ -268,8 +285,8 @@ async function archiveEmailFile(country: Country, filename: string, contents: Ar
   const api = xinlan;
   if (!archive.importId || !api) return archive;
   try {
-    const ids = await bridge<number[]>('xinlan-pending-batch', { country, importId: archive.importId, scope: xinlanScope(api) });
-    return ids.length ? { ...archive, xinlanStatus: await syncArchivedXinlan(country, ids, api) } : archive;
+    const xinlanStatus = await syncPendingXinlanBatch(country, archive.importId, api);
+    return xinlanStatus ? { ...archive, xinlanStatus } : archive;
   } catch {
     return { ...archive, xinlanStatus: '已保留本机存档。心蓝核对尚未完成，可重导同一文件继续同步。' };
   }
@@ -375,12 +392,43 @@ localHandler('xinlan-connect', async (region: Region, uid, sign) => {
   if (!Object.hasOwn(xinlanRegions, region) || typeof uid !== 'string' || typeof sign !== 'string' ||
       !uid.trim() || !sign.trim()) throw new Error('请填写心蓝授权 ID 和 API Key');
   if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 凭据加密不可用');
-  if (syncing) throw new Error('请等本次心蓝同步完成后切换连接');
+  if (connectingXinlan || syncing) throw new Error('请等本次心蓝操作完成后切换连接');
   const config = { base: xinlanRegions[region], uid: uid.trim(), sign: sign.trim() };
-  const api = new BhMailerApi(config);
-  if ((await api.getApiInfo()).code !== 0) throw new Error('心蓝授权核验失败');
-  await fs.writeFile(connectionPath, safeStorage.encryptString(JSON.stringify(config)));
-  xinlan = api;
+  connectingXinlan = true;
+  try {
+    const trial = new BhMailerApi({ ...config, timeoutMs: 7000 });
+    const info = await trial.getApiInfo();
+    if (info.code === 4) throw new Error('请先登录心蓝客户端并保持在线');
+    if (info.code !== 0 || String(info.data?.uid) !== config.uid) throw new Error('心蓝授权 ID 核验失败');
+    await trial.groups();
+    await fs.writeFile(connectionPath, safeStorage.encryptString(JSON.stringify(config)));
+    xinlan = new BhMailerApi(config);
+  } finally { connectingXinlan = false; }
+});
+localHandler('xinlan-client-find', currentXinlanClient);
+localHandler('xinlan-client-choose', async () => {
+  const { canceled, filePaths: [file] } = await dialog.showOpenDialog(window!, {
+    title: '选择心蓝邮箱助手 BHMailer.exe', properties: ['openFile'],
+    filters: [{ name: 'Windows 程序', extensions: ['exe'] }],
+  });
+  if (canceled || !file) return null;
+  const client = await locateXinlanClient(file);
+  if (!client) throw new Error('无法核验所选心蓝客户端');
+  await fs.writeFile(xinlanClientPath, client.path);
+  return client;
+});
+localHandler('xinlan-client-launch', async () => {
+  const client = await currentXinlanClient();
+  if (!client) throw new Error('未找到心蓝邮箱助手，请先选择程序');
+  if (client.running === null) throw new Error('已发现心蓝进程，但暂时无法核对其程序位置');
+  if (client.running) return '心蓝客户端已运行。';
+  if (await shell.openPath(client.path)) throw new Error('无法打开心蓝邮箱助手');
+  return '已启动心蓝邮箱助手，请在客户端核对登录状态。';
+});
+localHandler('xinlan-batch-resume', async (rawCountry, rawId) => {
+  if (!xinlan) throw new Error('请先连接心蓝');
+  return await syncPendingXinlanBatch(countryCode(rawCountry), accountIds([rawId])[0], xinlan)
+    ?? '该批次没有需要继续同步的启用账号。';
 });
 localHandler('xinlan-sync', async (rawCountry, rawIds) => {
   const country = countryCode(rawCountry);

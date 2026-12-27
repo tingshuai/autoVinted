@@ -8,6 +8,7 @@ const require = createRequire(import.meta.url);
 const playwright = require(process.env.AUTOVINTED_TEST_PLAYWRIGHT || 'playwright');
 const data = process.env.AUTOVINTED_TEST_XINLAN_PROFILE;
 const executable = process.env.AUTOVINTED_TEST_DESKTOP_EXE;
+const installedClient = process.env.AUTOVINTED_TEST_XINLAN_LOCAL_EXE;
 assert.ok(data && path.isAbsolute(data) && executable, 'Use an isolated profile and the packaged AutoVinted-iOS executable.');
 await fs.mkdir(data, { recursive: true });
 const first = 'existing@example.invalid';
@@ -27,7 +28,10 @@ let remote = {
   groupOpen: false, allowAdd: false, requests: [],
 };
 
-function dropFile(page, name, text) {
+async function dropFile(page, name, text) {
+  await page.locator('dialog.import-format').waitFor({state:'detached'});
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(button =>
+    button.textContent.trim() === '导入账号' && !button.disabled));
   return page.locator('main').evaluate((target, file) => {
     const dataTransfer = new DataTransfer();
     dataTransfer.items.add(new File([file.text], file.name));
@@ -58,12 +62,12 @@ async function launch(fixturePath) {
         function response(value, code=0) { return Response.json({code,data:value}); }
         const groupRows = [{id:2,parentId:0,name:params.oldGroup,readOnly:false}];
         if (cache.groupOpen) groupRows.push({id:7,parentId:0,name:params.group,readOnly:false});
-        if (action === 'getApiInfo') return response({});
+        if (action === 'getApiInfo') return response({uid:cache.returnedUid ?? params.uid});
         if (action === 'accountList') {
           const value = Object.values(cache.rows);
           return response({value,total:value.length});
         }
-        if (action === 'groupList') return response({value:groupRows,total:groupRows.length});
+        if (action === 'groupList') return cache.offline ? response({},4) : response({value:groupRows,total:groupRows.length});
         if (action !== 'accountSet') throw new Error('Unrecognized simulated heart-mail API operation');
         const groups = url.searchParams.get('groups');
         if (!groups) {
@@ -89,7 +93,46 @@ async function launch(fixturePath) {
 let app;
 try {
   app = await launch(original);
-  await app.page.evaluate(({uid,key}) => window.desktop.connectXinlan('mainland',uid,key), {uid,key});
+  const connection = () => app.page.evaluate(({uid,key}) => window.desktop.connectXinlan('mainland',uid,key), {uid,key});
+  await app.instance.evaluate(() => { globalThis.mailFixture.returnedUid = 'other-fixture-identity'; });
+  await assert.rejects(connection,/心蓝授权 ID 核验失败/);
+  await app.instance.evaluate(() => {
+    delete globalThis.mailFixture.returnedUid;
+    globalThis.mailFixture.offline = true;
+  });
+  await assert.rejects(connection,/心蓝客户端未在线/);
+  await assert.rejects(()=>fs.stat(path.join(data,'xinlan.dat')),{code:'ENOENT'});
+  await app.instance.evaluate(() => { globalThis.mailFixture.offline = false; });
+  if (installedClient) {
+    await app.instance.evaluate(({shell,dialog}, paths) => {
+      globalThis.selectedFixturePath = paths.client;
+      shell.openPath = async file => { globalThis.xinlanFixtureLaunched = file; return ''; };
+      dialog.showOpenDialog = async (_window, options) => ({canceled:false,filePaths:[
+        options.filters[0].extensions[0] === 'exe' ? globalThis.selectedFixturePath : paths.source,
+      ]});
+    }, {client:installedClient, source:original});
+    await app.page.getByRole('button',{name:'系统配置',exact:true}).click();
+    await app.page.getByRole('button',{name:'查找客户端',exact:true}).click();
+    await app.page.getByRole('status').getByText('已核验本机心蓝客户端。',{exact:true}).waitFor();
+    const found = await app.page.evaluate(()=>window.desktop.findXinlanClient());
+    assert.equal(found.path.toLowerCase(),installedClient.toLowerCase());
+    assert.ok(found.version);
+    await app.page.getByRole('button',{name:'选择程序',exact:true}).click();
+    await app.page.getByRole('status').getByText('已保存本机心蓝客户端位置。',{exact:true}).waitFor();
+    const unsigned = path.join(data,'BHMailer.exe');
+    await fs.writeFile(unsigned,'synthetic unsigned client');
+    await app.instance.evaluate(file => { globalThis.selectedFixturePath = file; }, unsigned);
+    await app.page.getByRole('button',{name:'选择程序',exact:true}).click();
+    await app.page.getByRole('status').getByText('请选择带有心蓝数据有效签名的 BHMailer.exe',{exact:true}).waitFor();
+    assert.equal((await fs.readFile(path.join(data,'xinlan-client.txt'),'utf8')).toLowerCase(),installedClient.toLowerCase());
+    if (found.running === false) {
+      await app.page.getByRole('button',{name:'打开心蓝',exact:true}).click();
+      await app.page.getByRole('status').getByText('已启动心蓝邮箱助手，请在客户端核对登录状态。',{exact:true}).waitFor();
+      assert.equal((await app.instance.evaluate(()=>globalThis.xinlanFixtureLaunched)).toLowerCase(),installedClient.toLowerCase());
+    }
+    console.log('Authenticated the installed Xinlan executable, saved its path, and blocked a different file.');
+  }
+  await connection();
   await app.page.getByRole('button',{name:'邮箱账号',exact:true}).click();
   const beforeInvalidFile = await app.instance.evaluate(() => globalThis.mailFixture.requests.length);
   await dropFile(app.page, 'malformed.txt', contents + 'bad row\n');
@@ -111,10 +154,23 @@ try {
   remote.groupOpen = true;
   remote.allowAdd = true;
   app = await launch(renamed);
-  await app.page.getByRole('button',{name:'邮箱账号',exact:true}).click();
-  await app.page.getByRole('row').filter({hasText:first}).getByText('待归组',{exact:true}).waitFor();
-  await dropFile(app.page, path.basename(renamed), contents);
+  if (installedClient) {
+    const savedClient = await app.page.evaluate(()=>window.desktop.findXinlanClient());
+    assert.equal(savedClient.path.toLowerCase(),installedClient.toLowerCase());
+  }
+  await app.page.getByRole('button',{name:'导入记录',exact:true}).click();
+  const batch = app.page.getByRole('row').filter({hasText:filename});
+  await batch.getByRole('cell').filter({hasText:'已核对 0/2'}).waitFor();
+  const id = (await app.page.evaluate(async()=> (await window.desktop.snapshot('GB')).imports))[0].id;
+  const beforeWrongCountry = await app.instance.evaluate(()=>globalThis.mailFixture.requests.length);
+  assert.match(await app.page.evaluate(importId => window.desktop.resumeXinlanBatch('FR',importId),id),/没有需要继续同步/);
+  assert.equal(await app.instance.evaluate(()=>globalThis.mailFixture.requests.length),beforeWrongCountry);
+  await batch.getByRole('button',{name:'继续同步',exact:true}).click();
   await app.page.getByRole('status').filter({hasText:'心蓝读回 2/2 个账号，分组核对 2/2 个'}).waitFor({timeout:15000});
+  await batch.getByText('已核对 2/2',{exact:true}).waitFor();
+  assert.equal(await batch.getByRole('button',{name:'继续同步',exact:true}).count(),0);
+  await app.page.screenshot({path:path.join(data,'xinlan-batch-readback.png')});
+  await app.page.getByRole('button',{name:'邮箱账号',exact:true}).click();
   for (const email of [first,second]) {
     const row = app.page.getByRole('row').filter({hasText:email});
     await row.getByText('已核对',{exact:true}).waitFor();
@@ -136,7 +192,13 @@ try {
     assert.equal(db.prepare('SELECT count(*) AS n FROM xinlan_receipts WHERE inventory_confirmed=1 AND group_name=?').get(group).n,2);
   } finally { db.close(); }
   await app.page.screenshot({path:path.join(data,'xinlan-readback.png')});
-  console.log('Verified validation before mailbox requests, partial inventory, authenticated restart, renamed-file drop, original groups, and a no-op duplicate import.');
+  console.log('Verified authorization, inactive client detection, partial inventory, archived-batch resume after restart, country isolation, original groups and a no-op duplicate import.');
+} catch (error) {
+  if (app?.page && !app.page.isClosed()) {
+    await app.page.screenshot({path:path.join(data,'xinlan-failure.png')}).catch(()=>{});
+    console.error('Isolated fixture feedback:', await app.page.getByRole('status').allTextContents());
+  }
+  throw error;
 } finally {
   await app?.instance.close();
 }
