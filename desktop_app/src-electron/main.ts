@@ -10,7 +10,7 @@ import { validateEmailImport } from './email-import-format.js';
 import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
 import type { BhMailerConfig } from './bhmailer-api.js';
 import { assignXinlanSourceGroup, xinlanSourceGroup } from './xinlan-groups.js';
-import { reviewPublicMember } from './public-review.js';
+import { checkPublicMember } from './public-review.js';
 
 const project = app.isPackaged ? path.join(process.resourcesPath, 'automation')
   : fileURLToPath(new URL('../..', import.meta.url));
@@ -146,9 +146,7 @@ async function refreshPublicReviews() {
   try {
     const due = await bridge<ScheduledReview | null>('next-review');
     if (!due) return;
-    const result = await reviewPublicMember(due.country, due.username).catch(() => ({
-      state: 'unverified', checkedAt: new Date().toISOString(),
-    }));
+    const result = await checkPublicMember(due.country, due.username);
     await bridge('finish-review', { id: due.id, result });
   } catch { /* Uncommitted reviews remain due after restart. */ }
   finally { reviewBusy = false; }
@@ -280,8 +278,8 @@ localHandler('public-review', async (rawCountry, requestedId) => {
     const snapshot = await bridge<Snapshot>('snapshot', { country });
     const username = snapshot.accounts.find(row => row.id === id)?.shop_name;
     if (!username) throw new Error('需要已核实的店铺名才能进行公开复查');
-    const result = await reviewPublicMember(country, username);
-    await bridge('save-review', { country, id, result });
+    const result = await checkPublicMember(country, username);
+    await bridge('save-review', { country, id, username, result });
     return result;
   } finally {
     reviewBusy = false;

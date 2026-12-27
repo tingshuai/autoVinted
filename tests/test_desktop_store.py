@@ -288,11 +288,13 @@ class DesktopStoreTests(unittest.TestCase):
         binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
         binding.update(binding.slot, store_name="fixture", store_password=None,
                        expected_store_password=None, device_number=None, expected_device_number=None)
-        self.store.save_review("GB", account_id, {"state": "visible"})
+        self.store.save_review("GB", account_id, "fixture", {"state": "visible"})
         now = 4_000_000_000
         pending = self.store.next_review(now)
-        self.store.record_scheduled_review(pending["id"], {"state": "unverified"})
+        self.store.record_scheduled_review(pending["id"], {"state": "unverified", "reason": "HTTP 429"})
         self.assertIn('"visible"', self.store.snapshot("GB")["accounts"][0]["review_result"])
+        check = self.store.snapshot("GB")["accounts"][0]["latest_public_check"]
+        self.assertEqual((check["state"], check["source"], check["reason"]), ("unverified", "scheduled", "HTTP 429"))
         next_pending = self.store.next_review(now)
         self.assertNotEqual(next_pending["id"], pending["id"])
         self.store.record_scheduled_review(next_pending["id"], {"state": "not-found"})
@@ -301,6 +303,27 @@ class DesktopStoreTests(unittest.TestCase):
             row = db.execute("SELECT state,result FROM public_reviews WHERE id=?", (pending["id"],)).fetchone()
         self.assertEqual(row["state"], "done")
         self.assertIn('"unverified"', row["result"])
+
+    def test_public_review_history_refuses_a_stale_country_or_shop_binding(self):
+        account_id, = self.archive(["first@example.test"])["ids"]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        binding.update(binding.slot, store_name="fixture", store_password=None,
+                       expected_store_password=None, device_number=None, expected_device_number=None)
+        self.store.save_review("GB", account_id, "fixture", {"state": "visible"})
+        due = self.store.next_review(4_000_000_000)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.save_review("FR", account_id, "fixture", {"state": "not-found"})
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET shop_name='renamed' WHERE id=?", (account_id,))
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.save_review("GB", account_id, "fixture", {"state": "not-found"})
+        self.store.record_scheduled_review(due["id"], {"state": "not-found"})
+        row, = self.store.snapshot("GB")["accounts"]
+        self.assertIsNone(row["review_result"])
+        self.assertIsNone(row["latest_public_check"])
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM public_review_checks").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT state FROM public_reviews WHERE id=?", (due["id"],)).fetchone()[0], "cancelled")
 
     def test_mobile_review_is_bound_to_the_selected_phone_account_and_recorder(self):
         target, alternate = "a" * 24, "b" * 24
@@ -358,7 +381,7 @@ class DesktopStoreTests(unittest.TestCase):
             self.store.finish(job, "passed", None)
             self.assertEqual(self.store.evidence_job_run("GB", job), timestamp)
             self.assertIsNone(self.store.evidence_job_run("FR", job))
-        self.store.save_review("GB", account_id, {"state": "visible"})
+        self.store.save_review("GB", account_id, "demo.shop", {"state": "visible"})
         row, = self.store.snapshot("GB")["accounts"]
         self.assertEqual(row["first_ban_detected_at"], first_notice)
         self.assertEqual(row["mobile_reviewed_at"], second_notice)

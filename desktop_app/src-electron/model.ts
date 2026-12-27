@@ -19,6 +19,7 @@ export type Account = {
   id: number; email: string; enabled: number; filename: string; created_at: string;
   shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
   xinlan_group: string | null; payment_method: string | null; review_result: string | null;
+  latest_public_check: (PublicReviewResult & { source: 'manual' | 'scheduled' }) | null;
   mobile_reviewed_at: string | null; registration_ui_submitted_at: string | null;
   first_ban_detected_at: string | null;
 };
@@ -33,6 +34,7 @@ export type Step = { seq: number; action: string; status: string; duration_ms: n
 export type Snapshot = { accounts: Account[]; jobs: Job[]; links: Link[]; imports: Batch[];
   devices: Device[]; deviceError: string | null; xinlan: boolean };
 export type Region = 'mainland' | 'hongkong';
+export type PublicReviewResult = { state: 'visible' | 'not-found' | 'unverified'; checkedAt: string; reason?: string | null };
 
 export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
@@ -44,7 +46,7 @@ export interface Desktop {
   openJobEvidence(country: Country, jobId: string): Promise<void>;
   connectXinlan(region: Region, uid: string, sign: string): Promise<void>;
   syncXinlan(country: Country, ids: number[]): Promise<string>;
-  review(country: Country, id: number): Promise<{ state: 'visible' | 'not-found'; checkedAt: string }>;
+  review(country: Country, id: number): Promise<PublicReviewResult>;
   listTabs(): Promise<string[]>;
   addLink(country: Country, label: string, selector: string, cooldown: number, device: string): Promise<void>;
   verifyLink(country: Country, id: string): Promise<void>;

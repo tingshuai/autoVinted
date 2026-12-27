@@ -266,8 +266,12 @@ function App() {
                   : row.mobile_reviewed_at && <div title={clock(row.mobile_reviewed_at)}>已核对 App 店铺</div>}</td>
               <td>{row.device_number || '—'}</td><td>{row.payment_method || '—'}</td><td>{row.xinlan_group ? '已核对' : '未归组'}</td><td>{row.filename}</td>
               <td>{row.review_result ? <span title={reviewLabel(row.review_result)}>{reviewLabel(row.review_result)}</span> : '—'}
+                {row.latest_public_check?.state === 'unverified' && <div title={
+                  [clock(row.latest_public_check.checkedAt), row.latest_public_check.reason].filter(Boolean).join(' · ')
+                }>{row.latest_public_check.source === 'manual' ? '手动复查待核实' : '定时复查待核实'}</div>}
                 {row.shop_name && <button className="text-button" disabled={pending} onClick={() => void perform(async () => {
                   const result = await window.desktop.review(country, row.id);
+                  if (result.state === 'unverified') return result.reason || '公开复查待核实。';
                   return result.state === 'visible' ? '公开会员搜索可见。' : '公开会员搜索未找到，店铺封禁状态待复核。';
                 })}>复查</button>}</td>
               <td><input type="checkbox" aria-label={`启用 ${row.email}`} checked={Boolean(row.enabled)} disabled={pending}

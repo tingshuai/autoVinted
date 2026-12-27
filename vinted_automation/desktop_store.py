@@ -97,6 +97,12 @@ CREATE TABLE IF NOT EXISTS public_reviews (
     username TEXT NOT NULL, due_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
     result TEXT, UNIQUE(account_id,username,due_at)
 );
+CREATE TABLE IF NOT EXISTS public_review_checks (
+    id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+    username TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('manual','scheduled')),
+    checked_at TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('visible','not-found','unverified')), reason TEXT
+);
+CREATE INDEX IF NOT EXISTS public_review_checks_subject ON public_review_checks(account_id,username,id);
 CREATE TABLE IF NOT EXISTS mobile_reviews (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
     run_id TEXT NOT NULL UNIQUE, checked_at TEXT NOT NULL,
@@ -186,6 +192,9 @@ class DesktopStore:
                 """SELECT a.id,a.email,a.enabled,a.shop_name,a.device_number,a.registration_state,
                           a.shop_status,a.xinlan_group,a.review_result,a.fields,i.filename,i.created_at,
                           a.registration_ui_submitted_at,
+                          (SELECT json_object('state',c.state,'checkedAt',c.checked_at,'source',c.source,'reason',c.reason)
+                           FROM public_review_checks c WHERE c.account_id=a.id AND c.username=a.shop_name
+                           ORDER BY c.id DESC LIMIT 1) AS latest_public_check,
                           (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id
                            ORDER BY id DESC LIMIT 1) AS mobile_reviewed_at,
                           (SELECT checked_at FROM mobile_reviews WHERE account_id=a.id AND account_status='已封禁'
@@ -195,6 +204,12 @@ class DesktopStore:
             for row in accounts:
                 fields = json.loads(row.pop("fields"))
                 row["payment_method"] = fields.get("payment_method")
+                if previous := row["review_result"]:
+                    reviewed_name = json.loads(previous).get("username")
+                    if reviewed_name and reviewed_name != row["shop_name"]:
+                        row["review_result"] = None
+                if row["latest_public_check"]:
+                    row["latest_public_check"] = json.loads(row["latest_public_check"])
             jobs = [dict(row) for row in db.execute(
                 f"""SELECT id,action,account_id,status,started_at,ended_at,recorder_id,detail,device,link_id,
                            {_JOB_CAN_SHOW_EVIDENCE} AS can_show_evidence
@@ -438,10 +453,28 @@ class DesktopStore:
         with self.connection(write=True) as db:
             db.execute("UPDATE jobs SET status='cancelled',ended_at=? WHERE country=? AND status='queued'", (_now(), country))
 
-    def save_review(self, country, account_id, result):
+    @staticmethod
+    def _record_public_check(db, account_id, username, source, result):
+        state = result["state"]
+        if state not in {"visible", "not-found", "unverified"}:
+            raise ValueError("Unknown public member search result")
+        reason = None
+        if state == "unverified":
+            reason = str(result.get("reason") or "")[:180] or None
+        timestamp = _now()
+        db.execute("""INSERT INTO public_review_checks(account_id,username,source,checked_at,state,reason)
+                      VALUES (?,?,?,?,?,?)""", (account_id, username, source, timestamp, state, reason))
+        raw = json.dumps({"state": state, "checkedAt": timestamp, "username": username}, ensure_ascii=False)
+        if state != "unverified":
+            db.execute("UPDATE accounts SET review_result=? WHERE id=?", (raw, account_id))
+        return raw
+
+    def save_review(self, country, account_id, username, result):
         with self.connection(write=True) as db:
-            db.execute("UPDATE accounts SET review_result=? WHERE country=? AND id=?",
-                       (json.dumps(result, ensure_ascii=False), country, account_id))
+            row = db.execute("SELECT shop_name FROM accounts WHERE country=? AND id=?", (country, account_id)).fetchone()
+            if not username or row is None or row["shop_name"] != username:
+                raise DesktopReviewRequired("账号或店铺名已变更，请重新发起公开复查")
+            self._record_public_check(db, account_id, username, "manual", result)
 
     def next_review(self, now):
         with self.connection(write=True) as db:
@@ -453,12 +486,13 @@ class DesktopStore:
 
     def record_scheduled_review(self, review_id, result):
         with self.connection(write=True) as db:
-            row = db.execute("SELECT account_id,username,state FROM public_reviews WHERE id=?", (review_id,)).fetchone()
+            row = db.execute("""SELECT r.account_id,r.username,r.state,a.shop_name,a.enabled
+                                FROM public_reviews r JOIN accounts a ON a.id=r.account_id WHERE r.id=?""",
+                             (review_id,)).fetchone()
             if row is None or row["state"] != "pending":
                 return
-            raw = json.dumps(result, ensure_ascii=False)
+            if row["username"] != row["shop_name"] or not row["enabled"]:
+                db.execute("UPDATE public_reviews SET state='cancelled' WHERE id=?", (review_id,))
+                return
+            raw = self._record_public_check(db, row["account_id"], row["username"], "scheduled", result)
             db.execute("UPDATE public_reviews SET state='done',result=? WHERE id=?", (raw, review_id))
-            db.execute("""UPDATE accounts SET review_result=? WHERE id=? AND shop_name=?
-                          AND (? OR review_result IS NULL
-                               OR json_extract(review_result,'$.state')='unverified')""",
-                       (raw, row["account_id"], row["username"], result.get("state") in {"visible", "not-found"}))

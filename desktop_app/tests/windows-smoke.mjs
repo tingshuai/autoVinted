@@ -89,14 +89,18 @@ try {
   await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
   const db = new DatabaseSync(path.join(data, 'business.sqlite3'));
   try {
-    db.prepare("UPDATE accounts SET shop_name='fixture_member', registration_state='confirmed', shop_status='已注册' WHERE email=?")
-      .run('fixture@example.test');
+    const liveReview = process.env.AUTOVINTED_TEST_PUBLIC_LIVE === '1';
+    const username = liveReview ? 'iosfixture' + randomUUID().replaceAll('-', '').slice(0, 14) : 'fixture_member';
+    db.prepare("UPDATE accounts SET shop_name=?, registration_state='confirmed', shop_status='已注册' WHERE email=?")
+      .run(username, 'fixture@example.test');
     const fixtureResponses = [
       { status: 200, body: '<div data-testid="user-search-grid-item--title"><span data-testid="profile-username">fixture_member</span></div>' },
-      { status: 200, body: '<p>No members found</p>' },
-      { status: 429, body: '<p>No members found</p>' },
+      { status: 200, body: '<main><h1>Member search</h1><p>No members found</p></main>' },
+      { status: 429, body: '<main><h1>Member search</h1><p>No members found</p></main>' },
+      { status: 200, body: '<main><p>No members found</p><div data-testid="user-search-grid-item--title" style="visibility:hidden"><span data-testid="profile-username">fixture_member</span></div></main>' },
+      { status: 503, body: 'Service unavailable' },
     ];
-    if (process.env.AUTOVINTED_TEST_PUBLIC_LIVE !== '1') {
+    if (!liveReview) {
       await electron.evaluate(({ app, BrowserWindow }, responses) => {
         const workbench = BrowserWindow.getAllWindows()[0].webContents.session;
         app.on('web-contents-created', (_event, contents) => {
@@ -118,10 +122,23 @@ try {
       await page.getByRole('status').filter({ hasText: '公开会员搜索未找到' }).waitFor();
       await review.click();
       await page.getByRole('status').filter({ hasText: 'HTTP 429' }).waitFor();
-      const saved = db.prepare('SELECT shop_status,review_result FROM accounts WHERE email=?').get('fixture@example.test');
+      await page.getByText('手动复查待核实', { exact: true }).waitFor();
+      await review.click();
+      await page.getByRole('status').filter({ hasText: '未返回可核实的目标会员结果' }).waitFor();
+      const saved = db.prepare('SELECT id,shop_status,review_result FROM accounts WHERE email=?').get('fixture@example.test');
       assert.equal(saved.shop_status, '已注册');
       assert.equal(JSON.parse(saved.review_result).state, 'not-found');
-      console.log('Background public review verified: exact match, explicit absence, and HTTP 429 preserved account status.');
+      db.prepare("INSERT INTO public_reviews(account_id,username,due_at,state) VALUES (?,'fixture_member',1,'pending')").run(saved.id);
+      await page.getByText('定时复查待核实', { exact: true }).waitFor();
+      const history = db.prepare('SELECT state,source,reason FROM public_review_checks WHERE account_id=? ORDER BY id').all(saved.id);
+      assert.deepEqual(history.map(row => [row.state, row.source]), [
+        ['visible', 'manual'], ['not-found', 'manual'], ['unverified', 'manual'],
+        ['unverified', 'manual'], ['unverified', 'scheduled'],
+      ]);
+      assert.match(history[2].reason, /HTTP 429/);
+      assert.match(history[4].reason, /HTTP 503/);
+      assert.equal(db.prepare('SELECT review_result FROM accounts WHERE id=?').get(saved.id).review_result, saved.review_result);
+      console.log('Public review history retained exact matches, verified absence, and unverified manual and scheduled requests without changing account status.');
       if (process.env.AUTOVINTED_TEST_DESKTOP_EXPECT_READY_IOS) {
         await page.getByRole('checkbox', { name: '选择 fixture@example.test' }).check();
         await page.getByRole('combobox', { name: '选择任务' }).selectOption('vinted.account_review');
@@ -152,11 +169,16 @@ try {
       const result = await page.evaluate(async () => {
         try {
           const account = (await window.desktop.snapshot('GB')).accounts[0];
-          return { state: (await window.desktop.review('GB', account.id)).state };
+          const review = await window.desktop.review('GB', account.id);
+          return { state: review.state, reason: review.reason };
         } catch (error) {
           return { unavailable: error.message };
         }
       });
+      assert.ok(result.state, result.unavailable);
+      const liveCheck = db.prepare('SELECT state,source,reason FROM public_review_checks').get();
+      assert.equal(liveCheck.state, result.state);
+      assert.equal(liveCheck.source, 'manual');
       console.log('Official public review:', JSON.stringify(result));
     }
   } finally {

@@ -288,7 +288,7 @@ def dispatch(store, request):
     if command == "verify-link":
         return _verify_refresh_link(store, country, request["id"])
     if command == "save-review":
-        return store.save_review(country, request["id"], request["result"])
+        return store.save_review(country, request["id"], request["username"], request["result"])
     if command == "next-review":
         return store.next_review(int(time.time()))
     if command == "finish-review":
