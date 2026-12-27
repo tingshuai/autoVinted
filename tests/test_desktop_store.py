@@ -197,6 +197,38 @@ class DesktopStoreTests(unittest.TestCase):
         with self.assertRaises(DesktopReviewRequired):
             self.store.account(account["id"], "FR")
 
+    def test_delete_account_checks_country_and_tasks_without_reusing_the_id(self):
+        device = "a" * 24
+        account_id, = self.archive(["delete@example.test"])["ids"]
+        self.link(1, device)
+        job, = self.store.enqueue("GB", "vinted.google_register", [account_id])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.delete_account("FR", account_id)
+        self.assertEqual(self.store.claim([device], 100)["id"], job)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.delete_account("GB", account_id)
+        self.store.finish(job, "blocked", "Fixture")
+        queued, = self.store.enqueue("GB", "vinted.google_register", [account_id])
+        self.store.record_xinlan_inventory("GB", "b" * 64, [account_id], [account_id])
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET shop_name='fixture' WHERE id=?", (account_id,))
+        self.store.save_review("GB", account_id, "fixture", {"state": "visible"})
+        self.store.delete_account("GB", account_id)
+        snapshot = self.store.snapshot("GB")
+        self.assertEqual(snapshot["accounts"], [])
+        self.assertEqual(snapshot["imports"][0]["count"], 0)
+        jobs = {row["id"]: row for row in snapshot["jobs"]}
+        self.assertEqual(jobs[job]["status"], "blocked")
+        self.assertIsNone(jobs[job]["account_id"])
+        self.assertEqual(jobs[queued]["status"], "cancelled")
+        self.assertIsNone(jobs[queued]["account_id"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM xinlan_receipts").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT count(*) FROM public_review_checks").fetchone(), (0,))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        new_id, = self.archive(["new@example.test"])["ids"]
+        self.assertGreater(new_id, account_id)
+
     def test_two_iPhones_and_two_links_run_separate_accounts(self):
         one, two, three = "a" * 24, "b" * 24, "c" * 24
         first, second, third = self.archive([f"{x}@example.test" for x in ("first", "second", "third")])["ids"]

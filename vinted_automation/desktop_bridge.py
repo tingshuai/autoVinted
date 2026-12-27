@@ -279,6 +279,8 @@ def dispatch(store, request):
         return history
     if command == "enable":
         return store.set_enabled(country, request["id"], bool(request["enabled"]))
+    if command == "delete-account":
+        return store.delete_account(country, request["id"])
     if command == "xinlan-pending-batch":
         return store.pending_xinlan_batch(country, request["importId"], request["scope"])
     if command == "xinlan-accounts":

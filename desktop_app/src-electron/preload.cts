@@ -14,6 +14,7 @@ const api: Desktop = {
   releaseAppealHandoff: (country, jobId) => ipcRenderer.invoke('ios:release-appeal-handoff', country, jobId),
   cancelQueue: country => ipcRenderer.invoke('ios:cancel', country),
   enable: (country, id, enabled) => ipcRenderer.invoke('ios:enable', country, id, enabled),
+  deleteAccount: (country, id) => ipcRenderer.invoke('ios:delete-account', country, id),
   steps: id => ipcRenderer.invoke('ios:steps', id),
   openJobEvidence: (country, id) => ipcRenderer.invoke('ios:job-evidence', country, id),
   connectXinlan: (region, uid, sign) => ipcRenderer.invoke('ios:xinlan-connect', region, uid, sign),

@@ -99,6 +99,10 @@ CREATE TABLE IF NOT EXISTS accounts (
     registration_ui_submitted_at TEXT,
     UNIQUE(country, email)
 );
+CREATE TABLE IF NOT EXISTS deleted_account_ids (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), highest_id INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO deleted_account_ids(singleton,highest_id) VALUES(1,0);
 CREATE TABLE IF NOT EXISTS xinlan_receipts (
     account_id INTEGER NOT NULL REFERENCES accounts(id), scope TEXT NOT NULL,
     inventory_confirmed INTEGER NOT NULL, group_name TEXT, checked_at TEXT NOT NULL,
@@ -270,13 +274,15 @@ class DesktopStore:
                 "INSERT INTO imports(country,filename,digest,original,created_at) VALUES (?,?,?,?,?)",
                 (country, filename, digest, _dpapi(original), _now())).lastrowid
             ids = []
-            for email, row in pending:
+            highest_id, = db.execute("""SELECT MAX(COALESCE((SELECT MAX(id) FROM accounts),0),highest_id)
+                                        FROM deleted_account_ids WHERE singleton=1""").fetchone()
+            for account_id, (email, row) in enumerate(pending, highest_id + 1):
                 values = {key: value for key, value in row["fields"].items() if value is not None}
                 secrets = {key: values.pop(key) for key in PRIVATE_FIELDS if key in values}
-                account = db.execute(
-                    "INSERT INTO accounts(country,email,import_id,source_row,fields,credentials) VALUES (?,?,?,?,?,?)",
-                    (country, email, batch_id, row["row"], json.dumps(values), _dpapi(json.dumps(secrets).encode())))
-                ids.append(account.lastrowid)
+                db.execute(
+                    "INSERT INTO accounts(id,country,email,import_id,source_row,fields,credentials) VALUES (?,?,?,?,?,?,?)",
+                    (account_id, country, email, batch_id, row["row"], json.dumps(values), _dpapi(json.dumps(secrets).encode())))
+                ids.append(account_id)
             return {"importId": batch_id, "added": len(ids), "skipped": len(rows) - len(ids), "ids": ids}
 
     def account(self, account_id, country):
@@ -441,6 +447,24 @@ class DesktopStore:
                                  (enabled, country, account_id)).rowcount
             if changed and enabled:
                 self.schedule_wallet_reviews(db, account_id)
+
+    def delete_account(self, country, account_id):
+        with self.connection(write=True) as db:
+            if db.execute("SELECT id FROM accounts WHERE id=? AND country=?", (account_id, country)).fetchone() is None:
+                raise DesktopReviewRequired("找不到该国家下选中的邮箱账号")
+            busy, = db.execute("""SELECT EXISTS(SELECT 1 FROM jobs WHERE account_id=? AND status='running')
+                                    OR EXISTS(SELECT 1 FROM appeal_cases WHERE account_id=? AND handoff_device IS NOT NULL)
+                                    OR EXISTS(SELECT 1 FROM public_reviews WHERE account_id=? AND state='running' AND lease_until>?)""",
+                               (account_id, account_id, account_id, int(datetime.now(timezone.utc).timestamp()))).fetchone()
+            if busy:
+                raise DesktopReviewRequired("此账号仍有正在执行的任务或手动申诉，请先结束后再删除")
+            db.execute("""UPDATE jobs SET status='cancelled',ended_at=?,detail=?
+                          WHERE account_id=? AND status='queued'""", (_now(), "账号已删除", account_id))
+            db.execute("UPDATE jobs SET account_id=NULL,appeal_case_id=NULL WHERE account_id=?", (account_id,))
+            for table in ("appeal_cases", "public_reviews", "public_review_checks", "mobile_reviews", "xinlan_receipts"):
+                db.execute(f"DELETE FROM {table} WHERE account_id=?", (account_id,))
+            db.execute("UPDATE deleted_account_ids SET highest_id=MAX(highest_id,?) WHERE singleton=1", (account_id,))
+            db.execute("DELETE FROM accounts WHERE id=? AND country=?", (account_id, country))
 
     def pending_xinlan_batch(self, country, import_id, scope):
         with self.connection() as db:

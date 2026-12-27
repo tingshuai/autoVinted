@@ -511,7 +511,13 @@ function App() {
               <td><button className="text-button" disabled={pending} aria-label={`查看 ${row.email} 的账号资料`}
                 onClick={() => openAccountDetails(row.id)}>查看资料</button>
                 <button className="text-button" disabled={pending} aria-label={`查看 ${row.email} 的账号记录`}
-                  onClick={() => openAccountHistory(row.id)}>记录</button></td>
+                  onClick={() => openAccountHistory(row.id)}>记录</button>
+                <button className="text-button" disabled={pending} aria-label={`删除 ${row.email}`}
+                  onClick={() => void perform(async () => {
+                    if (!await window.desktop.deleteAccount(country, row.id)) return;
+                    setSelected(current => current.filter(id => id !== row.id));
+                    return `已删除邮箱账号 ${row.email}。`;
+                  })}>删除</button></td>
             </tr>)}</tbody></table></div>
             {!filtered.length && <p className="empty">{data.accounts.length ? '没有符合筛选条件的账号' : '从 TXT、CSV 或 LOG 导入账号'}</p>}
             {filtered.length > 0 && <nav className="toolbar account-pagination" aria-label="账号分页">

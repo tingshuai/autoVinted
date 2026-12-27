@@ -91,6 +91,7 @@ export interface Desktop {
   releaseAppealHandoff(country: Country, jobId: string): Promise<void>;
   cancelQueue(country: Country): Promise<void>;
   enable(country: Country, id: number, enabled: boolean): Promise<void>;
+  deleteAccount(country: Country, id: number): Promise<boolean>;
   steps(id: string): Promise<Step[]>;
   openJobEvidence(country: Country, jobId: string): Promise<void>;
   connectXinlan(region: Region, uid: string, sign: string): Promise<void>;

@@ -355,6 +355,23 @@ localHandler('release-appeal-handoff', (country, id) => {
 localHandler('enable', (country, id, enabled) => bridge('enable', {
   country: countryCode(country), id: accountIds([id])[0], enabled: enabled === true,
 }));
+localHandler('delete-account', async (rawCountry, rawId) => {
+  const country = countryCode(rawCountry);
+  const id = accountIds([rawId])[0];
+  const snapshot = await bridge<Snapshot>('snapshot', { country });
+  const account = snapshot.accounts.find(row => row.id === id);
+  const owner = window;
+  if (!account) throw new Error('找不到该国家下选中的邮箱账号');
+  if (!owner || owner.isDestroyed()) return false;
+  const answer = await dialog.showMessageBox(owner, {
+    type: 'warning', buttons: ['取消', '删除账号'], defaultId: 0, cancelId: 0,
+    message: `删除${countries[country][0]}站账号 ${account.email}？`,
+    detail: '删除此账号及其业务记录，取消待运行任务。导入原件和 Recorder 运行记录将保留。',
+  });
+  if (answer.response !== 1) return false;
+  await bridge('delete-account', { country, id });
+  return true;
+});
 localHandler('steps', id => bridge('recorder-steps', { id }));
 localHandler('job-evidence', async (country, id) => {
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('请选择任务');

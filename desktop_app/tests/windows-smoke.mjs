@@ -868,6 +868,40 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
       schedule.close();
     }
   }
+  const removableEmail = 'remove@example.test';
+  const removableIds = await page.evaluate(async email => {
+    const ids = {};
+    for (const country of ['GB', 'FR']) {
+      await window.desktop.importDroppedFile(country, 'delete-fixture.txt',
+        new TextEncoder().encode(email + '----test-password----backup@example.test\n').buffer);
+      ids[country] = (await window.desktop.snapshot(country)).accounts.find(row => row.email === email).id;
+    }
+    return ids;
+  }, removableEmail);
+  await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
+  await page.getByRole('combobox', { name: '国家站点' }).selectOption('GB');
+  await page.getByLabel('账号 ID', { exact: true }).fill(String(removableIds.GB));
+  const remove = page.getByRole('button', { name: `删除 ${removableEmail}`, exact: true });
+  await remove.waitFor();
+  await electron.evaluate(({ dialog }) => {
+    globalThis.deleteFixtureMessage = null;
+    globalThis.deleteFixtureResponse = 0;
+    dialog.showMessageBox = async (_owner, options) => {
+      globalThis.deleteFixtureMessage = options.message;
+      return { response: globalThis.deleteFixtureResponse };
+    };
+  });
+  await remove.click();
+  await waitForValue(() => electron.evaluate(() => globalThis.deleteFixtureMessage), 5000, 'Missing account deletion dialog');
+  assert.match(await electron.evaluate(() => globalThis.deleteFixtureMessage), /英国站账号 remove@example\.test/);
+  assert.ok((await page.evaluate(() => window.desktop.snapshot('GB'))).accounts.some(row => row.id === removableIds.GB));
+  await electron.evaluate(() => { globalThis.deleteFixtureResponse = 1; });
+  await remove.click();
+  await page.getByRole('status').getByText(`已删除邮箱账号 ${removableEmail}。`, { exact: true }).waitFor();
+  await remove.waitFor({ state: 'detached' });
+  const french = await page.evaluate(() => window.desktop.snapshot('FR'));
+  assert.ok(french.accounts.some(row => row.id === removableIds.FR));
+  console.log('Account deletion honored native confirmation and kept the other country isolated.');
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));
   console.log('Desktop branding, import, duplicate prevention, queue, country isolation and independent Recorder verified.');
