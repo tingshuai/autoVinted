@@ -139,6 +139,8 @@
 
 0.1.21 复测 `f54f6a31-7c35-4243-b787-03150cc5101d` 的九步记录均通过，覆盖 133 项 Python 回归、2 项导入测试、打包工作台和独立刷新状态同步。检查了两种支付方式的到期规则、二月月末、旧计划迁移、停用期间结果处理及过期任务恢复。打包程序在重启后恢复一条中断的合成计划，仅访问一次模拟官网，保存公开可见结果并保留原封禁状态。首轮测试夹具遇到并发数据库写入，在测试连接中加入等待后复测通过。两台 iPhone 前后只读复核均就绪，仍为 16.6 和 18.5。
 
+0.1.21 的 Windows 安装验收在已安装 AutoVinted 0.1.1 的电脑上运行 NSIS。iOS 版使用独立的安装目录及卸载项，安装步骤由 `eec73371-674d-45ba-83ca-9b8d5dc8b87b` 记录。首轮重开 iOS 版时，测试脚本只查找默认页，未找到排在下一页的账号。按账号 ID 定位后，复测 `d0c776c3-50f9-4828-a140-8f09065d9fd7` 的五步均通过。两个已安装程序使用独立测试配置同时打开，原版停在登录页，iOS 版通过导入、公开复查和工作台检查，重开后读回测试账号和独立的业务库、Recorder 库。复测前后，原项目 Git 状态及 46 个已有改动文件的内容、原版安装的 79 个文件及其 Windows 注册项一致。两台 iPhone 均就绪，系统版本仍为 16.6 和 18.5，现场未发现实际刷新所需的授权标签。证据在 `D:/CodexData/CodexDownloads/autovinted-ios-install-coexist-0121-recheck`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。
