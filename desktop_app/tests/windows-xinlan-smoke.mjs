@@ -27,6 +27,14 @@ let remote = {
   groupOpen: false, allowAdd: false, requests: [],
 };
 
+function dropFile(page, name, text) {
+  return page.locator('main').evaluate((target, file) => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File([file.text], file.name));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+  }, { name, text });
+}
+
 async function launch(fixturePath) {
   const instance = await playwright._electron.launch({
     executablePath: executable, env: {...process.env, AUTOVINTED_IOS_DATA:data}, timeout: 20000,
@@ -83,6 +91,13 @@ try {
   app = await launch(original);
   await app.page.evaluate(({uid,key}) => window.desktop.connectXinlan('mainland',uid,key), {uid,key});
   await app.page.getByRole('button',{name:'邮箱账号',exact:true}).click();
+  const beforeInvalidFile = await app.instance.evaluate(() => globalThis.mailFixture.requests.length);
+  await dropFile(app.page, 'malformed.txt', contents + 'bad row\n');
+  const format = app.page.getByRole('dialog', {name:'导入格式示例'});
+  await format.getByText(/第 3 行/).waitFor();
+  assert.equal(await app.instance.evaluate(() => globalThis.mailFixture.requests.length),beforeInvalidFile);
+  await format.getByRole('button', {name:'知道了'}).click();
+  await app.page.locator('dialog.import-format').waitFor({state:'detached'});
   await app.page.getByRole('button',{name:'导入账号',exact:true}).click();
   await app.page.getByRole('status').filter({hasText:'心蓝读回 1/2 个账号'}).waitFor({timeout:15000});
   await app.page.getByRole('row').filter({hasText:first}).getByText('待归组',{exact:true}).waitFor();
@@ -98,7 +113,7 @@ try {
   app = await launch(renamed);
   await app.page.getByRole('button',{name:'邮箱账号',exact:true}).click();
   await app.page.getByRole('row').filter({hasText:first}).getByText('待归组',{exact:true}).waitFor();
-  await app.page.getByRole('button',{name:'导入账号',exact:true}).click();
+  await dropFile(app.page, path.basename(renamed), contents);
   await app.page.getByRole('status').filter({hasText:'心蓝读回 2/2 个账号，分组核对 2/2 个'}).waitFor({timeout:15000});
   for (const email of [first,second]) {
     const row = app.page.getByRole('row').filter({hasText:email});
@@ -121,7 +136,7 @@ try {
     assert.equal(db.prepare('SELECT count(*) AS n FROM xinlan_receipts WHERE inventory_confirmed=1 AND group_name=?').get(group).n,2);
   } finally { db.close(); }
   await app.page.screenshot({path:path.join(data,'xinlan-readback.png')});
-  console.log('Verified partial inventory, authenticated restart, renamed-file resume, original groups, and a no-op duplicate import.');
+  console.log('Verified validation before mailbox requests, partial inventory, authenticated restart, renamed-file drop, original groups, and a no-op duplicate import.');
 } finally {
   await app?.instance.close();
 }

@@ -56,6 +56,22 @@ button.nav:hover:not(:disabled), button.nav.selected { background: #1a5445; bord
 main { padding: 23px 24px 32px; display: grid; gap: 16px; align-content: start; }
 .page-title { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .page-title p { margin-top: 4px; }
+.import-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 8px; }
+.import-controls span { color: #4e665d; }
+.import-dragging { min-height: calc(100vh - 64px); outline: 2px dashed #22826c; outline-offset: -8px; }
+.import-format {
+  width: min(580px, calc(100% - 32px)); max-height: calc(100vh - 32px);
+  border: 1px solid #dce5de; border-radius: 10px; padding: 20px; color: inherit;
+}
+.import-format[open] { display: grid; gap: 14px; }
+.import-format::backdrop { background: #072a2150; }
+.import-format h3 { font-size: 14px; }
+.import-format pre {
+  margin: 6px 0 0; padding: 9px 11px; border-radius: 6px; background: #edf2ef;
+  font: 13px/1.5 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.import-format .import-error { color: #8b2424; }
+.import-format form { display: flex; justify-content: end; }
 .notice { padding: 9px 12px; background: #e6f2eb; border: 1px solid #c8e3d3; border-radius: 7px;
   display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .panel, .metric { background: #fff; border: 1px solid #dce5de; border-radius: 10px; min-width: 0; }
@@ -89,6 +105,7 @@ td { padding: 9px 11px; border-top: 1px solid #e7ede8; }
 tr:hover td { background: #f8fbf9; }
 .toolbar { padding: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .toolbar > input { width: 245px; }
+.source-batch { width: clamp(180px, 24vw, 305px); text-overflow: ellipsis; }
 .appeal-fields { display: grid; gap: 8px; padding: 0 12px 12px; }
 .appeal-fields label { display: grid; gap: 4px; }
 .appeal-fields textarea { resize: vertical; }

@@ -18,7 +18,7 @@ export const actions = {
 export type Action = keyof typeof actions;
 export type JobStatus = 'queued' | 'running' | 'passed' | 'failed' | 'blocked' | 'cancelled';
 export type Account = {
-  id: number; email: string; enabled: number; filename: string; created_at: string;
+  id: number; email: string; enabled: number; import_id: number; filename: string; created_at: string;
   shop_name: string | null; device_number: string | null; shop_status: string; registration_state: string;
   xinlan_group: string | null; xinlan_inventory_confirmed: boolean; payment_method: string | null; review_result: string | null;
   latest_public_check: (PublicReviewResult & { source: 'manual' | 'scheduled' }) | null;
@@ -43,10 +43,12 @@ export type Snapshot = { accounts: Account[]; jobs: Job[]; links: Link[]; import
   devices: Device[]; deviceError: string | null; xinlan: boolean; sharedRefresh: SharedRefreshStatus };
 export type Region = 'mainland' | 'hongkong';
 export type PublicReviewResult = { state: 'visible' | 'not-found' | 'unverified'; checkedAt: string; reason?: string | null };
+export type EmailImportResult = { added: number; skipped: number; xinlanStatus?: string } | { formatError: string };
 
 export interface Desktop {
   snapshot(country: Country): Promise<Snapshot>;
-  importFile(country: Country): Promise<{ added: number; skipped: number; xinlanStatus?: string } | null>;
+  importFile(country: Country): Promise<EmailImportResult | null>;
+  importDroppedFile(country: Country, filename: string, contents: ArrayBuffer): Promise<EmailImportResult>;
   enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string): Promise<string[]>;
   enqueueAppealReceipt(country: Country, id: number, device: string, noticeUrl: string, body: string): Promise<string[]>;
   enqueueAppealOpen(country: Country, id: number, device: string, noticeUrl: string): Promise<string[]>;

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import type { DragEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ChevronRight, FolderDown, HardDrive, ListTodo, Mail, RefreshCw, Settings, Smartphone } from 'lucide-react';
 import { actions, countries } from '../src-electron/model';
 import type { Account, Action, Country, Desktop, Job, JobStatus, Region, SharedRefreshLink, Snapshot, Step } from '../src-electron/model';
+import { emailImportMaxBytes, emailImportSizeError } from '../src-electron/email-import-format';
 import './style.css';
 
 declare global { interface Window { desktop: Desktop } }
@@ -43,6 +45,21 @@ function banTiming(account: Account) {
   return ` · 距提交约 ${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
 }
 
+function ImportFormatDialog({ reason, onClose }: { reason: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  return <dialog ref={dialog} className="import-format" aria-labelledby="import-format-title" onClose={onClose}>
+    <h2 id="import-format-title">导入格式示例</h2>
+    {reason && <p className="import-error">{reason}</p>}
+    <p>保存为 UTF-8 文本，每行一个账号，无需表头。三列依次为邮箱、邮箱密码和 2FA、辅助邮箱或 OAuth2 令牌中的一项。</p>
+    <div><h3>TXT / LOG</h3><p>用至少 4 个英文连字符分隔。</p>
+      <pre>demo@example.com----ExamplePass123----EXAMPLE2FA</pre></div>
+    <div><h3>CSV</h3><p>用英文逗号分隔。包含逗号或双引号的字段用英文双引号包住，字段内的双引号写两次。</p>
+      <pre>{'demo@example.com,"Example,Pass123",EXAMPLE2FA'}</pre></div>
+    <form method="dialog"><button autoFocus>知道了</button></form>
+  </dialog>;
+}
+
 function App() {
   const [country, setCountry] = useState<Country>('GB');
   const [view, setView] = useState<View>('workbench');
@@ -50,6 +67,9 @@ function App() {
   const [selected, setSelected] = useState<number[]>([]);
   const [search, setSearch] = useState('');
   const [accountStatus, setAccountStatus] = useState('');
+  const [sourceBatch, setSourceBatch] = useState('');
+  const [importFormat, setImportFormat] = useState<string | null>(null);
+  const [draggingFile, setDraggingFile] = useState(false);
   const [action, setAction] = useState<Action>('vinted.google_register');
   const [accountDevice, setAccountDevice] = useState('');
   const [appealNotice, setAppealNotice] = useState('');
@@ -71,6 +91,8 @@ function App() {
   const [linkLabel, setLinkLabel] = useState('');
   const [cooldown, setCooldown] = useState(300);
   const currentCountry = useRef(country);
+  const dragDepth = useRef(0);
+  const importing = useRef(false);
   const countriesList = Object.entries(countries) as [Country, (typeof countries)[Country]][];
 
   async function refresh(scope: Country) {
@@ -114,6 +136,41 @@ function App() {
     }
   }
 
+  async function importEmail(file?: File) {
+    if (pending || importing.current) return;
+    importing.current = true;
+    try {
+      await perform(async () => {
+        const result = file
+          ? file.size > emailImportMaxBytes ? { formatError: emailImportSizeError }
+            : await window.desktop.importDroppedFile(country, file.name, await file.arrayBuffer())
+          : await window.desktop.importFile(country);
+        if (!result) return;
+        if ('formatError' in result) {
+          setImportFormat(result.formatError);
+          return result.formatError;
+        }
+        return `新增 ${result.added} 个账号，跳过 ${result.skipped} 条重复记录。${result.xinlanStatus ?? ''}`;
+      });
+    } finally { importing.current = false; }
+  }
+
+  function dropEmailFile(event: DragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDraggingFile(false);
+    if (view !== 'accounts' || pending || importing.current) return;
+    const files = event.dataTransfer.files;
+    if (files.length !== 1) {
+      const reason = '每次请选择一个 TXT、CSV 或 LOG 文件。';
+      setNotice(reason);
+      setImportFormat(reason);
+      return;
+    }
+    void importEmail(files[0]);
+  }
+
   function changeCountry(value: Country) {
     currentCountry.current = value;
     setData(empty);
@@ -123,6 +180,7 @@ function App() {
     setReinstallDevice('');
     setRefreshLink('');
     setAccountStatus('');
+    setSourceBatch('');
     setNotice('');
     setJob(null);
   }
@@ -133,7 +191,8 @@ function App() {
 
   const filtered = data.accounts.filter(row => {
     const query = search.trim().toLowerCase();
-    return (!accountStatus || row.shop_status === accountStatus) && (!query ||
+    return (!sourceBatch || String(row.import_id) === sourceBatch) &&
+      (!accountStatus || row.shop_status === accountStatus) && (!query ||
       [String(row.id), row.email, row.shop_name, row.device_number, row.filename].some(value => value?.toLowerCase().includes(query)));
   });
   const selectedRows = data.accounts.filter(item => selected.includes(item.id) && item.enabled);
@@ -165,7 +224,11 @@ function App() {
         <strong>AutoVinted</strong>
       </div>
       <nav aria-label="主导航">{navigation.map(({ id, title, icon: Icon }) =>
-        <button key={id} className={view === id ? 'nav selected' : 'nav'} onClick={() => setView(id)}>
+        <button key={id} className={view === id ? 'nav selected' : 'nav'} onClick={() => {
+          dragDepth.current = 0;
+          setDraggingFile(false);
+          setView(id);
+        }}>
           <Icon size={18}/>{title}<ChevronRight size={15} className="nav-arrow"/>
         </button>)}</nav>
       <div className="sidebar-status"><span className="dot"/><span>本机数据库</span></div>
@@ -177,7 +240,21 @@ function App() {
           {countriesList.map(([code, [label]]) => <option key={code} value={code}>{label} · {code}</option>)}
         </select></label>
       </header>
-      <main>
+      <main className={view === 'accounts' && draggingFile ? 'import-dragging' : undefined}
+        onDragEnter={event => {
+          if (view !== 'accounts' || !event.dataTransfer.types.includes('Files')) return;
+          dragDepth.current++;
+          setDraggingFile(true);
+        }}
+        onDragLeave={() => {
+          if (dragDepth.current > 0 && --dragDepth.current === 0) setDraggingFile(false);
+        }}
+        onDragOver={event => {
+          if (!event.dataTransfer.types.includes('Files')) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = view === 'accounts' && !pending ? 'copy' : 'none';
+        }}
+        onDrop={dropEmailFile}>
         {notice && <div className="notice" role="status"><span>{notice}</span><button className="text-button" onClick={() => setNotice('')}>关闭</button></div>}
         {view === 'workbench' && <>
           <div className="page-title"><div><h1>工作台</h1><p>查看真机、任务队列和执行记录</p></div>
@@ -243,12 +320,20 @@ function App() {
         </>}
         {view === 'accounts' && <>
           <div className="page-title"><div><h1>邮箱账号</h1><p>{data.accounts.length} 个账号 · 已选 {selectedRows.length} 个</p></div>
-            <button className="primary" disabled={pending} onClick={() => void perform(async () => {
-              const result = await window.desktop.importFile(country);
-              return result ? `新增 ${result.added} 个账号，跳过 ${result.skipped} 条重复记录。${result.xinlanStatus ?? ''}` : '';
-            })}><FolderDown size={18}/> 导入账号</button></div>
+            <div className="import-controls">
+              <span>可拖放 TXT、CSV 或 LOG 文件</span>
+              <button className="text-button" onClick={() => setImportFormat('')}>格式示例</button>
+              <button className="primary" disabled={pending} onClick={() => void importEmail()}><FolderDown size={18}/> 导入账号</button>
+            </div></div>
           <section className="panel"><div className="toolbar">
             <input aria-label="筛选账号" placeholder="查询邮箱、店铺名、编号或来源" value={search} onChange={e => setSearch(e.target.value)}/>
+            <select className="source-batch" aria-label="来源文件" value={sourceBatch}
+              title={data.imports.find(item => String(item.id) === sourceBatch)?.filename}
+              onChange={event => { setSourceBatch(event.target.value); setSelected([]); }}>
+              <option value="">全部来源文件</option>{data.imports.map(batch => <option key={batch.id} value={batch.id}>
+                {batch.filename} · {batch.count} 个{data.imports.some(other => other.id !== batch.id && other.filename === batch.filename) ? ` · 批次 ${batch.id}` : ''}
+              </option>)}
+            </select>
             <select aria-label="店铺状态" value={accountStatus} onChange={e => setAccountStatus(e.target.value)}>
               <option value="">全部状态</option>{[...new Set(data.accounts.map(row => row.shop_status))].map(status => <option key={status}>{status}</option>)}
             </select>
@@ -420,6 +505,7 @@ function App() {
           </div>
         </>}
       </main>
+      {importFormat !== null && <ImportFormatDialog reason={importFormat} onClose={() => setImportFormat(null)}/>}
     </div>
     {focusedJob && <aside className="detail" aria-label="任务详情">
       <div className="section-head"><h2><HardDrive size={18}/> 任务详情</h2><button onClick={() => setJob(null)}>关闭</button></div>

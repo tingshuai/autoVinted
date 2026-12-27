@@ -42,6 +42,18 @@ async function openReviewEvidence(electron, page, runId, status = '待处理') {
   return png;
 }
 
+async function dropEmailFiles(page, files) {
+  await page.locator('dialog.import-format').waitFor({ state: 'detached' });
+  await waitForValue(() => page.getByRole('button', { name: '导入账号', exact: true }).isEnabled(),
+    5000, 'The previous import must finish before dropping another file.');
+  await page.locator('main').evaluate((target, inputs) => {
+    const dataTransfer = new DataTransfer();
+    for (const { name, text } of inputs) dataTransfer.items.add(new File([text], name));
+    target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer }));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+  }, files);
+}
+
 const data = process.env.AUTOVINTED_TEST_DESKTOP_DATA;
 if (!data || !path.isAbsolute(data)) throw new Error('Set AUTOVINTED_TEST_DESKTOP_DATA to an isolated absolute directory.');
 await fs.mkdir(data, { recursive: true });
@@ -526,6 +538,61 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
       business.close();
     }
   }
+  await page.getByRole('button', { name: '邮箱账号', exact: true }).click();
+  const formats = page.getByRole('dialog', { name: '导入格式示例' });
+  const feedback = page.getByRole('status');
+  const source = page.getByRole('combobox', { name: '来源文件' });
+  await page.getByRole('button', { name: '格式示例', exact: true }).click();
+  await formats.getByText('demo@example.com----ExamplePass123----EXAMPLE2FA', { exact: true }).waitFor();
+  await formats.getByRole('button', { name: '知道了' }).click();
+  const beforeImport = await page.evaluate(async () => (await window.desktop.snapshot('GB')).imports.length);
+  const invalidText = 'partial@example.test----fixture----ABCDEF\n\nbroken line\n';
+  const invalidPath = path.join(data, 'invalid.txt');
+  await fs.writeFile(invalidPath, invalidText);
+  await electron.evaluate(({ dialog }, filePath) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
+  }, invalidPath);
+  await page.getByRole('button', { name: '导入账号', exact: true }).click();
+  await formats.getByText(/第 3 行/).waitFor();
+  const dialogMessage = await formats.locator('.import-error').innerText();
+  await formats.getByRole('button', { name: '知道了' }).click();
+  await dropEmailFiles(page, [{ name: 'broken.txt', text: invalidText }]);
+  await formats.getByText(dialogMessage, { exact: true }).waitFor();
+  await formats.screenshot({ path: path.join(data, 'import-format-error.png') });
+  await page.keyboard.press('Escape');
+  await formats.waitFor({ state: 'hidden' });
+  await feedback.getByText(dialogMessage, { exact: true }).waitFor();
+  await dropEmailFiles(page, [{ name: 'one.txt', text: invalidText }, { name: 'two.txt', text: invalidText }]);
+  await formats.getByText('每次请选择一个 TXT、CSV 或 LOG 文件。', { exact: true }).waitFor();
+  await formats.getByRole('button', { name: '知道了' }).click();
+  const rejected = await page.evaluate(() => window.desktop.snapshot('GB'));
+  assert.equal(rejected.imports.length, beforeImport);
+  assert.ok(!rejected.accounts.some(row => row.email === 'partial@example.test'));
+  const firstDrop = { name: 'same-name.csv', text: 'drop1@example.test,"fixture,pass",backup@example.test\n' };
+  const secondDrop = { name: 'same-name.csv', text: 'drop2@example.test,fixture,EXAMPLE2FA\n' };
+  await dropEmailFiles(page, [firstDrop]);
+  await page.getByRole('cell', { name: 'drop1@example.test', exact: true }).waitFor();
+  await dropEmailFiles(page, [secondDrop]);
+  await page.getByRole('cell', { name: 'drop2@example.test', exact: true }).waitFor();
+  await dropEmailFiles(page, [{ ...firstDrop, name: 'renamed.csv' }]);
+  await feedback.getByText('新增 0 个账号，跳过 1 条重复记录。', { exact: true }).waitFor();
+  const imported = await page.evaluate(() => window.desktop.snapshot('GB'));
+  assert.equal(imported.imports.length, beforeImport + 2);
+  const firstBatch = imported.accounts.find(row => row.email === 'drop1@example.test').import_id;
+  const secondBatch = imported.accounts.find(row => row.email === 'drop2@example.test').import_id;
+  assert.notEqual(firstBatch, secondBatch);
+  await source.selectOption(String(firstBatch));
+  await page.getByRole('cell', { name: 'drop1@example.test', exact: true }).waitFor();
+  assert.equal(await page.getByRole('cell', { name: 'drop2@example.test', exact: true }).count(), 0);
+  await page.getByRole('checkbox', { name: '选择 drop1@example.test' }).check();
+  await source.selectOption(String(secondBatch));
+  await page.getByRole('cell', { name: 'drop2@example.test', exact: true }).waitFor();
+  assert.equal(await page.getByRole('cell', { name: 'drop1@example.test', exact: true }).count(), 0);
+  assert.ok(await page.getByRole('button', { name: '加入队列', exact: true }).isDisabled());
+  await page.getByRole('combobox', { name: '国家站点' }).selectOption('FR');
+  assert.equal(await source.inputValue(), '');
+  assert.equal(await source.locator('option').count(), 1);
+  console.log('The packaged accounts page verified drop import, matching format errors, atomic rejection, deduplication and same-name source batches.');
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));
   console.log('Desktop branding, import, duplicate prevention, queue, country isolation and independent Recorder verified.');

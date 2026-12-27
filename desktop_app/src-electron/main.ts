@@ -6,8 +6,8 @@ import { promises as fs, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { actions, countries } from './model.js';
-import type { Account, Action, Country, Device, Job, Region, SharedRefreshStatus, Snapshot } from './model.js';
-import { validateEmailImport } from './email-import-format.js';
+import type { Account, Action, Country, Device, EmailImportResult, Job, Region, SharedRefreshStatus, Snapshot } from './model.js';
+import { EmailImportFormatError, emailImportExtensions, emailImportMaxBytes, emailImportSizeError, validateEmailImport } from './email-import-format.js';
 import { BhMailerApi, parseMailboxOAuth } from './bhmailer-api.js';
 import type { BhMailerConfig } from './bhmailer-api.js';
 import { assignXinlanSourceGroup, XinlanSourceGroupMissing, xinlanSourceGroup } from './xinlan-groups.js';
@@ -255,20 +255,16 @@ localHandler('snapshot', async raw => {
   }
   return { ...result, devices, deviceError, xinlan: Boolean(xinlan), sharedRefresh };
 });
-localHandler('import', async raw => {
-  const country = countryCode(raw);
-  const selected = await dialog.showOpenDialog(window!, {
-    title: '选择原应用支持的邮箱文件',
-    properties: ['openFile'], filters: [{ name: '邮箱账号', extensions: ['txt', 'csv', 'log'] }],
-  });
-  if (selected.canceled || !selected.filePaths[0]) return null;
-  const filename = path.basename(selected.filePaths[0]);
-  const stat = await fs.stat(selected.filePaths[0]);
-  if (stat.size > 10 * 1024 * 1024 || !stat.isFile()) throw new Error('请选择不超过 10 MB 的文本文件');
-  const contents = await fs.readFile(selected.filePaths[0]);
-  const buffer = new Uint8Array(contents).buffer;
-  const rows = validateEmailImport(filename, buffer);
-  const archive = await bridge<ArchivedImport>('archive', { country, filename, rows, original: contents.toString('base64') });
+async function archiveEmailFile(country: Country, filename: string, contents: ArrayBuffer): Promise<EmailImportResult> {
+  if (contents.byteLength > emailImportMaxBytes) return { formatError: emailImportSizeError };
+  let rows: ReturnType<typeof validateEmailImport>;
+  try {
+    rows = validateEmailImport(filename, contents);
+  } catch (error) {
+    if (error instanceof EmailImportFormatError) return { formatError: error.message };
+    throw error;
+  }
+  const archive = await bridge<ArchivedImport>('archive', { country, filename, rows, original: Buffer.from(contents).toString('base64') });
   const api = xinlan;
   if (!archive.importId || !api) return archive;
   try {
@@ -277,6 +273,26 @@ localHandler('import', async raw => {
   } catch {
     return { ...archive, xinlanStatus: '已保留本机存档。心蓝核对尚未完成，可重导同一文件继续同步。' };
   }
+}
+
+localHandler('import', async raw => {
+  const country = countryCode(raw);
+  const selected = await dialog.showOpenDialog(window!, {
+    title: '选择邮箱账号文件', properties: ['openFile'],
+    filters: [{ name: '邮箱账号', extensions: emailImportExtensions.split(',').map(value => value.slice(1)) }],
+  });
+  const file = selected.filePaths[0];
+  if (selected.canceled || !file) return null;
+  const stat = await fs.stat(file);
+  if (stat.size > emailImportMaxBytes || !stat.isFile()) return { formatError: emailImportSizeError };
+  return archiveEmailFile(country, path.basename(file), new Uint8Array(await fs.readFile(file)).buffer);
+});
+localHandler('import-drop', (raw, filename, contents) => {
+  if (typeof filename !== 'string' || !filename || filename !== path.basename(filename) ||
+      filename.length > 255 || !(contents instanceof ArrayBuffer)) {
+    return { formatError: '请选择一个有效的邮箱账号文件。' };
+  }
+  return archiveEmailFile(countryCode(raw), filename, contents);
 });
 localHandler('enqueue', (country, action: Action, ids, device, linkId) => {
   if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error('选择有效任务');

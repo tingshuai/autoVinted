@@ -232,7 +232,7 @@ class DesktopStore:
     def snapshot(self, country, xinlan_scope=None):
         with self.connection() as db:
             accounts = [dict(row) for row in db.execute(
-                """SELECT a.id,a.email,a.enabled,a.shop_name,a.device_number,a.registration_state,
+                """SELECT a.id,a.email,a.enabled,a.import_id,a.shop_name,a.device_number,a.registration_state,
                           a.shop_status,CASE WHEN ? IS NULL THEN a.xinlan_group ELSE x.group_name END AS xinlan_group,
                           COALESCE(x.inventory_confirmed,0) AS xinlan_inventory_confirmed,
                           a.review_result,a.fields,i.filename,i.created_at,

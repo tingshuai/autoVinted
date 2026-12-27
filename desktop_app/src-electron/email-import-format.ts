@@ -2,6 +2,8 @@ import { parseCsv, parseTxt } from './shared.js';
 
 export const emailImportExtensions = '.txt,.csv,.log';
 export const emailImportFormats = 'TXT、CSV 或 LOG';
+export const emailImportMaxBytes = 10 * 1024 * 1024;
+export const emailImportSizeError = '请选择不超过 10 MB 的文本文件。';
 
 export class EmailImportFormatError extends Error {}
 
