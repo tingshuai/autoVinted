@@ -8,7 +8,8 @@ const api: Desktop = {
   copyAccountField: (country, id, field) => ipcRenderer.invoke('ios:account-copy-field', country, id, field),
   importFile: country => ipcRenderer.invoke('ios:import', country),
   importDroppedFile: (country, filename, contents) => ipcRenderer.invoke('ios:import-drop', country, filename, contents),
-  enqueue: (country, action, ids, device, linkId) => ipcRenderer.invoke('ios:enqueue', country, action, ids, device, linkId),
+  enqueue: (country, action, ids, device, linkId, reviewCandidate) =>
+    ipcRenderer.invoke('ios:enqueue', country, action, ids, device, linkId, reviewCandidate),
   enqueueAppealReceipt: (country, id, device, noticeUrl, body) => ipcRenderer.invoke('ios:appeal-receipt', country, id, device, noticeUrl, body),
   enqueueAppealOpen: (country, id, device, noticeUrl) => ipcRenderer.invoke('ios:appeal-open', country, id, device, noticeUrl),
   releaseAppealHandoff: (country, jobId) => ipcRenderer.invoke('ios:release-appeal-handoff', country, jobId),

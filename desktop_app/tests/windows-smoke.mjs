@@ -902,6 +902,32 @@ with _execution_lock(DesktopStore(Path(sys.argv[1]) / 'business.sqlite3'), sys.a
   const french = await page.evaluate(() => window.desktop.snapshot('FR'));
   assert.ok(french.accounts.some(row => row.id === removableIds.FR));
   console.log('Account deletion honored native confirmation and kept the other country isolated.');
+  await page.evaluate(() => window.desktop.importDroppedFile('GB', 'reconcile.txt',
+    new TextEncoder().encode('reconcile@example.test----fixture-only----recovery@example.test\n').buffer));
+  const reconcile = openFixtureDatabase('business.sqlite3');
+  let recoveryId;
+  try {
+    recoveryId = reconcile.prepare("SELECT id FROM accounts WHERE email='reconcile@example.test'").get().id;
+    reconcile.prepare("UPDATE accounts SET registration_state='review',shop_status='待复核' WHERE id=?").run(recoveryId);
+  } finally {
+    reconcile.close();
+  }
+  await page.getByLabel('账号 ID', { exact: true }).fill(String(recoveryId));
+  await page.getByRole('checkbox', { name: '选择 reconcile@example.test' }).check();
+  await page.getByRole('combobox', { name: '选择任务' }).selectOption('vinted.account_review');
+  const shopCandidate = page.getByLabel('待核实店铺名', { exact: true });
+  await shopCandidate.fill('fixture.recovery');
+  assert.ok(await page.getByRole('button', { name: '加入队列', exact: true }).isDisabled());
+  await assert.rejects(page.evaluate(id => window.desktop.enqueue('GB', 'vinted.account_review', [id],
+    'f'.repeat(24), undefined, 'fixture.recovery'), recoveryId), /指定|iPhone/);
+  assert.equal((await page.evaluate(() => window.desktop.snapshot('GB'))).accounts.find(row => row.id === recoveryId).shop_name, null);
+  await page.getByRole('checkbox', { name: '选择 reconcile@example.test' }).uncheck();
+  await page.getByRole('button', { name: '清除筛选', exact: true }).click();
+  const storedAccount = page.getByLabel('账号 ID', { exact: true });
+  await storedAccount.fill(String(imported.accounts.find(row => row.email === 'fixture@example.test').id));
+  await page.getByRole('checkbox', { name: '选择 fixture@example.test' }).check();
+  assert.equal(await shopCandidate.count(), 0);
+  console.log('Recovery input is scoped to the unresolved account and requires explicit device selection.');
   await fs.access(path.join(data, 'business.sqlite3'));
   await fs.access(path.join(data, 'recorder.sqlite3'));
   console.log('Desktop branding, import, duplicate prevention, queue, country isolation and independent Recorder verified.');

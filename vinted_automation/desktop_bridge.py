@@ -177,7 +177,8 @@ def _execute_phone_job(store, job, country, mailbox):
 
         def reviewed(result, run_id):
             store.record_mobile_review(country, job["id"], review_name, run_id,
-                                       result["account_status"], result["payment_method"])
+                                       result["account_status"], result["payment_method"],
+                                       email_verified=result.get("selected_email_verified", False))
 
         def appeal_verified(run_id, notice_at):
             if action == "vinted.appeal_open":
@@ -190,7 +191,8 @@ def _execute_phone_job(store, job, country, mailbox):
             on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None,
             on_refresh_state=refresh_state if action == "environment.refresh" else None,
             review_shop_name=review_name, review_email=review_email,
-            on_review_result=reviewed if review_name else None, appeal_subject=appeal_subject,
+            on_review_result=reviewed if review_name else None,
+            review_requires_verified_email=bool(job.get("review_candidate")), appeal_subject=appeal_subject,
             on_appeal_result=appeal_verified if appeal_subject else None)
     finally:
         active_account.reset(scope)
@@ -290,7 +292,8 @@ def dispatch(store, request):
     if command == "xinlan-group":
         return store.record_xinlan_group(country, request["scope"], request["ids"], request["group"])
     if command == "enqueue":
-        return store.enqueue(country, request["action"], request["ids"], request.get("device"), request.get("linkId"))
+        return store.enqueue(country, request["action"], request["ids"], request.get("device"), request.get("linkId"),
+                             request.get("reviewCandidate"))
     if command == "appeal-receipt":
         return store.enqueue_appeal_receipt(country, request["id"], request["device"], request["noticeUrl"], request["body"])
     if command == "appeal-open":

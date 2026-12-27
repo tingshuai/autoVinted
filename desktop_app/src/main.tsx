@@ -156,6 +156,7 @@ function App() {
   const [draggingFile, setDraggingFile] = useState(false);
   const [action, setAction] = useState<Action>('vinted.google_register');
   const [accountDevice, setAccountDevice] = useState('');
+  const [reviewCandidate, setReviewCandidate] = useState<{ accountId: number; value: string } | null>(null);
   const [appealNotice, setAppealNotice] = useState('');
   const [appealBody, setAppealBody] = useState('');
   const [reinstallDevice, setReinstallDevice] = useState('');
@@ -265,6 +266,7 @@ function App() {
     setCountry(value);
     setSelected([]);
     setAccountDevice('');
+    setReviewCandidate(null);
     setReinstallDevice('');
     setRefreshLink('');
     setAccountFilters(emptyAccountFilters);
@@ -324,12 +326,15 @@ function App() {
   }
   const readyDevices = data.devices.filter(device => device.ready);
   const reviewingInApp = action === 'vinted.account_review';
+  const awaitingShop = reviewingInApp && country === 'GB' && selectedRows.length === 1 &&
+    selectedRows[0].registration_state === 'review' && !selectedRows[0].shop_name;
+  const candidate = awaitingShop && reviewCandidate?.accountId === selectedRows[0].id ? reviewCandidate.value : '';
   const openingAppeal = action === 'vinted.appeal_open';
   const checkingReceipt = action === 'vinted.appeal_receipt';
   const usingAppeal = openingAppeal || checkingReceipt;
   const requiresAccountDevice = actions[action].requiresDevice;
   const canEnqueue = selectedRows.length > 0 && (!reviewingInApp || (country === 'GB' && selectedRows.length === 1 &&
-    Boolean(selectedRows[0].shop_name))) && (!usingAppeal || (country === 'GB' && selectedRows.length === 1 &&
+    Boolean(selectedRows[0].shop_name || candidate.trim()))) && (!usingAppeal || (country === 'GB' && selectedRows.length === 1 &&
     selectedRows[0].shop_status === '已封禁' && Boolean(selectedRows[0].first_ban_detected_at) &&
     Boolean(appealNotice.trim()) && (!checkingReceipt || Boolean(appealBody.trim())))) &&
     (!requiresAccountDevice || readyDevices.some(device => device.id === accountDevice));
@@ -484,10 +489,16 @@ function App() {
                 return `新增 ${jobs.length} 项回执复查。`;
               }
               const jobs = await window.desktop.enqueue(country, action, selectedRows.map(row => row.id),
-                requiresAccountDevice ? accountDevice : undefined);
+                requiresAccountDevice ? accountDevice : undefined, undefined, awaitingShop ? candidate.trim() : undefined);
+              if (awaitingShop) setReviewCandidate(null);
               return `新增 ${jobs.length} 项任务。`;
             })}>加入队列</button>
           </div>
+          {awaitingShop && <div className="appeal-fields">
+            <label>待核实店铺名<input value={candidate} maxLength={100} onChange={event =>
+              setReviewCandidate({ accountId: selectedRows[0].id, value: event.target.value })}/></label>
+            <p>请填写所选 iPhone 个人主页显示的店铺名。只有店铺名和已验证邮箱均匹配时，才确认注册结果。</p>
+          </div>}
           {usingAppeal && <div className="appeal-fields">
             <label>官方封禁通知或申诉链接<input value={appealNotice} maxLength={2048} onChange={event => setAppealNotice(event.target.value)}/></label>
             {checkingReceipt && <label>已提交的完整申诉正文<textarea value={appealBody} maxLength={10000} rows={3}

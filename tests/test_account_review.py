@@ -133,6 +133,26 @@ class MobileAccountReviewTests(TestCase):
         self.assertIsNone(result["account_status"])
         self.assertEqual(client.request.call_count, 3)
 
+    def test_recovery_requires_the_selected_verified_email_on_the_matching_profile(self):
+        for email in ("member@example.test", "other@example.test"):
+            with self.subTest(email=email):
+                client = Mock()
+                client.source.side_effect = [
+                    f'<tree>{button("Profile")}</tree>',
+                    f'<tree>{label("my.shop")}{button("Settings")}</tree>',
+                    f'<tree>{bar("Settings")}{button("Security")}</tree>',
+                    f'<tree>{bar("Security")}{contact("Email", email, "Verified")}</tree>',
+                ]
+                recorder = Mock(step=Mock(return_value=nullcontext("step")))
+                if email == "member@example.test":
+                    result = run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop",
+                                 email="member@example.test", require_verified_email=True)
+                    self.assertIs(result["selected_email_verified"], True)
+                else:
+                    with self.assertRaisesRegex(HumanRequired, "verified email"):
+                        run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop",
+                            email="member@example.test", require_verified_email=True)
+
     def test_profile_with_different_punctuation_cannot_authorize_review(self):
         client = Mock()
         client.source.side_effect = [f'<tree>{button("Profile")}</tree>'] + [

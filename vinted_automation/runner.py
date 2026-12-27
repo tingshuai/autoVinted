@@ -122,7 +122,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    mailbox_code: str | None = None, on_recorded=None,
                    refresh_selector: str | None = None, desktop_device: bool = False,
                    on_refresh_state=None, review_shop_name: str | None = None,
-                   review_email: str | None = None, on_review_result=None,
+                   review_email: str | None = None, on_review_result=None, review_requires_verified_email=False,
                    appeal_subject=None, on_appeal_result=None):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
@@ -234,7 +234,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     action_id=label, resources=WorkflowResources(), amg_api_url=lease.amg_api_url)
             elif action_id == "vinted.account_review":
                 result = action_fn(action_run, client, bundle_id=bundle_id,
-                                   store_name=review_shop_name, email=review_email)
+                                   store_name=review_shop_name, email=review_email,
+                                   require_verified_email=review_requires_verified_email)
             elif action_id == "vinted.appeal_receipt":
                 result = action_fn(action_run, client, conversation=appeal_subject["conversation"],
                                    digest=appeal_subject["body_digest"], shop_name=appeal_subject["shop_name"])

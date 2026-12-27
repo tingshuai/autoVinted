@@ -85,7 +85,7 @@ export interface Desktop {
   copyAccountField(country: Country, id: number, field: AccountCopyField): Promise<void>;
   importFile(country: Country): Promise<EmailImportResult | null>;
   importDroppedFile(country: Country, filename: string, contents: ArrayBuffer): Promise<EmailImportResult>;
-  enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string): Promise<string[]>;
+  enqueue(country: Country, action: Action, ids: number[], device?: string, linkId?: string, reviewCandidate?: string): Promise<string[]>;
   enqueueAppealReceipt(country: Country, id: number, device: string, noticeUrl: string, body: string): Promise<string[]>;
   enqueueAppealOpen(country: Country, id: number, device: string, noticeUrl: string): Promise<string[]>;
   releaseAppealHandoff(country: Country, jobId: string): Promise<void>;

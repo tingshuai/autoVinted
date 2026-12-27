@@ -128,7 +128,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     account_id INTEGER REFERENCES accounts(id), device TEXT, link_id TEXT REFERENCES refresh_links(id),
     status TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT,
     recorder_id TEXT, detail TEXT, execution_tracked INTEGER NOT NULL DEFAULT 0,
-    appeal_case_id INTEGER REFERENCES appeal_cases(id)
+    appeal_case_id INTEGER REFERENCES appeal_cases(id), review_candidate TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_account ON jobs(account_id) WHERE status = 'running';
 CREATE UNIQUE INDEX IF NOT EXISTS active_device ON jobs(device) WHERE status = 'running';
@@ -173,6 +173,8 @@ class DesktopStore:
                 db.execute("ALTER TABLE jobs ADD COLUMN execution_tracked INTEGER NOT NULL DEFAULT 0")
             if "appeal_case_id" not in fields:
                 db.execute("ALTER TABLE jobs ADD COLUMN appeal_case_id INTEGER REFERENCES appeal_cases(id)")
+            if "review_candidate" not in fields:
+                db.execute("ALTER TABLE jobs ADD COLUMN review_candidate TEXT")
             fields = {row["name"] for row in db.execute("PRAGMA table_info(accounts)")}
             if "registration_ui_submitted_at" not in fields:
                 db.execute("ALTER TABLE accounts ADD COLUMN registration_ui_submitted_at TEXT")
@@ -545,13 +547,19 @@ class DesktopStore:
             db.execute("UPDATE jobs SET link_id=NULL WHERE link_id=?", (link_id,))
             db.execute("DELETE FROM refresh_links WHERE id=? AND country=?", (link_id, country))
 
-    def enqueue(self, country, action, ids, device=None, link_id=None):
+    def enqueue(self, country, action, ids, device=None, link_id=None, review_candidate=None):
         if action in APPEAL_ACTIONS:
             raise DesktopReviewRequired("请从封禁账号的申诉任务入口填写官方通知链接")
         if action not in PHONE_ACTIONS or (action in ACCOUNT_ACTIONS) != bool(ids):
             raise DesktopReviewRequired("所选任务与账号范围不匹配")
         if action == "vinted.account_review" and (country != "GB" or len(ids) != 1):
             raise DesktopReviewRequired("App 账号复查当前支持单个英国站账号")
+        if review_candidate is not None:
+            if (action != "vinted.account_review" or not isinstance(review_candidate, str) or
+                    not 1 <= len(review_candidate.strip()) <= 100 or
+                    any(char.isspace() for char in review_candidate.strip())):
+                raise DesktopReviewRequired("请输入 iPhone 个人主页显示的待核实店铺名")
+            review_candidate = review_candidate.strip()
         if action in DEVICE_SELECTION_ACTIONS:
             if not isinstance(device, str) or len(device) != 24 or any(char not in "0123456789abcdef" for char in device):
                 raise DesktopReviewRequired("请选择要执行本任务的 iPhone")
@@ -575,7 +583,11 @@ class DesktopStore:
                         raise DesktopReviewRequired("有账号不存在或已停用")
                     if action in REGISTRATION_ACTIONS and row["registration_state"] != "new":
                         raise DesktopReviewRequired("有账号已登记注册或需要复核提交结果")
-                    if action in {"vinted.password_number", "vinted.account_review"} and not row["shop_name"]:
+                    recovering_identity = (action == "vinted.account_review" and row["registration_state"] == "review"
+                                           and not row["shop_name"] and bool(review_candidate))
+                    if review_candidate and not recovering_identity:
+                        raise DesktopReviewRequired("此账号不需要重新核实店铺名")
+                    if action in {"vinted.password_number", "vinted.account_review"} and not row["shop_name"] and not recovering_identity:
                         raise DesktopReviewRequired("此任务需要已核实的店铺名")
                 reinstall_device = device if action == "vinted.reinstall" else None
                 if db.execute("""SELECT id FROM jobs WHERE action=? AND account_id IS ?
@@ -585,9 +597,9 @@ class DesktopStore:
                                reinstall_device, link_id, link_id)).fetchone():
                     continue
                 job = str(uuid4())
-                db.execute("""INSERT INTO jobs(id,country,action,account_id,device,link_id,status,created_at)
-                              VALUES (?,?,?,?,?,?,'queued',?)""",
-                           (job, country, action, account_id, device, link_id, _now()))
+                db.execute("""INSERT INTO jobs(id,country,action,account_id,device,link_id,status,created_at,review_candidate)
+                              VALUES (?,?,?,?,?,?,'queued',?,?)""",
+                           (job, country, action, account_id, device, link_id, _now(), review_candidate))
                 added.append(job)
         return added
 
@@ -796,32 +808,44 @@ class DesktopStore:
 
     def mobile_review_identity(self, country, job_id, device):
         with self.connection() as db:
-            row = db.execute("""SELECT a.shop_name,a.email FROM jobs j JOIN accounts a ON a.id=j.account_id
+            row = db.execute("""SELECT COALESCE(a.shop_name,j.review_candidate) AS shop_name,a.email
+                                FROM jobs j JOIN accounts a ON a.id=j.account_id
                                 WHERE j.id=? AND j.country=? AND a.country=j.country AND a.enabled=1
-                                AND j.device=? AND j.status='running' AND j.action='vinted.account_review'""",
+                                AND j.device=? AND j.status='running' AND j.action='vinted.account_review'
+                                AND (j.review_candidate IS NULL OR (a.shop_name IS NULL AND a.registration_state='review'))""",
                              (job_id, country, device)).fetchone()
         if row is None or not row["shop_name"]:
             raise DesktopReviewRequired("选中的复查任务缺少已核实的店铺名")
         return row["shop_name"], row["email"]
 
-    def record_mobile_review(self, country, job_id, shop_name, run_id, status, payment):
+    def record_mobile_review(self, country, job_id, shop_name, run_id, status, payment, *, email_verified=False):
         if status not in {None, "待验证邮箱", "待验证手机号", "待验证身份ID", "已封禁"}:
             raise ValueError("Unknown Vinted account status")
         if payment not in {None, "MangoPay", "MongoPay", "VintedPay"}:
             raise ValueError("Unknown Vinted wallet provider")
         with self.connection(write=True) as db:
-            row = db.execute("""SELECT a.id,a.fields FROM jobs j JOIN accounts a ON a.id=j.account_id
+            row = db.execute("""SELECT a.id,a.fields,j.review_candidate FROM jobs j JOIN accounts a ON a.id=j.account_id
                                 WHERE j.id=? AND j.country=? AND j.country=a.country AND a.enabled=1
-                                AND a.shop_name=? AND j.recorder_id=? AND j.status='running'
+                                AND COALESCE(a.shop_name,j.review_candidate)=?
+                                AND (j.review_candidate IS NULL OR (a.shop_name IS NULL AND a.registration_state='review'))
+                                AND j.recorder_id=? AND j.status='running'
                                 AND j.action='vinted.account_review'""", (job_id, country, shop_name, run_id)).fetchone()
             if row is None:
                 raise DesktopReviewRequired("店铺或任务绑定已变化，未保存复查结果")
             fields = json.loads(row["fields"])
+            if row["review_candidate"]:
+                if email_verified is not True:
+                    raise DesktopReviewRequired("当前店铺的已验证邮箱与所选账号不一致")
+                if db.execute("SELECT 1 FROM accounts WHERE country=? AND shop_name=? COLLATE NOCASE AND id<>?",
+                              (country, shop_name, row["id"])).fetchone():
+                    raise DesktopReviewRequired("店铺名已绑定当前站点的其他账号")
+                db.execute("""UPDATE accounts SET shop_name=?,registration_state='confirmed',shop_status='已注册'
+                              WHERE id=?""", (shop_name, row["id"]))
             if payment:
                 fields["payment_method"] = payment
             db.execute("UPDATE accounts SET fields=?,shop_status=COALESCE(?,shop_status) WHERE id=?",
                        (json.dumps(fields, ensure_ascii=False), status, row["id"]))
-            if payment:
+            if payment or row["review_candidate"]:
                 self.schedule_wallet_reviews(db, row["id"])
             db.execute("""INSERT INTO mobile_reviews(account_id,run_id,checked_at,account_status,payment_method)
                           VALUES (?,?,?,?,?)""", (row["id"], run_id, _now(), status, payment))

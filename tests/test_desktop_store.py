@@ -258,6 +258,36 @@ class DesktopStoreTests(unittest.TestCase):
         new_id, = self.archive(["new@example.test"])["ids"]
         self.assertGreater(new_id, account_id)
 
+    def test_recovering_submitted_registration_requires_verified_email_and_persisted_candidate(self):
+        device = "a" * 24
+        first, second = self.archive(["recover@example.test", "another@example.test"])["ids"]
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET registration_state='review',shop_status='待复核' WHERE id=?", (first,))
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.account_review", [first], device)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.account_review", [second], device, review_candidate="fixture.shop")
+        job, = self.store.enqueue("GB", "vinted.account_review", [first], device, review_candidate="fixture.shop")
+        self.assertEqual(self.store.claim([device], 100)["id"], job)
+        self.store.bind_recorder(job, "fixture-recovery")
+        self.assertEqual(self.store.mobile_review_identity("GB", job, device), ("fixture.shop", "recover@example.test"))
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_mobile_review("GB", job, "fixture.shop", "fixture-recovery", None, None)
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_mobile_review("GB", job, "another.shop", "fixture-recovery", None, None, email_verified=True)
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET shop_name='FIXTURE.SHOP' WHERE id=?", (second,))
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.record_mobile_review("GB", job, "fixture.shop", "fixture-recovery", None, None, email_verified=True)
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET shop_name=NULL WHERE id=?", (second,))
+        self.assertIsNone(self.store.account(first, "GB")["shop_name"])
+        self.store.record_mobile_review("GB", job, "fixture.shop", "fixture-recovery", None, None, email_verified=True)
+        account = self.store.account(first, "GB")
+        self.assertEqual((account["shop_name"], account["registration_state"], account["shop_status"]),
+                         ("fixture.shop", "confirmed", "已注册"))
+        self.assertIsNone(self.store.account(second, "GB")["shop_name"])
+
     def test_two_iPhones_and_two_links_run_separate_accounts(self):
         one, two, three = "a" * 24, "b" * 24, "c" * 24
         first, second, third = self.archive([f"{x}@example.test" for x in ("first", "second", "third")])["ids"]

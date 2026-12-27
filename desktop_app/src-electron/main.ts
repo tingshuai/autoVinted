@@ -321,7 +321,7 @@ localHandler('import-drop', (raw, filename, contents) => {
   }
   return archiveEmailFile(countryCode(raw), filename, contents);
 });
-localHandler('enqueue', (country, action: Action, ids, device, linkId) => {
+localHandler('enqueue', (country, action: Action, ids, device, linkId, reviewCandidate) => {
   if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error('选择有效任务');
   if (actions[action].requiresDevice && !devices.some(item => item.id === device && item.ready)) {
     throw new Error('请选择执行本任务的已就绪 iPhone');
@@ -329,7 +329,7 @@ localHandler('enqueue', (country, action: Action, ids, device, linkId) => {
   if (action === 'environment.refresh' && (typeof linkId !== 'string' || !/^[0-9a-f-]{36}$/.test(linkId))) {
     throw new Error('请选择要更新的刷新链接');
   }
-  return bridge('enqueue', { country: countryCode(country), action, ids: accountIds(ids), device, linkId });
+  return bridge('enqueue', { country: countryCode(country), action, ids: accountIds(ids), device, linkId, reviewCandidate });
 });
 localHandler('cancel', country => bridge('cancel-queued', { country: countryCode(country) }));
 localHandler('appeal-receipt', (country, id, device, noticeUrl, body) => {

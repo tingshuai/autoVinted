@@ -210,7 +210,7 @@ def _allow_vinted_wireless_data(run, client):
     return True
 
 
-def run(run, client, *, bundle_id, store_name, email="", timeout=30, sleep=time.sleep):
+def run(run, client, *, bundle_id, store_name, email="", require_verified_email=False, timeout=30, sleep=time.sleep):
     expected = username_key(store_name)
     if not expected:
         raise ValueError("Mobile review requires a verified shop name")
@@ -313,4 +313,11 @@ def run(run, client, *, bundle_id, store_name, email="", timeout=30, sleep=time.
         run.record_evidence(step, {"explicit_status": status, "verification_notices": sorted(notices),
                                    "account_settings_reached": _navigation(settings_nodes, _ACCOUNT_SETTINGS) is not None,
                                    "selected_email_verified": email_verified, "phone_verified": phone_verified})
-    return {"account_status": status, "payment_method": provider}
+        if require_verified_email and not email_verified:
+            raise HumanRequired("The selected store's verified email could not be confirmed",
+                                page="未核实此店铺绑定的已验证邮箱，账号仍待复核",
+                                options=["open_matching_signed_in_profile"])
+    result = {"account_status": status, "payment_method": provider}
+    if require_verified_email:
+        result["selected_email_verified"] = email_verified
+    return result

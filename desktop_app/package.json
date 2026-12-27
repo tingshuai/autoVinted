@@ -1,6 +1,6 @@
 {
   "name": "autovinted-ios",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "description": "Windows workspace for independent Vinted iPhone tasks",
   "private": true,
   "type": "module",
