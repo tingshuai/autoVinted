@@ -7,6 +7,8 @@ import time
 import unicodedata
 from xml.etree import ElementTree as ET
 
+from ..localization import labels, normalize
+from ..wda import WDAError
 from .errors import HumanRequired
 
 
@@ -176,6 +178,38 @@ def _account_settings(client, nodes, timeout, sleep):
     return _wait_for_screen(client, _ACCOUNT_SETTINGS, timeout, sleep)
 
 
+def _allow_vinted_wireless_data(run, client):
+    try:
+        alert = client.request("GET", client._session_path("/alert/text")).get("value")
+    except WDAError:
+        return False
+    if not isinstance(alert, str):
+        return False
+    prompt = normalize(alert)
+    if "vinted" not in prompt or not any(cue in prompt for cue in labels("wireless_data")):
+        return False
+    if client.appium_mode:
+        buttons = client.request("POST", client._session_path("/execute/sync"), {
+            "script": "mobile: alert", "args": [{"action": "getButtons"}],
+        }).get("value")
+    else:
+        buttons = client.request("GET", client._session_path("/wda/alert/buttons")).get("value")
+    if not isinstance(buttons, list):
+        return False
+    choices = [name for name in buttons if isinstance(name, str) and normalize(name) in labels("wifi_mobile")]
+    if len(choices) != 1:
+        return False
+    with run.step("Allow WLAN and Mobile for Vinted account review", target="iOS wireless data prompt",
+                  metadata={"choice": "WLAN & Mobile"}):
+        if client.appium_mode:
+            client.request("POST", client._session_path("/execute/sync"), {
+                "script": "mobile: alert", "args": [{"action": "accept", "buttonLabel": choices[0]}],
+            })
+        else:
+            client.request("POST", client._session_path("/alert/accept"), {"name": choices[0]})
+    return True
+
+
 def run(run, client, *, bundle_id, store_name, email="", timeout=30, sleep=time.sleep):
     expected = username_key(store_name)
     if not expected:
@@ -183,11 +217,18 @@ def run(run, client, *, bundle_id, store_name, email="", timeout=30, sleep=time.
     with run.step("Open Vinted Profile and verify the selected shop identity") as step:
         client.launch(bundle_id)
         deadline = time.monotonic() + timeout
+        next_alert_check = 0
+        wireless_allowed = False
         while time.monotonic() < deadline:
             profile = _button(_visible(client), _PROFILE)
             if profile is not None:
                 _tap(client, profile)
                 break
+            if not wireless_allowed and time.monotonic() >= next_alert_check:
+                wireless_allowed = _allow_vinted_wireless_data(run, client)
+                next_alert_check = time.monotonic() + 3
+                if wireless_allowed:
+                    deadline = time.monotonic() + timeout
             sleep(0.5)
         else:
             raise HumanRequired("The Vinted profile was unavailable",

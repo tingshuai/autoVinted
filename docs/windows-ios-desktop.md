@@ -157,6 +157,10 @@
 
 0.1.25 的桌面任务 Recorder 使用与设备列表一致的稳定设备标识，并从配对设备读取机型代码和 iOS 版本。回归用两台同版本的合成 iPhone 验证了设备和环境记录各自独立。验收 `cb4971d7-c36a-463c-af3d-d7ec9447d1b3` 的六步通过，包含 134 项 Python 回归、2 项导入测试及打包界面。打包运行器经 WDA 只读打开 iPhone 11 设置，真机记录 `9294f4ff-77cc-40bd-8da7-b8faa5e47eb7` 读回正确的设备标识、`iPhone12,1` 和 iOS 18.5，前后版本一致。初次按双机前置条件检查时，Windows 硬件层列出两台 iPhone，Appium 和 Go-iOS 的配对清单当时仅返回 iPhone 11。本轮实测覆盖这一台。未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0125/AutoVinted-iOS-Setup-0.1.25.exe`。
 
+0.1.25 在重装过的 iPhone 11 上执行 App 账号复查时，停在 Vinted 的无线数据权限弹窗（真机 Recorder `c5455fea-53df-45ab-9036-50211e5bbb12`）。0.1.26 核对系统弹窗为 Vinted 无线数据权限申请后，按项目约定选择「WLAN & Mobile」。真机 Recorder `3878dd54-7ab3-4e66-a2ea-208ffd3ce886` 记录了成功选择，Vinted 随后加载欢迎页。手机上没有可核对的已登录测试店铺，复查停在待处理，合成账号状态及支付方式没有被改写。验收运行 `adf96334-4a03-4b06-8476-ccb9761ebbae` 的四步通过，iPhone 11 的系统版本仍为 18.5。136 项 Python 回归、2 项导入测试和 Windows 打包也已通过（`0172b65a-67f1-4d96-b537-6d4265e72440`）。
+
+第二台手机的 Windows USB 节点正常，Windows 保有以前的配对记录。Appium 和 Go-iOS 的 USBMUX 清单仍只返回一台，当前 Windows 用户尝试重启缺失设备的 USB 节点时收到访问被拒绝（`609a9840-5113-4bd5-bb02-97c9b6cf81b1`、`33286574-44de-4819-8284-0de8beb9915c`）。现场授权刷新标签数仍为零。iPhone 11 的欢迎页原始截图为 `D:/CodexData/vinted-automation/evidence/blocked-3878dd54-7ab3-4e66-a2ea-208ffd3ce886.png`，未签名安装包为 `D:/CodexData/CodexDownloads/autovinted-ios-release-0126/AutoVinted-iOS-Setup-0.1.26.exe`。
+
 ## 构建与本地测试
 
 `desktop_app` 下执行 `npm run build`、`npm test`。从已有测试 Python 环境运行 `python -B -m unittest discover -s tests`。独立的 Electron 界面用例位于 `desktop_app/tests/windows-smoke.mjs`，可指定已安装的 Playwright、独立 iOS 数据目录和打包载荷路径。行为测试记录在项目 Recorder。

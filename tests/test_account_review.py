@@ -28,6 +28,36 @@ def contact(title, value, state):
 
 
 class MobileAccountReviewTests(TestCase):
+    def test_first_launch_permissions_allow_only_vinted_wlan_and_mobile(self):
+        client = Mock(appium_mode=True)
+        client._session_path.side_effect = lambda path: "/session/fixture" + path
+        client.source.side_effect = [
+            '<tree/>',
+            f'<tree>{button("Profile")}</tree>',
+            f'<tree>{label("my.shop")}{button("View my profile")}</tree>',
+        ]
+        client.request.side_effect = [
+            {"value": "Allow “Vinted” to use wireless data?"},
+            {"value": ["WLAN & Mobile", "WLAN Only", "Don’t Allow"]},
+            {"value": None},
+            {"value": None},
+        ]
+        recorder = Mock(step=Mock(side_effect=lambda *args, **kwargs: nullcontext("step")))
+        result = run(recorder, client, bundle_id="lt.manodrabuziai.fr", store_name="my.shop",
+                     sleep=lambda _: None)
+        self.assertEqual(result, {"account_status": None, "payment_method": None})
+        client.request.assert_any_call("POST", "/session/fixture/execute/sync", {
+            "script": "mobile: alert", "args": [{"action": "accept", "buttonLabel": "WLAN & Mobile"}],
+        })
+
+    def test_unrelated_vinted_alert_is_not_accepted(self):
+        from vinted_automation.actions.account_review import _allow_vinted_wireless_data
+
+        client = Mock(appium_mode=True)
+        client.request.return_value = {"value": "Allow “Vinted” to send you notifications?"}
+        self.assertFalse(_allow_vinted_wireless_data(Mock(), client))
+        self.assertEqual(client.request.call_count, 1)
+
     def test_ban_screenshot_preserves_original_only_when_the_notice_remains_visible(self):
         image = b"\x89PNG\r\n\x1a\noriginal"
         client = Mock()
