@@ -26,13 +26,13 @@ from ..wda import WDAClient, WDAError
 from ..localization import _xpath_literal, find_localized, has_localized
 from ..workflow_config import WorkflowResources
 from ..paths import codex_data_dir
-from ..desktop_account import mark_registration_attempt, record_registration_submission
+from ..desktop_account import active_account, mark_registration_attempt, record_registration_submission
+from ..desktop_store import DesktopReviewRequired
 from ..clipboard import copy_text, paste_text
 from .reinstall import _detect_install_sheet
 from .errors import HumanRequired
-from .mailbox_verification import (acquire_email_verification_code,
-                                   email_verification_visible,
-                                   submit_email_verification_code)
+from .mailbox_verification import (email_verification_visible, phone_registration_gate_visible,
+                                   verify_with_mailbox_code)
 from .tencent_docs import (TencentDocsReviewRequired, increment_trailing_number,
                            update_store_record, _read_xlsx_sheet)
 
@@ -1772,6 +1772,37 @@ class EmailVerificationCheckpoint(Exception):
     """The requested desktop acceptance stopped at Vinted's verification page."""
 
 
+def _complete_at_phone_registration_gate(run, source, action_id, *, account_row,
+                                         account_email, registered_username=None):
+    if not phone_registration_gate_visible(source):
+        return None
+    username = registered_username or _load_task3_username_checkpoint(
+        account_row=account_row, account_email=account_email)
+    binding = active_account.get()
+    if not username or binding is None:
+        raise HumanRequired("Vinted phone gate needs the selected account's saved username",
+                            page="Vinted phone registration gate",
+                            options=["review_registration_identity"])
+    with run.step("Confirm Vinted email verification advanced to phone security",
+                  target="Vinted phone registration gate",
+                  metadata={"action_id": action_id}) as step:
+        try:
+            result = binding.complete_at_phone_gate(account_row, username)
+        except DesktopReviewRequired as exc:
+            raise HumanRequired(str(exc), page="Vinted phone registration gate",
+                                options=["review_registration_identity"]) from exc
+        run.record_evidence(step, {**result, "email_verification_advanced": True,
+                                   "phone_number_required": True,
+                                   "username_value_recorded": False})
+    with run.step("Remove the completed Task 3 username checkpoint",
+                  target="local Task 3 checkpoint",
+                  metadata={"action_id": action_id, "account_row": account_row}):
+        _delete_task3_username_checkpoint(account_row)
+    return {"action_id": action_id, "strategy_id": "vinted-registration-provider-aware-v32",
+            "result": "email_verified_phone_pending", "document_row_updated": True,
+            "shop_status": "待验证手机号", "password_maintenance": "vinted.password_number"}
+
+
 def _stop_at_email_checkpoint(run, client, action_id):
     if getattr(client, "stop_at_email_verification", False) is True:
         mark_registration_attempt()
@@ -1792,6 +1823,11 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     """Finish only recognizable Vinted registration pages; unknown screens stop safely."""
     suggested_username = registered_username
     source = client.source()
+    phone_result = _complete_at_phone_registration_gate(
+        run, source, action_id, account_row=account_row, account_email=account_email,
+        registered_username=registered_username)
+    if phone_result:
+        return phone_result
     if email_verification_visible(client, source):
         _stop_at_email_checkpoint(run, client, action_id)
 
@@ -1800,10 +1836,8 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     with run.step("Use Vinted's suggested username", target="Vinted username registration form",
                   metadata={"action_id": action_id, "suggested_value_recorded": False}) as step_id:
         if email_verification_visible(client, source):
-            mailbox_code = acquire_email_verification_code(
-                run, account_email=account_email, supplied_code=mailbox_code,
-                action_id=action_id)
-            submit_email_verification_code(run, client, mailbox_code, action_id=action_id)
+            verify_with_mailbox_code(run, client, account_email=account_email,
+                                     supplied_code=mailbox_code, action_id=action_id)
             source = client.source()
         _stop_at_human_verification(run, client, source, action_id=action_id)
         integrated_signup = _is_vinted_username_form(source)
@@ -1849,12 +1883,15 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     # Handle only non-committal welcome steps and notification permission.
     for _ in range(6):
         source = client.source()
+        phone_result = _complete_at_phone_registration_gate(
+            run, source, action_id, account_row=account_row, account_email=account_email,
+            registered_username=suggested_username)
+        if phone_result:
+            return phone_result
         if email_verification_visible(client, source):
             _stop_at_email_checkpoint(run, client, action_id)
-            mailbox_code = acquire_email_verification_code(
-                run, account_email=account_email, supplied_code=mailbox_code,
-                action_id=action_id)
-            submit_email_verification_code(run, client, mailbox_code, action_id=action_id)
+            verify_with_mailbox_code(run, client, account_email=account_email,
+                                     supplied_code=mailbox_code, action_id=action_id)
             source = client.source()
         _stop_at_human_verification(run, client, source, action_id=action_id)
         lower = source.lower()
@@ -2311,9 +2348,13 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                                     "resume_from_previous_blocked_run": True,
                                     "google_credentials_values_recorded": False}) as step_id:
                 source = client.source()
+                phone_gate = phone_registration_gate_visible(source)
+                email_checkpoint = bool(account and not _google_mailbox(account.email)
+                                        and email_verification_visible(client, source))
                 _stop_at_human_verification(run, client, source, action_id=action_id)
                 flags = _classify_auth_page(source)
-                run.record_evidence(step_id, flags)
+                run.record_evidence(step_id, {**flags, "email_verification_visible": email_checkpoint,
+                                              "phone_registration_gate_visible": phone_gate})
                 signup_form_visible = _is_vinted_username_form(source)
                 if flags["terms_page_visible"] and not signup_form_visible:
                     raise HumanRequired("Vinted legal terms still require action-time confirmation",
@@ -2327,7 +2368,7 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
                     resume_google_signin = "accounts.google.com" in source.casefold()
                 except WDAError:
                     pass
-                if not (resume_google_signin or signup_form_visible or
+                if not (phone_gate or email_checkpoint or resume_google_signin or signup_form_visible or
                         flags["vinted_registration_form_visible"] or
                         flags["vinted_home_visible"] or
                         any(term in source.casefold() for term in
@@ -2417,10 +2458,8 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
         source = client.source()
         if email_verification_visible(client, source):
             _stop_at_email_checkpoint(run, client, action_id)
-            mailbox_code = acquire_email_verification_code(
-                run, account_email=account.email, supplied_code=mailbox_code,
-                action_id=action_id)
-            submit_email_verification_code(run, client, mailbox_code, action_id=action_id)
+            verify_with_mailbox_code(run, client, account_email=account.email,
+                                     supplied_code=mailbox_code, action_id=action_id)
             username = _load_task3_username_checkpoint(
                 account_row=account.sheet_row, account_email=account.email)
             if not username:

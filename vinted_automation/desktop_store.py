@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     fields TEXT NOT NULL, credentials BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
     shop_name TEXT, device_number TEXT UNIQUE, registration_state TEXT NOT NULL DEFAULT 'new',
     shop_status TEXT NOT NULL DEFAULT '未注册', xinlan_group TEXT, review_result TEXT,
-    registration_ui_submitted_at TEXT,
+    registration_ui_submitted_at TEXT, email_code_requested_at TEXT, email_verified_at TEXT,
     UNIQUE(country, email)
 );
 CREATE TABLE IF NOT EXISTS deleted_account_ids (
@@ -186,6 +186,10 @@ class DesktopStore:
             fields = {row["name"] for row in db.execute("PRAGMA table_info(accounts)")}
             if "registration_ui_submitted_at" not in fields:
                 db.execute("ALTER TABLE accounts ADD COLUMN registration_ui_submitted_at TEXT")
+            if "email_code_requested_at" not in fields:
+                db.execute("ALTER TABLE accounts ADD COLUMN email_code_requested_at TEXT")
+            if "email_verified_at" not in fields:
+                db.execute("ALTER TABLE accounts ADD COLUMN email_verified_at TEXT")
             fields = {row["name"] for row in db.execute("PRAGMA table_info(appeal_cases)")}
             if "opened_at" not in fields:
                 db.execute("ALTER TABLE appeal_cases ADD COLUMN opened_at TEXT")
@@ -615,7 +619,11 @@ class DesktopStore:
                                      (account_id, country)).fetchone()
                     if row is None or not row["enabled"]:
                         raise DesktopReviewRequired("有账号不存在或已停用")
-                    if action in REGISTRATION_ACTIONS and row["registration_state"] != "new":
+                    resumable = (action == "vinted.google_register"
+                                 and row["registration_state"] == "review"
+                                 and row["registration_ui_submitted_at"] is not None
+                                 and row["shop_name"] is None)
+                    if action in REGISTRATION_ACTIONS and row["registration_state"] != "new" and not resumable:
                         raise DesktopReviewRequired("有账号已登记注册或需要复核提交结果")
                     recovering_identity = (action == "vinted.account_review" and row["registration_state"] == "review"
                                            and not row["shop_name"] and bool(review_candidate))
@@ -713,10 +721,15 @@ class DesktopStore:
                 if account_id is not None:
                     if any(row["account_id"] == account_id for row in busy):
                         continue
-                    account = db.execute("SELECT enabled,registration_state FROM accounts WHERE id=?",
+                    account = db.execute("""SELECT enabled,registration_state,registration_ui_submitted_at,shop_name
+                                            FROM accounts WHERE id=?""",
                                          (account_id,)).fetchone()
+                    resumable = (job["action"] == "vinted.google_register"
+                                 and account["registration_state"] == "review"
+                                 and account["registration_ui_submitted_at"] is not None
+                                 and account["shop_name"] is None)
                     if not account["enabled"] or (job["action"] in REGISTRATION_ACTIONS
-                                                   and account["registration_state"] != "new"):
+                                                   and account["registration_state"] != "new" and not resumable):
                         db.execute("UPDATE jobs SET status='cancelled',ended_at=?,detail=? WHERE id=?",
                                    (_now(), "账号已停用或需要复核注册状态", job["id"]))
                         continue

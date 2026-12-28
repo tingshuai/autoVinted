@@ -6,10 +6,90 @@ import xml.etree.ElementTree as ET
 import os
 import base64
 import subprocess
+import unicodedata
 
 from .errors import HumanRequired
 from ..wda import WDAClient, WDAError
 from .mailbox_code_provider import fetch_code
+
+
+def refresh_stale_desktop_code(run, client: WDAClient, *, action_id: str,
+                               first_lookup_empty: bool = False) -> bool:
+    from ..desktop_account import active_account
+    binding = active_account.get()
+    requested_at = binding.code_requested_at() if binding else None
+    if (not binding or not binding.mailbox or not requested_at
+            or (not first_lookup_empty and time.time() - requested_at <= 600)):
+        return False
+    request_new_vinted_email_code(run, client, action_id=action_id,
+                                   first_lookup_empty=first_lookup_empty,
+                                   account_email=binding.read()["email"])
+    binding.mark_code_resent()
+    return True
+
+
+def request_new_vinted_email_code(run, client: WDAClient, *, action_id: str,
+                                  first_lookup_empty: bool = False,
+                                  account_email: str | None = None) -> None:
+    with run.step("Request a fresh Vinted email verification code",
+                  target="Vinted email verification",
+                  metadata={"action_id": action_id, "previous_code_expired": not first_lookup_empty,
+                            "first_lookup_empty": first_lookup_empty}) as step:
+        resend = ("//XCUIElementTypeButton[@label='Resend verification code' "
+                  "or @name='Resend verification code']")
+        try:
+            button = client.find("xpath", resend, timeout=1)
+        except WDAError:
+            if not email_verification_visible(client):
+                raise HumanRequired("The iPhone is not on Vinted email verification",
+                                    page="Vinted email verification",
+                                    options=["review_the_live_email_verification_page"])
+            selector = ("//*[self::XCUIElementTypeButton or self::XCUIElementTypeStaticText]"
+                        "[@label=\"Didn't receive our email?\" or @name=\"Didn't receive our email?\"]")
+            client.click(client.find("xpath", selector, timeout=5))
+            button = client.find("xpath", resend, timeout=5)
+        if account_email:
+            source = client.source()
+            if account_email.casefold() not in source.casefold():
+                from ..offline_ocr import BINARY
+                encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
+                screenshot = base64.b64decode(encoded, validate=True)
+                result = subprocess.run([str(BINARY), "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                                        input=screenshot, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, timeout=20, check=False)
+                if result.returncode or account_email.casefold() not in result.stdout.decode(
+                        "utf-8", errors="replace").casefold():
+                    raise HumanRequired("The resend page does not show the selected account email",
+                                        page="Vinted email resend",
+                                        options=["review_selected_account"])
+        client.click(button)
+        time.sleep(5)
+        client.back()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not email_verification_visible(client):
+            time.sleep(.5)
+        if not email_verification_visible(client):
+            raise HumanRequired("Vinted did not return to the email verification page after resend",
+                                page="Vinted email resend", options=["review_the_live_page"])
+        run.record_evidence(step, {"fresh_code_requested": True, "verification_page_restored": True})
+
+
+def verify_with_mailbox_code(run, client: WDAClient, *, account_email: str | None,
+                             supplied_code: str | None, action_id: str) -> None:
+    from ..desktop_mail import NoFreshMailboxCode
+    resent = False
+    if not supplied_code:
+        resent = refresh_stale_desktop_code(run, client, action_id=action_id)
+    try:
+        code = acquire_email_verification_code(
+            run, account_email=account_email, supplied_code=supplied_code, action_id=action_id)
+    except NoFreshMailboxCode:
+        if resent or not refresh_stale_desktop_code(run, client, action_id=action_id,
+                                                     first_lookup_empty=True):
+            raise
+        code = acquire_email_verification_code(
+            run, account_email=account_email, supplied_code=None, action_id=action_id)
+    submit_email_verification_code(run, client, code, action_id=action_id)
 
 
 def acquire_email_verification_code(run, *, account_email: str | None,
@@ -58,24 +138,75 @@ def email_verification_visible(client: WDAClient, source: str | None = None) -> 
                 and "verify you're human" not in value
                 and "verify you are human" not in value)
 
-    if matches(text):
-        return True
+    ax_visible = matches(text)
     if os.name != "nt":
-        return False
+        return ax_visible
     # Vinted's embedded verification page can be visible while its AX tree
     # exposes no text. Read only the two page cues from an in-memory screenshot.
     from ..offline_ocr import BINARY
     if not BINARY.is_file():
-        return False
+        return ax_visible
     try:
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         screenshot = base64.b64decode(encoded, validate=True)
         result = subprocess.run([str(BINARY), "stdin", "stdout", "-l", "eng", "--psm", "11"],
                                 input=screenshot, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=20, check=False)
-    except (AttributeError, OSError, ValueError, subprocess.SubprocessError, WDAError):
+    except (AttributeError, OSError, TypeError, ValueError, subprocess.SubprocessError, WDAError):
+        return ax_visible
+    if result.returncode:
+        return ax_visible
+    return matches(result.stdout.decode("utf-8", errors="replace").casefold())
+
+
+def phone_registration_gate_visible(source: str) -> bool:
+    """Recognize the iOS phone gate by its visible heading and action.
+
+    Keep locale vocabulary here so a new Vinted language can be added without
+    changing registration state handling. An unknown page stays unclassified.
+    """
+    try:
+        root = ET.fromstring(source)
+    except ET.ParseError:
         return False
-    return result.returncode == 0 and matches(result.stdout.decode("utf-8", errors="replace").casefold())
+
+    def normalize(value: str) -> str:
+        return "".join(character for character in unicodedata.normalize("NFKD", value.casefold())
+                       if not unicodedata.combining(character))
+
+    headings, actions = [], []
+    phone_prompt_view = False
+    for node in root.iter():
+        if node.get("visible") in {"false", "0"}:
+            continue
+        label = normalize(node.get("label") or node.get("name") or "")
+        if node.tag in {"XCUIElementTypeNavigationBar", "NavigationBar"} and (
+                node.get("name") == "VintedVerificationImplementation.PhoneVerificationPromptView"):
+            phone_prompt_view = True
+        if node.tag in {"XCUIElementTypeStaticText", "StaticText", "XCUIElementTypeOther", "Other"}:
+            headings.append(label)
+        elif node.tag in {"XCUIElementTypeButton", "Button"}:
+            actions.append(label)
+    # Vinted exposes a language-independent native view identity on the live
+    # phone gate. Require an actionable button so an incomplete transition does
+    # not mark the account verified.
+    if phone_prompt_view and len([action for action in actions if action]) >= 2:
+        return True
+    # Each tuple holds the heading's phone term, its security/account cue, and
+    # the button's phone term and add/verify verb for one supported language.
+    locales = (
+        ("phone number", ("secure your account",), "phone number", ("add", "verify")),
+        ("numero di telefono", ("account", "sicurezza"), "numero di telefono", ("aggiungi", "verifica")),
+        ("numero de telephone", ("compte", "secur"), "numero de telephone", ("ajouter", "verifier")),
+        ("telefonnummer", ("konto", "sicher"), "telefonnummer", ("hinzufugen", "bestatigen")),
+        ("numero de telefono", ("cuenta", "segur"), "numero de telefono", ("anadir", "agregar", "verificar")),
+        ("手机号", ("账户", "账号", "安全"), "手机号", ("添加", "验证", "绑定")),
+    )
+    return any(any(phone in heading and any(cue in heading for cue in cues)
+                   for heading in headings)
+               and any(button_phone in action and any(verb in action for verb in verbs)
+                       for action in actions)
+               for phone, cues, button_phone, verbs in locales)
 
 
 def _code_field(client: WDAClient) -> str:

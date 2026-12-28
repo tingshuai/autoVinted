@@ -62,9 +62,48 @@ class AccountBinding:
 
     def read_code(self, email):
         from .desktop_mail import desktop_code
-        if email and email.strip().casefold() == self.read()["email"]:
-            return desktop_code(self.mailbox, email, self.vinted_sender, self.verification_requested_at)
+        account = self.read()
+        if email and email.strip().casefold() == account["email"]:
+            return desktop_code(self.mailbox, email, self.vinted_sender, self.code_requested_at(),
+                                account["fields"])
         raise DesktopReviewRequired("验证码邮箱和当前桌面账号不匹配")
+
+    def code_requested_at(self):
+        if self.verification_requested_at is not None:
+            return self.verification_requested_at
+        account = self.read()
+        submitted = account["email_code_requested_at"] or account["registration_ui_submitted_at"]
+        return datetime.fromisoformat(submitted.replace("Z", "+00:00")).timestamp() if submitted else None
+
+    def mark_code_resent(self):
+        self.verification_requested_at = time.time()
+        with self.store.connection(write=True) as db:
+            db.execute("""UPDATE accounts SET email_code_requested_at=?
+                          WHERE id=? AND country=? AND registration_state='review'""",
+                       (datetime.fromtimestamp(self.verification_requested_at, timezone.utc).isoformat(),
+                        self.account_id, self.country))
+
+    def complete_at_phone_gate(self, slot, username):
+        self.require_slot(slot)
+        if not username or not username.strip():
+            raise DesktopReviewRequired("手机号验证页缺少已绑定的店铺名检查点")
+        with self.store.connection(write=True) as db:
+            row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?",
+                             (self.account_id, self.country)).fetchone()
+            if (row is None or row["registration_state"] != "review"
+                    or not row["registration_ui_submitted_at"]
+                    or row["shop_name"] not in (None, username)):
+                raise DesktopReviewRequired("手机号验证页的账号状态与本次注册不一致")
+            if db.execute("""SELECT 1 FROM accounts WHERE country=? AND id<>? AND shop_name=?""",
+                          (self.country, self.account_id, username)).fetchone():
+                raise DesktopReviewRequired("店铺名已关联到其他账号")
+            db.execute("""UPDATE accounts SET shop_name=?,registration_state='confirmed',
+                          shop_status='待验证手机号',email_verified_at=COALESCE(email_verified_at,?)
+                          WHERE id=? AND country=?""",
+                       (username, datetime.now(timezone.utc).isoformat(), self.account_id, self.country))
+            self.store.schedule_wallet_reviews(db, self.account_id)
+        return {"verified": True, "store_name_cell": f"账号 {self.account_id} 店铺名",
+                "shop_status": "待验证手机号"}
 
     def update(self, slot, *, store_name, store_password, expected_store_password,
                device_number, expected_device_number):

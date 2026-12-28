@@ -63,6 +63,18 @@ class HumanVerificationHelpersTests(unittest.TestCase):
             binary.is_file.return_value = True
             self.assertTrue(email_verification_visible(client))
 
+    def test_windows_rejects_stale_ax_email_page_when_screenshot_shows_resend_help(self):
+        client = MagicMock()
+        client.source.return_value = ('<App><StaticText name="Verify your email"/>'
+                                      '<StaticText name="Enter the verification code"/></App>')
+        client.request.return_value = {"value": base64.b64encode(b"fixture").decode()}
+        ocr = MagicMock(returncode=0, stdout=b"I didn't receive my email\nResend verification code")
+        with patch.object(mailbox_verification.os, 'name', 'nt'), \
+             patch('vinted_automation.offline_ocr.BINARY') as binary, \
+             patch.object(mailbox_verification.subprocess, 'run', return_value=ocr):
+            binary.is_file.return_value = True
+            self.assertFalse(email_verification_visible(client))
+
     def test_shared_mailbox_detector_ignores_stale_challenge_ax_text(self):
         client = MagicMock()
         client.source.return_value = '<App><StaticText name="Verify you\'re human"/></App>'

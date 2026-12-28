@@ -536,6 +536,48 @@ class DesktopStoreTests(unittest.TestCase):
         with self.store.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM public_reviews").fetchone()[0], 0)
 
+    def test_submitted_outlook_registration_can_resume_with_original_mail_time(self):
+        account_id, = self.archive(["owner@outlook.com"])["ids"]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register",
+                                 {"base": "https://bsh.bhdata.com:30015/bhmailer"},
+                                 "no-reply@vinted.co.uk")
+        binding.mark_submitted()
+        binding.record_submission()
+        saved = binding.read()["registration_ui_submitted_at"]
+        binding.verification_requested_at = None
+        with patch("vinted_automation.desktop_mail.desktop_code", return_value="123456") as reader:
+            self.assertEqual(binding.read_code("owner@outlook.com"), "123456")
+        self.assertEqual(reader.call_args.args[3], datetime.fromisoformat(saved).timestamp())
+        binding.mark_code_resent()
+        resumed = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        self.assertAlmostEqual(resumed.code_requested_at(), binding.verification_requested_at, places=4)
+        self.assertIsNone(resumed.read()["email_verified_at"])
+        self.assertNotEqual(resumed.read()["shop_status"], "待验证手机号")
+        self.link(1)
+        job, = self.store.enqueue("GB", "vinted.google_register", [account_id])
+        claimed = self.store.claim(["a" * 24], 100)
+        self.assertEqual(claimed["id"], job)
+        self.assertEqual(claimed["account_id"], account_id)
+
+    def test_phone_gate_confirms_account_with_pending_phone_status(self):
+        account_id, other_id = self.archive(["owner@outlook.com", "other@outlook.com"])["ids"]
+        binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")
+        binding.mark_submitted()
+        binding.record_submission()
+        result = binding.complete_at_phone_gate(binding.slot, "verified-shop")
+        account = binding.read()
+        self.assertEqual(result["shop_status"], "待验证手机号")
+        self.assertEqual((account["shop_name"], account["shop_status"], account["registration_state"]),
+                         ("verified-shop", "待验证手机号", "confirmed"))
+        self.assertIsNotNone(account["email_verified_at"])
+        with self.assertRaises(DesktopReviewRequired):
+            self.store.enqueue("GB", "vinted.google_register", [account_id])
+        other = AccountBinding(self.store, "GB", other_id, "vinted.google_register")
+        other.mark_submitted()
+        other.record_submission()
+        with self.assertRaises(DesktopReviewRequired):
+            other.complete_at_phone_gate(other.slot, "verified-shop")
+
     def test_unverified_scheduled_review_keeps_the_last_verified_result(self):
         account_id = self.archive(["first@example.test"])["ids"][0]
         binding = AccountBinding(self.store, "GB", account_id, "vinted.google_register")

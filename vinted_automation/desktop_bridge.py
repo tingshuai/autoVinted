@@ -177,6 +177,8 @@ def _execute_phone_job(store, job, country, mailbox, *, use_desktop_refresh=Fals
     binding = (AccountBinding(store, country, job["account_id"], action, mailbox,
                               f"no-reply@{SITES[country].removeprefix('www.')}")
                if job["account_id"] and review_name is None and appeal_subject is None else None)
+    resume_registration = (action == "vinted.google_register" and binding is not None
+                           and binding.read()["registration_state"] == "review")
     account = binding.registration_credential() if binding and action in REGISTRATION_ACTIONS else None
     if account is not None and not account.password:
         raise DesktopReviewRequired("所选账号没有可用于当前注册入口的邮箱密码")
@@ -211,6 +213,7 @@ def _execute_phone_job(store, job, country, mailbox, *, use_desktop_refresh=Fals
         result = execute_action(
             action, udid=device["udid"], account=account, desktop_device=True,
             google_account_source="desktop", account_row=binding.slot if binding else None,
+            resume_registration=resume_registration,
             on_recorded=recorded, refresh_selector=job["link"]["selector"] if job.get("link") else None,
             on_refresh_state=refresh_state if action == "environment.refresh" else None,
             review_shop_name=review_name, review_email=review_email,
