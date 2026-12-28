@@ -54,7 +54,11 @@ export function parseVintedCodeMail(response, email, sender, since, now = Date.n
         throw new Error('验证邮件时间无效或不晚于本次请求');
     const body = bodyParts.join('||').replace(/[\u200b-\u200f\ufeff]/g, '');
     // HTML-to-text joins the number directly to "This". A word boundary loses real codes.
-    const codes = [...body.matchAll(/(?:Use this code to verify your email address on Vinted\s*:\s*|(?:verification|security|confirmation) code\s*[:：]\s*)(\d{6})(?!\d)/gi)].map(match => match[1]);
+    const codePatterns = [
+        /(?:Use this code to verify your email address on Vinted\s*:\s*|(?:verification|security|confirmation) code\s*[:：]\s*)(\d{6})(?!\d)/gi,
+        /Verify your email address by entering the code below on Vinted\.\s*The code expires in \d+ minutes and can only be used once\.\s*(\d{6})(?!\d)/gi,
+    ];
+    const codes = codePatterns.flatMap(pattern => [...body.matchAll(pattern)].map(match => match[1]));
     const unique = [...new Set(codes)];
     if (unique.length !== 1) {
         if (!unique.length && /confirm your email/i.test(title + ' ' + body))

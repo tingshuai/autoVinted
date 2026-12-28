@@ -13,6 +13,31 @@ export function authorizedRefreshUrl(value) {
     return url;
 }
 export function readRefreshStatus(text, now) {
+    try {
+        const reply = JSON.parse(text);
+        if (typeof reply.message === 'string') {
+            if (reply.message === 'IP changed') {
+                const before = reply.old_public_ip, after = reply.new_public_ip;
+                if (typeof before === 'string' && typeof after === 'string' &&
+                    isIP(before) && isIP(after) && before !== after) {
+                    const elapsed = Number(reply.duration_seconds);
+                    return { phase: 'changed', valid: true, before, after,
+                        elapsed: Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined,
+                        readyAt: now + 300000 };
+                }
+                return { phase: 'failed', valid: true, detail: '刷新服务没有证实不同的前后 IP' };
+            }
+            const limit = reply.message.match(/^cannot change IP under (\d+) minute limit$/i);
+            if (limit) {
+                const minutes = Number(limit[1]);
+                if (minutes >= 1 && minutes <= 10)
+                    return {
+                        phase: 'cooldown', valid: true, readyAt: now + minutes * 60000,
+                    };
+            }
+        }
+    }
+    catch { /* The original refresh page returns ordinary text. */ }
     if (/链接无效/.test(text))
         return { phase: 'failed', valid: false, detail: '刷新服务返回失败状态' };
     const valid = /链接有效/.test(text);
@@ -20,14 +45,17 @@ export function readRefreshStatus(text, now) {
         return { phase: 'failed', valid: valid || undefined, detail: '刷新服务返回失败状态' };
     if (!valid)
         return;
-    const [before, after] = [...new Set(text.match(/[\da-f:.]+/gi)?.filter(value => isIP(value)) ?? [])];
+    const addresses = text.match(/[\da-f:.]+/gi)?.filter(value => isIP(value)) ?? [];
+    const [before, after] = [...new Set(addresses)];
     const elapsed = text.match(/用时\s*(\d+)\s*秒/)?.[1];
     const cooldown = text.match(/(?:(\d+)\s*分(?:钟)?\s*)?(\d+)\s*秒\s*后可再次更换/);
     const seconds = cooldown && Number(cooldown[1] ?? 0) * 60 + Number(cooldown[2]);
     const readyAt = seconds ? now + seconds * 1000 : undefined;
-    if (/IP\s*已更换/.test(text) && before && after) {
+    if (/IP\s*已更换/.test(text) && before && after && before !== after) {
         return { phase: 'changed', valid, before, after, elapsed: elapsed ? Number(elapsed) : undefined, readyAt };
     }
+    if (/IP\s*已更换/.test(text) && addresses.length >= 2 && !after)
+        return { phase: 'failed', valid, detail: '刷新服务没有证实不同的前后 IP' };
     if (/正在更换\s*IP|等待中/.test(text))
         return { phase: 'running', valid, before };
     if (readyAt)

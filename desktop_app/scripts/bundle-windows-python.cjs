@@ -27,17 +27,14 @@ exports.default = async ({ electronPlatformName, arch, appOutDir }) => {
   await fs.cp(path.join(source, 'node_modules'), path.join(tools, 'node_modules'), { recursive: true, dereference: true });
   await fs.copyFile(node, path.join(tools, 'node.exe'));
   const ocrTarget = path.join(tools, 'ocr');
-  await fs.mkdir(path.join(ocrTarget, 'tessdata'), { recursive: true });
+  await fs.mkdir(ocrTarget, { recursive: true });
   for (const file of await fs.readdir(ocr)) {
     if (file === 'tesseract.exe' || file.endsWith('.dll')) {
       await fs.copyFile(path.join(ocr, file), path.join(ocrTarget, file));
     }
   }
-  for (const file of await fs.readdir(path.join(ocr, 'tessdata'))) {
-    if (file.endsWith('.traineddata')) {
-      await fs.copyFile(path.join(ocr, 'tessdata', file), path.join(ocrTarget, 'tessdata', file));
-    }
-  }
+  await fs.cp(path.join(ocr, 'tessdata'), path.join(ocrTarget, 'tessdata'), { recursive: true });
+  await fs.access(path.join(ocrTarget, 'tessdata', 'configs', 'tsv'));
   execFileSync(node, [path.join(tools, 'node_modules', 'appium', 'index.js'), '--version'],
     { windowsHide: true, env: { ...process.env, APPIUM_HOME: path.join(tools, 'appium-home') } });
 };

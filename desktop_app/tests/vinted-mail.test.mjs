@@ -9,6 +9,15 @@ test('actual Vinted text format extracts digits joined to following prose',()=>{
   assert.equal(parseVintedCodeMail(receipt(),email,sender,since,now).code,'123456');
   assert.throws(()=>parseVintedCodeMail(receipt({result:receipt().data.result.replace('Verify your email','A different notification')}),email,sender,since,now),/主题/);
 });
+test('observed Vinted code-below format extracts only the six-digit code',()=>{
+  const currentBody='Vinted Email\nHello,\nVerify your email address by entering the code below on Vinted. The code expires in 30 minutes and can only be used once.\n123456\nIf you didn’t request this code, please ignore this email.';
+  assert.equal(parseVintedCodeMail(receipt({result:receipt().data.result.replace(body,currentBody)}),
+    email,sender,since,now).code,'123456');
+  assert.throws(()=>parseVintedCodeMail(receipt({result:receipt().data.result.replace(body,
+    currentBody+' verification code:654321')}),email,sender,since,now),/唯一/);
+  assert.throws(()=>parseVintedCodeMail(receipt({result:receipt().data.result.replace(body,
+    'Your order expires in 30 minutes.\n123456')}),email,sender,since,now),/唯一/);
+});
 test('reject wrong mailbox, sender, recipient, old mail and incomplete receipts',()=>{
   for(const value of [receipt({result:receipt().data.result.replace(email,'other@outlook.com')}),receipt({result:receipt().data.result.replace(sender,'attacker@example.test')}),receipt({result:receipt().data.result.replace(`${email}<${email}>`,'other@outlook.com')}),receipt({time:since-1}),receipt({time:since}),receipt({time:NaN}),receipt({result:'123456'})]) assert.throws(()=>parseVintedCodeMail(value,email,sender,since,now));
   assert.equal(parseVintedCodeMail(receipt({time:since+1}),email,sender,since,now).code,'123456');
