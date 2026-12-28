@@ -4,7 +4,7 @@ import { RemotePool } from '../dist-electron/remote-db.js';
 const passwordFile = process.env.AUTOVINTED_OPERATOR_PASSWORD_FILE;
 if (!passwordFile) throw new Error('AUTOVINTED_OPERATOR_PASSWORD_FILE is required');
 const password = (await readFile(passwordFile, 'utf8')).trim();
-const db = new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101:80/api/v1');
+const db = new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101/api/v1');
 await db.login('operator', password);
 try {
   const imports = await db.query('SELECT count(*) AS total FROM email_imports');

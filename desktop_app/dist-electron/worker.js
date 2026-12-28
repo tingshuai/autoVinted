@@ -9,7 +9,7 @@ import { enrichWalletProvider } from './wallet-enrichment.js';
 import { collectWalletPaymentProvider } from './wallet-provider.js';
 import { appealAccount } from './appeal.js';
 import { chromium } from 'playwright';
-import { spawn, execFile, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,6 +40,23 @@ function passwordPromptHelper() {
     const script = path.join(nativeScripts, 'dismiss-password-prompt.py');
     const python = nativeUiPython();
     return python && fs.existsSync(python) && fs.existsSync(script) ? { script, python } : undefined;
+}
+const pendingPasswordChecks = new Map();
+function inspectPasswordPrompt(windowId, seq) {
+    const pending = pendingPasswordChecks.get(windowId);
+    if (pending)
+        return pending;
+    const check = (async () => {
+        const helper = passwordPromptHelper();
+        const pid = Number(await bitbrowser.pids(windowId));
+        if (!helper || !Number.isSafeInteger(pid) || pid <= 0 || !/^[1-9]\d*$/.test(seq)) {
+            return { handled: false, reason: 'Native helper or bound window unavailable' };
+        }
+        const { stdout } = await execFileAsync(helper.python, [helper.script, '--pid', String(pid), '--window-seq', seq], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+        return JSON.parse(stdout);
+    })().finally(() => pendingPasswordChecks.delete(windowId));
+    pendingPasswordChecks.set(windowId, check);
+    return check;
 }
 async function recordPasswordPrompt(accountRow, windowId, result) {
     const runId = randomUUID(), stepId = randomUUID(), now = new Date().toISOString();
@@ -72,17 +89,10 @@ function startPasswordPromptMonitor(account) {
             return;
         checking = true;
         try {
-            const helper = passwordPromptHelper();
-            if (!helper)
-                return;
             const detail = monitor.windowSeq ? undefined : await bitbrowser.detail(windowId);
             const seq = monitor.windowSeq || String(detail?.seq ?? detail?.serial ?? '');
-            const pid = Number(await bitbrowser.pids(windowId));
-            if (!/^\d+$/.test(seq) || !Number.isSafeInteger(pid) || pid <= 0)
-                return;
             monitor.windowSeq = seq;
-            const { stdout } = await execFileAsync(helper.python, [helper.script, '--pid', String(pid), '--window-seq', seq], { encoding: 'utf8', timeout: 10000, windowsHide: true });
-            const result = JSON.parse(stdout);
+            const result = await inspectPasswordPrompt(windowId, seq);
             if (result.detected || result.handled)
                 await recordPasswordPrompt(monitor.accountRow, windowId, result);
         }
@@ -489,11 +499,7 @@ async function recordRegistration(account, workflow, action, appeal = false, log
             let nativePrompt;
             if (process.platform === 'win32' && error instanceof Error && error.name === 'TimeoutError' && account.windowId && account.windowSeq) {
                 try {
-                    const helper = passwordPromptHelper();
-                    if (helper)
-                        nativePrompt = JSON.parse(execFileSync(helper.python, [helper.script, '--pid', String(await bitbrowser.pids(account.windowId)), '--window-seq', String(account.windowSeq)], { encoding: 'utf8', timeout: 10000, windowsHide: true }));
-                    else
-                        nativePrompt = { handled: false, reason: 'Native prompt helper or UI Python environment unavailable' };
+                    nativePrompt = await inspectPasswordPrompt(account.windowId, String(account.windowSeq));
                 }
                 catch {
                     nativePrompt = { handled: false, reason: 'Native prompt inspection unavailable' };

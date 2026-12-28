@@ -16,6 +16,8 @@ export class RecorderService {
     starting;
     probing;
     stopping = false;
+    requests = 0;
+    get busy() { return this.requests > 0; }
     constructor(options) {
         this.options = options;
     }
@@ -74,6 +76,15 @@ export class RecorderService {
         return this.starting;
     }
     async request(method, route, value) {
+        this.requests++;
+        try {
+            return await this.send(method, route, value);
+        }
+        finally {
+            this.requests--;
+        }
+    }
+    async send(method, route, value) {
         const { url, key } = await this.start();
         let response;
         try {
@@ -117,8 +128,13 @@ export class RecorderService {
                 throw new Error('本机 Recorder 写入读回不一致');
         }
     }
-    stop() {
+    async stop() {
         this.stopping = true;
-        this.child?.stdin?.end();
+        const child = this.child;
+        if (!child || child.exitCode !== null || child.signalCode !== null)
+            return;
+        const exited = new Promise(resolve => child.once('close', () => resolve()));
+        child.stdin?.end();
+        await exited;
     }
 }

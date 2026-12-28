@@ -1,7 +1,22 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { ImportProgress, XinlanConnection } from './import-progress.js';
 import type { WindowsClient } from './windows-clients.js';
+import type { UpdateBridge, UpdateState } from './update-types.js';
+const updates: UpdateBridge = {
+  getUpdateState: () => ipcRenderer.invoke('app-update:get'),
+  checkUpdate: () => ipcRenderer.invoke('app-update:check'),
+  startUpdate: () => ipcRenderer.invoke('app-update:start'),
+  deferUpdate: () => ipcRenderer.invoke('app-update:defer'),
+  onUpdateState: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, state: UpdateState) => callback(state);
+    ipcRenderer.on('app-update:state', listener);
+    return () => ipcRenderer.removeListener('app-update:state', listener);
+  },
+};
 contextBridge.exposeInMainWorld('desktop', {
+  ...updates,
+  beginEmailImport: (id: string, country: string) => ipcRenderer.invoke('email-accounts:begin-import', id, country),
+  endEmailImport: (id: string) => ipcRenderer.invoke('email-accounts:end-import', id),
   getWindowsClients: () => ipcRenderer.invoke('windows-clients:get'),
   pickWindowsClient: (client: WindowsClient) => ipcRenderer.invoke('windows-clients:pick', client),
   resetWindowsClient: (client: WindowsClient) => ipcRenderer.invoke('windows-clients:reset', client),

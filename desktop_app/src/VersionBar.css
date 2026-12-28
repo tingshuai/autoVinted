@@ -1,0 +1,77 @@
+.version-rail {
+  --version-fg: #b7c6bb;
+  --version-hover: #263c2e;
+  --version-accent: #cfeba9;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex: 0 0 40px;
+  min-width: 0;
+  height: 40px;
+  margin-inline: 4px;
+  border-top: 1px solid #34453a;
+  color: var(--version-fg);
+}
+.version-rail button, .version-details button {
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.version-summary {
+  min-width: 0;
+  height: 32px;
+  padding: 0 0 0 6px;
+  overflow: hidden;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  background: transparent;
+  color: inherit;
+}
+.version-summary:hover { background: var(--version-hover); }
+.version-action {
+  flex: none;
+  height: 32px;
+  padding: 0 6px;
+  background: var(--version-accent);
+  color: #1b3421;
+  font-weight: 600;
+}
+.version-action:hover { background: #e1f5ca; }
+.version-rail button:focus-visible { outline: 2px solid var(--version-accent); outline-offset: 2px; }
+.version-rail button:disabled, .version-details button:disabled { opacity: .65; cursor: default; }
+.version-track {
+  position: absolute;
+  inset: auto 0 0;
+  width: 100%;
+  height: 2px;
+  appearance: none;
+  border: 0;
+  pointer-events: none;
+}
+.version-track::-webkit-progress-bar { background: #34453a; }
+.version-track::-webkit-progress-value { background: var(--version-accent); }
+.version-details { max-height: calc(100vh - 32px); overflow: auto; padding: 16px; font-size: 14px; color: #21382a; }
+.version-heading { display: flex; align-items: center; justify-content: space-between; }
+.version-heading h3 { margin: 0; font-size: 16px; }
+.version-close { display: grid; place-items: center; width: 32px; height: 32px; background: transparent; color: #506257; }
+.version-close:hover { background: #edf3ed; }
+.version-details p { margin: 8px 0 0; line-height: 1.55; overflow-wrap: anywhere; }
+.version-installed { color: #54645a; font-size: 13px; }
+.version-installed strong { color: #243e2d; font-variant-numeric: tabular-nums; }
+.version-message { color: #5f513c; }
+.version-blockers { margin: 8px 0 0; padding-left: 20px; line-height: 1.55; overflow-wrap: anywhere; }
+.version-download { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-variant-numeric: tabular-nums; }
+.version-download progress { flex: 1; accent-color: #48784e; }
+.version-actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+.version-actions button { min-height: 32px; padding-inline: 12px; background: #e6efdf; color: #22472b; font-weight: 600; }
+.version-actions button:hover { background: #d9e9d1; }
+.version-details button:focus-visible { outline: 2px solid #457549; outline-offset: 1px; }
+.login-version { position: fixed; bottom: 16px; left: 20px; width: 182px; }
+.login-version .version-rail { --version-fg: #465e4b; --version-hover: #e6eee4; border-color: #cbd8cd; }
+.login-version .version-rail button:focus-visible { outline-color: #457549; }

@@ -16,6 +16,6 @@ exports.default = async ({ electronPlatformName, arch, appOutDir }) => {
   });
   await fs.access(path.join(destination, 'mfc140u.dll'));
   execFileSync(path.join(destination, 'python.exe'), ['-B', '-c',
-    'from pathlib import Path; import sys, comtypes.client, pywinauto, win32api, win32cred, win32ui; assert sys.version_info[:3] == (3, 13, 11) and sys.flags.isolated and pywinauto.__version__ == "0.6.9"; assert Path(win32api.GetModuleFileName(win32api.GetModuleHandle("mfc140u.dll"))).parent == Path(sys.executable).parent'],
+    'from pathlib import Path; from PIL import ImageGrab; import sys, comtypes.client, pywinauto, win32api, win32cred, win32ui; assert sys.version_info[:3] == (3, 13, 11) and sys.flags.isolated and pywinauto.__version__ == "0.6.9"; assert Path(win32api.GetModuleFileName(win32api.GetModuleHandle("mfc140u.dll"))).parent == Path(sys.executable).parent'],
   { windowsHide: true, stdio: 'inherit' });
 };

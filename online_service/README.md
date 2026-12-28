@@ -18,6 +18,8 @@ This transport is for one authorized operator sharing a single business database
 
 ## Server setup
 
+Before enabling the first Windows self-update feed, apply [the pending queue migration](migrations/005_update_pending_queue.sql) to the business database and reapply the business table grants below. The client saves each device's pending account IDs by country, verifies them before restarting, then restores them after login. A queue checkpoint failure is shown in the old client and postpones installation.
+
 Set `ONLINE_MIGRATION_DATABASE_URL` only for `npm run migrate` and `npm run create-user -- USERNAME /protected/password-file`. Keep the password file mode 0600 and delete it after creating the user. The running service requires `ONLINE_AUTH_DATABASE_URL` and `ONLINE_BUSINESS_DATABASE_URL` with distinct restricted roles. Set `ONLINE_SERVICE_PORT` if 17875 is unavailable. Install dependencies with a package cache outside the system drive on Windows.
 
 Create the two runtime roles as database administrator, migrate the auth schema, then apply [`scripts/grant-roles.example.sql`](scripts/grant-roles.example.sql) after reviewing the role names. Reapply grants after business-schema migrations. The migration role URL is never present in the service environment. The service will fail startup if runtime roles are privileged, share the same identity, can create objects in `public`, or can read each other's data.
@@ -28,7 +30,7 @@ The reverse proxy must terminate valid public TLS, overwrite `X-Forwarded-Proto`
 
 ## Current deployment
 
-- VPS `company-vps` runs PostgreSQL 17 on loopback, this service as `autovinted-online.service` on `127.0.0.1:17875`, and Nginx with public `https://43.139.54.101:80/api/v1/`. Public HTTP `/api/` returns 426. The static download site remains on HTTP port 80 because upstream blocks ordinary public port 443.
+- VPS `company-vps` runs PostgreSQL 17 on loopback, this service as `autovinted-online.service` on `127.0.0.1:17875`, and Nginx with public `https://43.139.54.101/api/v1/`. HTTP website and download requests on port 80 redirect to HTTPS port 443 with 301; HTTP `/api/` redirects with method-preserving 308. The HTTP-01 challenge path stays available for certificate renewal. HTTPS port 80 is not served. Nginx uses a Let's Encrypt IP certificate renewed by `autovinted-certbot-renew.timer` and reloaded by the certificate deploy hook.
 - Restricted runtime database URLs are in `/etc/autovinted/online-service.env` (root only). The `operator` login password is stored separately in a protected local file; it is never bundled with the installer.
 - `autovinted-backup.timer` runs [`deploy/backup.sh`](deploy/backup.sh) daily at 03:30 UTC, checks the custom-format dump with `pg_restore -l`, and retains 14 days in `/var/backups/autovinted`.
 - The migrated original local database dump remains in `D:/CodexData/CodexDownloads/autovinted-online-migration/`. Device ownership was assigned only for the verified loopback source installation, via [`migrations/002_claim_migrated_local_device.sql`](migrations/002_claim_migrated_local_device.sql).

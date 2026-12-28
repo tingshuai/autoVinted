@@ -20,7 +20,6 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .rail-link[data-active] { background: #2a3a31; color: #d4f36e; }
 .rail-link:hover { background: #23352a; }
 .rail-spacer { flex: 1; }
-.rail-footnote { margin: 0 10px 3px; color: #87968a; font-size: 13px; letter-spacing: .55px; }
 .main-area { height: 100%; min-height: 0; overflow: hidden; }
 .dashboard { position: relative; width: 100%; height: 100%; min-height: 0; margin: 0; padding: 24px 24px 16px; }
 .workbench-header { flex: 0 0 auto; }

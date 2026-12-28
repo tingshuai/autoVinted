@@ -19,6 +19,8 @@ export class RecorderService {
   private starting?: Promise<RecorderEndpoint>;
   private probing?: Promise<void>;
   private stopping = false;
+  private requests = 0;
+  get busy() { return this.requests > 0; }
 
   constructor(private readonly options: RecorderOptions) {}
 
@@ -72,6 +74,12 @@ export class RecorderService {
   }
 
   async request<T = unknown>(method: string, route: string, value?: unknown): Promise<T> {
+    this.requests++;
+    try { return await this.send<T>(method, route, value); }
+    finally { this.requests--; }
+  }
+
+  private async send<T>(method: string, route: string, value?: unknown): Promise<T> {
     const { url, key } = await this.start();
     let response: Response;
     try {
@@ -113,8 +121,12 @@ export class RecorderService {
     }
   }
 
-  stop() {
+  async stop() {
     this.stopping = true;
-    this.child?.stdin?.end();
+    const child = this.child;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise<void>(resolve => child.once('close', () => resolve()));
+    child.stdin?.end();
+    await exited;
   }
 }

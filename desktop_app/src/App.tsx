@@ -7,6 +7,8 @@ import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { emailImportExtensions, emailImportFileType, EmailImportFormatError, validateEmailImport } from '../src-electron/email-import-format';
 import { importSteps, type ImportProgress, type ImportResult, type XinlanConnection } from '../src-electron/import-progress';
 import { MessageBar, type Dock, type MessageTab, type SystemMessage } from './MessageBar';
+import { VersionBar } from './VersionBar';
+import type { UpdateBridge } from '../src-electron/update-types';
 import { sortRemarkEntriesNewestFirst } from './remark-order';
 import { Activity, CalendarDays, CircleCheck, CircleX, FileUp, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
 import {
@@ -90,7 +92,7 @@ const shopStatusColors: Readonly<Record<string, string>> = {
 
 declare global {
   interface Window {
-    desktop: {
+    desktop: UpdateBridge & {
       getWindowsClients: () => Promise<Partial<Record<WindowsClient, string>>>;
       pickWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
@@ -110,6 +112,8 @@ declare global {
       deleteEmailAccount: (id:number,country?:string) => Promise<{ok:boolean}>;
       listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;xinlan_imported:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;network_config_row:number|'missing'|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
       getHistoricalNetworkRows: (ids: string[], country?:string) => Promise<Record<string, number>>;
+      beginEmailImport: (id: string, country: string) => Promise<void>;
+      endEmailImport: (id: string) => Promise<void>;
       importEmailFile: (filename:string, contents:string | ArrayBuffer, country?:string, id?:string, connection?:XinlanConnection) => Promise<ImportResult>;
       onImportProgress: (callback: (progress: ImportProgress) => void) => () => void;
       addToWorkbenchQueue: (ids: string[],country:string) => Promise<{added:number;skipped:number}>;
@@ -269,6 +273,7 @@ export default function App() {
   const [importMessage, setImportMessage] = useState<{ text: string }>();
   const [formatHelp, setFormatHelp] = useState<{ reason: string }>();
   const activeImport = useRef<string | null>(null);
+  const reservedImport = useRef<string | null>(null);
   const [pendingConnection, setPendingConnection] = useState<{ task: PendingEmailImport } & NonNullable<ImportResult['connectionRequired']>>();
   useEffect(() => { void window.desktop.onlineStatus().then(setOnlineStatus).catch(error => setOnlineError(String(error))); }, []);
   useEffect(() => {
@@ -359,12 +364,16 @@ export default function App() {
     let contents: ArrayBuffer;
     try {
       emailImportFileType(file.name);
+      await window.desktop.beginEmailImport(id, country);
+      reservedImport.current = id;
       contents = await file.arrayBuffer();
       validateEmailImport(file.name, contents);
     } catch (error) {
       if (error instanceof EmailImportFormatError) {
         setImportMessage({ text: error.message });
         setFormatHelp({ reason: error.message });
+      } else if (reservedImport.current !== id) {
+        setImportMessage({ text: error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : '无法开始导入。' });
       } else {
         setImportMessage({ text: '无法读取文件，请确认文件仍在原位置且可以打开。' });
       }
@@ -389,6 +398,10 @@ export default function App() {
       summary: reason,
       steps: message.steps.map(step => step.status === 'running' ? { ...step, status: 'failed', detail: reason } : step),
     } : message));
+    if (reservedImport.current === id) {
+      reservedImport.current = null;
+      void window.desktop.endEmailImport(id).catch(() => setImportMessage({ text: '未能确认导入任务已收尾，请查看版本详情。' }));
+    }
     activeImport.current = null;
     setImportingMail(false);
   }
@@ -433,6 +446,7 @@ export default function App() {
         </Stack>
       </form>
     </Paper>
+    <div className="login-version"><VersionBar /></div>
   </main>;
   const currentNetwork = network?.country === country ? network : undefined;
   const availability = currentNetwork?.availability;
@@ -441,7 +455,7 @@ export default function App() {
     ? availability ? '无法读取刷新链接状态，以下为上次读取结果' : '无法读取刷新链接状态'
     : availability?.refreshResultsUnavailable ? '无法读取已保存的刷新结果' : undefined;
   return <>
-    <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry} online={onlineStatus.required}
+    <CountryWorkspace key={country} country={country} countries={countries} setCountry={setCountry}
     networkAvailability={availability ?? emptyNetwork} networkReadState={networkReadState}
     importingMail={importingMail} importEmail={importEmail} showImportFormat={() => setFormatHelp({ reason: '' })}
     importRevision={importRevision[country] ?? 0}
@@ -465,11 +479,10 @@ export default function App() {
   </>;
 }
 
-function CountryWorkspace({ country, countries, setCountry, online, importingMail, importEmail, showImportFormat, importRevision, messagePanel, networkAvailability, networkReadState }: {
+function CountryWorkspace({ country, countries, setCountry, importingMail, importEmail, showImportFormat, importRevision, messagePanel, networkAvailability, networkReadState }: {
   country: string;
   countries: { code: string; name: string }[];
   setCountry: (country: string) => void;
-  online: boolean;
   importingMail: boolean;
   importEmail: (files: File[], hasFolder?: boolean) => Promise<void>;
   showImportFormat: () => void;
@@ -875,7 +888,7 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
       <NavLink className="rail-link" active={page === 'mail'} aria-label="邮箱账号" label="邮箱账号" leftSection={<Mail size={19} strokeWidth={1.9} />} onClick={() => setPage('mail')} />
       <div className="rail-spacer" />
       <LocalClients />
-      <Text className="rail-footnote">{online ? 'ONLINE DATA' : 'LOCAL WORKSPACE'}</Text>
+      <VersionBar />
     </AppShell.Navbar>
     <AppShell.Main className="main-area">
       <div className="message-layout" data-dock={messagePanel.dock} data-expanded={messagePanel.expanded}>

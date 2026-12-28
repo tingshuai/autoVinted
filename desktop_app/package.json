@@ -1,7 +1,7 @@
 {
   "name": "autovinted",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"npm:dev:compile\" \"npm:dev:electron\"",
@@ -11,6 +11,7 @@
     "test": "node --test tests/*.test.mjs",
     "test:ui": "node scripts/ui-smoke.mjs && node scripts/email-import-smoke.mjs",
     "test:acceptance": "python scripts/acceptance.py",
+    "stage:update": "node scripts/stage-windows-update.mjs",
     "lint": "oxlint",
     "preview": "vite preview"
   },
@@ -19,6 +20,8 @@
     "@mantine/dates": "9.9.1",
     "@mantine/hooks": "^9.9.1",
     "dayjs": "1.11.23",
+    "electron-updater": "6.8.12",
+    "js-yaml": "4.3.3",
     "lucide-react": "^1.94.0",
     "pg": "^8.23.1",
     "playwright": "^1.66.1",
@@ -27,6 +30,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@types/js-yaml": "4.0.9",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "@types/pngjs": "^6.0.5",
@@ -46,6 +50,11 @@
   "build": {
     "appId": "com.vinted.bitbrowser.desktop",
     "productName": "AutoVinted",
+    "publish": {
+      "provider": "generic",
+      "url": "https://43.139.54.101/downloads/updates/",
+      "channel": "latest"
+    },
     "afterPack": "scripts/bundle-windows-python.cjs",
     "files": [
       "dist/**",
@@ -93,6 +102,7 @@
       "icon": "public/VT-bit/windows/VT-bit.ico"
     },
     "nsis": {
+      "artifactName": "AutoVinted-bit-${version}-Setup.${ext}",
       "oneClick": false,
       "installerIcon": "public/VT-bit/windows/VT-bit.ico",
       "uninstallerIcon": "public/VT-bit/windows/VT-bit.ico",

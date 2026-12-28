@@ -9,7 +9,7 @@ import { enrichWalletProvider } from './wallet-enrichment.js';
 import { collectWalletPaymentProvider } from './wallet-provider.js';
 import { appealAccount } from './appeal.js';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
-import { spawn, execFile, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,6 +42,23 @@ function passwordPromptHelper() {
   const python = nativeUiPython();
   return python && fs.existsSync(python) && fs.existsSync(script) ? { script, python } : undefined;
 }
+const pendingPasswordChecks = new Map<string, Promise<Record<string, unknown>>>();
+function inspectPasswordPrompt(windowId: string, seq: string): Promise<Record<string, unknown>> {
+  const pending = pendingPasswordChecks.get(windowId);
+  if (pending) return pending;
+  const check = (async () => {
+    const helper = passwordPromptHelper();
+    const pid = Number(await bitbrowser.pids(windowId));
+    if (!helper || !Number.isSafeInteger(pid) || pid <= 0 || !/^[1-9]\d*$/.test(seq)) {
+      return {handled:false, reason:'Native helper or bound window unavailable'};
+    }
+    const { stdout } = await execFileAsync(helper.python, [helper.script, '--pid', String(pid), '--window-seq', seq],
+      {encoding:'utf8', timeout:10000, windowsHide:true});
+    return JSON.parse(stdout) as Record<string, unknown>;
+  })().finally(() => pendingPasswordChecks.delete(windowId));
+  pendingPasswordChecks.set(windowId, check);
+  return check;
+}
 async function recordPasswordPrompt(accountRow: number, windowId: string, result: Record<string, unknown>) {
   const runId = randomUUID(), stepId = randomUUID(), now = new Date().toISOString();
   await recorderRequest('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: 'Dismiss browser save-password prompt', flow_version: 'desktop-email-v5', status: 'running', app_name: 'BitBrowser Desktop', metadata_json: { account_row: accountRow, window_id: windowId, module_hashes: flowHashes } });
@@ -66,15 +83,10 @@ function startPasswordPromptMonitor(account: Pick<Account, 'row' | 'windowId' | 
     if (checking || !sessions.has(windowId)) return;
     checking = true;
     try {
-      const helper = passwordPromptHelper();
-      if (!helper) return;
       const detail = monitor.windowSeq ? undefined : await bitbrowser.detail(windowId);
       const seq = monitor.windowSeq || String(detail?.seq ?? detail?.serial ?? '');
-      const pid = Number(await bitbrowser.pids(windowId));
-      if (!/^\d+$/.test(seq) || !Number.isSafeInteger(pid) || pid <= 0) return;
       monitor.windowSeq = seq;
-      const { stdout } = await execFileAsync(helper.python, [helper.script, '--pid', String(pid), '--window-seq', seq], { encoding: 'utf8', timeout: 10000, windowsHide: true });
-      const result = JSON.parse(stdout) as Record<string, unknown>;
+      const result = await inspectPasswordPrompt(windowId, seq);
       if (result.detected || result.handled) await recordPasswordPrompt(monitor.accountRow, windowId, result);
     } catch (error) {
       console.error('保存密码提示检查失败', error instanceof Error ? error.message : String(error));
@@ -417,9 +429,7 @@ async function recordRegistration<Result extends RegistrationResult | { status: 
       let nativePrompt:unknown;
       if(process.platform==='win32'&&error instanceof Error&&error.name==='TimeoutError'&&account.windowId&&account.windowSeq) {
         try {
-          const helper = passwordPromptHelper();
-          if(helper)nativePrompt=JSON.parse(execFileSync(helper.python,[helper.script,'--pid',String(await bitbrowser.pids(account.windowId)),'--window-seq',String(account.windowSeq)],{encoding:'utf8',timeout:10000,windowsHide:true}));
-          else nativePrompt={handled:false,reason:'Native prompt helper or UI Python environment unavailable'};
+          nativePrompt = await inspectPasswordPrompt(account.windowId, String(account.windowSeq));
         }catch{nativePrompt={handled:false,reason:'Native prompt inspection unavailable'};}
       }
       await recorderRequest('PATCH', `/steps/${id}`, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started, error_type: error instanceof Error ? error.name : 'Error', error_message: error instanceof Error ? error.message : String(error), metadata_json:{account_row:account.row,window_id:account.windowId,...evidence,...capture,nativePrompt} });

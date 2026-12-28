@@ -11,7 +11,7 @@ import { execFile, execFileSync, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hostname } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { RemotePool } from './remote-db.js';
 import { migrateCountries, workflowStages } from './countries.js';
@@ -32,11 +32,19 @@ import { reconcileWindowLeases, windowOccupancy } from './network-window-observa
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedClientPath, savedClientPaths, windowsClients } from './windows-clients.js';
 import { RecorderService } from './recorder-service.js';
+import { setupAppUpdates } from './app-updates.js';
+import { UpdateDrain } from './update-drain.js';
+import { UpdateQueueCheckpoint } from './update-queue-checkpoint.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runExecutable = promisify(execFile);
 let mainWindow = null;
 let shuttingDown = false;
 let shutdownComplete = false;
+const updateDrain = new UpdateDrain();
+const updateQueue = new UpdateQueueCheckpoint(app.getPath('userData'));
+let installPrepared = false;
+class QueuedForLater extends Error {
+}
 let worker = null; // Idle utility worker; account tasks own separate children.
 const backgroundReviews = new Set();
 let schedulingAppeal = false;
@@ -145,6 +153,8 @@ async function assignNetwork(run, resource, keepOpen, wait = false) {
     await ensureBitBrowser(openingApi);
     await recoverOpenNetworkWindows();
     while (!shuttingDown && !run.finishing && !run.stopped) {
+        if (updateDrain.paused && run.action === 'queued')
+            throw new QueuedForLater('等待更新后继续');
         try {
             let existingPairKey;
             let historicalPairKey;
@@ -169,6 +179,8 @@ async function assignNetwork(run, resource, keepOpen, wait = false) {
                         historicalPairKey = matchedKey;
                 }
             }
+            if (updateDrain.paused && run.action === 'queued')
+                throw new QueuedForLater('等待更新后继续');
             run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined, run.token, keepOpen, existingPairKey, historicalPairKey, deviceId);
             return;
         }
@@ -337,7 +349,7 @@ function databasePort() {
     }
     return 54329;
 }
-const remoteDatabase = app.isPackaged ? new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101:80/api/v1') : null;
+const remoteDatabase = app.isPackaged ? new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101/api/v1') : null;
 const recorderDirectory = path.join(app.getPath('userData'), 'recorder');
 const recorder = new RecorderService(app.isPackaged ? {
     python: path.join(process.resourcesPath, 'python', 'python.exe'),
@@ -363,7 +375,12 @@ function ensureDatabase() {
         await remoteDatabase.ping();
         if (process.env.AUTOVINTED_ACCEPTANCE_MODE !== '1')
             await recoverAutoAppeals(database, deviceId);
-    })() : initializeDatabase()).catch(error => { databaseSetup = undefined; throw error; });
+    })() : initializeDatabase()).then(async () => {
+        for (const row of await updateQueue.restore(database, deviceId)) {
+            workbenchPending.set(row.country_code, row.account_ids);
+            publishWorkbench(row.country_code);
+        }
+    }).catch(error => { databaseSetup = undefined; throw error; });
     return databaseSetup;
 }
 async function initializeDatabase() {
@@ -392,6 +409,9 @@ async function initializeDatabase() {
         await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"待验证手机号"') WHERE fields->'shop_status'->>'value'='待验手机'`);
         await migrateCountries(client, config);
         await initializeNetworkConfig(client);
+        await client.query(`CREATE TABLE IF NOT EXISTS desktop_update_queues (
+      device_id TEXT NOT NULL, country_code TEXT NOT NULL REFERENCES countries(code), checkpoint UUID NOT NULL,
+      account_ids JSONB NOT NULL CHECK (jsonb_typeof(account_ids)='array'), PRIMARY KEY(device_id,country_code))`);
         await migrateRegistrationFacts(client);
         await initializeBanReviews(client);
         await initializeAutoAppeals(client);
@@ -434,9 +454,17 @@ async function requireCountry(country) {
     }
 }
 function countryHandler(channel, handler) {
+    const readOnly = ['country:events', 'system-config:get', 'network-pairs:get', 'network-availability:get',
+        'email-accounts:list', 'email-accounts:historical-network-rows'].includes(channel);
     ipcMain.handle(channel, async (_event, country, ...args) => {
-        await requireCountry(country);
-        return await handler(country, ...args);
+        const invoke = async () => {
+            await requireCountry(country);
+            return handler(country, ...args);
+        };
+        if (readOnly)
+            return invoke();
+        updateDrain.assertOpen();
+        return updateDrain.track('工作台操作', invoke);
     });
 }
 const eventsByCountry = new Map();
@@ -499,6 +527,7 @@ function saveWorkerEvidence(child, message, run) {
 function reserveTask(country, resources, action) {
     if (shuttingDown)
         throw new Error('应用正在退出');
+    updateDrain.assertOpen();
     const token = randomUUID();
     locks.acquire(token, country, resources);
     let complete;
@@ -621,6 +650,8 @@ async function runDueBanReview() {
         return;
     {
         await ensureDatabase();
+        if (updateDrain.paused)
+            return;
         const job = await claimBanReview(database);
         if (!job)
             return;
@@ -651,7 +682,7 @@ async function runDueBanReview() {
                     }
                     if (message.type !== 'ban-review-save')
                         return;
-                    void (async () => {
+                    void updateDrain.track('保存任务结果', async () => {
                         const client = await database.connect();
                         try {
                             await client.query('BEGIN');
@@ -671,7 +702,7 @@ async function runDueBanReview() {
                         finally {
                             client.release();
                         }
-                    })().then(status => {
+                    }).then(status => {
                         if (!shuttingDown)
                             publish(job.country_code, { type: 'registration-saved', status, row: job.account_id, source: 'scheduled-ban-review' });
                         sendWorkerReply(child, { type: 'ban-review-ack', requestId: message.requestId });
@@ -688,13 +719,13 @@ async function runDueBanReview() {
     }
 }
 function tickBanReviews() {
-    if (shuttingDown)
+    if (shuttingDown || updateDrain.paused)
         return;
     if (process.env.AUTOVINTED_ACCEPTANCE_MODE === '1')
         return;
     if (remoteDatabase && !remoteDatabase.authenticated)
         return;
-    void ensureDatabase().then(reconcileNetworkWindows).catch(() => { });
+    void updateDrain.track('窗口占用核对', () => ensureDatabase().then(reconcileNetworkWindows)).catch(() => { });
     if (!schedulingAppeal) {
         schedulingAppeal = true;
         void runDueAutoAppeal().catch(console.error).finally(() => { schedulingAppeal = false; });
@@ -709,6 +740,8 @@ async function runDueAutoAppeal() {
         return;
     await ensureDatabase();
     if (!(await recorder.status().then(() => true, () => false)))
+        return;
+    if (updateDrain.paused)
         return;
     const job = await claimAutoAppeal(database, locks.exclusions(), deviceId);
     if (!job)
@@ -770,9 +803,9 @@ function launchWorker(run) {
     child.on('message', rawMessage => {
         const message = rawMessage;
         if (message?.type === 'worker-loaded') {
-            void (async () => {
+            void updateDrain.track('保存任务结果', async () => {
                 await recorder.request('POST', '/runs', { id: randomUUID(), project: 'Vinted BitBrowser Desktop', flow_name: 'Production Worker module load', flow_version: 'desktop-email-v5', status: 'passed', app_name: 'AutoVinted', started_at: message.loadedAt, ended_at: message.loadedAt, metadata_json: { pid: message.pid, loadedAt: message.loadedAt, module_hashes: message.hashes, workflow_run_id: run?.id ?? null } });
-            })().catch(error => console.error('Worker startup hash Recorder write failed', error));
+            }).catch(error => console.error('Worker startup hash Recorder write failed', error));
             return;
         }
         if (!run || run.finishing)
@@ -797,7 +830,7 @@ function launchWorker(run) {
             const respond = (groupId, error) => sendWorkerReply(child, {
                 type: 'window-group-result', requestId: message.requestId, groupId, error,
             });
-            void (async () => {
+            void updateDrain.track('保存任务结果', async () => {
                 if (!run.network || run.stopped || !locks.owns(run.token, message.row)) {
                     throw new Error('分组请求不属于本次窗口任务');
                 }
@@ -807,11 +840,11 @@ function launchWorker(run) {
                 if (run.finishing || run.stopped || !account)
                     throw new Error('窗口任务已停止或找不到来源文件');
                 return resolveImportGroup(database, openingApi, country, account.filename);
-            })().then(groupId => respond(groupId), error => respond(undefined, error instanceof Error ? error.message : String(error)));
+            }).then(groupId => respond(groupId), error => respond(undefined, error instanceof Error ? error.message : String(error)));
             return;
         }
         if (message.type === 'network-window-bind') {
-            void (async () => {
+            void updateDrain.track('保存任务结果', async () => {
                 if (!locks.owns(run.token, message.row))
                     throw new Error('窗口绑定不属于本次账号任务');
                 await assertWindowOwner(country, message.row, message.windowId);
@@ -820,7 +853,7 @@ function launchWorker(run) {
                 if (!result.rowCount)
                     throw new Error('窗口没有有效的网络配置占用');
                 sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: true });
-            })().catch(error => sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) }));
+            }).catch(error => sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) }));
             return;
         }
         if (message.type === 'account-task-finished')
@@ -847,7 +880,7 @@ function launchWorker(run) {
             return;
         }
         if (message.type === 'appeal-write') {
-            void (async () => {
+            void updateDrain.track('保存任务结果', async () => {
                 try {
                     const { attempt, confirmed, row, windowId } = message;
                     if (message.reinstated) {
@@ -880,11 +913,11 @@ function launchWorker(run) {
                 catch (error) {
                     sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
                 }
-            })();
+            }).catch(console.error);
             return;
         }
         if (message.type === 'registration-result') {
-            void (async () => {
+            void updateDrain.track('保存任务结果', async () => {
                 const client = await database.connect();
                 try {
                     await client.query('BEGIN');
@@ -930,14 +963,14 @@ function launchWorker(run) {
                 finally {
                     client.release();
                 }
-            })();
+            }).catch(console.error);
             return;
         }
         if (message?.type !== 'window-binding') {
             publish(country, { ...message, runId: run.token });
             return;
         }
-        void (async () => {
+        void updateDrain.track('保存任务结果', async () => {
             try {
                 await ensureDatabase();
                 const number = String(message.adPhoneNumber ?? '').trim();
@@ -955,10 +988,47 @@ function launchWorker(run) {
             catch (error) {
                 sendWorkerReply(child, { type: 'binding-result', requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) });
             }
-        })();
+        }).catch(console.error);
     });
     return child;
 }
+const importSessions = new Map();
+function isTrustedSender(event) {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame)
+        return false;
+    const expected = (!app.isPackaged && process.env.VITE_DEV_SERVER_URL) || pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
+    const location = new URL(event.senderFrame.url);
+    if (location.protocol === 'file:')
+        return location.href.split('#')[0] === expected;
+    return !app.isPackaged && location.origin === new URL(expected).origin;
+}
+function updateBlockers() {
+    const reasons = new Set(updateDrain.labels);
+    for (const run of activeRuns.values()) {
+        for (const { row } of run.resources)
+            reasons.add(`${run.country} 账号 #${row}`);
+    }
+    if (importSessions.size)
+        reasons.add('导入邮箱');
+    if (schedulingAppeal || backgroundReviews.size)
+        reasons.add('后台账号复核');
+    if (reconcilingNetwork)
+        reasons.add('窗口占用核对');
+    if (recorder.busy)
+        reasons.add('Recorder 证据读写');
+    return [...reasons];
+}
+function allowWindowClose() {
+    return !updateDrain.paused || installPrepared;
+}
+// The installer replaces one running desktop. Keep all dispatches in its owning process.
+if (app.isPackaged && !app.requestSingleInstanceLock())
+    app.exit(0);
+app.on('second-instance', () => {
+    if (mainWindow?.isMinimized())
+        mainWindow.restore();
+    mainWindow?.focus();
+});
 app.setAppUserModelId('com.vinted.bitbrowser.desktop');
 app.whenReady().then(async () => {
     process.env.AUTOVINTED_APP_DATA = app.getPath('userData');
@@ -970,6 +1040,36 @@ app.whenReady().then(async () => {
     mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
         icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
+    setupAppUpdates({
+        beginDrain: () => updateDrain.begin(),
+        cancelDrain: () => {
+            installPrepared = false;
+            try {
+                updateQueue.cancel();
+            }
+            finally {
+                updateDrain.cancel();
+            }
+        },
+        getBlockers: updateBlockers,
+        async prepareInstall() {
+            // Health checks and late Worker IPC can finish during the signature check.
+            while (updateDrain.paused && updateBlockers().length)
+                await delay(100);
+            if (!updateDrain.paused)
+                throw new Error('更新安装已推迟');
+            await updateQueue.save(database, deviceId, workbenchPending);
+            installPrepared = true;
+        },
+        isTrustedSender,
+    });
+    mainWindow.webContents.on('render-process-gone', () => importSessions.clear());
+    mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+        if (mainFrame && !inPlace)
+            importSessions.clear();
+    });
+    mainWindow.on('close', event => { if (!allowWindowClose())
+        event.preventDefault(); });
     mainWindow.on('closed', () => { mainWindow = null; if (!shuttingDown)
         app.quit(); });
     mainWindow.removeMenu();
@@ -979,19 +1079,24 @@ app.whenReady().then(async () => {
         mainWindow?.show();
         mainWindow?.focus();
     });
-    if (process.env.VITE_DEV_SERVER_URL)
+    if (!app.isPackaged && process.env.VITE_DEV_SERVER_URL)
         void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
     else
         void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
     launchWorker();
-    const checkRecorder = () => void recorder.status().catch(() => { });
+    const checkRecorder = () => { if (!updateDrain.paused)
+        void recorder.status().catch(() => { }); };
     checkRecorder();
     setInterval(checkRecorder, 5000).unref();
     tickBanReviews();
     setInterval(tickBanReviews, 5000).unref();
 });
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
-ipcMain.handle('windows-clients:pick', async (_event, client) => {
+ipcMain.handle('windows-clients:pick', (_event, client) => {
+    updateDrain.assertOpen();
+    return updateDrain.track('选择本机客户端', () => pickWindowsClient(client));
+});
+async function pickWindowsClient(client) {
     if (!Object.hasOwn(windowsClients, client) || !mainWindow)
         throw new Error('无法选择本机客户端。');
     const { label, names } = windowsClients[client];
@@ -1005,8 +1110,9 @@ ipcMain.handle('windows-clients:pick', async (_event, client) => {
     if (!executable)
         throw new Error(`请选择 ${names.join(' 或 ')}。`);
     return saveClientPath(client, executable);
-});
+}
 ipcMain.handle('windows-clients:reset', (_event, client) => {
+    updateDrain.assertOpen();
     if (!Object.hasOwn(windowsClients, client))
         throw new Error('未知的本机客户端。');
     return saveClientPath(client);
@@ -1036,14 +1142,18 @@ ipcMain.handle('services:status', async () => {
     ]);
     return { recorder: recording, online, worker: { state: worker?.connected ? 'ready' : 'unavailable' } };
 });
-ipcMain.handle('online:login', async (_event, username, password) => {
+ipcMain.handle('online:login', (_event, username, password) => {
+    updateDrain.assertOpen();
+    return updateDrain.track('连接线上数据', () => loginOnline(username, password));
+});
+async function loginOnline(username, password) {
     if (!remoteDatabase)
         return { required: false, authenticated: true };
     await remoteDatabase.login(username, password);
     await ensureDatabase();
     tickBanReviews();
     return { required: true, authenticated: true };
-});
+}
 ipcMain.handle('accounts:parse', (_event, text) => parseTxt(text));
 ipcMain.handle('countries:list', async () => {
     await ensureDatabase();
@@ -1167,7 +1277,24 @@ countryHandler('email-accounts:delete', async (country, id) => {
         client.release();
     }
 });
+ipcMain.handle('email-accounts:begin-import', (event, id, country) => {
+    updateDrain.assertOpen();
+    if (!isTrustedSender(event) || typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || importSessions.has(id)) {
+        throw new Error('导入请求无效');
+    }
+    importSessions.set(id, { country, sender: event.sender.id });
+});
+ipcMain.handle('email-accounts:end-import', (event, id) => {
+    if (importSessions.get(id)?.sender === event.sender.id)
+        importSessions.delete(id);
+});
 ipcMain.handle('email-accounts:import', async (event, country, filename, input, id, connection) => {
+    const session = id ? importSessions.get(id) : undefined;
+    if (!session || session.country !== country || session.sender !== event.sender.id)
+        updateDrain.assertOpen();
+    return updateDrain.track('导入邮箱', () => importEmailFile(event, country, filename, input, id, connection));
+});
+async function importEmailFile(event, country, filename, input, id, connection) {
     let step = 'prepare';
     const report = (status, detail) => {
         if (!id || event.sender.isDestroyed())
@@ -1296,7 +1423,7 @@ ipcMain.handle('email-accounts:import', async (event, country, filename, input, 
             return result;
         }
     });
-});
+}
 countryHandler('worker:restart', () => {
     launchWorker();
     return { ok: true };
@@ -1365,9 +1492,12 @@ async function runWorkbenchBatch(country, batch, ids, limit) {
         publishWorkbench(country);
     };
     try {
-        for (const id of ids) {
+        for (let index = 0; index < ids.length; index++) {
+            const id = ids[index];
             if (inFlight.size >= limit)
                 await Promise.race(inFlight);
+            if (updateDrain.paused)
+                await updateDrain.waitForDispatch();
             if (batch.stopped || shuttingDown)
                 break;
             // Clearing the queue removes every task that has not started yet.
@@ -1385,6 +1515,10 @@ async function runWorkbenchBatch(country, batch, ids, limit) {
                 });
             }
             catch (error) {
+                if (error instanceof QueuedForLater) {
+                    index--; // The account has neither a lease nor a Worker. Resume at this ID on deferral.
+                    continue;
+                }
                 if (error instanceof RecorderUnavailable || error instanceof BitBrowserLoginRequired) {
                     batch.stopped = true;
                     publish(country, { type: 'account', account: { row: id, status: '失败', detail: error.message,
@@ -1580,7 +1714,7 @@ app.on('before-quit', event => {
     if (shutdownComplete)
         return;
     event.preventDefault();
-    if (shuttingDown)
+    if (shuttingDown || !allowWindowClose())
         return;
     shuttingDown = true;
     const child = worker;
@@ -1595,7 +1729,7 @@ app.on('before-quit', event => {
             await Promise.all([...backgroundReviews]);
         }
         finally {
-            recorder.stop();
+            await recorder.stop();
             await database.end();
         }
     })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });

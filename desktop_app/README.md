@@ -1,6 +1,20 @@
 # AutoVinted
 
-The packaged v0.1.0 desktop app requires an authorized online login and uses the HTTPS data service at `https://43.139.54.101:80/api/v1`. Business data is stored in the server's private PostgreSQL database and read back through the same service. The installer contains the public endpoint only, never database credentials. If the service is unavailable, business operations fail visibly rather than saving into a local fallback. Local Docker PostgreSQL remains the development and test setup.
+## Windows 应用内更新
+
+当前个人使用的 Windows 安装包不要求代码签名，保留现有 appId。首次启用更新器的版本需要从官网覆盖安装一次。随后由 Electron 主进程从安装包内的 HTTPS 地址检查稳定版清单，并在用户点击「更新」后下载；当前任务、导入与证据写入收尾后才进行覆盖安装。重启后按实际运行版本核对更新结果。
+
+在已准备隔离 Python 的 Windows 发布环境按顺序运行：
+
+```powershell
+npm run build
+.\node_modules\.bin\electron-builder.cmd --win nsis --x64 --publish never
+npm run stage:update -- <builder输出目录> <全新暂存目录>
+```
+
+暂存命令核对安装包大小和 SHA-512，将官网固定文件和客户端版本化安装包、blockmap、latest.yml 生成到同一个 downloads 目录。按发布验收规则切换官网时，把两部分置于同一次发布，保留旧版安装程序的版本化附件以供已经开始的下载使用。正式清单通过 `https://43.139.54.101/downloads/updates/latest.yml` 提供并禁用缓存。隔离验收使用打包时声明的独立 HTTPS 更新目录。
+
+Packaged desktop builds require an authorized online login and use the HTTPS data service at `https://43.139.54.101/api/v1`. Business data is stored in the server's private PostgreSQL database and read back through the same service. The installer contains the public endpoint only, never database credentials. If the service is unavailable, business operations fail visibly rather than saving into a local fallback. Local Docker PostgreSQL remains the development and test setup. Previously released builds using HTTPS port 80 must be replaced with a validated build using port 443.
 
 Email import now follows: select file → start/reuse BHMailer → use pywinauto to open the MS helper settings and verify/correct the three required options → confirm the purchased HTTP API plugin is enabled → create/reuse the source group → archive/import → assign verified addresses and read back account data and group membership. Native UI automation handles prerequisite settings and missing group creation; mailbox data and membership use the official API. The runner uses normal Windows administrator authorization, verifies the executable and actual control states, and fails before import if verification fails. Groups are named `[country] filename`. Existing memberships and account fields are preserved. Independent import does not start registration or receive mail.
 
