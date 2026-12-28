@@ -492,7 +492,11 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
   async function runRowAction(id: number, action: string, operation: () => Promise<unknown>, _background = false) {
     setPendingActions(current => ({...current,[id]:action}));
     try { await operation(); }
-    catch(error) { setNotice(String(error)); }
+    catch(error) {
+      const message = (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+      if (action === 'launch') setToast({ message, success: false, duration: 6000 });
+      else setNotice(message);
+    }
     finally { setPendingActions(current=>{const next={...current};delete next[id];return next;}); }
   }
   const [concurrency, setConcurrency] = useState<string | null>(null);
@@ -604,12 +608,17 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
     const eventKey=(event:any)=>event.type==='task-state'?'task:'+event.row:event.type==='account'?'account:'+event.account.row:event.type;
     const applyEvent = (event: any) => {
       if (event.type === 'ip-refresh') return;
-      if(event.type==='task-state')setAccountTasks(current=>{
-        const next={...current};
-        if(event.active)next[String(event.row)]={runId:event.runId,action:event.action};
-        else if(next[String(event.row)]?.runId===event.runId)delete next[String(event.row)];
-        return next;
-      });
+      if(event.type==='task-state') {
+        setAccountTasks(current=>{
+          const next={...current};
+          if(event.active)next[String(event.row)]={runId:event.runId,action:event.action};
+          else if(next[String(event.row)]?.runId===event.runId)delete next[String(event.row)];
+          return next;
+        });
+        if (event.active && event.action === 'launch') setRows(current=>current.map(row=>
+          String(row.row) === String(event.row) && row.status === '待执行'
+            ? {...row,status:'执行中'} : row));
+      }
       if (event.type === 'account') setRows(current => {
         const update: Partial<Row> & Pick<Row, 'row'> = event.account;
         const row = current.find(item => String(item.row) === String(update.row));
@@ -634,10 +643,11 @@ function CountryWorkspace({ country, countries, setCountry, online, importingMai
       if (event.type === 'workbench-queue') {
         setWorkbench({status:event.status,pending:event.pending});
         setRows(current=>{
+          const pending=new Set<string>(event.pending);
           const ordered:Row[]=event.pending.map((id:string)=>({...(current.find(row=>String(row.row)===id) ?? {row:id,fields:{},refreshUrl:''}),
             status:'待执行',detail:undefined,launchAccount:true,
             recordingStatus:undefined,recordingDetail:undefined,cleanupStatus:undefined,cleanupDetail:undefined}));
-          return [...current.filter(row=>!event.pending.includes(String(row.row))),...ordered];
+          return [...current.filter(row=>row.status!=='待执行' && !pending.has(String(row.row))),...ordered];
         });
       }
       if (event.type === 'window-closed') setNotice(`窗口 ${event.windowId} 已关闭；PID 状态已复核。`);

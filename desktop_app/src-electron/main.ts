@@ -17,7 +17,7 @@ import pg from 'pg';
 import { RemotePool } from './remote-db.js';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, BitBrowserConnectionError, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
-import { confirmBitBrowserStopped, ensureBitBrowser } from './bitbrowser-service.js';
+import { BitBrowserLoginRequired, confirmBitBrowserStopped, ensureBitBrowser, requireBitBrowserLogin } from './bitbrowser-service.js';
 import { accountForRegistration, parseTxt } from './shared.js';
 import { IpRefresh, type RefreshEvent, type RefreshStatus } from './ip-refresh.js';
 import { AccountLocks, type AccountResource } from './account-locks.js';
@@ -1137,6 +1137,7 @@ async function launchAccountTask(country: string, id: string, task: TaskRun, man
   assertRegistrationEligible(account.fields ?? {});
   if (account.bitbrowser_window_id) locks.bind(task.token,id,account.bitbrowser_window_id);
   if (task.stopped) throw new Error('窗口任务已停止');
+  await requireBitBrowserLogin(openingApi);
   return dispatch(country,'launch',{type:'start',launchAccount:true,keepWindowOpen:manual,waitForNetwork:!manual,concurrency:1,
     accounts:[{row:id,windowId:account.bitbrowser_window_id,
       fields:Object.fromEntries(Object.entries(account.fields as Record<string,{value:unknown}>).map(([key,field])=>[key,field.value]))}]},undefined,task);
@@ -1194,9 +1195,10 @@ async function runWorkbenchBatch(country: string, batch: WorkbenchBatch, ids: st
           inFlight.add(done);
         });
       } catch(error) {
-        if (error instanceof RecorderUnavailable) {
+        if (error instanceof RecorderUnavailable || error instanceof BitBrowserLoginRequired) {
           batch.stopped = true;
-          publish(country,{type:'account',account:{row:id,recordingStatus:'failed',recordingDetail:error.message}});
+          publish(country,{type:'account',account:{row:id,status:'失败',detail:error.message,
+            ...(error instanceof RecorderUnavailable ? {recordingStatus:'failed',recordingDetail:error.message} : {})}});
           publishWorkbench(country);
           break;
         }
@@ -1223,6 +1225,7 @@ countryHandler('workbench:start', async (country, concurrency:number) => {
   workbenchBatches.set(country,batch);
   publishWorkbench(country);
   try {
+    await requireBitBrowserLogin(openingApi);
     await requireRecorder();
     const limit=Math.min((await getNetworkPairs(database,country)).filter(isCompletePair).length,concurrency);
     if (!limit) throw new Error('请先保存一对完整的刷新链接和 SOCKS5 配置');

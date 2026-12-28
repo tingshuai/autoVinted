@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { accountForRegistration, browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
 import { validateEmailImport } from '../dist-electron/email-import-format.js';
 import { BitBrowserApi, createBitBrowserWindow, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, reconcileWindowOsVersion, refreshIp, resolveBitBrowserBase, XinlanMailbox } from '../dist-electron/adapters.js';
+import { BitBrowserLoginRequired, requireBitBrowserLogin } from '../dist-electron/bitbrowser-service.js';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { prepareEmailRegistration } from '../dist-electron/registration.js';
@@ -229,6 +230,25 @@ test('stage 3 mock: IP refresher validates success, HTTP errors and rejects non-
   globalThis.fetch = async () => new Response('', { status: 503 }); await assert.rejects(() => refreshIp('https://refresh.example.test/account'), /503/);
   await assert.rejects(() => refreshIp('http://refresh.example.test/account'), /HTTPS/);
 });
+test('account startup confirms the BitBrowser session through an authenticated window read', async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const api = new BitBrowserApi('http://127.0.0.1:54345');
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push([String(url), JSON.parse(init.body)]);
+    return Response.json({ success: true, data: { list: [], totalNum: 0 } });
+  };
+  await requireBitBrowserLogin(api);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(([url]) => url.endsWith('/browser/list')));
+  assert.equal(requests.at(-1)[1].pageSize, 1);
+
+  globalThis.fetch = async () => Response.json({ success: false, msg: '请登录' });
+  await assert.rejects(() => requireBitBrowserLogin(api), error =>
+    error instanceof BitBrowserLoginRequired && /请先在比特浏览器客户端登录/.test(error.message));
+});
+
 test('stage 4 mock: BitBrowser API methods bind requests to the specified window id', async t => {
   const original = globalThis.fetch, calls = []; t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async (url, init) => { calls.push([String(url), JSON.parse(init.body)]); const body = JSON.parse(init.body); return Response.json({ success: true, data: String(url).endsWith('/browser/detail') ? { id: body.id } : String(url).endsWith('/browser/pids/alive') ? { 'window-17': 321 } : [{ id: 'window-17' }] }); };

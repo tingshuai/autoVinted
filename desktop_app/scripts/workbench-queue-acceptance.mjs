@@ -253,7 +253,14 @@ try {
   emit('Actual sticky checkbox, page selection, eligibility gate and manual enqueue order',{ids,screenshot});
   if (selectionOnly) {
     assert.equal(opened.length,0);
-    emit('Selection and enqueue acceptance finished without opening an account window');
+    await page.getByRole('button',{name:'清空队列',exact:true}).click();
+    await expect(tasks).toHaveCount(1);
+    await expect(tasks.first()).toContainText('启动队列或从邮箱账号启动单个任务');
+    await expect(page.locator('.task-account-id')).toHaveCount(0);
+    await expect(page.getByRole('button',{name:'清空队列',exact:true})).toBeDisabled();
+    assert.deepEqual((await page.evaluate(()=>window.desktop.getCountryEvents('GB')))
+      .find(event=>event.type==='workbench-queue').pending,[]);
+    emit('Clearing the queue removed unstarted tasks from the backend and account task table without opening a window');
   } else if (delayedBan) {
     await page.getByRole('combobox',{name:'并发上限'}).click();
     await page.getByRole('option',{name:'2',exact:true}).click();

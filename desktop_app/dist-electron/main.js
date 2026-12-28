@@ -16,7 +16,7 @@ import pg from 'pg';
 import { RemotePool } from './remote-db.js';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, BitBrowserConnectionError, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup } from './adapters.js';
-import { confirmBitBrowserStopped, ensureBitBrowser } from './bitbrowser-service.js';
+import { BitBrowserLoginRequired, confirmBitBrowserStopped, ensureBitBrowser, requireBitBrowserLogin } from './bitbrowser-service.js';
 import { accountForRegistration, parseTxt } from './shared.js';
 import { IpRefresh } from './ip-refresh.js';
 import { AccountLocks } from './account-locks.js';
@@ -1318,6 +1318,7 @@ async function launchAccountTask(country, id, task, manual) {
         locks.bind(task.token, id, account.bitbrowser_window_id);
     if (task.stopped)
         throw new Error('窗口任务已停止');
+    await requireBitBrowserLogin(openingApi);
     return dispatch(country, 'launch', { type: 'start', launchAccount: true, keepWindowOpen: manual, waitForNetwork: !manual, concurrency: 1,
         accounts: [{ row: id, windowId: account.bitbrowser_window_id,
                 fields: Object.fromEntries(Object.entries(account.fields).map(([key, field]) => [key, field.value])) }] }, undefined, task);
@@ -1384,9 +1385,10 @@ async function runWorkbenchBatch(country, batch, ids, limit) {
                 });
             }
             catch (error) {
-                if (error instanceof RecorderUnavailable) {
+                if (error instanceof RecorderUnavailable || error instanceof BitBrowserLoginRequired) {
                     batch.stopped = true;
-                    publish(country, { type: 'account', account: { row: id, recordingStatus: 'failed', recordingDetail: error.message } });
+                    publish(country, { type: 'account', account: { row: id, status: '失败', detail: error.message,
+                            ...(error instanceof RecorderUnavailable ? { recordingStatus: 'failed', recordingDetail: error.message } : {}) } });
                     publishWorkbench(country);
                     break;
                 }
@@ -1420,6 +1422,7 @@ countryHandler('workbench:start', async (country, concurrency) => {
     workbenchBatches.set(country, batch);
     publishWorkbench(country);
     try {
+        await requireBitBrowserLogin(openingApi);
         await requireRecorder();
         const limit = Math.min((await getNetworkPairs(database, country)).filter(isCompletePair).length, concurrency);
         if (!limit)

@@ -6,6 +6,8 @@ import { installedClientPath, requireWindowsClient, runNativePowerShell, savedCl
 
 const startups = new Map<string, Promise<void>>();
 
+export class BitBrowserLoginRequired extends Error {}
+
 async function startClient(probe: BitBrowserApi) {
   const client = await requireWindowsClient('bitbrowser');
   if (!client.running) {
@@ -41,6 +43,19 @@ export async function ensureBitBrowser(api: BitBrowserApi) {
     startups.set(api.base, startup);
   }
   await startup;
+}
+
+/** Check an authenticated window endpoint before accepting account work. */
+export async function requireBitBrowserLogin(api: BitBrowserApi) {
+  try {
+    await ensureBitBrowser(api);
+    const response = await api.post('/browser/list', { page: 0, pageSize: 1 });
+    if (!Array.isArray(response.data?.list) && !Array.isArray(response.data)) {
+      throw new Error('窗口列表响应不完整');
+    }
+  } catch (cause) {
+    throw new BitBrowserLoginRequired('无法确认比特浏览器已登录。请先在比特浏览器客户端登录，并确认本地 API 可用后重试。', { cause });
+  }
 }
 
 export async function confirmBitBrowserStopped() {
