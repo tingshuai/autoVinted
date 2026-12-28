@@ -19,14 +19,14 @@ from vinted_automation.actions.google_signup import (
 
 
 class Task3RegistrationRouteTests(unittest.TestCase):
-    def test_acceptance_waits_for_the_holder_at_human_verification(self):
+    def test_acceptance_resolves_slider_before_email_verification(self):
         client = MagicMock()
         client.stop_at_email_verification = True
         with patch("vinted_automation.actions.human_verification.challenge_visible", return_value=True), \
-             patch("vinted_automation.actions.human_verification.resolve_human_verification") as resolve:
-            with self.assertRaises(HumanRequired):
-                _stop_at_human_verification(MagicMock(), client, "", action_id="vinted.google_register")
-        resolve.assert_not_called()
+             patch("vinted_automation.actions.human_verification.resolve_human_verification",
+                   return_value={"cleared": True, "mode": "slider", "attempts": 1}) as resolve:
+            _stop_at_human_verification(MagicMock(), client, "", action_id="vinted.google_register")
+        resolve.assert_called_once_with(client)
 
     def test_acceptance_stops_before_retrieving_or_submitting_email_code(self):
         client = MagicMock()

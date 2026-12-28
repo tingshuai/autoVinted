@@ -237,11 +237,8 @@ def _ensure_wifi_enabled(run, client: WDAClient):
             switch_before = wlan._switch(client)
         if switch_before == "1" and not connected_before:
             # Recycle Wi-Fi once so iOS can rejoin an already saved network.
-            wlan._tap_switch(client)
-            wlan._wait_switch(client, "0")
-        if wlan._switch(client) != "1":
-            wlan._tap_switch(client)
-            wlan._wait_switch(client, "1")
+            wlan.set_switch(client, "0")
+        wlan.set_switch(client, "1")
         # Verify the selected network on this page. Back navigation may leave
         # a stale WLAN tree, which used to be mistaken for a failed reconnect.
         deadline = time.monotonic() + 20
@@ -671,8 +668,7 @@ def run(run, client: WDAClient, device_id: str, *, app_wait: int = APP_INSTALL_W
                             "phase": "post_install_wifi_off"}) as wifi_step:
         state_before = wlan._switch(client)
         if state_before != "0":
-            wlan._tap_switch(client)
-            wlan._wait_switch(client, "0")
+            wlan.set_switch(client, "0")
         state_after = wlan._switch(client)
         run.record_evidence(wifi_step, {"wifi_enabled_before": state_before == "1",
                                         "wifi_enabled_after": state_after == "1",

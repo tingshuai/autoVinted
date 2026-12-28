@@ -672,15 +672,10 @@ def _human_verification_visible(client: WDAClient, source: str) -> bool:
 
 
 def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_id: str) -> None:
-    """Record the checkpoint and require a person to complete it on Windows."""
+    """Resolve the visible challenge before checking for email verification."""
     from .human_verification import challenge_visible, resolve_human_verification
     if not challenge_visible(client, source):
         return
-    if getattr(client, "stop_at_email_verification", False) is True:
-        with run.step("Stop the acceptance run at Vinted's human verification", target="Vinted human verification") as step:
-            run.record_evidence(step, {"holder_action_required": True, "challenge_answer_submitted": False})
-        raise HumanRequired("Complete Vinted's human verification on this iPhone",
-                            page="Vinted human verification", options=["complete_on_device"])
     with run.step("Pause at Vinted human verification", target="Vinted human verification",
                   metadata={"action_id": action_id, "page_text_recorded": False,
                             "challenge_answer_recorded": False}) as step_id:

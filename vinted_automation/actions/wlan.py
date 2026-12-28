@@ -55,7 +55,7 @@ def _switch_snapshot_once(client: WDAClient) -> tuple[str, dict[str, float]]:
     return matches[0]
 
 
-def _switch_snapshot(client: WDAClient, timeout: float = 4) -> tuple[str, dict[str, float]]:
+def _switch_snapshot(client: WDAClient, timeout: float = 8) -> tuple[str, dict[str, float]]:
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -96,6 +96,24 @@ def _wait_switch(client: WDAClient, expected: str, timeout: float = 12):
         if time.monotonic() >= deadline:
             raise WDAError('WLAN switch did not reach the expected state')
         time.sleep(.5)
+
+
+def set_switch(client: WDAClient, expected: str) -> None:
+    """Retry one missed touch only after reading the live switch state."""
+    if expected not in {'0', '1'}:
+        raise ValueError('Invalid WLAN switch target')
+    for attempt in range(2):
+        if _switch(client) == expected:
+            return
+        _tap_switch(client)
+        try:
+            _wait_switch(client, expected)
+            return
+        except WDAError:
+            if _switch(client) == expected:
+                return
+            if attempt:
+                raise
 
 
 def _open_wlan(client: WDAClient) -> str:

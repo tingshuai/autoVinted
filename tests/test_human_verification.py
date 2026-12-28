@@ -1,8 +1,10 @@
 import unittest
-from unittest.mock import patch
+import base64
+from unittest.mock import MagicMock, patch
 
 from vinted_automation.actions.safari_register import _email_verification_visible
 from vinted_automation.actions.mailbox_verification import email_verification_visible
+from vinted_automation.actions import mailbox_verification
 from vinted_automation.actions.google_signup import _classify_google_tesseract_text
 from vinted_automation.actions.human_verification import resolve_human_verification
 
@@ -43,6 +45,34 @@ class HumanVerificationHelpersTests(unittest.TestCase):
           <StaticText name="Enter the verification code"/></App>"""
         self.assertTrue(email_verification_visible(_FakeClient(email_page)))
         self.assertFalse(email_verification_visible(_FakeClient(slider_page)))
+
+    def test_shared_mailbox_detector_accepts_live_vinted_title(self):
+        page = """<App><StaticText name="Verify your email"/>
+          <StaticText name="Enter the verification code that we sent you to this email address:"/>
+          <TextField value="Please enter verification code here"/></App>"""
+        self.assertTrue(email_verification_visible(_FakeClient(page)))
+
+    def test_shared_mailbox_detector_reads_visible_page_when_ax_text_is_empty(self):
+        client = MagicMock()
+        client.source.return_value = '<App><XCUIElementTypeWebView/></App>'
+        client.request.return_value = {'value': base64.b64encode(b'png').decode()}
+        ocr = MagicMock(returncode=0, stdout=b'Verify your email\nEnter the verification code')
+        with patch.object(mailbox_verification.os, 'name', 'nt'), \
+             patch('vinted_automation.offline_ocr.BINARY') as binary, \
+             patch.object(mailbox_verification.subprocess, 'run', return_value=ocr):
+            binary.is_file.return_value = True
+            self.assertTrue(email_verification_visible(client))
+
+    def test_shared_mailbox_detector_ignores_stale_challenge_ax_text(self):
+        client = MagicMock()
+        client.source.return_value = '<App><StaticText name="Verify you\'re human"/></App>'
+        client.request.return_value = {'value': base64.b64encode(b'png').decode()}
+        ocr = MagicMock(returncode=0, stdout=b'Verify your email\nEnter the verification code')
+        with patch.object(mailbox_verification.os, 'name', 'nt'), \
+             patch('vinted_automation.offline_ocr.BINARY') as binary, \
+             patch.object(mailbox_verification.subprocess, 'run', return_value=ocr):
+            binary.is_file.return_value = True
+            self.assertTrue(email_verification_visible(client))
 
     def test_windows_runs_existing_slider_before_pausing(self):
         with patch("vinted_automation.actions.human_verification.challenge_visible", return_value=True), \

@@ -4,6 +4,8 @@ from __future__ import annotations
 import time
 import xml.etree.ElementTree as ET
 import os
+import base64
+import subprocess
 
 from .errors import HumanRequired
 from ..wda import WDAClient, WDAError
@@ -43,16 +45,37 @@ def email_verification_visible(client: WDAClient, source: str | None = None) -> 
     try:
         root = ET.fromstring(source if source is not None else client.source())
     except ET.ParseError:
-        return False
+        root = ET.Element("App")
     parts = []
     for node in root.iter():
         if node.get("visible") in {"false", "0"}:
             continue
         parts.extend(node.get(key, "") for key in ("label", "name", "value"))
     text = " ".join(parts).casefold()
-    return ("email verification" in text and "verification code" in text
-            and "verify you're human" not in text
-            and "verify you are human" not in text)
+    def matches(value: str) -> bool:
+        return (("email verification" in value or "verify your email" in value)
+                and "verification code" in value
+                and "verify you're human" not in value
+                and "verify you are human" not in value)
+
+    if matches(text):
+        return True
+    if os.name != "nt":
+        return False
+    # Vinted's embedded verification page can be visible while its AX tree
+    # exposes no text. Read only the two page cues from an in-memory screenshot.
+    from ..offline_ocr import BINARY
+    if not BINARY.is_file():
+        return False
+    try:
+        encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
+        screenshot = base64.b64decode(encoded, validate=True)
+        result = subprocess.run([str(BINARY), "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                                input=screenshot, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=20, check=False)
+    except (AttributeError, OSError, ValueError, subprocess.SubprocessError, WDAError):
+        return False
+    return result.returncode == 0 and matches(result.stdout.decode("utf-8", errors="replace").casefold())
 
 
 def _code_field(client: WDAClient) -> str:
