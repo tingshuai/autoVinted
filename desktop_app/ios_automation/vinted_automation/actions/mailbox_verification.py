@@ -77,6 +77,16 @@ def request_new_vinted_email_code(run, client: WDAClient, *, action_id: str,
 def verify_with_mailbox_code(run, client: WDAClient, *, account_email: str | None,
                              supplied_code: str | None, action_id: str) -> None:
     from ..desktop_mail import NoFreshMailboxCode
+    from ..desktop_account import active_account
+    binding = active_account.get()
+    if binding and hasattr(binding, 'accepted_email_checkpoint'):
+        with run.step('Confirm accepted iOS registration in shared account',
+                      target='desktop account', metadata={'action_id': action_id}) as step:
+            binding.accepted_email_checkpoint(account_email or '')
+            run.record_evidence(step, {'registration_confirmed': True,
+                                       'username_checkpoint_matched': True,
+                                       'email_verification_visible': True,
+                                       'username_value_recorded': False})
     resent = False
     if not supplied_code:
         resent = refresh_stale_desktop_code(run, client, action_id=action_id)

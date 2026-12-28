@@ -73,11 +73,18 @@ class Recorder:
         if recorder_key:
             headers["X-AutoVinted-Recorder"] = recorder_key
         req = Request(self.base_url + path, data=body, headers=headers, method=method)
-        try:
-            with urlopen(req, timeout=10) as response:
-                return json.loads(response.read())
-        except (HTTPError, URLError, TimeoutError) as exc:
-            raise RuntimeError(f"Test recorder request failed ({method} {path})") from exc
+        last_error = None
+        for attempt in range(3 if method == 'PATCH' else 1):
+            try:
+                with urlopen(req, timeout=10) as response:
+                    return json.loads(response.read())
+            except (HTTPError, URLError, TimeoutError) as exc:
+                last_error = exc
+                if method != 'PATCH' or attempt == 2:
+                    break
+                time.sleep(0.25 * (attempt + 1))
+        status = f' HTTP {last_error.code}' if isinstance(last_error, HTTPError) else ''
+        raise RuntimeError(f"Test recorder request failed ({method} {path}){status}") from last_error
 
     @staticmethod
     def _now():
@@ -98,12 +105,15 @@ class Recorder:
             yield step_id
         except Exception as exc:
             detail = sanitize_diagnostic(exc)
-            self._request("PATCH", f"/steps/{step_id}", {
-                "status": "failed", "ended_at": self._now(),
-                "duration_ms": round((time.monotonic() - started) * 1000),
-                "error_type": type(exc).__name__,
-                "error_message": detail or "No additional safe diagnostic detail was available.",
-            })
+            try:
+                self._request("PATCH", f"/steps/{step_id}", {
+                    "status": "failed", "ended_at": self._now(),
+                    "duration_ms": round((time.monotonic() - started) * 1000),
+                    "error_type": type(exc).__name__,
+                    "error_message": detail or "No additional safe diagnostic detail was available.",
+                })
+            except Exception as recorder_error:
+                exc.add_note(sanitize_diagnostic(recorder_error))
             raise
         else:
             self._request("PATCH", f"/steps/{step_id}", {

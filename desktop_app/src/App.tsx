@@ -102,6 +102,11 @@ declare global {
       getIosDevices: () => Promise<IosDeviceInventory>;
       startIosTaskOne: (udid: string) => Promise<{runId:string}>;
       readIosTaskOne: (udid: string) => Promise<{run:{id:string;status:string;summary?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]} | null>;
+      startIosTaskTwo: (udid: string, country?: string) => Promise<{runId:string}>;
+      readIosTaskTwo: (udid: string) => Promise<{run:{id:string;status:string;summary?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]} | null>;
+      startIosTaskThree: (udid: string, accountId: number, country?: string) => Promise<{jobId:string}>;
+      readIosTaskThree: (jobId: string) => Promise<{job:{id:string;account_id:number;phase:string;status:string;detail?:string};runs:Record<string,{run:{id:string;status:string;summary?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]}>} | null>;
+      lastIosTaskThree: (udid: string, country?: string) => Promise<string | null>;
       inspectIosDevice: (udid: string) => Promise<IosInspectionReceipt>;
       readLastIosInspection: () => Promise<IosInspectionReceipt | null>;
       serviceStatus: () => Promise<ServiceHealth>;
@@ -522,7 +527,7 @@ export default function App() {
       dock, expanded, iosSummary: iosConnectionSummary(iosInventory),
       showIosDevices: () => { setMessageTab('ios-devices'); setExpanded(true); },
       content: <MessageBar messages={messages.filter(message => message.country === country)}
-        refreshPairs={availability?.refreshPairs} refreshError={refreshError} iosInventory={iosInventory}
+        refreshPairs={availability?.refreshPairs} refreshError={refreshError} iosInventory={iosInventory} country={country}
         tab={messageTab} onTab={setMessageTab}
         dock={dock} expanded={expanded} onDock={setDock} onToggle={() => setExpanded(value => !value)} />,
     }} />
@@ -702,7 +707,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
           detail: update.status === undefined ? row?.detail : update.detail };
         return row ? current.map(item => item === row ? merged : item) : [...current, merged];
       });
-      if (['window-binding-complete', 'registration-saved', 'appeal-saved', 'network-pairs-saved'].includes(event.type)) {
+      if (['window-binding-complete', 'registration-saved', 'appeal-saved', 'network-pairs-saved', 'ios-account-updated'].includes(event.type)) {
         const reload = ++latestAccountReload;
         void window.desktop.listEmailAccounts(country).then(accounts => {
           if (active && reload === latestAccountReload) setMail(accounts);
@@ -1172,7 +1177,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
                 loading={clearingQueue} onClick={()=>void clearWorkbenchQueue()}>清空队列</Button>
             </div>
           </div>
-          <Text id="ios-start-status" className="queue-network-status">{messagePanel.iosSummary} · 选择 iOS 18.5 设备可单独执行任务一</Text>
+          <Text id="ios-start-status" className="queue-network-status">{messagePanel.iosSummary} · 任务一、二可单独执行；任务三会先在同一设备执行任务一和二</Text>
           {queueFailure && <Text id="queue-recorder-status" className="queue-network-status" role="alert" data-unavailable="true">{queueFailure}</Text>}
           {!queueFailure && services?.recorder.state === 'unavailable' && <Text id="queue-recorder-status" className="queue-network-status" role="status" data-unavailable="true">
             {services.recorder.detail ?? '本机 Recorder 不可用'}。启动队列时将重新检查证据写入。

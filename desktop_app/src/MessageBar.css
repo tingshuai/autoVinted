@@ -95,6 +95,8 @@
 .message-bar .message-tab[data-active] { color: #21643d; border-color: #39754e; }
 .message-tab-panel { flex: 1 1 0; min-height: 0; }
 .ios-inventory { height: 100%; overflow-y: auto; padding: 12px; }
+.ios-account-select { display: grid; gap: 5px; margin-top: 12px; font-size: 14px; font-weight: 600; }
+.ios-account-select select { min-width: 0; width: 100%; padding: 7px; border: 1px solid #becfc2; border-radius: 5px; font-size: 14px; background: white; }
 .ios-inventory-summary { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
 .ios-inventory-summary time, .ios-inventory-note, .ios-device-id { color: #52685b; }
 .ios-inventory-note { margin: 10px 0 0; }

@@ -31,6 +31,8 @@ import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCo
 import { deviceIdForUserData } from './device-identity.js';
 import { getIosDevices } from './ios-devices.js';
 import { IosTaskOne } from './ios-task-one.js';
+import { claimIosJob, finishIosJob, recoverOwnIosJobs, setIosJobPhase } from './ios-jobs.js';
+import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy } from './network-window-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -63,6 +65,7 @@ function publishWorkbench(country) {
 }
 const openingApi = new BitBrowserApi();
 let deviceId = LEGACY_DEVICE_ID;
+const iosInstanceId = randomUUID();
 function assertDeviceOwner(owner, windowId) {
     if (windowId && owner !== deviceId)
         throw new Error('该账号的比特浏览器窗口绑定在另一台设备，不能在本机操作');
@@ -198,7 +201,7 @@ async function assignNetwork(run, resource, keepOpen, wait = false) {
 }
 const latestRefreshes = new Map();
 async function networkAvailability(country) {
-    const [configured, { rows }, { rows: bound }, results] = await Promise.all([
+    const [configured, { rows }, { rows: bound }, results, { rows: iosRows }] = await Promise.all([
         getNetworkPairs(database, country),
         database.query(`
       SELECT n.pair_key,n.country_code,n.account_id,n.device_id,n.window_id,n.run_token,n.owner_pid,n.keep_open,n.retain_until,
@@ -209,9 +212,12 @@ async function networkAvailability(country) {
         database.query('SELECT id,registration_network_pair_key,bitbrowser_window_id,bitbrowser_window_seq,bitbrowser_device_id FROM email_accounts WHERE country_code=$1', [country]),
         database.query(`SELECT r.pair_key,r.event,c.ready_at
       FROM desktop_network_refresh_results r LEFT JOIN desktop_network_refreshes c USING(pair_key) WHERE r.country_code=$1`, [country]).catch(() => null),
+        database.query(`SELECT pair_key,udid,account_id
+      FROM desktop_ios_jobs WHERE status='running'`),
     ]);
     const pairs = configured.filter(isCompletePair);
     const occupancy = new Map(rows.map(row => [row.pair_key, row]));
+    const iosOccupancy = new Map(iosRows.map(row => [row.pair_key, row]));
     const saved = new Map(results?.rows.map(row => [row.pair_key, row]));
     const refreshPairs = configured.flatMap((pair, index) => {
         if (!pair.refreshUrl)
@@ -221,23 +227,25 @@ async function networkAvailability(country) {
             return [{ key: `incomplete-${row}`, row, complete: false }];
         const key = networkPairKey(pair);
         const occupied = occupancy.get(key);
-        const usage = occupied && windowOccupancy(occupied, Number(occupied.server_time));
+        const usage = occupied ? windowOccupancy(occupied, Number(occupied.server_time)) :
+            iosOccupancy.has(key) ? { state: 'in-use', row: 'iOS 任务', deviceId: iosOccupancy.get(key).udid } : undefined;
         const history = saved.get(key);
         const live = latestRefreshes.get(country)?.get(key);
         const current = live && (live.finishedAt ? live.startedAt >= (history?.event.startedAt ?? 0) : occupied?.run_token === live.runId);
         return [{ key, row, complete: true, refresh: current ? live : history?.event,
-                occupancy: occupied?.country_code === country ? usage : usage && { state: usage.state },
+                occupancy: occupied?.country_code === country || iosOccupancy.has(key) ? usage : usage && { state: usage.state },
                 readyAt: occupied?.retain_until ? +new Date(occupied.retain_until) : history?.ready_at?.getTime(),
             }];
     });
     const keys = new Set(pairs.map(networkPairKey));
     return {
         total: pairs.length,
-        free: [...keys].filter(key => !occupancy.has(key)).length,
+        free: [...keys].filter(key => !occupancy.has(key) && !iosOccupancy.has(key)).length,
         occupiedAccounts: rows.filter(row => row.country_code === country && row.device_id === deviceId && keys.has(row.pair_key)).map(row => Number(row.account_id)),
         blockedAccounts: bound.filter(account => (account.bitbrowser_window_id && account.bitbrowser_device_id !== deviceId) ||
             rows.some(row => row.pair_key === account.registration_network_pair_key &&
-                (row.country_code !== country || String(row.account_id) !== String(account.id) || row.device_id !== deviceId))).map(account => Number(account.id)),
+                (row.country_code !== country || String(row.account_id) !== String(account.id) || row.device_id !== deviceId)) ||
+            iosOccupancy.has(account.registration_network_pair_key)).map(account => Number(account.id)),
         refreshPairs,
         refreshResultsUnavailable: !results || undefined,
     };
@@ -386,12 +394,14 @@ function ensureDatabase() {
         const schema = await database.query(`SELECT count(*)::int AS guards FROM pg_trigger
       WHERE tgenabled IN ('O','A') AND (tgrelid,tgname) IN
       (('email_accounts'::regclass,'desktop_account_route_guard'),
-       ('desktop_network_windows'::regclass,'desktop_bit_route_guard'))`);
-        if (schema.rows[0]?.guards !== 2)
-            throw new Error('线上账号路线保护尚未就绪，请先安装数据库迁移 006');
+       ('desktop_network_windows'::regclass,'desktop_bit_route_guard'),
+       (to_regclass('desktop_ios_jobs'),'desktop_ios_job_guard'))`);
+        if (schema.rows[0]?.guards !== 3)
+            throw new Error('线上 iOS 任务保护尚未就绪，请先安装数据库迁移 006 和 007');
         if (process.env.AUTOVINTED_ACCEPTANCE_MODE !== '1')
             await recoverAutoAppeals(database, deviceId);
     })() : initializeDatabase()).then(async () => {
+        await recoverOwnIosJobs(database, deviceId, iosInstanceId);
         for (const row of await updateQueue.restore(database, deviceId)) {
             workbenchPending.set(row.country_code, row.account_ids);
             publishWorkbench(row.country_code);
@@ -421,6 +431,11 @@ async function initializeDatabase() {
         const { rows: [schema] } = await client.query("SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='email_accounts'::regclass AND tgname='desktop_account_route_guard') AS ready");
         if (!schema.ready) {
             const migration = path.join(app.getAppPath(), '..', 'online_service', 'migrations', '006_account_routes.sql');
+            await client.query(await fs.promises.readFile(migration, 'utf8'));
+        }
+        const { rows: [iosSchema] } = await client.query("SELECT to_regclass('desktop_ios_jobs') IS NOT NULL AS ready");
+        if (!iosSchema.ready) {
+            const migration = path.join(app.getAppPath(), '..', 'online_service', 'migrations', '007_ios_jobs.sql');
             await client.query(await fs.promises.readFile(migration, 'utf8'));
         }
         await client.query(`CREATE TABLE IF NOT EXISTS desktop_update_queues (
@@ -1139,6 +1154,118 @@ ipcMain.handle('ios-task-one:start', (event, udid) => {
 ipcMain.handle('ios-task-one:read', (event, udid) => {
     requireDeviceAccess(event);
     return iosTaskOne.read(udid);
+});
+ipcMain.handle('ios-task-two:start', async (event, udid, country = 'GB') => {
+    requireDeviceAccess(event);
+    updateDrain.assertOpen();
+    await ensureDatabase();
+    const job = await claimIosJob(database, country, udid, deviceId, iosInstanceId);
+    const client = new IpRefresh(() => { });
+    try {
+        const started = await iosTaskOne.startTwo(udid, async () => {
+            await client.run(job.pair.refreshUrl);
+            return { state: 'verified', cooldown: job.pair.intervalMinutes * 60 };
+        });
+        await setIosJobPhase(database, job, 'task-two', started.runId);
+        void iosTaskOne.waitForDevice(udid).then(async () => {
+            const receipt = await iosTaskOne.readTwo(udid);
+            await finishIosJob(database, job, receipt?.run.status === 'passed' ? 'passed' :
+                receipt?.run.status === 'blocked' ? 'blocked' : 'failed', receipt?.run.summary ?? '任务二进程结束');
+        }).catch(error => finishIosJob(database, job, 'failed', error instanceof Error ? error.message : String(error)));
+        return started;
+    }
+    catch (error) {
+        await finishIosJob(database, job, 'failed', error instanceof Error ? error.message : String(error));
+        throw error;
+    }
+});
+ipcMain.handle('ios-task-two:read', (event, udid) => {
+    requireDeviceAccess(event);
+    return iosTaskOne.readTwo(udid);
+});
+ipcMain.handle('ios-task-three:start', async (event, udid, accountId, country = 'GB') => {
+    requireDeviceAccess(event);
+    updateDrain.assertOpen();
+    if (!Number.isSafeInteger(accountId) || accountId < 1)
+        throw new Error('请选择有效的邮箱账号。');
+    const inventory = await getIosDevices();
+    const device = inventory.devices.find(row => row.udid.toLowerCase() === udid?.toLowerCase());
+    if (!device || device.osVersion !== '18.5' || device.productType !== 'iPhone12,1') {
+        throw new Error('请选择已连接、iOS 18.5 的 iPhone 11。');
+    }
+    await ensureDatabase();
+    await requireRecorder();
+    await prepareIosMailbox(database, country, accountId);
+    const job = await claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId);
+    publish(country, { type: 'ios-account-updated' });
+    const account = new IosAccountBridge(database, job);
+    const refreshClient = new IpRefresh(() => { });
+    let events = Promise.resolve();
+    let eventError;
+    const onEvent = (message) => {
+        if (!message.phase || !['task-one', 'task-two', 'task-three'].includes(message.phase) ||
+            !['stage', 'started'].includes(message.type ?? ''))
+            return;
+        events = events.then(() => setIosJobPhase(database, job, message.phase, message.runId))
+            .catch(error => { eventError = error instanceof Error ? error : new Error(String(error)); });
+    };
+    try {
+        await iosTaskOne.startThree(device.udid, job.id, country, accountId, async (method, payload) => {
+            if (method === 'refresh') {
+                await refreshClient.run(job.pair.refreshUrl);
+                return { state: 'verified', cooldown: job.pair.intervalMinutes * 60 };
+            }
+            const result = await account.request(method, payload);
+            if (method === 'attempt' || method === 'submission' || method === 'accepted' ||
+                method === 'complete' || method === 'complete_home') {
+                publish(country, { type: 'ios-account-updated' });
+            }
+            return result;
+        }, onEvent);
+        await events;
+        if (eventError)
+            throw eventError;
+        void iosTaskOne.waitForDevice(device.udid).then(async () => {
+            await events;
+            const outcome = iosTaskOne.outcome(device.udid);
+            const status = eventError ? 'failed' :
+                outcome?.status === 'passed' ? 'passed' : outcome?.status === 'blocked' ? 'blocked' : 'failed';
+            await finishIosJob(database, job, status, eventError?.message ??
+                (status === 'passed' ? '任务一、任务二、任务三均已通过' :
+                    `任务在 ${outcome?.phase ?? job.phase} 阶段结束`));
+        }).catch(error => finishIosJob(database, job, 'failed', error instanceof Error ? error.message : String(error)));
+        return { jobId: job.id };
+    }
+    catch (error) {
+        await finishIosJob(database, job, 'failed', error instanceof Error ? error.message : String(error));
+        throw error;
+    }
+});
+ipcMain.handle('ios-task-three:read', async (event, jobId) => {
+    requireDeviceAccess(event);
+    if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(jobId))
+        throw new Error('iOS 任务编号无效。');
+    await ensureDatabase();
+    const { rows: [job] } = await database.query(`SELECT id,country_code,account_id,udid,phase,status,
+    recorder_runs,detail,created_at,updated_at FROM desktop_ios_jobs WHERE id=$1`, [jobId]);
+    if (!job)
+        return null;
+    const runs = {};
+    for (const [phase, runId] of Object.entries(job.recorder_runs ?? {})) {
+        if (typeof runId !== 'string')
+            continue;
+        runs[phase] = { run: await recorder.request('GET', '/runs/' + runId),
+            steps: await recorder.request('GET', '/steps?run_id=' + runId) };
+    }
+    return { job, runs };
+});
+ipcMain.handle('ios-task-three:last', async (event, udid, country = 'GB') => {
+    requireDeviceAccess(event);
+    await ensureDatabase();
+    const { rows: [job] } = await database.query(`SELECT id FROM desktop_ios_jobs
+    WHERE country_code=$1 AND lower(udid)=lower($2) AND action='vinted.google_register'
+    ORDER BY created_at DESC LIMIT 1`, [country, udid]);
+    return job?.id ?? null;
 });
 ipcMain.handle('windows-clients:pick', (_event, client) => {
     updateDrain.assertOpen();

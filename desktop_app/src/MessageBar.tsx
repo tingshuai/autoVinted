@@ -36,11 +36,12 @@ const stepVisuals = {
   skipped: { label: '已跳过', icon: Minus },
 };
 
-export function MessageBar({ messages, refreshPairs, refreshError, iosInventory, tab, onTab, dock, expanded, onDock, onToggle }: {
+export function MessageBar({ messages, refreshPairs, refreshError, iosInventory, country, tab, onTab, dock, expanded, onDock, onToggle }: {
   messages: SystemMessage[];
   refreshPairs?: RefreshPair[];
   refreshError?: string;
   iosInventory?: IosDeviceInventory;
+  country: string;
   tab: MessageTab;
   onTab: (tab: MessageTab) => void;
   dock: Dock;
@@ -137,7 +138,7 @@ export function MessageBar({ messages, refreshPairs, refreshError, iosInventory,
           <ImportMessages messages={messages} />
         </Tabs.Panel>
         <Tabs.Panel value="ios-devices" className="message-tab-panel">
-          <IosDevices inventory={iosInventory} />
+          <IosDevices inventory={iosInventory} country={country} />
         </Tabs.Panel>
       </Tabs>
     </div>

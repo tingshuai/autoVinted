@@ -83,9 +83,15 @@ export async function saveNetworkPairs(db, country, input) {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(631292702)');
         const { rows } = await client.query('SELECT pair_key FROM desktop_network_windows WHERE country_code=$1', [country]);
+        const { rows: iosRows } = await client.query("SELECT pair_key FROM desktop_ios_jobs WHERE country_code=$1 AND status='running'", [country]);
         const keys = new Set(pairs.filter(isCompletePair).map(networkPairKey));
-        if (rows.some(row => !keys.has(row.pair_key)))
-            throw new Error('请先关闭正在使用该配置的窗口，再删除或修改该配置');
+        const { rows: [iosFixed] } = await client.query('SELECT ios_fixed_pair_key FROM country_config WHERE country_code=$1', [country]);
+        if (iosFixed?.ios_fixed_pair_key && !pairs.some(pair => pair.refreshUrl &&
+            (isCompletePair(pair) ? networkPairKey(pair) : createHash('sha256').update('ios-fixed:' + pair.refreshUrl).digest('hex')) ===
+                iosFixed.ios_fixed_pair_key))
+            throw new Error('不能删除 iOS 首轮固定刷新链接');
+        if ([...rows, ...iosRows].some(row => !keys.has(row.pair_key)))
+            throw new Error('请先结束正在使用该配置的窗口或 iOS 任务，再删除或修改该配置');
         await client.query(`INSERT INTO country_config(country_code,refresh_url,socks5,network_pairs) VALUES ($1,$2,$3,$4)
       ON CONFLICT(country_code) DO UPDATE SET refresh_url=excluded.refresh_url,socks5=excluded.socks5,
         network_pairs=excluded.network_pairs`, [country, first.refreshUrl, first.socks5, JSON.stringify(pairs)]);
@@ -139,6 +145,8 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
         }
         const requiredKey = boundKey ?? historicalPairKey ?? existingPairKey;
         const { rows } = await client.query('SELECT * FROM desktop_network_windows');
+        const { rows: iosRows } = await client.query("SELECT pair_key FROM desktop_ios_jobs WHERE status='running'");
+        const iosKeys = new Set(iosRows.map(row => row.pair_key));
         const occupiedByAccount = rows.find(row => row.country_code === country && String(row.account_id) === String(accountId));
         if (occupiedByAccount && occupiedByAccount.device_id !== deviceId) {
             throw new Error('该账号的网络配置由另一台设备占用');
@@ -148,7 +156,7 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
             ? pairs.find(pair => networkPairKey(pair) === own.pair_key && (!requiredKey || own.pair_key === requiredKey))
             : pairs.find(pair => {
                 const key = networkPairKey(pair);
-                return (!requiredKey || requiredKey === key) && !rows.some(row => row.pair_key === key);
+                return (!requiredKey || requiredKey === key) && !rows.some(row => row.pair_key === key) && !iosKeys.has(key);
             });
         if (!pair || (own && (own.window_id !== windowId || own.owner_pid !== 0)))
             throw new NoNetworkPair(!!(boundKey ?? historicalPairKey));

@@ -4,7 +4,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import hashlib
 import time
+import os
+from pathlib import Path
 
 from .credentials import TestAccount
 from .desktop_store import DesktopReviewRequired, DesktopStore, _dpapi
@@ -170,3 +173,95 @@ def mark_registration_attempt():
 def record_registration_submission():
     if binding := active_account.get():
         binding.record_submission()
+
+
+class RemoteAccountBinding:
+    """Use the bit desktop's request pipe for every business read and write.
+
+    This adapter deliberately never opens the standalone iOS SQLite store.
+    """
+
+    def __init__(self, account_id: int, country: str, request):
+        self.account_id = account_id
+        self.country = country
+        self.request = request
+        self.mailbox = {'provider': 'bit'}
+        self.verification_requested_at = None
+        self.action = 'vinted.google_register'
+
+    @property
+    def slot(self):
+        # The workbook API needs a positive marker; this is an opaque marker
+        # scoped to the selected account, not a workbook row derived from it.
+        return self.account_id if self.account_id >= 3 else 1_000_000_000 + self.account_id
+
+    def require_slot(self, slot):
+        if slot != self.slot:
+            raise DesktopReviewRequired('任务账号与选中的桌面账号不一致')
+
+    def read(self):
+        return self.request('account', {})
+
+    def registration_credential(self):
+        row = self.read()
+        fields = row['fields']
+        return TestAccount(row['email'], fields.get('shop_email_password', ''), 'Desktop account',
+                           datetime.max.replace(tzinfo=timezone.utc), fields.get('recovery_email', ''),
+                           fields.get('two_factor_auth', ''), self.slot)
+
+    def checkpoint_path(self, slot):
+        self.require_slot(slot)
+        root = Path(os.environ['AUTOVINTED_IOS_CHECKPOINT_DIR'])
+        return root / self.country / f'account-{self.account_id}.json'
+
+    def mark_submitted(self):
+        self.request('attempt', {})
+        self.verification_requested_at = time.time()
+
+    def record_submission(self):
+        result = self.request('submission', {})
+        self.verification_requested_at = result['requested_at']
+
+    def code_requested_at(self):
+        if self.verification_requested_at is not None:
+            return self.verification_requested_at
+        row = self.read()
+        return row.get('email_code_requested_at') or row.get('registration_ui_submitted_at')
+
+    def read_code(self, email):
+        if email.strip().casefold() != self.read()['email'].casefold():
+            raise DesktopReviewRequired('验证码邮箱和当前桌面账号不匹配')
+        return self.request('code', {'email': email, 'requested_after': self.code_requested_at()})['code']
+
+    def mark_code_resent(self):
+        result = self.request('resent', {})
+        self.verification_requested_at = result['requested_at']
+
+    def accepted_email_checkpoint(self, email):
+        if email.strip().casefold() != self.read()['email'].casefold():
+            raise DesktopReviewRequired('邮箱验证页与当前桌面账号不匹配')
+        path = self.checkpoint_path(self.slot)
+        try:
+            checkpoint = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise DesktopReviewRequired('缺少本次账号的用户名检查点') from error
+        if checkpoint.get('row') != self.slot or checkpoint.get('account_sha256') != hashlib.sha256(
+                email.strip().casefold().encode()).hexdigest():
+            raise DesktopReviewRequired('用户名检查点与当前账号不匹配')
+        username = checkpoint.get('username')
+        if not isinstance(username, str) or not username.strip():
+            raise DesktopReviewRequired('本次注册缺少已核实的用户名')
+        return self.request('accepted', {'username': username.strip()})
+
+    def complete_at_phone_gate(self, slot, username):
+        self.require_slot(slot)
+        if not username or not username.strip():
+            raise DesktopReviewRequired('手机号验证页缺少已绑定的店铺名检查点')
+        return self.request('complete', {'username': username})
+
+    def update(self, slot, *, store_name, store_password, expected_store_password,
+               device_number, expected_device_number):
+        self.require_slot(slot)
+        if not store_name or store_password is not None or device_number is not None:
+            raise DesktopReviewRequired('任务三只允许从已核实的 Vinted 主页写回店铺名')
+        return self.request('complete_home', {'username': store_name})
