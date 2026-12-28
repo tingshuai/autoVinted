@@ -79,6 +79,10 @@ export class RecorderService {
     finally { this.requests--; }
   }
 
+  connection(): Promise<RecorderEndpoint> {
+    return this.start();
+  }
+
   private async send<T>(method: string, route: string, value?: unknown): Promise<T> {
     const { url, key } = await this.start();
     let response: Response;

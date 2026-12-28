@@ -30,6 +30,7 @@ import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAut
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
 import { getIosDevices } from './ios-devices.js';
+import { IosTaskOne } from './ios-task-one.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy } from './network-window-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1029,6 +1030,8 @@ function updateBlockers() {
         reasons.add('窗口占用核对');
     if (recorder.busy)
         reasons.add('Recorder 证据读写');
+    if (iosTaskOne.busy)
+        reasons.add('iOS 任务一');
     return [...reasons];
 }
 function allowWindowClose() {
@@ -1107,6 +1110,7 @@ app.whenReady().then(async () => {
 });
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
 const iosInspection = new IosInspection(recorder, getIosDevices);
+const iosTaskOne = new IosTaskOne(recorder);
 function requireDeviceAccess(event) {
     if (!isTrustedSender(event) || (remoteDatabase && !remoteDatabase.authenticated)) {
         throw new Error('请登录桌面端后查看本机设备。');
@@ -1126,6 +1130,15 @@ ipcMain.handle('ios-devices:inspect', (event, udid) => {
 ipcMain.handle('ios-devices:last-inspection', event => {
     requireDeviceAccess(event);
     return iosInspection.last();
+});
+ipcMain.handle('ios-task-one:start', (event, udid) => {
+    requireDeviceAccess(event);
+    updateDrain.assertOpen();
+    return iosTaskOne.start(udid);
+});
+ipcMain.handle('ios-task-one:read', (event, udid) => {
+    requireDeviceAccess(event);
+    return iosTaskOne.read(udid);
 });
 ipcMain.handle('windows-clients:pick', (_event, client) => {
     updateDrain.assertOpen();
@@ -1786,6 +1799,7 @@ app.on('before-quit', event => {
     tray = null;
     void (async () => {
         try {
+            await iosTaskOne.drain();
             await iosInspection.drain();
             await Promise.all([...activeRuns.values()].map(run => finishRun(run, 'cancelled')));
             await Promise.all([...backgroundReviews]);

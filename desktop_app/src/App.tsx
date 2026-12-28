@@ -100,6 +100,8 @@ declare global {
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
       getIosDevices: () => Promise<IosDeviceInventory>;
+      startIosTaskOne: (udid: string) => Promise<{runId:string}>;
+      readIosTaskOne: (udid: string) => Promise<{run:{id:string;status:string;summary?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]} | null>;
       inspectIosDevice: (udid: string) => Promise<IosInspectionReceipt>;
       readLastIosInspection: () => Promise<IosInspectionReceipt | null>;
       serviceStatus: () => Promise<ServiceHealth>;
@@ -1170,7 +1172,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
                 loading={clearingQueue} onClick={()=>void clearWorkbenchQueue()}>清空队列</Button>
             </div>
           </div>
-          <Text id="ios-start-status" className="queue-network-status">{messagePanel.iosSummary} · iOS 启动可核验 USB 连接</Text>
+          <Text id="ios-start-status" className="queue-network-status">{messagePanel.iosSummary} · 选择 iOS 18.5 设备可单独执行任务一</Text>
           {queueFailure && <Text id="queue-recorder-status" className="queue-network-status" role="alert" data-unavailable="true">{queueFailure}</Text>}
           {!queueFailure && services?.recorder.state === 'unavailable' && <Text id="queue-recorder-status" className="queue-network-status" role="status" data-unavailable="true">
             {services.recorder.detail ?? '本机 Recorder 不可用'}。启动队列时将重新检查证据写入。

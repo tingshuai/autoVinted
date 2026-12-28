@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('desktop', {
   onlineStatus: () => ipcRenderer.invoke('online:status'),
   serviceStatus: () => ipcRenderer.invoke('services:status'),
   getIosDevices: () => ipcRenderer.invoke('ios-devices:list'),
+  startIosTaskOne: (udid: string) => ipcRenderer.invoke('ios-task-one:start', udid),
+  readIosTaskOne: (udid: string) => ipcRenderer.invoke('ios-task-one:read', udid),
   inspectIosDevice: (udid: string) => ipcRenderer.invoke('ios-devices:inspect', udid),
   readLastIosInspection: () => ipcRenderer.invoke('ios-devices:last-inspection'),
   rememberedLogin: () => ipcRenderer.invoke('online:remembered-login'),

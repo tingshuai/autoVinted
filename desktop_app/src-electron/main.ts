@@ -31,6 +31,7 @@ import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAut
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
 import { getIosDevices } from './ios-devices.js';
+import { IosTaskOne } from './ios-task-one.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './network-window-observation.js';
 import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
@@ -884,6 +885,7 @@ function updateBlockers() {
   if (schedulingAppeal || backgroundReviews.size) reasons.add('后台账号复核');
   if (reconcilingNetwork) reasons.add('窗口占用核对');
   if (recorder.busy) reasons.add('Recorder 证据读写');
+  if (iosTaskOne.busy) reasons.add('iOS 任务一');
   return [...reasons];
 }
 
@@ -947,6 +949,7 @@ app.whenReady().then(async () => {
 });
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
 const iosInspection = new IosInspection(recorder, getIosDevices);
+const iosTaskOne = new IosTaskOne(recorder);
 function requireDeviceAccess(event: Electron.IpcMainInvokeEvent) {
   if (!isTrustedSender(event) || (remoteDatabase && !remoteDatabase.authenticated)) {
     throw new Error('请登录桌面端后查看本机设备。');
@@ -965,6 +968,15 @@ ipcMain.handle('ios-devices:inspect', (event, udid: string) => {
 ipcMain.handle('ios-devices:last-inspection', event => {
   requireDeviceAccess(event);
   return iosInspection.last();
+});
+ipcMain.handle('ios-task-one:start', (event, udid: string) => {
+  requireDeviceAccess(event);
+  updateDrain.assertOpen();
+  return iosTaskOne.start(udid);
+});
+ipcMain.handle('ios-task-one:read', (event, udid: string) => {
+  requireDeviceAccess(event);
+  return iosTaskOne.read(udid);
 });
 ipcMain.handle('windows-clients:pick', (_event, client: WindowsClient) => {
   updateDrain.assertOpen();
@@ -1534,7 +1546,7 @@ app.on('before-quit', event => {
   if (tray && !tray.isDestroyed()) tray.destroy();
   tray = null;
   void (async () => {
-    try { await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
+    try { await iosTaskOne.drain(); await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
     finally { await recorder.stop(); await database.end(); }
   })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });
 });

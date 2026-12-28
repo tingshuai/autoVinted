@@ -1,0 +1,172 @@
+"""Bind an iOS task's existing account read/write points to its desktop account."""
+
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import time
+
+from .credentials import TestAccount
+from .desktop_store import DesktopReviewRequired, DesktopStore, _dpapi
+
+
+@dataclass
+class AccountBinding:
+    store: DesktopStore
+    country: str
+    account_id: int
+    action: str
+    mailbox: dict | None = None
+    vinted_sender: str | None = None
+    verification_requested_at: float | None = None
+
+    @property
+    def slot(self):
+        # Keep the existing action's positive workbook-row validation intact.
+        return self.account_id + 2
+
+    def read(self):
+        return self.store.account(self.account_id, self.country)
+
+    def registration_credential(self):
+        row = self.read()
+        fields = row["fields"]
+        return TestAccount(row["email"], fields.get("shop_email_password", ""), "Desktop account",
+                           datetime.max.replace(tzinfo=timezone.utc), fields.get("recovery_email", ""),
+                           fields.get("two_factor_auth", ""), self.slot)
+
+    def checkpoint_path(self, slot: int):
+        self.require_slot(slot)
+        return (self.store.path.parent / "checkpoints" / self.action /
+                f"account-{self.account_id}.json")
+
+    def require_slot(self, slot):
+        if slot != self.slot:
+            raise DesktopReviewRequired("任务账号与选中的桌面账号不一致")
+
+    def mark_submitted(self):
+        if self.verification_requested_at is None:
+            self.verification_requested_at = time.time()
+        with self.store.connection(write=True) as db:
+            db.execute("""UPDATE accounts SET registration_state='review',shop_status='待复核'
+                          WHERE id=? AND country=? AND registration_state='new'""",
+                       (self.account_id, self.country))
+
+    def record_submission(self):
+        occurred = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.store.connection(write=True) as db:
+            db.execute("""UPDATE accounts SET registration_ui_submitted_at=?
+                          WHERE id=? AND country=? AND registration_state='review'
+                          AND registration_ui_submitted_at IS NULL""",
+                       (occurred, self.account_id, self.country))
+
+    def read_code(self, email):
+        from .desktop_mail import desktop_code
+        account = self.read()
+        if email and email.strip().casefold() == account["email"]:
+            return desktop_code(self.mailbox, email, self.vinted_sender, self.code_requested_at(),
+                                account["fields"])
+        raise DesktopReviewRequired("验证码邮箱和当前桌面账号不匹配")
+
+    def code_requested_at(self):
+        if self.verification_requested_at is not None:
+            return self.verification_requested_at
+        account = self.read()
+        submitted = account["email_code_requested_at"] or account["registration_ui_submitted_at"]
+        return datetime.fromisoformat(submitted.replace("Z", "+00:00")).timestamp() if submitted else None
+
+    def mark_code_resent(self):
+        self.verification_requested_at = time.time()
+        with self.store.connection(write=True) as db:
+            db.execute("""UPDATE accounts SET email_code_requested_at=?
+                          WHERE id=? AND country=? AND registration_state='review'""",
+                       (datetime.fromtimestamp(self.verification_requested_at, timezone.utc).isoformat(),
+                        self.account_id, self.country))
+
+    def complete_at_phone_gate(self, slot, username):
+        self.require_slot(slot)
+        if not username or not username.strip():
+            raise DesktopReviewRequired("手机号验证页缺少已绑定的店铺名检查点")
+        with self.store.connection(write=True) as db:
+            row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?",
+                             (self.account_id, self.country)).fetchone()
+            if (row is None or row["registration_state"] != "review"
+                    or not row["registration_ui_submitted_at"]
+                    or row["shop_name"] not in (None, username)):
+                raise DesktopReviewRequired("手机号验证页的账号状态与本次注册不一致")
+            if db.execute("""SELECT 1 FROM accounts WHERE country=? AND id<>? AND shop_name=?""",
+                          (self.country, self.account_id, username)).fetchone():
+                raise DesktopReviewRequired("店铺名已关联到其他账号")
+            db.execute("""UPDATE accounts SET shop_name=?,registration_state='confirmed',
+                          shop_status='待验证手机号',email_verified_at=COALESCE(email_verified_at,?)
+                          WHERE id=? AND country=?""",
+                       (username, datetime.now(timezone.utc).isoformat(), self.account_id, self.country))
+            self.store.schedule_wallet_reviews(db, self.account_id)
+        return {"verified": True, "store_name_cell": f"账号 {self.account_id} 店铺名",
+                "shop_status": "待验证手机号"}
+
+    def update(self, slot, *, store_name, store_password, expected_store_password,
+               device_number, expected_device_number):
+        self.require_slot(slot)
+        label = f"账号 {self.account_id}"
+        result = {"verified": True}
+        with self.store.connection(write=True) as db:
+            row = db.execute("SELECT * FROM accounts WHERE id=? AND country=?",
+                             (self.account_id, self.country)).fetchone()
+            if row is None:
+                raise DesktopReviewRequired("写回时找不到已绑定的桌面账号")
+            if store_name is not None:
+                if row["shop_name"] not in (None, store_name):
+                    raise DesktopReviewRequired("桌面账号已记录不同的店铺名")
+                db.execute("""UPDATE accounts SET shop_name=?,shop_status='已注册',
+                              registration_state='confirmed' WHERE id=?""", (store_name, self.account_id))
+                self.store.schedule_wallet_reviews(db, self.account_id)
+                result["store_name_cell"] = f"{label} 店铺名"
+            if store_password is not None:
+                credentials = json.loads(_dpapi(row["credentials"], decrypt=True))
+                if credentials.get("shop_password", "") != expected_store_password:
+                    raise DesktopReviewRequired("桌面账号的店铺密码已发生变化")
+                credentials["shop_password"] = store_password
+                db.execute("UPDATE accounts SET credentials=? WHERE id=?",
+                           (_dpapi(json.dumps(credentials).encode()), self.account_id))
+                result["password_cell"] = f"{label} 店铺密码"
+            if device_number is not None:
+                if (row["device_number"] or "") != expected_device_number:
+                    raise DesktopReviewRequired("桌面账号的 AD/手机编号已发生变化")
+                if db.execute("SELECT 1 FROM accounts WHERE device_number=? AND id<>?",
+                              (device_number, self.account_id)).fetchone():
+                    raise DesktopReviewRequired("AD/手机编号已分配给其他账号")
+                db.execute("UPDATE accounts SET device_number=? WHERE id=?", (device_number, self.account_id))
+                result["device_number_cell"] = f"{label} AD/手机编号"
+        return result
+
+    def password_rows(self, resources):
+        """Return the account and preceding assigned numbers through the action's row interface."""
+        account = self.read()
+        column = resources.tencent_device_number_column
+        with self.store.connection() as db:
+            previous = db.execute("""SELECT id,device_number FROM accounts WHERE country=? AND id<?
+                                     AND device_number IS NOT NULL ORDER BY id DESC LIMIT 1""",
+                                  (self.country, self.account_id)).fetchone()
+        rows = {
+            resources.tencent_first_data_row - 1: {column: resources.tencent_device_number_field},
+            self.slot: {column: account["device_number"] or "",
+                        resources.tencent_store_name_column: account["shop_name"] or "",
+                        resources.tencent_store_password_column: account["fields"].get("shop_password", "")},
+        }
+        if previous:
+            rows[previous["id"] + 2] = {column: previous["device_number"]}
+        return rows
+
+
+active_account: ContextVar[AccountBinding | None] = ContextVar("desktop_account", default=None)
+
+
+def mark_registration_attempt():
+    if binding := active_account.get():
+        binding.mark_submitted()
+
+
+def record_registration_submission():
+    if binding := active_account.get():
+        binding.record_submission()

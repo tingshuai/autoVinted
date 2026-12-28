@@ -65,6 +65,11 @@
     ],
     "extraResources": [
       {
+        "from": "ios_automation",
+        "to": "ios-automation",
+        "filter": ["**/*", "!**/__pycache__/**", "!vinted_automation/native/**"]
+      },
+      {
         "from": "scripts/ios-usb-inventory.py",
         "to": "ios-usb-inventory.py"
       },

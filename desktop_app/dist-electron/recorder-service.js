@@ -84,6 +84,9 @@ export class RecorderService {
             this.requests--;
         }
     }
+    connection() {
+        return this.start();
+    }
     async send(method, route, value) {
         const { url, key } = await this.start();
         let response;
