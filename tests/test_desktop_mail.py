@@ -118,7 +118,7 @@ class DesktopMailboxTests(unittest.TestCase):
             '<App><StaticText label="Add a phone number to secure your account"/>'
             '<Button label="Verify email"/></App>'))
 
-    def test_resend_opens_help_then_clicks_actual_resend_button(self):
+    def test_resend_returns_to_code_page_without_navigating_back_to_signup(self):
         run, client = MagicMock(), MagicMock()
         client.find.side_effect = [WDAError("No resend button on code page"),
                                    "help-link", "resend-button"]
@@ -127,7 +127,7 @@ class DesktopMailboxTests(unittest.TestCase):
             request_new_vinted_email_code(run, client, action_id="vinted.google_register")
         self.assertEqual([call.args[0] for call in client.click.call_args_list],
                          ["help-link", "resend-button"])
-        client.back.assert_called_once()
+        client.back.assert_not_called()
         self.assertTrue(run.record_evidence.call_args.args[1]["verification_page_restored"])
 
     def test_empty_first_lookup_requests_one_new_code_then_submits(self):

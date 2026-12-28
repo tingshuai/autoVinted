@@ -671,11 +671,11 @@ def _human_verification_visible(client: WDAClient, source: str) -> bool:
     return bool(_google_vision_page_flags(client).get("captcha_visible"))
 
 
-def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_id: str) -> None:
+def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_id: str) -> bool:
     """Resolve the visible challenge before checking for email verification."""
     from .human_verification import challenge_visible, resolve_human_verification
     if not challenge_visible(client, source):
-        return
+        return False
     with run.step("Pause at Vinted human verification", target="Vinted human verification",
                   metadata={"action_id": action_id, "page_text_recorded": False,
                             "challenge_answer_recorded": False}) as step_id:
@@ -690,15 +690,55 @@ def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_i
             "reason": result.get("reason"),
         })
     if result.get("cleared"):
-        return
+        return True
     if result.get("reason") == "human_action_required":
         raise HumanRequired("Complete Vinted's human verification on the iPhone, then resume this registration",
                             page="Vinted human verification",
                             options=["complete_on_device_then_resume_registration"])
     if result.get("reason") == "slider_not_visible" and not challenge_visible(client):
-        return
+        return True
     raise HumanRequired("Vinted human verification was not cleared after slider and audio attempts",
                         page="Vinted CAPTCHA", options=["review_live_verification_page"])
+
+
+def _wait_for_post_slider_email_page(run, client: WDAClient, *, action_id: str) -> str:
+    """Allow the native email screen to render after the slider WebView closes."""
+    with run.step("Wait for Vinted's email page after the slider",
+                  target="Vinted post-challenge transition",
+                  metadata={"action_id": action_id}) as step:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            source = client.source()
+            if email_verification_visible(client, source):
+                run.record_evidence(step, {"email_verification_visible": True,
+                                           "challenge_transition_confirmed": True})
+                return source
+            if phone_registration_gate_visible(source):
+                run.record_evidence(step, {"phone_gate_visible": True,
+                                           "challenge_transition_confirmed": True})
+                return source
+            time.sleep(.75)
+        raise HumanRequired("Vinted did not expose the email page after the slider cleared",
+                            page="Vinted post-challenge transition",
+                            options=["review_current_registration_page"])
+
+
+def _wait_for_post_email_phone_gate(run, client: WDAClient, *, action_id: str) -> str:
+    """Wait for the native phone screen after the code form closes."""
+    with run.step("Wait for Vinted's phone page after email verification",
+                  target="Vinted post-email transition",
+                  metadata={"action_id": action_id}) as step:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            source = client.source()
+            if phone_registration_gate_visible(source):
+                run.record_evidence(step, {"phone_gate_visible": True,
+                                           "email_verification_transition_confirmed": True})
+                return source
+            time.sleep(.75)
+        raise HumanRequired("Vinted did not expose the phone page after email verification",
+                            page="Vinted post-email transition",
+                            options=["review_current_registration_page"])
 
 
 def _is_google_auth_surface(client: WDAClient, source: str) -> bool:
@@ -1838,8 +1878,10 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
         if email_verification_visible(client, source):
             verify_with_mailbox_code(run, client, account_email=account_email,
                                      supplied_code=mailbox_code, action_id=action_id)
-            source = client.source()
-        _stop_at_human_verification(run, client, source, action_id=action_id)
+            source = _wait_for_post_email_phone_gate(run, client, action_id=action_id)
+        cleared_challenge = _stop_at_human_verification(run, client, source, action_id=action_id)
+        if cleared_challenge and account_email and not _google_mailbox(account_email):
+            source = _wait_for_post_slider_email_page(run, client, action_id=action_id)
         integrated_signup = _is_vinted_username_form(source)
         if (not integrated_signup and not _is_google_auth_surface(client, source)
                 and any(term in source.lower() for term in (
@@ -1868,6 +1910,12 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
             run.record_evidence(step_id, {"username_form_present": False,
                                           "page_category": "not_username_form"})
 
+    phone_result = _complete_at_phone_registration_gate(
+        run, source, action_id, account_row=account_row, account_email=account_email,
+        registered_username=suggested_username)
+    if phone_result:
+        return phone_result
+
     # Google OAuth has no Vinted password at signup; the email/password route
     # already created it as part of the registration form. Task 3 never changes
     # a password after account creation.
@@ -1892,8 +1940,16 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
             _stop_at_email_checkpoint(run, client, action_id)
             verify_with_mailbox_code(run, client, account_email=account_email,
                                      supplied_code=mailbox_code, action_id=action_id)
-            source = client.source()
-        _stop_at_human_verification(run, client, source, action_id=action_id)
+            source = _wait_for_post_email_phone_gate(run, client, action_id=action_id)
+            phone_result = _complete_at_phone_registration_gate(
+                run, source, action_id, account_row=account_row, account_email=account_email,
+                registered_username=suggested_username)
+            if phone_result:
+                return phone_result
+        cleared_challenge = _stop_at_human_verification(run, client, source, action_id=action_id)
+        if cleared_challenge and account_email and not _google_mailbox(account_email):
+            _wait_for_post_slider_email_page(run, client, action_id=action_id)
+            continue
         lower = source.lower()
         if (not _is_google_auth_surface(client, source) and any(term in lower for term in (
                 "terms of service", "terms and conditions", "agree to the terms",
@@ -2460,12 +2516,18 @@ def run(run, client: WDAClient, *, account_index: int = 1, account=None,
             _stop_at_email_checkpoint(run, client, action_id)
             verify_with_mailbox_code(run, client, account_email=account.email,
                                      supplied_code=mailbox_code, action_id=action_id)
+            phone_source = _wait_for_post_email_phone_gate(run, client, action_id=action_id)
             username = _load_task3_username_checkpoint(
                 account_row=account.sheet_row, account_email=account.email)
             if not username:
                 raise HumanRequired("The saved Vinted username does not match the selected workbook account",
                                     page="Vinted registration resume",
                                     options=["review_selected_workbook_row"])
+            phone_result = _complete_at_phone_registration_gate(
+                run, phone_source, action_id, account_row=account.sheet_row,
+                account_email=account.email, registered_username=username)
+            if phone_result:
+                return phone_result
             return _complete_vinted_registration(
                 run, client, store_password=store_password,
                 account_index=target_account_index, account_row=account.sheet_row,

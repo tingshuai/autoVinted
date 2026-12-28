@@ -10,6 +10,8 @@ from vinted_automation.actions.google_signup import (
     HumanRequired,
     _complete_vinted_registration,
     _stop_at_human_verification,
+    _wait_for_post_slider_email_page,
+    _wait_for_post_email_phone_gate,
     _complete_at_phone_registration_gate,
     _find_vinted_form_control,
     _google_mailbox,
@@ -44,8 +46,58 @@ class Task3RegistrationRouteTests(unittest.TestCase):
         with patch("vinted_automation.actions.human_verification.challenge_visible", return_value=True), \
              patch("vinted_automation.actions.human_verification.resolve_human_verification",
                    return_value={"cleared": True, "mode": "slider", "attempts": 1}) as resolve:
-            _stop_at_human_verification(MagicMock(), client, "", action_id="vinted.google_register")
+            cleared = _stop_at_human_verification(MagicMock(), client, "", action_id="vinted.google_register")
+        self.assertTrue(cleared)
         resolve.assert_called_once_with(client)
+
+    def test_post_slider_transition_waits_for_native_email_page(self):
+        run, client = MagicMock(), MagicMock()
+        client.source.side_effect = ["stale slider", "rendered email page"]
+        with patch("vinted_automation.actions.google_signup.email_verification_visible",
+                   side_effect=[False, True]) as visible, patch(
+                   "vinted_automation.actions.google_signup.phone_registration_gate_visible",
+                   return_value=False), patch("vinted_automation.actions.google_signup.time.sleep"):
+            source = _wait_for_post_slider_email_page(run, client,
+                                                      action_id="vinted.google_register")
+        self.assertEqual(source, "rendered email page")
+        self.assertEqual(visible.call_count, 2)
+        self.assertTrue(run.record_evidence.call_args.args[1]["challenge_transition_confirmed"])
+
+    def test_post_email_transition_waits_for_native_phone_gate(self):
+        run, client = MagicMock(), MagicMock()
+        client.source.side_effect = ["code form closed", "rendered phone page"]
+        with patch("vinted_automation.actions.google_signup.phone_registration_gate_visible",
+                   side_effect=[False, True]) as visible, patch(
+                   "vinted_automation.actions.google_signup.time.sleep"):
+            source = _wait_for_post_email_phone_gate(run, client,
+                                                     action_id="vinted.google_register")
+        self.assertEqual(source, "rendered phone page")
+        self.assertEqual(visible.call_count, 2)
+        self.assertTrue(run.record_evidence.call_args.args[1]["email_verification_transition_confirmed"])
+
+    def test_registration_commits_the_phone_gate_returned_by_post_email_wait(self):
+        run, client = MagicMock(), MagicMock()
+        client.source.return_value = "email page"
+        expected = {"result": "email_verified_phone_pending"}
+        with patch("vinted_automation.actions.google_signup.phone_registration_gate_visible",
+                   return_value=False), patch(
+                   "vinted_automation.actions.google_signup.email_verification_visible",
+                   return_value=True), patch(
+                   "vinted_automation.actions.google_signup.verify_with_mailbox_code"), patch(
+                   "vinted_automation.actions.google_signup._wait_for_post_email_phone_gate",
+                   return_value="phone page"), patch(
+                   "vinted_automation.actions.google_signup._stop_at_human_verification",
+                   return_value=False), patch(
+                   "vinted_automation.actions.google_signup._is_google_auth_surface",
+                   return_value=False), patch(
+                   "vinted_automation.actions.google_signup._complete_at_phone_registration_gate",
+                   side_effect=[None, expected]) as complete:
+            result = _complete_vinted_registration(
+                run, client, store_password=None, account_index=1,
+                action_id="vinted.google_register", account_row=3,
+                account_email="owner@outlook.com", registered_username="fixture-shop")
+        self.assertEqual(result, expected)
+        self.assertEqual(complete.call_args.args[1], "phone page")
 
     def test_acceptance_stops_before_retrieving_or_submitting_email_code(self):
         client = MagicMock()

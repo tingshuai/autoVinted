@@ -182,6 +182,14 @@ def _execute_phone_job(store, job, country, mailbox, *, use_desktop_refresh=Fals
     account = binding.registration_credential() if binding and action in REGISTRATION_ACTIONS else None
     if account is not None and not account.password:
         raise DesktopReviewRequired("所选账号没有可用于当前注册入口的邮箱密码")
+    if action == "vinted.google_register" and account is not None:
+        domain = account.email.rsplit("@", 1)[-1].strip().casefold()
+        if domain not in {"gmail.com", "googlemail.com"}:
+            from .desktop_mail import ENDPOINTS
+            if (not isinstance(mailbox, dict) or mailbox.get("base") not in ENDPOINTS
+                    or not str(mailbox.get("uid") or "").strip()
+                    or not str(mailbox.get("sign") or "").strip()):
+                raise DesktopReviewRequired("心蓝邮箱连接未就绪；请先在系统配置连接后再启动注册")
     if action == "vinted.safari_register":
         os.environ["VINTED_SAFARI_SIGNUP_URL"] = f"https://{SITES[country]}/member/signup/select_type"
     if action in {"vinted.google_register", "vinted.password_number"} and country != "GB":

@@ -26,6 +26,7 @@ class WDAAppiumBridgeTests(unittest.TestCase):
         self.assertEqual(caps["appium:webDriverAgentUrl"], "http://127.0.0.1:51876")
         self.assertEqual(caps["appium:bundleId"], "app.id")
         self.assertEqual(caps["appium:shouldTerminateApp"], False)
+        self.assertEqual(caps["appium:newCommandTimeout"], 900)
 
     def test_maps_wda_app_activation_to_appium(self):
         method, path, payload = self.client._translate_appium_request(

@@ -63,9 +63,9 @@ def request_new_vinted_email_code(run, client: WDAClient, *, action_id: str,
                                         page="Vinted email resend",
                                         options=["review_selected_account"])
         client.click(button)
-        time.sleep(5)
-        client.back()
-        deadline = time.monotonic() + 8
+        # The native resend sheet dismisses itself after submission. A Back
+        # here would leave verification and return to Vinted's signup entry.
+        deadline = time.monotonic() + 12
         while time.monotonic() < deadline and not email_verification_visible(client):
             time.sleep(.5)
         if not email_verification_visible(client):

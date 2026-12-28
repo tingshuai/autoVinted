@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from vinted_automation.desktop_account import AccountBinding
-from vinted_automation.desktop_bridge import _inventory, _verify_refresh_link, dispatch
+from vinted_automation.desktop_bridge import _execute_phone_job, _inventory, _verify_refresh_link, dispatch
 from vinted_automation.desktop_store import DesktopReviewRequired, DesktopStore
 from vinted_automation.wda_bootstrap import desktop_device_key
 
@@ -558,6 +558,22 @@ class DesktopStoreTests(unittest.TestCase):
         claimed = self.store.claim(["a" * 24], 100)
         self.assertEqual(claimed["id"], job)
         self.assertEqual(claimed["account_id"], account_id)
+
+    def test_outlook_registration_requires_loaded_mailbox_before_phone_action(self):
+        account_id, = self.archive(["owner@outlook.com"])["ids"]
+        self.link(1)
+        job_id, = self.store.enqueue("GB", "vinted.google_register", [account_id], "a" * 24)
+        job = self.store.claim(["a" * 24], 100)
+        self.assertEqual(job["id"], job_id)
+        phone = {"id": "a" * 24, "udid": "fixture-phone", "ready": True}
+        with patch("vinted_automation.desktop_bridge._inventory", return_value=[phone]), \
+             patch("vinted_automation.runner.execute_action") as execute:
+            with self.assertRaisesRegex(DesktopReviewRequired, "心蓝邮箱连接未就绪"):
+                _execute_phone_job(self.store, job, "GB", None)
+            execute.assert_not_called()
+            _execute_phone_job(self.store, job, "GB", {
+                "base": "https://bsh.bhdata.com:30015/bhmailer", "uid": "fixture", "sign": "fixture"})
+            execute.assert_called_once()
 
     def test_phone_gate_confirms_account_with_pending_phone_status(self):
         account_id, other_id = self.archive(["owner@outlook.com", "other@outlook.com"])["ids"]

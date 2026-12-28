@@ -50,6 +50,8 @@ class WDAClient:
                 "appium:deviceName": caps.get("deviceName", "iPhone 11"),
                 "appium:noReset": True,
                 "appium:webDriverAgentUrl": self.appium_wda_url,
+                # A mailbox sync can wait several minutes for a fresh code.
+                "appium:newCommandTimeout": 900,
             }
             if caps.get("bundleId"):
                 appium_caps["appium:bundleId"] = caps["bundleId"]
