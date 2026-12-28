@@ -30,6 +30,7 @@ import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicRev
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
+import { getIosDevices } from './ios-devices.js';
 import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './network-window-observation.js';
 import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -359,6 +360,11 @@ let databaseSetup: Promise<void> | undefined;
 function ensureDatabase() {
   databaseSetup ??= (remoteDatabase ? (async () => {
     await remoteDatabase.ping();
+    const schema = await database.query(`SELECT count(*)::int AS guards FROM pg_trigger
+      WHERE tgenabled IN ('O','A') AND (tgrelid,tgname) IN
+      (('email_accounts'::regclass,'desktop_account_route_guard'),
+       ('desktop_network_windows'::regclass,'desktop_bit_route_guard'))`);
+    if (schema.rows[0]?.guards !== 2) throw new Error('线上账号路线保护尚未就绪，请先安装数据库迁移 006');
     if (process.env.AUTOVINTED_ACCEPTANCE_MODE !== '1') await recoverAutoAppeals(database, deviceId);
   })() : initializeDatabase()).then(async () => {
     for (const row of await updateQueue.restore(database, deviceId)) {
@@ -388,6 +394,12 @@ async function initializeDatabase() {
     await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"待验证手机号"') WHERE fields->'shop_status'->>'value'='待验手机'`);
     await migrateCountries(client, { refreshUrl: '', socks5: '' });
     await initializeNetworkConfig(client);
+    const {rows: [schema]} = await client.query(
+      "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='email_accounts'::regclass AND tgname='desktop_account_route_guard') AS ready");
+    if (!schema.ready) {
+      const migration = path.join(app.getAppPath(), '..', 'online_service', 'migrations', '006_account_routes.sql');
+      await client.query(await fs.promises.readFile(migration, 'utf8'));
+    }
     await client.query(`CREATE TABLE IF NOT EXISTS desktop_update_queues (
       device_id TEXT NOT NULL, country_code TEXT NOT NULL REFERENCES countries(code), checkpoint UUID NOT NULL,
       account_ids JSONB NOT NULL CHECK (jsonb_typeof(account_ids)='array'), PRIMARY KEY(device_id,country_code))`);
@@ -933,6 +945,12 @@ app.whenReady().then(async () => {
   setInterval(tickBanReviews, 5000).unref();
 });
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
+ipcMain.handle('ios-devices:list', event => {
+  if (!isTrustedSender(event) || (remoteDatabase && !remoteDatabase.authenticated)) {
+    throw new Error('请登录桌面端后查看本机设备。');
+  }
+  return getIosDevices();
+});
 ipcMain.handle('windows-clients:pick', (_event, client: WindowsClient) => {
   updateDrain.assertOpen();
   return updateDrain.track('选择本机客户端', () => pickWindowsClient(client));
@@ -1028,7 +1046,7 @@ countryHandler('email-accounts:list', async country => {
   pairs.forEach((pair, index) => {
     if (isCompletePair(pair)) configRows.set(networkPairKey(pair), index + 1);
   });
-  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_inventory_confirmed, e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.registration_network_pair_key, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON i.id=e.import_id WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
+  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_inventory_confirmed, e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.registration_route, e.ios_device_udid, e.registration_network_pair_key, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id) WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
   return { imports: result.rows, emails: emails.rows.map(({ registration_network_pair_key: key, ...email }) => ({
     ...email, network_config_row: key ? configRows.get(key) ?? 'missing' : null,
   })) };
@@ -1244,14 +1262,17 @@ countryHandler('worker:restart', () => {
 async function readWorkbenchAccounts(country: string) {
   const {rows}=await database.query(`SELECT e.id,e.enabled,e.fields,e.bitbrowser_window_id,e.bitbrowser_device_id,i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
-    WHERE e.country_code=$1 ORDER BY i.imported_at DESC,e.id`,[country]);
+    WHERE e.country_code=$1 AND (e.registration_route IS NULL OR e.registration_route='bit')
+    ORDER BY i.imported_at DESC,e.id`,[country]);
   return rows;
 }
 
 async function launchAccountTask(country: string, id: string, task: TaskRun, manual: boolean) {
-  const {rows:[account]}=await database.query(`SELECT id,fields,bitbrowser_window_id,bitbrowser_device_id
+  const {rows:[account]}=await database.query(`SELECT id,fields,registration_route,bitbrowser_window_id,bitbrowser_device_id
     FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled`,[country,id]);
   if (!account) throw new Error('邮箱账号不存在或已停用');
+  if (account.registration_route === 'ios') throw new Error('该账号已绑定 iOS 路线');
+  if (account.registration_route === 'review') throw new Error('账号注册路线待核实');
   assertDeviceOwner(account.bitbrowser_device_id, account.bitbrowser_window_id);
   assertRegistrationEligible(account.fields ?? {});
   if (account.bitbrowser_window_id) locks.bind(task.token,id,account.bitbrowser_window_id);

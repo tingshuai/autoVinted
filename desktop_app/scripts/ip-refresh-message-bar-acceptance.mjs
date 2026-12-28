@@ -63,7 +63,7 @@ try {
     { refreshUrl: `${origin}/r/failure`, socks5: `127.0.0.1:${port}`, intervalMinutes: 1 },
   ];
   await page.evaluate(pairs => window.desktop.setNetworkPairs(pairs, 'GB'), pairs);
-  const queue = page.getByRole('button', { name: '启动队列' });
+  const queue = page.getByRole('button', { name: '比特启动' });
   const refreshTab = page.getByRole('tab', { name: /^刷新 IP/ });
   const importTab = page.getByRole('tab', { name: /^导入邮箱/ });
   const refreshPanel = page.getByRole('tabpanel', { name: /^刷新 IP/ });

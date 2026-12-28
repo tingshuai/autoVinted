@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('desktop', {
   resetWindowsClient: (client: WindowsClient) => ipcRenderer.invoke('windows-clients:reset', client),
   onlineStatus: () => ipcRenderer.invoke('online:status'),
   serviceStatus: () => ipcRenderer.invoke('services:status'),
+  getIosDevices: () => ipcRenderer.invoke('ios-devices:list'),
   rememberedLogin: () => ipcRenderer.invoke('online:remembered-login'),
   setRememberLogin: (remember: boolean) => ipcRenderer.invoke('online:set-remember', remember),
   onlineLogin: (username: string, password: string, remember?: boolean) => ipcRenderer.invoke('online:login', username, password, remember),

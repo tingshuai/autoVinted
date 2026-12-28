@@ -9,7 +9,7 @@ try {
   assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.getTitle()), 'AutoVinted');
   assert.ok(await page.getByText('AutoVinted', { exact: true }).count() >= 1);
   assert.equal(await page.locator('img.brand-mark').evaluate(image => image.complete && image.naturalWidth > 0), true);
-  assert.equal(await page.getByRole('button', { name: '启动队列' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: '比特启动' }).count(), 1);
   assert.equal(await page.getByRole('button', { name: '停止调度' }).count(), 1);
   assert.equal(await page.getByRole('button', { name: '导入任务 TXT' }).count(), 0);
   assert.equal(await page.getByText('BITBROWSER DESKTOP / ACCOUNT OPERATIONS').count(), 0);
@@ -29,14 +29,19 @@ try {
       const table = document.querySelector('.accounts-table');
       return {
         heights: controls.map(control => control.height),
-        aligned: actionRows.every(row => row.every(control => Math.abs(control.top - row[0].top) < 1)),
+        aligned: actionRows.every(row => row.every((control, index) => {
+          if (!index) return true;
+          const previous = row[index - 1];
+          if (Math.abs(previous.top - control.top) < 1) return previous.right <= control.left + 1;
+          return previous.bottom <= control.top + 1 && Math.abs(row[0].left - control.left) < 1;
+        })),
         controlsFit: controls.every(control => control.right <= header.getBoundingClientRect().right),
         documentFits: document.documentElement.scrollWidth === document.documentElement.clientWidth &&
           document.documentElement.scrollHeight === document.documentElement.clientHeight,
         stickyHeaders: [...table.querySelectorAll('th')].every(cell => getComputedStyle(cell).position === 'sticky'),
       };
     });
-    assert.deepEqual(layout.heights, [36, 36, 36, 36, 36, 36]);
+    assert.deepEqual(layout.heights, [36, 36, 36, 36, 36, 36, 36]);
     assert.equal(layout.aligned && layout.controlsFit && layout.documentFits && layout.stickyHeaders, true, JSON.stringify(layout));
   }
   assert.equal(await page.getByLabel('工作台').count(), 1);
@@ -61,7 +66,8 @@ try {
   await page.getByRole('combobox', { name: '按店铺状态筛选' }).waitFor();
   await page.getByRole('combobox', { name: '按支付方式筛选' }).waitFor();
   const bindings = await page.evaluate(async () => (await window.desktop.listEmailAccounts()).emails
-    .slice(0, 20).map(account => account.bitbrowser_window_id?.trim() || null));
+    .slice(0, 20).filter(account => account.registration_route === null || account.registration_route === 'bit')
+    .map(account => account.bitbrowser_window_id?.trim() || null));
   const openButtons = page.getByRole('button', { name: '打开', exact: true });
   assert.equal(await openButtons.count(), bindings.length);
   for (const [index, binding] of bindings.entries()) {
@@ -110,7 +116,7 @@ try {
       { route: '/browser/open', body: { id: bindings[boundIndex] } },
     ]);
   }
-  assert.equal(await page.getByRole('button', { name: '启动', exact: true }).count(), await mailTable.getByLabel(/店铺状态/).count());
+  assert.equal(await page.getByRole('button', { name: '启动', exact: true }).count(), bindings.length);
   assert.equal(await page.getByRole('button', { name: '导入 TXT' }).count(), 1);
   const fileSelector = page.getByRole('combobox', { name: '选择导入文件' });
   await fileSelector.click();

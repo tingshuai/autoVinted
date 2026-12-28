@@ -18,6 +18,8 @@ This transport is for one authorized operator sharing a single business database
 
 ## Server setup
 
+Before deploying the bit/iOS branch, use the migration role to apply the [account route migration](migrations/006_account_routes.sql) to the business database in one transaction (`psql -X --single-transaction -v ON_ERROR_STOP=1 -f migrations/006_account_routes.sql`). Review counts by `registration_route` and keep ambiguous historical rows marked `review` until their ownership can be verified. Clients check for both database guards after online login.
+
 Before enabling the first Windows self-update feed, apply [the pending queue migration](migrations/005_update_pending_queue.sql) to the business database and reapply the business table grants below. The client saves each device's pending account IDs by country, verifies them before restarting, then restores them after login. A queue checkpoint failure is shown in the old client and postpones installation.
 
 Set `ONLINE_MIGRATION_DATABASE_URL` only for `npm run migrate` and `npm run create-user -- USERNAME /protected/password-file`. Keep the password file mode 0600 and delete it after creating the user. The running service requires `ONLINE_AUTH_DATABASE_URL` and `ONLINE_BUSINESS_DATABASE_URL` with distinct restricted roles. Set `ONLINE_SERVICE_PORT` if 17875 is unavailable. Install dependencies with a package cache outside the system drive on Windows.

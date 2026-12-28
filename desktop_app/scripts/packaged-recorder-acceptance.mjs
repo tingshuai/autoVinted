@@ -256,7 +256,7 @@ try {
     assert.ok(prior.accounts.every(account => account.status === '待验证手机号' && account.registered === 'true'));
     await verifyRecovery(page, bitPort, 0);
   } else {
-    const start = page.getByRole('button', { name: '启动队列', exact: true });
+    const start = page.getByRole('button', { name: '比特启动', exact: true });
     await page.evaluate(pairs => window.desktop.setNetworkPairs(pairs, 'GB'), ['a', 'b'].map(suffix => ({
       refreshUrl: `http://127.0.0.1:${bitPort}/r/recorder-${suffix}`, socks5: `127.0.0.1:${socksPort}`, intervalMinutes: 1,
     })));

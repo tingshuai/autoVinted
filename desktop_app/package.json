@@ -65,6 +65,10 @@
     ],
     "extraResources": [
       {
+        "from": "scripts/ios-usb-inventory.py",
+        "to": "ios-usb-inventory.py"
+      },
+      {
         "from": "../db",
         "to": "recorder",
         "filter": ["local_service.py", "schema.sql"]

@@ -176,7 +176,7 @@ try {
     SELECT $1,'registered-'||n||'@example.invalid','GB','{"shop_status":{"value":"已注册"}}'::jsonb
     FROM generate_series(1,18) n`,[batch]);
   await page.evaluate(pairs=>window.desktop.setNetworkPairs(pairs,'GB'),['a','b'].map((suffix,i)=>({refreshUrl:base+'/r/queue-fixture-'+suffix,socks5:'127.0.0.1:'+(28080+i),intervalMinutes:1})));
-  const start=page.getByRole('button',{name:'启动队列',exact:true}), stop=page.getByRole('button',{name:'停止调度',exact:true});
+  const start=page.getByRole('button',{name:'比特启动',exact:true}), stop=page.getByRole('button',{name:'停止调度',exact:true});
   await page.getByRole('button', { name: '展开消息栏' }).click();
   await page.getByRole('tab', { name: /^刷新 IP/ }).click();
   const refreshRows = page.getByRole('tabpanel', { name: /^刷新 IP/ }).locator('article');
@@ -255,7 +255,7 @@ try {
     assert.equal(opened.length,0);
     await page.getByRole('button',{name:'清空队列',exact:true}).click();
     await expect(tasks).toHaveCount(1);
-    await expect(tasks.first()).toContainText('启动队列或从邮箱账号启动单个任务');
+    await expect(tasks.first()).toContainText('从「比特启动」或邮箱账号启动任务');
     await expect(page.locator('.task-account-id')).toHaveCount(0);
     await expect(page.getByRole('button',{name:'清空队列',exact:true})).toBeDisabled();
     assert.deepEqual((await page.evaluate(()=>window.desktop.getCountryEvents('GB')))

@@ -219,6 +219,7 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
 .mail-copy-value, .refresh-link { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 .mail-copy-value { display: block; max-width: 100%; overflow: hidden; padding: 0; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 .mail-copy-value:hover { text-decoration: underline; }
+.mail-copy-value.mail-device-id { max-width: 13rem; font-family: Consolas, monospace; font-size: 13px; }
 .mail-copy-value:focus-visible, .refresh-link:focus-visible { outline: 2px solid #326b9a; outline-offset: -2px; }
 .refresh-link { display: inline-grid; width: 32px; height: 32px; padding: 0; place-items: center; border-radius: 6px; color: #326b9a; vertical-align: middle; }
 .refresh-link:hover { background: #edf4fa; }

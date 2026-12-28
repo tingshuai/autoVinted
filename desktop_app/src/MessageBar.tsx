@@ -4,6 +4,8 @@ import { Activity, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Cir
 import type { ImportStepStatus } from '../src-electron/import-progress';
 import type { RefreshEvent } from '../src-electron/ip-refresh';
 import type { RefreshPair } from '../src-electron/network-pair-types';
+import type { IosDeviceInventory } from '../src-electron/ios-devices';
+import { IosDevices } from './IosDevices';
 import './MessageBar.css';
 
 export type SystemMessage = {
@@ -19,7 +21,7 @@ export type SystemMessage = {
 };
 
 export type Dock = 'left' | 'right' | 'bottom';
-export type MessageTab = 'ip-refresh' | 'email-import';
+export type MessageTab = 'ip-refresh' | 'email-import' | 'ios-devices';
 const docks = [
   { id: 'left', label: '停靠到左侧', icon: PanelLeft },
   { id: 'right', label: '停靠到右侧', icon: PanelRight },
@@ -34,10 +36,11 @@ const stepVisuals = {
   skipped: { label: '已跳过', icon: Minus },
 };
 
-export function MessageBar({ messages, refreshPairs, refreshError, tab, onTab, dock, expanded, onDock, onToggle }: {
+export function MessageBar({ messages, refreshPairs, refreshError, iosInventory, tab, onTab, dock, expanded, onDock, onToggle }: {
   messages: SystemMessage[];
   refreshPairs?: RefreshPair[];
   refreshError?: string;
+  iosInventory?: IosDeviceInventory;
   tab: MessageTab;
   onTab: (tab: MessageTab) => void;
   dock: Dock;
@@ -117,10 +120,11 @@ export function MessageBar({ messages, refreshPairs, refreshError, tab, onTab, d
       </div>}
     </header>
     <div id="message-content" className="message-content" hidden={!expanded}>
-      <Tabs className="message-tabs" value={tab} onChange={value => { if (value === 'ip-refresh' || value === 'email-import') onTab(value); }}>
+      <Tabs className="message-tabs" value={tab} onChange={value => { if (value === 'ip-refresh' || value === 'email-import' || value === 'ios-devices') onTab(value); }}>
         <Tabs.List className="message-tab-list" aria-label="消息类型">
           <Tabs.Tab className="message-tab" value="ip-refresh">刷新 IP<TabIndicators count={refreshCount} failed={refreshFailed} /></Tabs.Tab>
           <Tabs.Tab className="message-tab" value="email-import">导入邮箱<TabIndicators count={importCount} failed={importFailed} /></Tabs.Tab>
+          <Tabs.Tab className="message-tab" value="ios-devices">iOS 设备</Tabs.Tab>
         </Tabs.List>
         <Tabs.Panel value="ip-refresh" className="message-tab-panel">
           <div className="refresh-list" aria-label="刷新 IP 配置列表">
@@ -131,6 +135,9 @@ export function MessageBar({ messages, refreshPairs, refreshError, tab, onTab, d
         </Tabs.Panel>
         <Tabs.Panel value="email-import" className="message-tab-panel">
           <ImportMessages messages={messages} />
+        </Tabs.Panel>
+        <Tabs.Panel value="ios-devices" className="message-tab-panel">
+          <IosDevices inventory={iosInventory} />
         </Tabs.Panel>
       </Tabs>
     </div>
