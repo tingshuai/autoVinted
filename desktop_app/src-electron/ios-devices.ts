@@ -4,6 +4,12 @@ import { promisify } from 'node:util';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
 
 export type IosDevice = { udid: string; name: string; osVersion: string | null; productType: string | null };
+export type IosInspectionReceipt = IosDevice & {
+  id: string;
+  checkedAt: string;
+  status: 'passed' | 'failed';
+  detail: string;
+};
 export type IosDeviceInventory = {
   status: 'ok' | 'unavailable';
   devices: IosDevice[];

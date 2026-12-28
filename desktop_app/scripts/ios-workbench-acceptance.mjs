@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,6 +16,8 @@ const udid = '00000000-0000000000000001';
 let created = false;
 let app;
 let fixture;
+let inspectedReceipt;
+const inspectKnownDevice = process.argv.includes('--inspect-known-device');
 
 async function openDesktop() {
   app = await electron.launch({ executablePath: electronPath, args: ['--user-data-dir=' + profile, '.'],
@@ -55,6 +57,28 @@ try {
   } else {
     console.log('USB enumeration unavailable:', snapshot.detail);
   }
+  if (inspectKnownDevice) {
+    // Historical iOS Recorder runs store a truncated hash of the paired device's UDID.
+    const expected = process.env.AUTOVINTED_ACCEPTANCE_DEVICE_KEY;
+    assert.match(expected || '', /^[a-f0-9]{24}$/, 'Missing previous Recorder device key');
+    const matches = snapshot.devices.filter(device =>
+      createHash('sha256').update(device.udid.toLowerCase()).digest('hex').slice(0, 24) === expected);
+    assert.equal(matches.length, 1, 'Previously verified iPhone is not present');
+    const [device] = matches;
+    assert.equal(device.productType, 'iPhone12,1', 'Unexpected hardware model');
+    const panel = page.getByRole('tabpanel', { name: 'iOS 设备' });
+    const entry = panel.getByRole('listitem').filter({ hasText: device.udid });
+    await entry.getByRole('button', { name: '核验 USB 连接', exact: true }).click();
+    await panel.getByRole('region', { name: 'USB 核验回执' }).getByText('已通过', { exact: true }).waitFor();
+    inspectedReceipt = await page.evaluate(() => window.desktop.readLastIosInspection());
+    assert.equal(inspectedReceipt.status, 'passed');
+    assert.equal(inspectedReceipt.udid.toLowerCase(), device.udid.toLowerCase());
+    assert.equal(inspectedReceipt.productType, device.productType);
+    assert.equal(inspectedReceipt.osVersion, device.osVersion);
+    await panel.getByText(inspectedReceipt.id, { exact: false }).waitFor();
+    console.log('USB inspection: historical device matched,', device.productType, device.osVersion,
+      'Recorder run', inspectedReceipt.id);
+  }
   await page.getByLabel('邮箱账号', { exact: true }).click();
   const row = page.locator('tbody tr').filter({ hasText: email });
   await row.getByText('iOS', { exact: true }).waitFor();
@@ -71,6 +95,14 @@ try {
   assert.equal(String(result.emails[0].id), String(id));
   assert.equal(result.emails[0].registration_route, 'ios');
   assert.equal(result.emails[0].ios_device_udid, udid);
+  if (inspectedReceipt) {
+    await page.getByRole('button', { name: 'iOS 启动', exact: true }).click();
+    const panel = page.getByRole('tabpanel', { name: 'iOS 设备' });
+    await panel.getByRole('button', { name: '读取最近核验', exact: true }).click();
+    await panel.getByText(inspectedReceipt.id, { exact: false }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.desktop.readLastIosInspection()), inspectedReceipt);
+    console.log('Workbench read the same receipt after full app restart.');
+  }
   console.log('Electron/IPC/PostgreSQL: route, device identifier, queue exclusion and restart readback passed.');
 } finally {
   try {

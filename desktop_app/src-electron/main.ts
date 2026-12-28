@@ -31,6 +31,7 @@ import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAut
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
 import { getIosDevices } from './ios-devices.js';
+import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './network-window-observation.js';
 import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -945,11 +946,25 @@ app.whenReady().then(async () => {
   setInterval(tickBanReviews, 5000).unref();
 });
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
-ipcMain.handle('ios-devices:list', event => {
+const iosInspection = new IosInspection(recorder, getIosDevices);
+function requireDeviceAccess(event: Electron.IpcMainInvokeEvent) {
   if (!isTrustedSender(event) || (remoteDatabase && !remoteDatabase.authenticated)) {
     throw new Error('请登录桌面端后查看本机设备。');
   }
+}
+ipcMain.handle('ios-devices:list', event => {
+  requireDeviceAccess(event);
   return getIosDevices();
+});
+ipcMain.handle('ios-devices:inspect', (event, udid: string) => {
+  requireDeviceAccess(event);
+  if (shuttingDown) throw new Error('桌面端正在退出。');
+  updateDrain.assertOpen();
+  return updateDrain.track('记录 USB 设备核验', () => iosInspection.inspect(udid));
+});
+ipcMain.handle('ios-devices:last-inspection', event => {
+  requireDeviceAccess(event);
+  return iosInspection.last();
 });
 ipcMain.handle('windows-clients:pick', (_event, client: WindowsClient) => {
   updateDrain.assertOpen();
@@ -1519,7 +1534,7 @@ app.on('before-quit', event => {
   if (tray && !tray.isDestroyed()) tray.destroy();
   tray = null;
   void (async () => {
-    try { await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
+    try { await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
     finally { await recorder.stop(); await database.end(); }
   })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });
 });

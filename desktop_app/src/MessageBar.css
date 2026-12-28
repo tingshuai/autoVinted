@@ -103,6 +103,15 @@
 .ios-device-list strong, .ios-device-id code { overflow-wrap: anywhere; }
 .ios-device-id { grid-column: 1 / -1; }
 .ios-device-id code { font-size: 13px; user-select: all; }
+.ios-inspection-button { justify-self: start; margin-top: 5px; padding: 5px 9px; border: 1px solid #becfc2; background: white; border-radius: 5px; cursor: pointer; }
+.ios-inspection-button:disabled { opacity: .65; cursor: wait; }
+.ios-inspection-error { color: #983731; overflow-wrap: anywhere; }
+.ios-inspection-receipt { margin-top: 12px; padding: 10px; background: #eef3ee; border-radius: 6px; overflow-wrap: anywhere; }
+.ios-inspection-receipt .message-status { margin-inline-start: 8px; }
+.ios-inspection-receipt dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; margin: 8px 0; }
+.ios-inspection-receipt dt { color: #52685b; }
+.ios-inspection-receipt dd, .ios-inspection-receipt p { margin: 0; }
+.ios-inspection-receipt code { font-size: 13px; user-select: all; }
 .message-import-panel { display: flex; height: 100%; min-height: 0; flex-direction: column; }
 .message-list { flex: 0 0 auto; max-height: 31%; overflow: auto; padding: 8px; border-bottom: 1px solid var(--message-border); }
 .message-choice {

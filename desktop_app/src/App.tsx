@@ -7,7 +7,7 @@ import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { emailImportExtensions, emailImportFileType, EmailImportFormatError, validateEmailImport } from '../src-electron/email-import-format';
 import { importSteps, type ImportProgress, type ImportResult, type XinlanConnection } from '../src-electron/import-progress';
 import { MessageBar, type Dock, type MessageTab, type SystemMessage } from './MessageBar';
-import type { IosDeviceInventory } from '../src-electron/ios-devices';
+import type { IosDeviceInventory, IosInspectionReceipt } from '../src-electron/ios-devices';
 import { iosConnectionSummary, useIosDevices } from './IosDevices';
 import { VersionBar } from './VersionBar';
 import type { UpdateBridge } from '../src-electron/update-types';
@@ -100,6 +100,8 @@ declare global {
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
       getIosDevices: () => Promise<IosDeviceInventory>;
+      inspectIosDevice: (udid: string) => Promise<IosInspectionReceipt>;
+      readLastIosInspection: () => Promise<IosInspectionReceipt | null>;
       serviceStatus: () => Promise<ServiceHealth>;
       rememberedLogin: () => Promise<{remember:boolean;username:string;password:string}>;
       setRememberLogin: (remember:boolean) => Promise<void>;
@@ -1168,7 +1170,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
                 loading={clearingQueue} onClick={()=>void clearWorkbenchQueue()}>清空队列</Button>
             </div>
           </div>
-          <Text id="ios-start-status" className="queue-network-status">{messagePanel.iosSummary} · iOS 启动目前仅查看设备</Text>
+          <Text id="ios-start-status" className="queue-network-status">{messagePanel.iosSummary} · iOS 启动可核验 USB 连接</Text>
           {queueFailure && <Text id="queue-recorder-status" className="queue-network-status" role="alert" data-unavailable="true">{queueFailure}</Text>}
           {!queueFailure && services?.recorder.state === 'unavailable' && <Text id="queue-recorder-status" className="queue-network-status" role="status" data-unavailable="true">
             {services.recorder.detail ?? '本机 Recorder 不可用'}。启动队列时将重新检查证据写入。
