@@ -98,7 +98,9 @@ declare global {
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
       serviceStatus: () => Promise<ServiceHealth>;
-      onlineLogin: (username:string,password:string) => Promise<{required:boolean;authenticated:boolean}>;
+      rememberedLogin: () => Promise<{remember:boolean;username:string;password:string}>;
+      setRememberLogin: (remember:boolean) => Promise<void>;
+      onlineLogin: (username:string,password:string,remember?:boolean) => Promise<{required:boolean;authenticated:boolean;warning?:string}>;
       listCountries: () => Promise<{code:string;name:string}[]>;
       getCountryEvents: (country:string) => Promise<any[]>;
       getSystemConfig: (country?:string) => Promise<{refreshUrl:string;socks5:string}>;
@@ -259,6 +261,7 @@ export default function App() {
   const [onlineStatus, setOnlineStatus] = useState<{required:boolean;authenticated:boolean}|null>(null);
   const [onlineUsername, setOnlineUsername] = useState('');
   const [onlinePassword, setOnlinePassword] = useState('');
+  const [rememberLogin, setRememberLogin] = useState(true);
   const [onlineError, setOnlineError] = useState('');
   const [onlineBusy, setOnlineBusy] = useState(false);
   const [country, setCountry] = useState('GB');
@@ -270,12 +273,33 @@ export default function App() {
   const [expanded, setExpanded] = useState(false);
   const [importingMail, setImportingMail] = useState(false);
   const [importRevision, setImportRevision] = useState<Record<string, number>>({});
-  const [importMessage, setImportMessage] = useState<{ text: string }>();
+  const [importMessage, setImportMessage] = useState<{ text: string; label?: string }>();
   const [formatHelp, setFormatHelp] = useState<{ reason: string }>();
   const activeImport = useRef<string | null>(null);
   const reservedImport = useRef<string | null>(null);
   const [pendingConnection, setPendingConnection] = useState<{ task: PendingEmailImport } & NonNullable<ImportResult['connectionRequired']>>();
-  useEffect(() => { void window.desktop.onlineStatus().then(setOnlineStatus).catch(error => setOnlineError(String(error))); }, []);
+  useEffect(() => {
+    let active = true;
+    async function loadLogin() {
+      const status = await window.desktop.onlineStatus();
+      if (!active) return;
+      if (status.required && !status.authenticated) {
+        try {
+          const saved = await window.desktop.rememberedLogin();
+          if (!active) return;
+          setRememberLogin(saved.remember);
+          setOnlineUsername(saved.username);
+          setOnlinePassword(saved.password);
+        } catch {
+          if (!active) return;
+          setOnlineError('无法读取已记住的账号密码，请手动填写。');
+        }
+      }
+      setOnlineStatus(status);
+    }
+    void loadLogin().catch(error => { if (active) setOnlineError(String(error)); });
+    return () => { active = false; };
+  }, []);
   useEffect(() => {
     if (!onlineStatus?.authenticated) return;
     void window.desktop.listCountries().then(setCountries).catch(() => {});
@@ -334,13 +358,28 @@ export default function App() {
     return () => { active = false; unsubscribe(); window.clearInterval(timer); };
   }, [country, onlineStatus?.authenticated]);
 
+  async function changeRememberLogin(checked: boolean) {
+    setOnlineBusy(true);
+    setOnlineError('');
+    setRememberLogin(checked);
+    try {
+      await window.desktop.setRememberLogin(checked);
+    } catch {
+      setRememberLogin(!checked);
+      setOnlineError('未能更新记住账号密码的选择，请重试。');
+    }
+    finally { setOnlineBusy(false); }
+  }
+
   async function loginOnline(event: React.FormEvent) {
     event.preventDefault();
     if (onlineBusy) return;
     setOnlineBusy(true);
     setOnlineError('');
     try {
-      setOnlineStatus(await window.desktop.onlineLogin(onlineUsername.trim(), onlinePassword));
+      const status = await window.desktop.onlineLogin(onlineUsername.trim(), onlinePassword, rememberLogin);
+      if (status.warning) setImportMessage({ text: status.warning, label: '关闭凭据保存提示' });
+      setOnlineStatus(status);
       setOnlinePassword('');
     } catch (error) {
       setOnlineError(error instanceof Error ? error.message : '线上数据服务登录失败');
@@ -439,8 +478,10 @@ export default function App() {
         <Stack gap="md">
           <Title order={2}>连接线上数据</Title>
           <Text size="sm" c="dimmed">登录后才能读取和保存 AutoVinted 数据。</Text>
-          <TextInput label="账号" value={onlineUsername} onChange={event => setOnlineUsername(event.currentTarget.value)} autoComplete="username" required styles={{ input: { fontSize: 14 }, label: { fontSize: 14 } }} />
-          <PasswordInput label="密码" value={onlinePassword} onChange={event => setOnlinePassword(event.currentTarget.value)} autoComplete="current-password" required styles={{ input: { fontSize: 14 }, label: { fontSize: 14 } }} />
+          <TextInput label="账号" disabled={!onlineStatus || onlineBusy} value={onlineUsername} onChange={event => setOnlineUsername(event.currentTarget.value)} autoComplete="username" required styles={{ input: { fontSize: 14 }, label: { fontSize: 14 } }} />
+          <PasswordInput label="密码" disabled={!onlineStatus || onlineBusy} value={onlinePassword} onChange={event => setOnlinePassword(event.currentTarget.value)} autoComplete="current-password" required styles={{ input: { fontSize: 14 }, label: { fontSize: 14 } }} />
+          <Checkbox label="记住账号密码" checked={rememberLogin} disabled={!onlineStatus || onlineBusy}
+            onChange={event => void changeRememberLogin(event.currentTarget.checked)} styles={{ label: { fontSize: 14 } }} />
           {onlineError && <Text c="red" size="sm">{onlineError}</Text>}
           <Button type="submit" loading={onlineBusy} disabled={!onlineStatus?.required}>登录</Button>
         </Stack>
@@ -470,7 +511,7 @@ export default function App() {
       <div className="import-message" role="alert">
         <CircleX size={17} aria-hidden="true" />
         <span>{importMessage.text}</span>
-        <CloseButton aria-label="关闭导入错误提示" onClick={() => setImportMessage(undefined)} />
+        <CloseButton aria-label={importMessage.label ?? '关闭导入错误提示'} onClick={() => setImportMessage(undefined)} />
       </div>
     </Portal>}
     {pendingConnection && <XinlanConnectionDialog filename={pendingConnection.task.filename} detail={pendingConnection.detail}

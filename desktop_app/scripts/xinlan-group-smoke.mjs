@@ -30,7 +30,7 @@ const server=createServer((req,res)=>{
   res.end(JSON.stringify({code:0,data}));
 });
 const config={host:'127.0.0.1',port:Number(process.env.VINTED_DESKTOP_DB_PORT??45432),user:'autovinted'};
-const admin=new pg.Client({...config,database:'autovinted'});
+const admin=new pg.Client({...config,database:'postgres'});
 const dbName='autovinted_xinlan_acceptance_'+process.pid;
 await admin.connect();
 await admin.query('CREATE DATABASE '+dbName);

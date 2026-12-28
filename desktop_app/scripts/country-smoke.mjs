@@ -11,7 +11,7 @@ import { BitBrowserApi } from '../dist-electron/adapters.js';
 
 const name = 'autovinted_country_acceptance_' + process.pid;
 const connection = { host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 54329), user: 'autovinted' };
-const admin = new pg.Pool({ ...connection, database: 'autovinted' });
+const admin = new pg.Pool({ ...connection, database: 'postgres' });
 const database = new pg.Pool({ ...connection, database: name });
 const profile = 'D:/CodexData/CodexDownloads/' + name;
 let app;

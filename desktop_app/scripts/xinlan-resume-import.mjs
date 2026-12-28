@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import pg from 'pg';
+import { readFile } from 'node:fs/promises';
+import { RemotePool } from '../dist-electron/remote-db.js';
 import { syncStoredXinlanAccounts } from '../dist-electron/xinlan-inventory.js';
 import { xinlanSourceGroup } from '../dist-electron/xinlan-groups.js';
 const id=Number(process.argv[2]);
 assert.ok(Number.isSafeInteger(id)&&id>0,'Specify the existing GB import ID');
-const db=new pg.Pool({host:'127.0.0.1',port:Number(process.env.VINTED_DESKTOP_DB_PORT??45432),database:'autovinted',user:'autovinted'});
+const passwordFile = process.env.AUTOVINTED_OPERATOR_PASSWORD_FILE;
+if (!passwordFile) throw new Error('Set AUTOVINTED_OPERATOR_PASSWORD_FILE to the protected operator password file.');
+const db = new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101/api/v1');
 try {
+  await db.login('operator', (await readFile(passwordFile, 'utf8')).trim());
   const rows=(await db.query(`SELECT e.fields,i.filename FROM email_accounts e JOIN email_imports i
     ON (i.country_code,i.id)=(e.country_code,e.import_id) WHERE e.country_code=$1 AND e.import_id=$2 ORDER BY e.id`,['GB',id])).rows;
   assert.ok(rows.length);

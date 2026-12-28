@@ -192,7 +192,7 @@ async function launch(bitPort) {
   const page = await app.firstWindow();
   await page.getByRole('heading', { name: '连接线上数据' }).waitFor({ timeout: 25_000 });
   await page.getByRole('textbox', { name: '账号' }).fill(username);
-  await page.getByLabel('密码').fill(password);
+  await page.getByLabel(/^密码/).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await page.getByLabel('邮箱账号', { exact: true }).waitFor({ timeout: 25_000 });
   return page;

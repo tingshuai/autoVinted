@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { RemotePool } from './remote-db.js';
+import { onlineLoginStore } from './online-login-store.js';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, BitBrowserConnectionError, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup } from './adapters.js';
 import { BitBrowserLoginRequired, confirmBitBrowserStopped, ensureBitBrowser, requireBitBrowserLogin } from './bitbrowser-service.js';
@@ -349,7 +350,15 @@ function databasePort() {
     }
     return 54329;
 }
-const remoteDatabase = app.isPackaged ? new RemotePool(process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101/api/v1') : null;
+// Only a source-run fixture with its own database uses loopback PostgreSQL.
+const selectedDatabase = process.env.VINTED_DESKTOP_DATABASE?.trim();
+const fixtureDatabase = !app.isPackaged && selectedDatabase && selectedDatabase !== 'autovinted' ? selectedDatabase : undefined;
+if (fixtureDatabase && ['postgres', 'template0', 'template1'].includes(fixtureDatabase)) {
+    throw new Error('请选择独立的验收数据库。');
+}
+const onlineEndpoint = process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101/api/v1';
+const remoteDatabase = fixtureDatabase ? null : new RemotePool(onlineEndpoint);
+const rememberedLogin = onlineLoginStore(app.getPath('userData'), onlineEndpoint);
 const recorderDirectory = path.join(app.getPath('userData'), 'recorder');
 const recorder = new RecorderService(app.isPackaged ? {
     python: path.join(process.resourcesPath, 'python', 'python.exe'),
@@ -366,9 +375,7 @@ async function requireRecorder() {
         throw new RecorderUnavailable(error instanceof Error ? error.message : '本机 Recorder 不可用');
     }
 }
-const database = remoteDatabase ? remoteDatabase : new pg.Pool({ host: '127.0.0.1', port: databasePort(), database: process.env.VINTED_DESKTOP_DATABASE ?? 'autovinted', user: 'autovinted' });
-const systemConfigPath = path.join(app.getPath('userData'), 'system-config.json');
-const emptyConfig = { refreshUrl: '', socks5: '' };
+const database = remoteDatabase ? remoteDatabase : new pg.Pool({ host: '127.0.0.1', port: databasePort(), database: fixtureDatabase, user: 'autovinted' });
 let databaseSetup;
 function ensureDatabase() {
     databaseSetup ??= (remoteDatabase ? (async () => {
@@ -388,13 +395,6 @@ async function initializeDatabase() {
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(631292701)');
-        let config = emptyConfig;
-        const former = await client.query("SELECT to_regclass('desktop_migrations') AS table_name");
-        const migrated = former.rows[0].table_name && (await client.query("SELECT 1 FROM desktop_migrations WHERE version='country-v1'")).rowCount;
-        if (!migrated && !process.env.VINTED_DESKTOP_DATABASE && fs.existsSync(systemConfigPath)) {
-            const saved = JSON.parse(fs.readFileSync(systemConfigPath, 'utf8'));
-            config = { refreshUrl: saved.refreshUrl ?? '', socks5: saved.socks5 ?? '' };
-        }
         await client.query(`CREATE TABLE IF NOT EXISTS email_imports (id BIGSERIAL PRIMARY KEY, filename TEXT NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now(), email_count INTEGER NOT NULL DEFAULT 0)`);
         await client.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
         await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
@@ -407,7 +407,7 @@ async function initializeDatabase() {
         await client.query(`UPDATE email_accounts SET fields = jsonb_set(fields, '{shop_status}', jsonb_build_object('label','店铺状态','value','未注册'), true) WHERE fields->'shop_status' IS NULL OR fields->'shop_status'->>'value' IS NULL`);
         await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"正常"') WHERE fields->'shop_status'->>'value'='未核实'`);
         await client.query(`UPDATE email_accounts SET fields=jsonb_set(fields, '{shop_status,value}', '"待验证手机号"') WHERE fields->'shop_status'->>'value'='待验手机'`);
-        await migrateCountries(client, config);
+        await migrateCountries(client, { refreshUrl: '', socks5: '' });
         await initializeNetworkConfig(client);
         await client.query(`CREATE TABLE IF NOT EXISTS desktop_update_queues (
       device_id TEXT NOT NULL, country_code TEXT NOT NULL REFERENCES countries(code), checkpoint UUID NOT NULL,
@@ -1037,9 +1037,10 @@ app.whenReady().then(async () => {
     process.env.AUTOVINTED_CLIENTS_CONFIG = path.join(app.getPath('userData'), 'windows-clients.json');
     if (remoteDatabase)
         deviceId = await deviceIdForUserData(app.getPath('userData'));
-    mainWindow = new BrowserWindow({ title: 'AutoVinted', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
+    mainWindow = new BrowserWindow({ title: app.isPackaged ? 'AutoVinted' : 'AutoVinted Local', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
         icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
+    mainWindow.on('page-title-updated', event => event.preventDefault());
     setupAppUpdates({
         beginDrain: () => updateDrain.begin(),
         cancelDrain: () => {
@@ -1142,17 +1143,38 @@ ipcMain.handle('services:status', async () => {
     ]);
     return { recorder: recording, online, worker: { state: worker?.connected ? 'ready' : 'unavailable' } };
 });
-ipcMain.handle('online:login', (_event, username, password) => {
-    updateDrain.assertOpen();
-    return updateDrain.track('连接线上数据', () => loginOnline(username, password));
+ipcMain.handle('online:remembered-login', event => {
+    if (!isTrustedSender(event) || !remoteDatabase || remoteDatabase.authenticated)
+        throw new Error('仅登录页可读取登录信息。');
+    return rememberedLogin.read().catch(() => { throw new Error('无法读取系统凭据，请手动登录。'); });
 });
-async function loginOnline(username, password) {
+ipcMain.handle('online:set-remember', (event, remember) => {
+    if (!isTrustedSender(event) || !remoteDatabase || typeof remember !== 'boolean')
+        throw new Error('无法更改登录偏好。');
+    return rememberedLogin.setRemember(remember).catch(() => { throw new Error('未能更新系统凭据，请重试。'); });
+});
+ipcMain.handle('online:login', (event, username, password, remember = false) => {
+    if (!isTrustedSender(event))
+        throw new Error('请从应用登录页登录。');
+    updateDrain.assertOpen();
+    return updateDrain.track('连接线上数据', () => loginOnline(username, password, remember === true));
+});
+async function loginOnline(username, password, remember) {
     if (!remoteDatabase)
         return { required: false, authenticated: true };
     await remoteDatabase.login(username, password);
     await ensureDatabase();
+    let warning;
+    if (remember) {
+        try {
+            await rememberedLogin.save(username, password);
+        }
+        catch {
+            warning = '登录成功，但账号密码未能保存到系统凭据库。';
+        }
+    }
     tickBanReviews();
-    return { required: true, authenticated: true };
+    return { required: true, authenticated: true, warning };
 }
 ipcMain.handle('accounts:parse', (_event, text) => parseTxt(text));
 ipcMain.handle('countries:list', async () => {

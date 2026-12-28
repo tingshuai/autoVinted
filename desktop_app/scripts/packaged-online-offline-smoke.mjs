@@ -15,7 +15,7 @@ try {
   const page = await app.firstWindow();
   await page.getByRole('heading', { name: '连接线上数据' }).waitFor();
   await page.getByRole('textbox', { name: '账号' }).fill('operator');
-  await page.getByLabel('密码').fill(password);
+  await page.getByLabel(/^密码/).fill(password);
   await page.getByRole('button', { name: '登录' }).click();
   await page.getByText(/fetch failed|连接超时|登录失败|ECONNREFUSED/).waitFor({ timeout: 15000 });
   if (await page.getByLabel('邮箱账号', { exact: true }).count()) throw new Error('Offline login entered the business workspace');

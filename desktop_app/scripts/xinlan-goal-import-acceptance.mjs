@@ -15,7 +15,7 @@ const profile = await mkdtemp('D:/CodexData/CodexDownloads/xinlan-goal-import-')
 const dbName = 'autovinted_xinlan_goal_' + process.pid;
 const admin = new pg.Client({
   host: '127.0.0.1', port: Number(process.env.VINTED_DESKTOP_DB_PORT ?? 54329),
-  user: 'autovinted', database: 'autovinted',
+  user: 'autovinted', database: 'postgres',
 });
 const groups = [];
 const bit = createServer(async (req, res) => {

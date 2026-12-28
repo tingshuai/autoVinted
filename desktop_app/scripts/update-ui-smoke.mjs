@@ -21,6 +21,7 @@ try {
     window.fixture = { calls, publish };
     window.desktop = {
       onlineStatus: async () => ({ required: true, authenticated: !location.search.includes('login') }),
+      rememberedLogin: async () => ({ remember: true, username: '', password: '' }),
       listCountries: async () => [{ code: 'GB', name: '英国' }],
       onImportProgress: () => () => {}, onEvent: () => () => {},
       listEmailAccounts: async () => ({ emails: [], imports: [] }), getCountryEvents: async () => [],

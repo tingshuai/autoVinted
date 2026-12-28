@@ -19,7 +19,7 @@ async function launchAndRead(save) {
     const page = await app.firstWindow();
     await page.getByRole('heading', { name: '连接线上数据' }).waitFor({ timeout: 20000 });
     await page.getByRole('textbox', { name: '账号' }).fill('operator');
-    await page.getByLabel('密码').fill(password);
+    await page.getByLabel(/^密码/).fill(password);
     await page.getByRole('button', { name: '登录' }).click();
     await page.getByLabel('邮箱账号', { exact: true }).waitFor({ timeout: 20000 });
     const accounts = await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
