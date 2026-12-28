@@ -6,6 +6,9 @@ const executablePath = process.env.AUTOVINTED_PACKAGED_EXE;
 const passwordFile = process.env.AUTOVINTED_OPERATOR_PASSWORD_FILE;
 const evidenceDirectory = process.env.AUTOVINTED_ONLINE_EVIDENCE_DIR;
 const expectedRefreshCount = process.env.AUTOVINTED_ONLINE_EXPECTED_REFRESH_COUNT;
+const expectedAccounts = Number(process.env.AUTOVINTED_ONLINE_EXPECTED_ACCOUNTS ?? 88);
+const expectedImports = Number(process.env.AUTOVINTED_ONLINE_EXPECTED_IMPORTS ?? 15);
+const expectedRegisteredIds = (process.env.AUTOVINTED_ONLINE_EXPECTED_REGISTERED_IDS ?? '').split(',').filter(Boolean);
 if (!executablePath || !passwordFile) throw new Error('Set AUTOVINTED_PACKAGED_EXE and AUTOVINTED_OPERATOR_PASSWORD_FILE');
 const password = (await readFile(passwordFile, 'utf8')).trim();
 let expectedPairs;
@@ -20,8 +23,14 @@ async function launchAndRead(save) {
     await page.getByRole('button', { name: '登录' }).click();
     await page.getByLabel('邮箱账号', { exact: true }).waitFor({ timeout: 20000 });
     const accounts = await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
-    if (accounts.emails.length !== 88 || accounts.imports.length !== 15) {
+    if (accounts.emails.length !== expectedAccounts || accounts.imports.length !== expectedImports) {
       throw new Error(`Online account read-back mismatch: ${accounts.emails.length}/${accounts.imports.length}`);
+    }
+    for (const id of expectedRegisteredIds) {
+      const row = accounts.emails.find(account => String(account.id) === id);
+      if (row?.fields?.shop_status?.value !== '已申诉' || row?.fields?.registration_confirmed?.value !== 'true') {
+        throw new Error(`Online registration read-back mismatch for account ${id}`);
+      }
     }
     const pairs = await page.evaluate(() => window.desktop.getNetworkPairs('GB'));
     if (expectedRefreshCount !== undefined) {
