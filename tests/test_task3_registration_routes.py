@@ -117,12 +117,13 @@ class Task3RegistrationRouteTests(unittest.TestCase):
 
         run = MagicMock()
         run.__enter__.return_value = run
-        with patch("vinted_automation.runner.Recorder", return_value=run), patch(
+        with patch("vinted_automation.runner.Recorder", return_value=run) as recorder, patch(
                 "vinted_automation.wda_bootstrap.ensure_wda",
                 side_effect=AttributeError("checkpoint compatibility failure")):
             with self.assertRaisesRegex(AttributeError, "checkpoint compatibility failure"):
-                execute_action("vinted.google_register")
+                execute_action("vinted.google_register", desktop_device=True)
         self.assertEqual(run.step.call_args.args[0], "Record unexpected automation failure")
+        self.assertIn("flow:iOS流程", recorder.call_args.kwargs["labels"])
 
     def test_checkpoint_roundtrip_without_fchmod_and_rejects_wrong_binding(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(

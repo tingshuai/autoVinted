@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from .actions import account_review, appeal_receipt, environment_refresh, google_signup, reinstall, safari_register, wlan
 from .actions.errors import HumanRequired
 from .ios_version_guard import assert_ios_version_unchanged
+from .ios_flow import IOS_FLOW_ACTIONS, IOS_FLOW_NAME
 from .paths import blocked_evidence_path
 from .wda import WDAClient, WDAError
 from .wda_bootstrap import desktop_device_key
@@ -151,6 +152,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    labels=[f"action:{label}", f"strategy:{strategy_id}",
                            ("driver:appium-xcuitest-windows" if os.name == "nt"
                             else "driver:wda-direct")] +
+                          ([f"flow:{IOS_FLOW_NAME}"] if desktop_device and action_id in IOS_FLOW_ACTIONS else []) +
                           ([f"cycle:{cycle_id}"] if cycle_id else []))
     client = None
     lease = None
