@@ -59,6 +59,7 @@ export function resolveBitBrowserBase(
 }
 
 export class BitBrowserConnectionError extends Error {}
+export class BitBrowserTimeoutError extends BitBrowserConnectionError {}
 
 export class BitBrowserApi {
   constructor(readonly base = resolveBitBrowserBase(), readonly timeout = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000)) {}
@@ -69,10 +70,16 @@ export class BitBrowserApi {
     try {
       response = await fetch(`${this.base}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal });
     } catch (cause) {
-      throw new BitBrowserConnectionError(`比特浏览器本地 API${signal.aborted ? '响应超时' : '连接失败'}（${route}）`, { cause });
+      const ErrorType = signal.aborted ? BitBrowserTimeoutError : BitBrowserConnectionError;
+      throw new ErrorType(`比特浏览器本地 API${signal.aborted ? '响应超时' : '连接失败'}（${route}）`, { cause });
     }
     if (!response.ok) throw new Error(`BitBrowser ${route} returned HTTP ${response.status}`);
-    const result = await response.json() as any;
+    let result: any;
+    try { result = await response.json(); }
+    catch (cause) {
+      const ErrorType = signal.aborted ? BitBrowserTimeoutError : BitBrowserConnectionError;
+      throw new ErrorType(`比特浏览器本地 API${signal.aborted ? '响应超时' : '连接失败'}（${route}）`, { cause });
+    }
     if (result.success === false) throw new Error(`BitBrowser ${route} rejected the request`);
     return result;
   }

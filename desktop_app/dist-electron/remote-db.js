@@ -35,13 +35,14 @@ export class RemotePool {
     get authenticated() { return Boolean(this.token); }
     async request(path, method = 'GET', body) {
         const controller = new AbortController();
+        const requestToken = this.token;
         const timeout = setTimeout(() => controller.abort(), 30000);
         try {
             const response = await fetch(`${this.baseUrl}${path}`, {
                 method,
                 headers: {
                     ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-                    ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+                    ...(requestToken ? { Authorization: `Bearer ${requestToken}` } : {}),
                 },
                 body: body === undefined ? undefined : JSON.stringify(body),
                 signal: controller.signal,
@@ -49,7 +50,7 @@ export class RemotePool {
             });
             const payload = await response.json();
             if (!response.ok) {
-                if (response.status === 401) {
+                if (response.status === 401 && this.token === requestToken) {
                     this.token = '';
                     this.tokenExpiresAt = 0;
                 }

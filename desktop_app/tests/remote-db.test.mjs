@@ -3,6 +3,32 @@ import assert from 'node:assert/strict';
 import { RemotePool } from '../dist-electron/remote-db.js';
 import { decodeValues } from '../../online_service/src/protocol.mjs';
 
+test('a rejected refresh after sleep clears the session and allows a new login', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let refreshCount = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/sessions')) return Response.json({ token: 'fixture-' + now,
+      expiresAt: new Date(now + 15 * 60_000).toISOString() });
+    if (path.endsWith('/sessions/refresh')) {
+      refreshCount++;
+      return Response.json({ error: 'Session expired or invalid' }, { status: 401 });
+    }
+    assert.ok(path.endsWith('/sql/query'));
+    return Response.json({ rows: [{ ready: 1 }], rowCount: 1 });
+  });
+  const db = new RemotePool('https://example.test/api/v1');
+  await db.login('fixture', 'fixture');
+  now += 16 * 60_000;
+  await assert.rejects(db.ping(), /expired/);
+  assert.equal(refreshCount, 1);
+  assert.equal(db.authenticated, false);
+  await db.login('fixture', 'fixture');
+  await db.ping();
+  assert.equal(db.authenticated, true);
+});
+
 test('packaged transport rejects plaintext and preserves auth, bytea, transactions, and token refresh', async () => {
   assert.throws(() => new RemotePool('http://example.test/api/v1'), /HTTPS/);
   const originalFetch = globalThis.fetch;

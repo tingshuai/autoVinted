@@ -1,7 +1,7 @@
 {
   "name": "autovinted",
   "private": true,
-  "version": "0.1.6",
+  "version": "0.1.9",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"npm:dev:compile\" \"npm:dev:electron\"",
@@ -67,7 +67,10 @@
       {
         "from": "../db",
         "to": "recorder",
-        "filter": ["local_service.py", "schema.sql"]
+        "filter": [
+          "local_service.py",
+          "schema.sql"
+        ]
       },
       {
         "from": "scripts/dismiss-password-prompt.py",
