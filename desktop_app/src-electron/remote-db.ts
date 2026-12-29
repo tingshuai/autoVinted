@@ -37,13 +37,14 @@ export class RemotePool {
 
   private async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
     const controller = new AbortController();
+    const requestToken = this.token;
     const timeout = setTimeout(() => controller.abort(), 30000);
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {
         method,
         headers: {
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+          ...(requestToken ? { Authorization: `Bearer ${requestToken}` } : {}),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
@@ -51,7 +52,10 @@ export class RemotePool {
       });
       const payload = await response.json() as Record<string, unknown>;
       if (!response.ok) {
-        if (response.status === 401) { this.token = ''; this.tokenExpiresAt = 0; }
+        if (response.status === 401 && this.token === requestToken) {
+          this.token = '';
+          this.tokenExpiresAt = 0;
+        }
         const message = typeof payload.error === 'string' ? payload.error : `线上数据服务返回 ${response.status}`;
         const error = new Error(message) as Error & { code?: string };
         if (typeof payload.code === 'string') error.code = payload.code;

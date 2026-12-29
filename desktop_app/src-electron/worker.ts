@@ -24,6 +24,7 @@ import { reviewBanPage } from './late-ban-review.js';
 import { loadVintedHomepage } from './vinted-page-wait.js';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
 import { writeRecorder } from './recorder-worker.js';
+import { openCdpEndpoint } from './bitbrowser-cdp.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
 const mailbox = XinlanMailbox.fromEnv()
   ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
@@ -32,7 +33,7 @@ const mailbox = XinlanMailbox.fromEnv()
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map<string, { browser: Browser; context: BrowserContext; page: import('playwright').Page }>();
-const flowHashes = Object.fromEntries(['registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','privacy-consent.js','human-input.js','wallet-provider.js','wallet-enrichment.js','ban-review-page.js','ban-timing.js','late-ban-review.js','vinted-page-wait.js','window-cleanup.js','worker.js'].map(name =>
+const flowHashes = Object.fromEntries(['registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','privacy-consent.js','human-input.js','wallet-provider.js','wallet-enrichment.js','ban-review-page.js','ban-timing.js','late-ban-review.js','vinted-page-wait.js','window-cleanup.js','bitbrowser-cdp.js','worker.js'].map(name =>
   [name,createHash('sha256').update(fs.readFileSync(new URL(name,import.meta.url))).digest('hex')]));
 const emit = (event: unknown) => { if (process.connected) process.send?.(event, () => {}); };
 const execFileAsync = promisify(execFile);
@@ -180,26 +181,7 @@ async function openCdp(id: string) {
   const cached = sessions.get(id);
   if (cached?.browser.isConnected() && !cached.page.isClosed()) return { page: cached.page };
   sessions.delete(id);
-  let ws: string | undefined;
-  // /browser/open is not a read-only reconnect: some BitBrowser versions add
-  // startup tabs again. Read the exact running profile endpoint first.
-  {
-    try {
-      if (!/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('Invalid window ID');
-      const cache = process.env.BITBROWSER_CACHE_DIR ?? 'D:\\bitbrowser-cache';
-      const [port, socket] = fs.readFileSync(path.join(cache, id, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
-      if (!/^\d+$/.test(port) || !/^\/devtools\/browser\/[a-zA-Z0-9-]+$/.test(socket)) throw new Error('Invalid CDP endpoint');
-      const health = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) });
-      const actual = await health.json() as { webSocketDebuggerUrl?: string };
-      if (!health.ok || new URL(actual.webSocketDebuggerUrl ?? '').pathname !== socket) throw new Error('Stale CDP endpoint');
-      ws = `ws://127.0.0.1:${port}${socket}`;
-    } catch { /* Recover using the Local API if the profile endpoint is unavailable. */ }
-  }
-  if (!ws) {
-    const opened = await bitbrowser.open(id);
-    ws = opened.data?.ws ?? opened.data?.wsEndpoint ?? opened.data?.http;
-  }
-  if (!ws) throw new Error('BitBrowser open response omitted CDP endpoint');
+  const ws = await openCdpEndpoint(bitbrowser, id, process.env.BITBROWSER_CACHE_DIR ?? 'D:\\bitbrowser-cache');
   const browser = await chromium.connectOverCDP(ws, { timeout: timeoutMs });
   const contexts = browser.contexts();
   if (contexts.length !== 1) { await browser.close(); throw new Error(`Expected one context for window ${id}, got ${contexts.length}`); }

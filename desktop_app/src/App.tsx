@@ -288,6 +288,7 @@ export default function App() {
   const [rememberLogin, setRememberLogin] = useState(true);
   const [onlineError, setOnlineError] = useState('');
   const [onlineBusy, setOnlineBusy] = useState(false);
+  const [loginRevision, setLoginRevision] = useState(0);
   const [country, setCountry] = useState('GB');
   const [countries, setCountries] = useState([{ code: 'GB', name: '英国' }]);
   const [messages, setMessages] = useState<(SystemMessage & { country: string })[]>([]);
@@ -324,7 +325,7 @@ export default function App() {
     }
     void loadLogin().catch(error => { if (active) setOnlineError(String(error)); });
     return () => { active = false; };
-  }, []);
+  }, [loginRevision]);
   useEffect(() => {
     if (!onlineStatus?.authenticated) return;
     void window.desktop.listCountries().then(setCountries).catch(() => {});
@@ -369,6 +370,18 @@ export default function App() {
         const availability = await window.desktop.getNetworkAvailability(country);
         if (active) setNetwork({ country, availability });
       } catch {
+        if (!active) return;
+        const session = await window.desktop.onlineStatus().catch(() => null);
+        if (!active) return;
+        if (session?.required && !session.authenticated) {
+          active = false;
+          setOnlineStatus(null);
+          setOnlinePassword('');
+          setNetwork(undefined);
+          setOnlineError('登录已过期，请重新登录。');
+          setLoginRevision(revision => revision + 1);
+          return;
+        }
         if (active) setNetwork(current => ({ country, availability: current?.country === country ? current.availability : undefined, failed: true }));
       } finally {
         reading = false;
@@ -1182,7 +1195,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
             }}>iOS 启动</Button>
               <Button color="red" variant="light" disabled={workbench.status!=='running' || queueCommand!==null}
                 onClick={()=>void runQueueCommand('stop')}>停止调度</Button>
-              <Button color="red" variant="light" disabled={!workbench.pending.length || workbench.status==='stopping' || queueCommand!==null || clearingQueue}
+              <Button color="red" variant="light" disabled={!workbench.pending.length || queueCommand!==null || clearingQueue}
                 loading={clearingQueue} onClick={()=>void clearWorkbenchQueue()}>清空队列</Button>
             </div>
           </div>

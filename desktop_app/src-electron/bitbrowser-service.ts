@@ -23,17 +23,17 @@ async function startClient(probe: BitBrowserApi) {
     child.unref();
   }
 
-  const deadline = Date.now() + 30000;
+  const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
     await delay(750);
     try { await probe.list(); return; }
     catch (error) { if (!(error instanceof BitBrowserConnectionError)) throw error; }
   }
-  throw new Error('比特浏览器本地 API 在 30 秒内未就绪。请检查客户端登录和本地 API 设置后重试。');
+  throw new Error('比特浏览器本地 API 在 60 秒内未就绪。请检查客户端登录和本地 API 设置后重试。');
 }
 
 export async function ensureBitBrowser(api: BitBrowserApi) {
-  const probe = new BitBrowserApi(api.base, Math.min(2000, api.timeout));
+  const probe = new BitBrowserApi(api.base, Math.min(10000, api.timeout));
   try { await probe.list(); return; }
   catch (error) { if (!(error instanceof BitBrowserConnectionError)) throw error; }
 
