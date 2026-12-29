@@ -20,6 +20,7 @@ export class IosTaskOne {
 
   constructor(private recorder: RecorderService) {}
   get busy() { return this.active.size > 0; }
+  isDeviceBusy(udid: string) { return this.active.has(udid.toLowerCase()); }
 
   async start(udid: string) {
     return this.startAction(udid, 'run_task_one.py');
@@ -42,8 +43,9 @@ export class IosTaskOne {
     options?: {args: string[]; rpc: (method: string, payload: Record<string, unknown>) => Promise<unknown>;
       onEvent: (event: {type?: string; phase?: string; runId?: string; status?: string}) => void}) {
     const inventory = await getIosDevices();
+    if (inventory.status !== 'ok') throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
     const device = inventory.devices.find(row => row.udid.toLowerCase() === udid?.toLowerCase());
-    if (inventory.status !== 'ok' || !device || device.osVersion !== '18.5' || device.productType !== 'iPhone12,1') {
+    if (!device || device.osVersion !== '18.5' || device.productType !== 'iPhone12,1') {
       throw new Error('请选择已连接、iOS 18.5 的 iPhone 11。');
     }
     if (this.active.has(device.udid.toLowerCase())) throw new Error('该设备已有 iOS 任务在执行。');

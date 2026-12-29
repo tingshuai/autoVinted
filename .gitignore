@@ -5,5 +5,6 @@ reports/
 .vinted-automation-state.json
 desktop_app/node_modules/
 desktop_app/out/
+desktop_app/runtime/
 desktop_app/dist/
 desktop_app/.vite/

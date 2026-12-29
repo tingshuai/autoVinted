@@ -2,6 +2,12 @@
 
 源码启动时主窗口标题为 **AutoVinted Local**，打包版为 **AutoVinted**。线上登录页的「记住账号密码」首次默认勾选。成功登录后，账号密码保存在当前用户的 Windows 凭据管理器中，下次启动时自动回填，点击「登录」即可连接。登录失败保留上一次有效记录；取消勾选立即清除已保存的登录信息，并记住这个选择。
 
+## Windows 源码桌面端交付
+
+在本目录运行 `npm run deliver:desktop`，构建完成后正常关闭本工作区旧窗口，启动 AutoVinted Local，核对主进程、Worker 和新窗口实际执行的 JS、解析的 CSS。成功回执保存在 `D:\CodexData\CodexDownloads\vinted-test-evidence\production-restart.json`。继续从实际功能入口核对本次业务变更。热更新开发模式仍按运行中的页面核实。
+
+项目的 Codex 钩子首次使用时在 `/hooks` 审阅并信任。钩子比较本轮前后的 Electron 源码；已核实窗口运行编译版时，同时比较前端源码。有变更且回执与当前源码或运行实例不符时，Stop 要求继续执行。只有文档或测试变更时可直接结束。
+
 ## Windows 应用内更新
 
 当前个人使用的 Windows 安装包不要求代码签名，保留现有 appId。首次启用更新器的版本需要从官网覆盖安装一次。随后由 Electron 主进程从安装包内的 HTTPS 地址检查稳定版清单，并在用户点击「更新」后下载；当前任务、导入与证据写入收尾后才进行覆盖安装。重启后按实际运行版本核对更新结果。
@@ -22,7 +28,7 @@ Email import now follows: select file → start/reuse BHMailer → use pywinauto
 
 Live acceptance passed for three 20-account batches: exact source data, group creation/reuse, membership read-back and unchanged registration status. Two batches remain unused. See [the acceptance record](../docs/desktop/xinlan-integration-assessment.md).
 
-The Windows x64 installer includes isolated Python 3.13.11, pywinauto 0.6.9 and their pinned dependencies, including the Microsoft MFC and Visual C++ runtime DLLs required by `win32ui`. Prepare the runtime with `scripts/prepare-windows-python.ps1`, pass the directory containing the matching Microsoft x64 redistributable DLLs as `-VcRedistDirectory`, and set `AUTOVINTED_PYTHON_RUNTIME` to the output directory before running electron-builder. The packaged app uses its own runtime; developers running from source can use the same staged runtime or set `AUTOVINTED_XINLAN_UI_PYTHON`. Live settings receipts are saved under the application's user-data directory. `xinlan-settings-check.mjs` reads saved settings for diagnostics. A failed archived batch can be synchronized without creating another batch using `node scripts/xinlan-resume-import.mjs <GB import ID>` after the native preflight has passed. Set `AUTOVINTED_OPERATOR_PASSWORD_FILE` to the protected operator password file for this command.
+The Windows x64 installer includes isolated Python 3.13.11, pywinauto 0.6.9 and their pinned dependencies, including the Microsoft MFC and Visual C++ runtime DLLs required by `win32ui`. Prepare the shared runtime in `desktop_app/runtime/python` with `scripts/prepare-windows-python.ps1` and the matching x64 DLLs (`-VcRedistDirectory`). Run `npm run build` and `npm run verify:python` on Windows with Apple Mobile Device Service running. Packaging compares the verified runtime digest before and after copying it to `resources/python`. Both modes use the embedded interpreter exclusively. Live settings receipts are saved under the application's user-data directory. `xinlan-settings-check.mjs` reads saved settings for diagnostics. A failed archived batch can be synchronized without creating another batch using `node scripts/xinlan-resume-import.mjs <GB import ID>` after the native preflight has passed. Set `AUTOVINTED_OPERATOR_PASSWORD_FILE` to the protected operator password file for this command.
 
 Windows desktop app built with Electron, TypeScript, React and Vite. The renderer uses Vite HMR; each account runs in its own Node worker process, including accounts within a workbench queue. The preload exposes only TXT parsing, queue start/stop, worker restart, window close and event subscription.
 
@@ -35,6 +41,8 @@ After archiving an email file, AutoVinted reads the BHMailer account inventory o
 AutoVinted locates BHMailer and BitBrowser from running processes, Windows installation records and shortcuts. Use 「本机客户端」 to select a specific program or restore automatic discovery. Selections stay in the local user profile. Administrators can also set `AUTOVINTED_XINLAN_EXE` or `BITBROWSER_EXE` before launching. On the first import that requires BHMailer, click 「连接心蓝」 while signed in to BHMailer with the HTTP API plugin. AutoVinted verifies the connection, saves it in Windows Credential Manager for the current profile, and resumes the selected import. Existing installations can supply credentials using `XINLAN_BHMAILER_UID` and `XINLAN_BHMAILER_SIGN`, a protected file set in `XINLAN_BHMAILER_CREDENTIALS`, or `xinlan-api.json` in the app's user-data directory.
 
 Source launches use the online service when `VINTED_DESKTOP_DATABASE` is unset or names the business database `autovinted`. To run an isolated database test, set it to the name of the dedicated fixture database. Only these tests use `VINTED_DESKTOP_DB_PORT`. The old local business database is retained as a historical archive. Recorder evidence and device settings stay on the current Windows device.
+
+Source and packaged launches automatically start a loopback Recorder and store evidence in `recorder/evidence.sqlite3` under the application's user data directory. The packaged app uses its bundled Python. Source launches use the configured desktop Python runtime, then `PYTHON`, then Python on PATH. Set `VINTED_TEST_DB_URL` explicitly when a source-run test needs to connect to a separately managed Recorder.
 
 The VT-bit artwork is in `public/VT-bit`. The dark navigation rail uses the transparent logo. The Windows window, taskbar, executable and installer use the multi-size ICO. The tray icon follows queue and worker status. The renderer links to the supplied favicon and web manifest.
 

@@ -1,5 +1,5 @@
 param(
-  [Parameter(Mandatory=$true)][string]$OutputDirectory,
+  [string]$OutputDirectory = (Join-Path $PSScriptRoot '../runtime/python'),
   [Parameter(Mandatory=$true)][string]$DownloadDirectory,
   [Parameter(Mandatory=$true)][string]$VcRedistDirectory,
   [string]$BuildPython = 'python.exe'

@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { reviewPublicMember } from './ban-review-page.js';
 import type { BanReviewJob } from './ban-review.js';
 import type { RegistrationStepRunner } from './registration.js';
+import { nativeUiPython, packagedResources } from './windows-clients.js';
 import { writeRecorder } from './recorder-worker.js';
 
 const base = process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765';
@@ -21,7 +22,7 @@ async function record(method: 'GET' | 'POST' | 'PATCH', route: string, payload?:
 async function ensureRecorder() {
   try { await record('GET', '/health'); return; } catch { /* restore local service */ }
   if (base !== 'http://127.0.0.1:8765') throw new Error('配置的 Recorder 服务不可用');
-  const child = spawn(process.env.PYTHON ?? 'python', [path.resolve(import.meta.dirname, '../../db/local_service.py')], {
+  const child = spawn(nativeUiPython(), ['-B', packagedResources ? path.join(packagedResources, 'recorder/local_service.py') : path.resolve(import.meta.dirname, '../../db/local_service.py')], {
     detached: true, stdio: 'ignore', windowsHide: true,
     env: { ...process.env, VINTED_TEST_DB: process.env.VINTED_TEST_DB ?? 'D:\\CodexData\\CodexDownloads\\vinted-test-db\\vinted-tests.sqlite3' },
   });

@@ -11,8 +11,6 @@ async function probe() {
     if (process.platform !== 'win32')
         return unavailable('设备列表仅支持 Windows。');
     const python = nativeUiPython();
-    if (!python)
-        return unavailable('请配置桌面端共用的 Python 运行环境。');
     try {
         const { stdout } = await execute(python, ['-I', '-B', path.join(nativeScripts, 'ios-usb-inventory.py')], {
             windowsHide: true, timeout: 12000, maxBuffer: 256 * 1024, encoding: 'utf8',
@@ -26,8 +24,22 @@ async function probe() {
         return { status: 'ok', devices, checkedAt: new Date().toISOString() };
     }
     catch (error) {
-        if (error.code === 'ENOENT')
-            return unavailable('找不到桌面端共用的 Python 运行环境。');
+        const failure = error;
+        if (failure.code === 'ENOENT')
+            return unavailable('未找到桌面端内置的 python.exe。');
+        if (failure.killed)
+            return unavailable('USB 设备检测超时。');
+        if (error instanceof SyntaxError)
+            return unavailable('USB 设备清单格式异常，请重新读取。');
+        const missing = failure.stderr?.match(/No module named ['"]([\w.]+)['"]/);
+        if (missing)
+            return unavailable(`内置 Python 缺少模块 ${missing[1]}。`);
+        if (failure.stderr?.includes('DLL load failed'))
+            return unavailable('内置 Python 无法加载依赖 DLL。');
+        if (failure.stderr?.includes("can't open file"))
+            return unavailable('无法打开 iOS 设备检测脚本。');
+        if (failure.code !== 1 || failure.stderr?.trim())
+            return unavailable('内置 Python 未能正常运行设备检测脚本。');
         return unavailable('未能读取 USB 设备，请核实 Apple Mobile Device Service 正在运行后重试。');
     }
 }

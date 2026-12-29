@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 type RecorderEndpoint = { url: string; key?: string };
@@ -30,8 +29,8 @@ export class RecorderService {
     if (this.endpoint) return Promise.resolve(this.endpoint);
     if (this.starting) return this.starting;
     const { python, script, database } = this.options;
-    if (!existsSync(python) || !existsSync(script)) {
-      return Promise.reject(new Error('安装目录缺少 Recorder 或随包 Python，请重新安装'));
+    if (!existsSync(script)) {
+      return Promise.reject(new Error('找不到本机 Recorder 服务脚本'));
     }
     const key = randomUUID();
     const child = spawn(python, ['-B', script], {
@@ -48,7 +47,7 @@ export class RecorderService {
         reject(error);
         child.kill();
       };
-      child.once('error', () => fail(new Error('无法启动随包 Recorder 进程')));
+      child.once('error', () => fail(new Error('无法启动本机 Recorder，请检查 Python 运行环境')));
       child.once('close', () => {
         clearTimeout(timer);
         if (this.child === child) {

@@ -36,7 +36,7 @@ import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy } from './network-window-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { installedClientPath, savedClientPaths, windowsClients } from './windows-clients.js';
+import { installedClientPath, nativeUiPython, savedClientPaths, windowsClients } from './windows-clients.js';
 import { RecorderService } from './recorder-service.js';
 import { setupAppUpdates } from './app-updates.js';
 import { UpdateDrain } from './update-drain.js';
@@ -371,11 +371,13 @@ const onlineEndpoint = process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.
 const remoteDatabase = fixtureDatabase ? null : new RemotePool(onlineEndpoint);
 const rememberedLogin = onlineLoginStore(app.getPath('userData'), onlineEndpoint);
 const recorderDirectory = path.join(app.getPath('userData'), 'recorder');
-const recorder = new RecorderService(app.isPackaged ? {
-    python: path.join(process.resourcesPath, 'python', 'python.exe'),
-    script: path.join(process.resourcesPath, 'recorder', 'local_service.py'),
+const externalRecorderUrl = !app.isPackaged && process.env.VINTED_TEST_DB_URL?.trim();
+const recorder = new RecorderService(externalRecorderUrl ? { url: externalRecorderUrl } : {
+    python: nativeUiPython(),
+    script: app.isPackaged ? path.join(process.resourcesPath, 'recorder', 'local_service.py')
+        : path.resolve(__dirname, '../../db/local_service.py'),
     database: path.join(recorderDirectory, 'evidence.sqlite3'),
-} : { url: process.env.VINTED_TEST_DB_URL ?? 'http://127.0.0.1:8765' });
+});
 class RecorderUnavailable extends Error {
 }
 async function requireRecorder() {
@@ -1131,9 +1133,25 @@ function requireDeviceAccess(event) {
         throw new Error('请登录桌面端后查看本机设备。');
     }
 }
-ipcMain.handle('ios-devices:list', event => {
+async function runningIosDeviceIds() {
+    await ensureDatabase();
+    const { rows } = await database.query("SELECT udid FROM desktop_ios_jobs WHERE status='running'");
+    return new Set(rows.map(row => row.udid.toLowerCase()));
+}
+ipcMain.handle('ios-devices:list', async (event) => {
     requireDeviceAccess(event);
-    return getIosDevices();
+    const inventory = await getIosDevices();
+    if (!inventory.devices.length)
+        return inventory;
+    try {
+        const running = await runningIosDeviceIds();
+        return { ...inventory, devices: inventory.devices.map(device => ({
+                ...device, occupied: running.has(device.udid.toLowerCase()) || iosTaskOne.isDeviceBusy(device.udid),
+            })) };
+    }
+    catch {
+        return { ...inventory, occupancyError: '设备占用情况读取失败，稍后自动重试。' };
+    }
 });
 ipcMain.handle('ios-devices:inspect', (event, udid) => {
     requireDeviceAccess(event);

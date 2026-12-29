@@ -93,8 +93,5 @@ export async function requireWindowsClient(client) {
     return { path: result.path, running: result.running };
 }
 export function nativeUiPython() {
-    if (packagedResources)
-        return path.join(packagedResources, 'python', 'python.exe');
-    return process.env.AUTOVINTED_XINLAN_UI_PYTHON
-        ?? (process.env.AUTOVINTED_PYTHON_RUNTIME && path.join(process.env.AUTOVINTED_PYTHON_RUNTIME, 'python.exe'));
+    return path.join(packagedResources ?? path.join(appDirectory, 'runtime'), 'python', 'python.exe');
 }
