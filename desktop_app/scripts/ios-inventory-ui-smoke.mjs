@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
 
-// Synthetic inventory only. This exercises the renderer with no access to a device or an account.
 const server = await createServer({ server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
 let browser;
 try {
@@ -12,82 +11,88 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
-    window.inventoryFixture = {
-      status: 'ok', checkedAt: '2026-01-01T00:00:00Z',
-      devices: ['phone-a', 'phone-b'].map((name, index) => ({
-        name, udid: String(index).repeat(40), osVersion: index ? null : '18.5', productType: null,
-      })),
-    };
+    window.inventoryFixture = { status: 'ok', checkedAt: new Date().toISOString(), devices: [
+      { name: 'iPhone', udid: '00008030-00192D4402D9802E', osVersion: '18.5', occupied: true },
+      { name: 'iPhone', udid: '00008101-000A4D4C116A001E', osVersion: '16.6', occupied: false },
+    ] };
+    window.taskFixture = { job: { account_id: 134, phase: 'task-two', status: 'running' },
+      runs: { 'task-one': { run: { status: 'passed' }, steps: Array(33).fill({}) } } };
     window.desktop = {
       onlineStatus: async () => ({ required: true, authenticated: true }),
       listCountries: async () => [{ code: 'GB', name: '英国' }],
       onImportProgress: () => () => {}, onEvent: () => () => {},
       serviceStatus: async () => ({ worker: { state: 'ready' }, online: { state: 'ready' }, recorder: { state: 'ready' } }),
-      listEmailAccounts: async () => ({ imports: [], emails: [] }), getCountryEvents: async () => [],
+      listEmailAccounts: async () => ({ imports: [], emails: [{
+        id: 7, email: 'fixture@example.test', filename: 'fixture.txt', imported_at: new Date().toISOString(),
+        country_code: 'GB', registration_route: 'ios', enabled: true,
+        fields: { shop_email: { value: 'fixture@example.test' } },
+      }] }),
+      getCountryEvents: async () => [],
       getNetworkAvailability: async () => ({ total: 0, free: 0, occupiedAccounts: [], blockedAccounts: [], refreshPairs: [] }),
       getUpdateState: async () => ({ currentVersion: '0.1.5', phase: 'current', revision: 0 }),
-      getIosDevices: async () => {
-        if (window.inventoryFixture === null) throw new Error('Fixture IPC error');
-        return window.inventoryFixture;
+      getIosDevices: async () => window.inventoryFixture,
+      startIosQueue: async country => { window.queuedCountry = country; return { accepted: true }; },
+      startIosAccount: async (id, country) => {
+        window.startedAccount = { id, country };
+        return { jobId: 'fixture-job' };
       },
-      inspectIosDevice: async udid => {
-        const device = window.inventoryFixture.devices.find(item => item.udid === udid);
-        window.selectedUsbDevice = udid;
-        await new Promise(resolve => { window.finishInspection = resolve; });
-        window.lastInspection = {
-          ...device, id: 'fixture-run-1234', status: 'passed', detail: 'USB 设备已确认。',
-          checkedAt: '2026-01-01T12:00:00Z',
-        };
-        return window.lastInspection;
-      },
-      readLastIosInspection: async () => {
-        if (window.recorderFailure) throw new Error('Recorder 连接中断');
-        return window.lastInspection ?? null;
-      },
+      lastIosTaskThree: async udid => udid.endsWith('802E') ? 'fixture-job' : null,
+      readIosTaskThree: async () => window.taskFixture,
     };
   });
   await page.goto(server.resolvedUrls.local[0]);
   await page.getByRole('button', { name: 'iOS 启动', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.queuedCountry), 'GB');
   const devices = page.getByRole('tabpanel', { name: 'iOS 设备' });
   await devices.getByText('USB 已连接 2 台').waitFor();
-  assert.equal(await devices.getByRole('listitem').count(), 2);
-  assert.equal(await devices.getByText('系统版本未读出').count(), 1);
-  for (const width of [1100, 1460]) {
-    await page.setViewportSize({ width, height: 740 });
-    assert.equal(await devices.evaluate(element => element.scrollWidth <= element.clientWidth), true);
-    assert.equal(await page.locator('.workbench-header').evaluate(element => Array.from(element.querySelectorAll('button'))
-      .every(button => button.getBoundingClientRect().right <= element.getBoundingClientRect().right + 1)), true);
+  const active = devices.locator('.ios-device-card').filter({ hasText: 'iPhone · 802E' });
+  const idle = devices.locator('.ios-device-card').filter({ hasText: 'iPhone · 001E' });
+  await active.getByText('占用', { exact: true }).waitFor();
+  await idle.getByText('空闲', { exact: true }).waitFor();
+  await active.getByText('当前任务 · 账号 #134').waitFor();
+  await active.getByText('1/3 项通过').waitFor();
+  await active.getByText('执行中', { exact: true }).waitFor();
+  assert.equal(await idle.locator('.ios-device-task').count(), 0);
+  await page.evaluate(() => {
+    Object.assign(window.taskFixture.job, { status: 'passed', phase: 'finished' });
+    window.taskFixture.runs['task-three'] = { run: { status: 'passed' }, steps: Array(22).fill({}) };
+    window.taskFixture.runs['task-two'] = { run: { status: 'passed' }, steps: Array(10).fill({}) };
+  });
+  await active.getByText('最近任务 · 账号 #134').waitFor();
+  await active.getByText('3/3 项通过').waitFor();
+  await active.getByText('占用', { exact: true }).waitFor();
+  assert.deepEqual(await active.locator('.ios-phase-result').allTextContents(), ['33 步', '10 步', '22 步']);
+  await page.evaluate(() => { window.inventoryFixture.devices[0].occupied = false; });
+  await active.getByText('空闲', { exact: true }).waitFor();
+  await active.getByText('3/3 项通过').waitFor();
+  assert.equal(await devices.getByText('已完成', { exact: true }).count(), 0);
+  assert.equal(await active.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  if (process.env.IOS_SIDEBAR_SCREENSHOT) {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.locator('.notice-notification').waitFor({ state: 'hidden' });
+    const panel = await page.locator('.message-bar').boundingBox();
+    const lastCard = await idle.boundingBox();
+    await page.screenshot({ path: process.env.IOS_SIDEBAR_SCREENSHOT,
+      clip: { ...panel, height: lastCard.y + lastCard.height - panel.y + 12 } });
   }
-  const readLast = devices.getByRole('button', { name: '读取最近核验' });
-  await readLast.click();
-  await devices.getByText('Recorder 暂无 USB 核验记录。').waitFor();
-  const actions = devices.getByRole('button', { name: '核验 USB 连接' });
-  await actions.nth(1).click();
-  await devices.getByRole('button', { name: '正在核验…' }).waitFor();
-  assert.equal(await actions.first().isDisabled(), true);
-  assert.equal(await readLast.isDisabled(), true);
-  assert.equal(await page.evaluate(() => window.selectedUsbDevice), '1'.repeat(40));
-  await page.evaluate(() => window.finishInspection());
-  const receipt = devices.getByRole('region', { name: 'USB 核验回执' });
-  await receipt.getByText('fixture-run-1234', { exact: true }).waitFor();
-  await receipt.getByText('phone-b', { exact: true }).waitFor();
-  await readLast.click();
-  await receipt.getByText('1'.repeat(40), { exact: true }).waitFor();
-  await page.evaluate(() => { window.recorderFailure = true; });
-  await readLast.click();
-  await devices.getByRole('alert').filter({ hasText: 'Recorder 连接中断' }).waitFor();
-  assert.equal(await receipt.count(), 0);
-  await page.getByRole('button', { name: '收起消息栏' }).click();
-  await page.evaluate(() => { window.inventoryFixture = null; });
-  await page.getByText(/iOS 设备状态未知 · iOS 启动/).waitFor();
-  await page.getByRole('button', { name: 'iOS 启动', exact: true }).click();
-  await devices.getByText('无法读取本机 iOS 设备列表。').waitFor();
-  assert.equal(await devices.getByRole('listitem').count(), 0);
-  await page.evaluate(() => { window.inventoryFixture = { status: 'ok', devices: [], checkedAt: new Date().toISOString() }; });
-  await devices.getByText('USB 已连接 0 台').waitFor();
-  assert.equal(await devices.getByText('无法读取本机 iOS 设备列表。').count(), 0);
+  await page.evaluate(() => {
+    delete window.inventoryFixture.devices[0].occupied;
+    window.inventoryFixture.occupancyError = '设备占用情况读取失败，稍后自动重试。';
+    Object.assign(window.taskFixture.job, { status: 'blocked', detail: '设备连接中断' });
+    window.taskFixture.runs['task-two'].run.status = 'blocked';
+    delete window.taskFixture.runs['task-three'];
+  });
+  await devices.getByRole('alert').filter({ hasText: '占用情况读取失败' }).waitFor();
+  assert.equal(await active.locator('.ios-occupancy').count(), 0);
+  await active.getByText('受阻 · 设备连接中断').waitFor();
+  await active.getByText('1/3 项通过').waitFor();
+  assert.equal(await devices.locator('button,select').count(), 0);
+  await page.locator('.rail-link[aria-label="邮箱账号"]').click();
+  await page.getByRole('row').filter({ hasText: 'fixture@example.test' }).getByRole('button', { name: '启动', exact: true }).click();
+  await page.waitForFunction(() => window.startedAccount?.id === 7);
+  assert.deepEqual(await page.evaluate(() => window.startedAccount), { id: 7, country: 'GB' });
   assert.deepEqual(errors, []);
-  console.log('PASS: multiple devices, targeted USB inspection, busy guards, persisted receipt selection, Recorder error, collapsed refresh, failed inventory, empty recovery.');
+  console.log('PASS: two devices, independent occupancy and release, ordered receipts, blocked task, unknown occupancy, workbench and account entry points');
 } finally {
   await browser?.close();
   await server.close();

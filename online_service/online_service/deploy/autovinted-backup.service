@@ -1,0 +1,15 @@
+[Unit]
+Description=Backup AutoVinted PostgreSQL database
+After=postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+ExecStart=/bin/sh /opt/autovinted-online/deploy/backup.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/autovinted
+PrivateTmp=yes
+UMask=0077

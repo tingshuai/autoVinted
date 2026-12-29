@@ -69,11 +69,14 @@ const activeRuns = new Map<string, TaskRun>();
 type WorkbenchBatch = { stopped: boolean; waiting?: TaskRun };
 const workbenchBatches = new Map<string, WorkbenchBatch>();
 const workbenchPending = new Map<string, string[]>();
+const iosQueueRunning = new Set<string>();
+const iosQueueStopping = new Set<string>();
 
 function publishWorkbench(country: string) {
   const batch = workbenchBatches.get(country);
   publish(country, { type:'workbench-queue', pending:workbenchPending.get(country) ?? [],
-    status:batch ? batch.stopped ? 'stopping' : 'running' : 'idle' });
+    status:iosQueueRunning.has(country) ? iosQueueStopping.has(country) ? 'stopping' : 'running' :
+      batch ? batch.stopped ? 'stopping' : 'running' : 'idle' });
 }
 const openingApi = new BitBrowserApi();
 let deviceId = LEGACY_DEVICE_ID;
@@ -1038,11 +1041,11 @@ ipcMain.handle('ios-task-two:read', (event, udid: string) => {
   requireDeviceAccess(event);
   return iosTaskOne.readTwo(udid);
 });
-ipcMain.handle('ios-task-three:start', async (event, udid: string, accountId: number, country = 'GB') => {
-  requireDeviceAccess(event);
+async function startIosAccount(udid: string, accountId: number, country: string) {
   updateDrain.assertOpen();
   if (!Number.isSafeInteger(accountId) || accountId < 1) throw new Error('请选择有效的邮箱账号。');
   const inventory = await getIosDevices();
+  if (inventory.status !== 'ok') throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
   const device = inventory.devices.find(row => row.udid.toLowerCase() === udid?.toLowerCase());
   if (!device || device.osVersion !== '18.5' || device.productType !== 'iPhone12,1') {
     throw new Error('请选择已连接、iOS 18.5 的 iPhone 11。');
@@ -1091,6 +1094,64 @@ ipcMain.handle('ios-task-three:start', async (event, udid: string, accountId: nu
     await finishIosJob(database,job,'failed',error instanceof Error ? error.message : String(error));
     throw error;
   }
+}
+ipcMain.handle('ios-task-three:start', (event, udid: string, accountId: number, country = 'GB') => {
+  requireDeviceAccess(event);
+  return startIosAccount(udid, accountId, country);
+});
+async function availableIosDevice() {
+  const inventory = await getIosDevices();
+  if (inventory.status !== 'ok') throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
+  const busy = await runningIosDeviceIds();
+  const device = inventory.devices.find(row => row.osVersion === '18.5' &&
+    row.productType === 'iPhone12,1' && !busy.has(row.udid.toLowerCase()));
+  if (!device) throw new Error('没有空闲且已连接的 iPhone 11（iOS 18.5）。');
+  return device.udid;
+}
+ipcMain.handle('ios-account:start', async (event, accountId: number, country = 'GB') => {
+  requireDeviceAccess(event);
+  return startIosAccount(await availableIosDevice(), accountId, country);
+});
+ipcMain.handle('ios-queue:start', async (event, country = 'GB') => {
+  requireDeviceAccess(event);
+  if (iosQueueRunning.has(country) || workbenchBatches.has(country)) throw new Error('当前国家已有队列正在执行。');
+  await requireRecorder();
+  const ids = workbenchPending.get(country)?.length ? [...workbenchPending.get(country)!] :
+    (await readWorkbenchAccounts(country)).filter(account => account.enabled &&
+      (account.registration_route === null || account.registration_route === 'ios') &&
+      registrationEligibility(account.fields) === 'eligible' && !account.bitbrowser_window_id)
+      .map(account => String(account.id));
+  if (!ids.length) throw new Error('当前国家没有可启动的 iOS 邮箱账号。');
+  await availableIosDevice();
+  workbenchPending.set(country, ids);
+  iosQueueRunning.add(country);
+  publishWorkbench(country);
+  void (async () => {
+    try {
+      for (const id of ids) {
+        if (shuttingDown || iosQueueStopping.has(country)) break;
+        if (updateDrain.paused) await updateDrain.waitForDispatch();
+        const udid = await availableIosDevice();
+        const { jobId } = await startIosAccount(udid, Number(id), country);
+        workbenchPending.set(country, (workbenchPending.get(country) ?? ids).filter(row => row !== id));
+        publishWorkbench(country);
+        await iosTaskOne.waitForDevice(udid);
+        const { rows: [job] } = await database.query<{status: string; detail: string}>(
+          'SELECT status,detail FROM desktop_ios_jobs WHERE id=$1', [jobId]);
+        if (job?.status !== 'passed') {
+          publish(country, { type: 'ios-queue-error', detail: job?.detail ?? 'iOS 任务失败。' });
+          break;
+        }
+      }
+    } catch (error) {
+      publish(country, { type: 'ios-queue-error', detail: error instanceof Error ? error.message : String(error) });
+    } finally {
+      iosQueueRunning.delete(country);
+      iosQueueStopping.delete(country);
+      publishWorkbench(country);
+    }
+  })();
+  return { accepted: true };
 });
 ipcMain.handle('ios-task-three:read', async (event, jobId: string) => {
   requireDeviceAccess(event);
@@ -1529,7 +1590,7 @@ async function runWorkbenchBatch(country: string, batch: WorkbenchBatch, ids: st
 }
 
 countryHandler('workbench:start', async (country, concurrency:number) => {
-  if (workbenchBatches.has(country)) throw new Error('当前国家已有工作台队列正在执行');
+  if (workbenchBatches.has(country) || iosQueueRunning.has(country)) throw new Error('当前国家已有工作台队列正在执行');
   if (!Number.isSafeInteger(concurrency) || concurrency<1) throw new Error('并发上限无效');
   const batch:WorkbenchBatch={stopped:false};
   workbenchBatches.set(country,batch);
@@ -1584,6 +1645,11 @@ countryHandler('registration:start', async (country, requested: {row?: unknown})
   });
 });
 countryHandler('queue:stop', country => {
+  if (iosQueueRunning.has(country)) {
+    iosQueueStopping.add(country);
+    publishWorkbench(country);
+    return {accepted:true};
+  }
   const batch=workbenchBatches.get(country);
   if (!batch || batch.stopped) throw new Error('当前国家没有可停止调度的队列');
   batch.stopped=true;

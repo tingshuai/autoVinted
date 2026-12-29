@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('desktop', {
   startIosTaskTwo: (udid: string, country = 'GB') => ipcRenderer.invoke('ios-task-two:start', udid, country),
   readIosTaskTwo: (udid: string) => ipcRenderer.invoke('ios-task-two:read', udid),
   startIosTaskThree: (udid: string, accountId: number, country = 'GB') => ipcRenderer.invoke('ios-task-three:start', udid, accountId, country),
+  startIosAccount: (accountId: number, country = 'GB') => ipcRenderer.invoke('ios-account:start', accountId, country),
+  startIosQueue: (country = 'GB') => ipcRenderer.invoke('ios-queue:start', country),
   readIosTaskThree: (jobId: string) => ipcRenderer.invoke('ios-task-three:read', jobId),
   lastIosTaskThree: (udid: string, country = 'GB') => ipcRenderer.invoke('ios-task-three:last', udid, country),
   inspectIosDevice: (udid: string) => ipcRenderer.invoke('ios-devices:inspect', udid),

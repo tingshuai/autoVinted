@@ -138,7 +138,7 @@ export function MessageBar({ messages, refreshPairs, refreshError, iosInventory,
           <ImportMessages messages={messages} />
         </Tabs.Panel>
         <Tabs.Panel value="ios-devices" className="message-tab-panel">
-          <IosDevices inventory={iosInventory} country={country} />
+          <IosDevices key={country} inventory={iosInventory} country={country} />
         </Tabs.Panel>
       </Tabs>
     </div>

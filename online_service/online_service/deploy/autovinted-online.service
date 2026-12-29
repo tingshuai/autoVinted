@@ -1,0 +1,23 @@
+[Unit]
+Description=AutoVinted online data service
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=autovinted-online
+Group=autovinted-online
+WorkingDirectory=/opt/autovinted-online
+EnvironmentFile=/etc/autovinted/online-service.env
+ExecStart=/usr/bin/node /opt/autovinted-online/src/index.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
