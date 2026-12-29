@@ -1,5 +1,7 @@
 import { verifyVintedPage } from './registration.js';
 import { withVintedPrivacy } from './privacy-consent.js';
+import { waitForVintedPage } from './vinted-page-wait.js';
+import { scenarioScreenshot } from './registration-evidence.js';
 export function banInterval(submittedAt, bannedAt, estimated = false) {
     const start = Date.parse(submittedAt ?? ''), end = Date.parse(bannedAt ?? '');
     if (!Number.isFinite(start))
@@ -36,20 +38,37 @@ export async function collectBanTiming(page, platformUrl, fields, result, restor
     const detectedAt = fields.ban_detected_at ?? result.banDetectedAt ?? new Date().toISOString();
     let bannedAt = fields.banned_at ?? undefined;
     let source = fields.ban_time_source ?? 'first-detected';
+    let collectionFailure = '';
     if (!bannedAt || source !== 'official-message') {
         let probe;
         try {
             probe = openedNotice ?? await page.context().newPage();
             if (!openedNotice) {
-                await probe.goto(new URL('/inbox', platformUrl).href, { waitUntil: 'domcontentloaded', timeout: 15000 });
-                verifyVintedPage(probe.url(), platformUrl);
                 const notice = probe.getByTestId('inbox-list-item-description').filter({ hasText: /^(Account banned|Account blocked|Account bloccato)$/i });
-                await notice.first().waitFor({ timeout: 12000 });
-                await withVintedPrivacy(probe, platformUrl, step, 'ban-review', () => notice.first().click({ timeout: 8000 }));
+                const inbox = probe;
+                await waitForVintedPage(inbox, platformUrl, async () => {
+                    const path = verifyVintedPage(inbox.url(), platformUrl).pathname;
+                    if (!/^\/inbox(?:\/|$)/.test(path))
+                        throw new Error('原始封禁通知收件箱跳转到非预期页面');
+                    const visible = notice.filter({ visible: true });
+                    const count = await visible.count();
+                    if (count > 1)
+                        throw new Error('原始封禁通知无法唯一识别');
+                    if (count === 1)
+                        return true;
+                    if (await inbox.getByText(/^(?:No messages yet|Nessun messaggio)\.?$/i).first().isVisible())
+                        throw new Error('收件箱明确显示没有封禁通知');
+                }, { navigate: new URL('/inbox', platformUrl).href, step, phase: 'ban-review' });
+                await withVintedPrivacy(inbox, platformUrl, step, 'ban-review', () => notice.filter({ visible: true }).click({ timeout: 8000, noWaitAfter: true }));
             }
             const content = probe.getByTestId('conversation-content');
-            await content.waitFor({ timeout: 12000 });
-            await content.getByText(/permanently ban|account.*bloccato/i).first().waitFor({ timeout: 8000 });
+            const noticePage = probe;
+            await waitForVintedPage(noticePage, platformUrl, async () => {
+                const path = verifyVintedPage(noticePage.url(), platformUrl).pathname;
+                if (!/^\/inbox(?:\/|$)/.test(path))
+                    throw new Error('原始封禁通知正文跳转到非预期页面');
+                return await content.getByText(/permanently ban|account.*bloccato/i).first().isVisible() ? true : undefined;
+            }, { step, phase: 'ban-review' });
             const messages = await content.evaluate(element => Array.from(element.children).map(item => ({
                 text: item.textContent ?? '', title: item.querySelector('span[title]')?.getAttribute('title') ?? '',
             })));
@@ -61,7 +80,17 @@ export async function collectBanTiming(page, platformUrl, fields, result, restor
                 source = 'official-message';
             }
         }
-        catch { /* A missing inbox must not discard confirmed ban evidence. */ }
+        catch (error) {
+            // Preserve confirmed ban evidence while reporting why the official time was unavailable.
+            collectionFailure = error instanceof Error ? error.message : String(error);
+            try {
+                if (step)
+                    await step('记录原始封禁通知采集未完成原因', async () => { }, {
+                        reason: collectionFailure, ...await scenarioScreenshot(probe ?? page, { action: 'ban-notice-time-unavailable' }),
+                    });
+            }
+            catch { /* Evidence failure must not discard the already confirmed ban. */ }
+        }
         finally {
             if (!openedNotice)
                 await probe?.close().catch(() => { });
@@ -70,6 +99,7 @@ export async function collectBanTiming(page, platformUrl, fields, result, restor
         }
     }
     bannedAt ??= detectedAt;
-    return { ...result, registrationSubmittedAt: submittedAt, bannedAt, banDetectedAt: detectedAt,
+    return { ...result, remark: [result.remark, collectionFailure && `原始封禁通知时间未采集：${collectionFailure}`].filter(Boolean).join('；'),
+        registrationSubmittedAt: submittedAt, bannedAt, banDetectedAt: detectedAt,
         banTimeSource: source, banInterval: banInterval(submittedAt, bannedAt, source !== 'official-message') };
 }

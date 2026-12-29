@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { requestBudgets } from './request-budgets.js';
 function encode(value) {
     if (Buffer.isBuffer(value))
         return { __autovintedType: 'bytea', base64: value.toString('base64') };
@@ -33,7 +34,7 @@ export class RemotePool {
         this.baseUrl = baseUrl.replace(/\/$/, '');
     }
     get authenticated() { return Boolean(this.token); }
-    async request(path, method = 'GET', body, timeoutMs = 30000) {
+    async request(path, method = 'GET', body, timeoutMs = requestBudgets.online) {
         const controller = new AbortController();
         const requestToken = this.token;
         const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -106,7 +107,7 @@ export class RemotePool {
             throw new Error('心蓝服务请求路径无效');
         }
         await this.ensureSession();
-        return this.request(path, method, body, 120000);
+        return this.request(path, method, body, requestBudgets.xinlan);
     }
     async query(sql, values = []) {
         await this.ensureSession();

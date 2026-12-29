@@ -1,6 +1,14 @@
 import type { RegistrationResult } from './registration.js';
 import { registrationEligibility } from './registration-eligibility.js';
 
+/** Recover an uncertain submission by logging in once, never by registering again. */
+export function boundLoginPassword(fields: Record<string, string | null | undefined>): string | undefined {
+  if (fields.shop_password) return fields.shop_password;
+  if (fields.registration_rejected || fields.registration_candidate_login_rejected === 'true' || !fields.registration_attempt || !fields.registration_password_attempt
+      || !fields.registration_submitted_at || !Number.isFinite(Date.parse(fields.registration_submitted_at))) return;
+  return fields.registration_password_attempt;
+}
+
 /** Recover the saved username for an accepted submission, and its password only when missing. */
 export function recoverAcceptedRegistration(result: RegistrationResult, fields: Record<string, string | null | undefined>): RegistrationResult {
   if (registrationEligibility({shop_status:result.status}) !== 'registered'
@@ -18,7 +26,7 @@ export function preserveAppealUntilReinstated(result: RegistrationResult, previo
   // Protected settings have confirmed the email and identified the next verification step.
   if (result.status === '待验证手机号') return result;
   const restoreAppealedStatus = confirmedAppealReceipt && result.status === '已封禁' && previousStatus !== '复查正常';
-  if ((previousStatus !== '已申诉' && !restoreAppealedStatus) || result.status === '未知' || result.status === '已申诉') return result;
+  if ((previousStatus !== '已申诉' && !restoreAppealedStatus) || result.status === '未知' || result.status === '已申诉' || result.status === 'session blocked') return result;
   return { ...result, status: '已申诉', remark: [result.remark, '复核未确认解封，保留已核对的申诉回执状态'].filter(Boolean).join('；') };
 }
 
@@ -38,7 +46,7 @@ export function formatRemarkEntry(remark: string, at = new Date()): string | nul
 }
 
 export function registrationFieldPatch(result: RegistrationResult) {
-  if (!['已封禁', '已申诉', '正常', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID', '注册失败', '未知'].includes(result.status)) throw new Error('注册状态无效');
+  if (!['已封禁', '已申诉', '正常', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID', '注册失败', '未知', 'session blocked', '未注册'].includes(result.status)) throw new Error('注册状态无效');
   const fields: Record<string, { label?: string; value: string | null }> = {
     ...(result.preserveStatus ? {} : { shop_status: { label: '店铺状态', value: result.status } }),
     ...(result.remark?.trim() ? { registration_remark: { label: '备注', value: formatRemarkEntry(result.remark)! } } : {}),
@@ -58,6 +66,21 @@ export function registrationFieldPatch(result: RegistrationResult) {
     fields.registration_confirmed = { value: 'true' };
   }
   if (result.registrationRejected) fields.registration_rejected = {value:result.registrationRejected};
+  if (result.registrationResponseStatus !== undefined) fields.registration_response_status = { value: String(result.registrationResponseStatus) };
+  if (result.registrationResponsePath) fields.registration_response_path = { value: result.registrationResponsePath };
+  if (result.registrationResponseAt) fields.registration_response_at = { value: result.registrationResponseAt };
+  if (result.loginFailure) fields.login_last_error = { value: result.loginFailure };
+  if (result.candidatePasswordRejected) fields.registration_candidate_login_rejected = { value: 'true' };
+  if (result.registrationUnregistered) {
+    if (result.submitted || result.registrationConfirmed || result.status !== '未注册'
+        || result.registrationResponseStatus !== 403 || result.registrationResponsePath !== '/web/api/auth/email-register'
+        || result.registrationRejected !== 'session-blocked-http-403' || !result.registrationSubmittedAt) {
+      throw new Error('缺少本次注册明确拒绝的完整证据，禁止删除窗口');
+    }
+    fields.registration_unregistered_confirmed = { value: 'true' };
+    fields.registration_cleanup_submission_at = { value: result.registrationSubmittedAt };
+    fields.registration_cleanup_state = { value: 'pending' };
+  }
   if (attempted) fields.registration_attempt = { value: attempted };
   if (result.passwordCandidate) fields.registration_password_attempt = { value: result.passwordCandidate };
   if (result.shopPassword) {

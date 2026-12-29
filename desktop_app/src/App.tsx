@@ -33,7 +33,7 @@ type Row = {
   windowSeq?: number;
   recordingStatus?: 'failed' | 'saved';
   recordingDetail?: string;
-  cleanupStatus?: 'closed' | 'skipped' | 'failed' | 'kept';
+  cleanupStatus?: 'closed' | 'skipped' | 'failed' | 'kept' | 'deleted';
   cleanupDetail?: string;
 };
 type ServiceHealth = {
@@ -43,6 +43,7 @@ type ServiceHealth = {
 };
 const cleanupLabels: Record<NonNullable<Row['cleanupStatus']>, string> = {
   closed: '已关闭', skipped: '无需关闭', failed: '关闭失败', kept: '已保留',
+  deleted: '已删除并解绑',
 };
 
 function ServiceIndicator({ name, health }: { name: string; health?: ServiceHealth[keyof ServiceHealth] }) {
@@ -93,6 +94,7 @@ const shopStatusColors: Readonly<Record<string, string>> = {
   '待验证身份ID': 'grape',
   '未核实': 'yellow',
   '未知': 'violet',
+  'session blocked': 'red',
 };
 
 declare global {
@@ -145,7 +147,7 @@ declare global {
       stop: (country?:string) => Promise<unknown>;
       restartWorker: (country?:string) => Promise<unknown>;
       closeWindow: (id: string,country?:string) => Promise<unknown>;
-      openBoundWindow: (id: number,country?:string) => Promise<void>;
+      openBoundWindow: (id: number,country?:string) => Promise<{ outcome: 'opened' | 'unregistered-cleanup' } | void>;
       onEvent: (fn: (e: any) => void) => () => void;
     };
   }
@@ -899,8 +901,8 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   }
   async function openAccountWindow(item: (typeof mail.emails)[number]) {
     try {
-      await window.desktop.openBoundWindow(item.id,country);
-      setToast({ message: '已打开绑定的比特浏览器窗口', success: true, duration: 4500 });
+      const result = await window.desktop.openBoundWindow(item.id,country);
+      setToast({ message: result?.outcome === 'unregistered-cleanup' ? '已删除本次未注册窗口并解除绑定' : '已打开绑定的比特浏览器窗口', success: true, duration: 4500 });
     } catch (error) {
       setToast({ message: error instanceof Error ? error.message : '打开绑定窗口失败', success: false, duration: 4500 });
     }
@@ -1179,7 +1181,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
           <Metric label="等待处理" value={(totals['待处理'] ?? 0)+(totals['待执行'] ?? 0)} />
           <Metric label="执行中" value={rows.filter(x => rowActions[x.row] && x.status!=='待执行').length} />
           <Metric label="成功 / 暂停" value={rows.filter(row=>!rowActions[row.row] && ['注册成功，未封禁','待验证邮箱','待验证手机号','待验证身份ID','已申诉','已封禁','待复核'].includes(row.status)).length} />
-          <Metric label="失败" value={(totals['失败'] ?? 0)} tone="red" />
+          <Metric label="失败" value={(totals['失败'] ?? 0) + (totals['session blocked'] ?? 0)} tone="red" />
         </SimpleGrid>
 
         <Paper className="panel" withBorder radius="lg">
@@ -1196,7 +1198,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
                   onClick={() => showEmailAccount(row.row)}>{row.row}</button></Table.Td>
                 <Table.Td>比特浏览器</Table.Td>
                 <Table.Td>{rowActions[row.row] ? taskActionLabels[rowActions[row.row]] ?? '执行中' : '—'}</Table.Td>
-                <Table.Td><Badge className="task-status-badge" variant="light" color={row.status === '失败' ? 'red' : ['等待人工指示', '待复核'].includes(row.status) ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
+                <Table.Td><Badge className="task-status-badge" variant="light" color={['失败', 'session blocked'].includes(row.status) ? 'red' : ['等待人工指示', '待复核'].includes(row.status) ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
                 <Table.Td>{row.windowId ? <><Text fw={600}>#{row.windowSeq || '—'}</Text><Text size="sm" c="dimmed">{row.windowId}</Text></> : '—'}</Table.Td>
                 <Table.Td className="detail"><TaskDetails row={row} /></Table.Td>
                 <Table.Td>

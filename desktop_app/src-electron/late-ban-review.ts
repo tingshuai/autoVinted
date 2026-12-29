@@ -5,6 +5,9 @@ import { banInterval, collectBanTiming } from './ban-timing.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 import { vintedPageLoad } from './vinted-page-wait.js';
+import { sessionBlocked, sessionBlockedResult } from './session-blocked.js';
+import { classifyRegistrationRejection } from './registration-rejection.js';
+import { registrationEligibility } from './registration-eligibility.js';
 
 const bannedHeading = /^(Your account is blocked|Il tuo account è (?:stato )?bloccato)$/i;
 const banNotice = /^(Account banned|Account blocked|Account bloccato)$/i;
@@ -27,10 +30,24 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
   let inboxReady = false;
   let noticeContext: Page | undefined;
   let banPage = page;
+  const blockedResult = async () => {
+    if (!await sessionBlocked(page)) return;
+    const blocked = { ...await sessionBlockedResult(page, step), registrationSubmittedAt: fields.registration_submitted_at ?? undefined };
+    const response = fields.registration_response_status && fields.registration_response_path ? {
+      status: Number(fields.registration_response_status), path: fields.registration_response_path, at: fields.registration_response_at ?? undefined,
+    } : undefined;
+    const result = classifyRegistrationRejection(blocked, response, verifyVintedPage(page.url(), platformUrl).pathname,
+      registrationEligibility(fields) === 'registered'
+        || ['shop_name','shop_password','registration_date'].some(key => Boolean(fields[key])));
+    await step('保存保留期内明确的会话阻断或本次未注册结果', () => saveBan(result));
+    return result;
+  };
   try {
     const banned = await step('保留期内持续核对绑定页面和同一收件箱标签', async () => {
       try {
         while (!page.isClosed() && Date.now() < retainUntil) {
+          const terminal = await blockedResult();
+          if (terminal) return terminal;
           if (await showsBan(page, origin)) return true;
           if (!probe) {
             probe = await page.context().newPage();
@@ -82,6 +99,8 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
         });
         await probe?.close().catch(() => {});
         while (!page.isClosed() && Date.now() < retainUntil) {
+          const terminal = await blockedResult();
+          if (terminal) return terminal;
           if (await showsBan(page, origin)) return true;
           await delay(Math.max(0, Math.min(250, retainUntil - Date.now())));
         }
@@ -89,6 +108,7 @@ export async function reviewBanPage(page: Page, platformUrl: string, fields: Rec
       }
     });
     if (!banned) return;
+    if (typeof banned === 'object') return banned;
     const detectedAt = fields.ban_detected_at ?? new Date().toISOString();
     const confirmed: RegistrationResult = {
       status: '已封禁', remark: '保留期只读复核确认封禁',

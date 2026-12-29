@@ -2,7 +2,7 @@
 
 状态：**用户要求存档后停止，尚未最终验收。** 停止时间 2026-12-29（UTC+8）。后续须等用户明确继续，不自动恢复测试。
 
-工作区 `D:/work/workspace/VintedDesktop`，分支 `AutoVinted-bit-ios`，基线提交 `6ef234e8a36db40eb36f9f403bbedef5f3572c7b`。未提交的本轮及原有修改均保留，没有合并/推送主分支。源码正式窗口尚未完成最终交付重启，没有发布安装包或官网。
+工作区 `D:/work/workspace/VintedDesktop`，分支 `AutoVinted-bit-ios`，本轮起始基线 `6ef234e8a36db40eb36f9f403bbedef5f3572c7b`，存档时实际 HEAD 以 manifest.json 为准。存档核对时已存在特性提交 `e55d607`（共享心蓝和 iOS 网络生命周期）及 `1b6ab5e`（进度存档辅助脚本）；这些提交及剩余工作区改动均保留，未由本次存档合并到主分支。源码正式窗口尚未完成最终交付重启，没有发布安装包或官网。
 
 存档目录：`D:/CodexData/CodexDownloads/ios-network-evidence/archive-20261229-211746/`。代码快照包含当前所有已修改及未跟踪的项目文件，也包含本轮开始前已有的修改；不得将其全部视为本任务新增代码。原始证据继续保存在 `D:/CodexData/CodexDownloads/ios-network-evidence/` 和 `D:/CodexData/vinted-automation/evidence/`。
 

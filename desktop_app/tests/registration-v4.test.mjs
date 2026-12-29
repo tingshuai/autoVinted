@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateRegistrationPassword } from '../dist-electron/registration-credentials.js';
-import { registrationFieldPatch, recoverAcceptedRegistration, preserveAppealUntilReinstated, registrationFormRejection, formatRemarkEntry } from '../dist-electron/registration-result.js';
+import { boundLoginPassword, registrationFieldPatch, recoverAcceptedRegistration, preserveAppealUntilReinstated, registrationFormRejection, formatRemarkEntry } from '../dist-electron/registration-result.js';
 import { paymentProviderFromDisclosure } from '../dist-electron/wallet-provider.js';
 import { sendRendererEvent, sendWorkerReply } from '../dist-electron/runtime-safety.js';
 
@@ -38,6 +38,34 @@ test('new remarks have a UTC timestamp prefix and empty remarks create no entry'
   assert.equal(formatRemarkEntry('复查未完成', new Date('2026-12-24T13:51:19.291Z')), '[2026-12-24 13:51:19 UTC] 复查未完成');
   assert.equal(registrationFieldPatch({ status: '未知', remark: '' }).registration_remark, undefined);
   assert.match(registrationFieldPatch({ status: '未知', remark: '复核中' }).registration_remark.value, /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\] 复核中$/);
+});
+
+test('session blocked records an explicit terminal result without inferring registration or replacing prior facts', () => {
+  const result = { status: 'session blocked', remark: 'Your session has been blocked', attemptedUsername: 'uncertain' };
+  const patch = registrationFieldPatch(result);
+  assert.equal(patch.shop_status.value, 'session blocked');
+  assert.match(patch.registration_remark.value, /^\[.* UTC\] Your session has been blocked$/);
+  assert.equal(patch.registration_confirmed, undefined);
+  assert.equal(patch.shop_name, undefined);
+  assert.equal(patch.shop_password, undefined);
+  assert.equal(recoverAcceptedRegistration(result, { registration_attempt: 'uncertain', registration_submitted_at: '2026-12-29T14:37:02Z' }).submitted, undefined);
+  assert.equal(preserveAppealUntilReinstated(result, '已申诉').status, 'session blocked');
+  const accepted = registrationFieldPatch({ ...result, submitted: true });
+  assert.equal(accepted.registration_confirmed.value, 'true');
+  assert.equal(accepted.shop_name.value, 'uncertain');
+});
+
+test('Open may log in with the original uncertain submission candidate without treating it as an accepted password', () => {
+  const fields = { registration_attempt: 'uncertain', registration_password_attempt: 'Candidate-only-123!', registration_submitted_at: '2026-12-29T14:37:02Z' };
+  assert.equal(boundLoginPassword(fields), fields.registration_password_attempt);
+  assert.equal(boundLoginPassword({ ...fields, shop_password: 'Saved-password' }), 'Saved-password');
+  for (const changes of [{ registration_rejected: 'email-already-registered' }, { registration_rejected: 'form-error' },
+    { registration_candidate_login_rejected: 'true' },
+    { registration_attempt: '' }, { registration_submitted_at: '' }, { registration_submitted_at: 'invalid' }, { registration_password_attempt: '' }]) {
+    assert.equal(boundLoginPassword({ ...fields, ...changes }), undefined);
+  }
+  assert.equal(fields.shop_password, undefined);
+  assert.equal(fields.registration_confirmed, undefined);
 });
 
 test('opening an appealed account keeps its appeal status until reinstatement is confirmed', () => {

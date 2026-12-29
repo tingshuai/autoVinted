@@ -3,7 +3,7 @@ import { verifyVintedPage } from './registration.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickAppealControl, enterAppealText, pressAppealCheckbox } from './human-input.js';
 import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
-import { vintedPageLoad, waitForVintedContent } from './vinted-page-wait.js';
+import { vintedPageLoad, waitForVintedContent, waitForVintedPage } from './vinted-page-wait.js';
 const openings = [
     'I am appealing the permanent restriction on this Vinted account.',
     'Please review the decision to permanently block my account.',
@@ -49,7 +49,11 @@ export async function appealAccount(page, platformUrl, country, step, pending, p
 async function runAppeal(page, platformUrl, country, step, pending, persist, load) {
     const location = () => verifyVintedPage(page.url(), platformUrl);
     location();
-    const language = (await page.locator('html').getAttribute('lang'))?.toLowerCase().split('-')[0];
+    const language = await waitForVintedPage(page, platformUrl, async () => {
+        if (!await page.locator('html').count())
+            return;
+        return (await page.evaluate(() => document.documentElement.lang)).toLowerCase().split('-')[0];
+    }, { step, phase: 'appeal' });
     if (country !== 'GB' || (language && language !== 'en'))
         throw new Error('该国家或页面语言尚未配置申诉流程');
     const labels = locales.en;
@@ -57,7 +61,7 @@ async function runAppeal(page, platformUrl, country, step, pending, persist, loa
         location();
         return acceptVintedPrivacy(page, step, 'appeal');
     };
-    const clickNavigation = (target) => clickAppealControl(target, { timeout: 8000 }, consent);
+    const clickNavigation = (target) => clickAppealControl(target, { timeout: 8000, noWaitAfter: true }, consent);
     const capture = async (key) => step('记录申诉页面场景', async () => { }, await scenarioScreenshot(page, { action: key }, key));
     const isThread = (url) => /^\/inbox\/[^/]+\/?$/.test(url.pathname);
     const waitForPage = (read) => waitForVintedContent(load, async () => {
@@ -81,23 +85,36 @@ async function runAppeal(page, platformUrl, country, step, pending, persist, loa
     const waitForPath = (match) => waitForPage(async () => match(location()) ? true : undefined);
     const appealLink = () => page.getByRole('link', { name: labels.appeal });
     const inbox = () => page.locator('header a[href="/inbox"]').or(page.getByRole('link', { name: labels.inbox }));
-    const receipt = async (attempt) => {
-        await page.waitForURL(isThread, { waitUntil: 'commit', timeout: 12000 });
-        location();
-        await consent();
+    const receipt = async (attempt, restoring = false) => {
+        // Restoring an already attempted appeal is page loading, not a new service
+        // submission. Keep its loading unbounded while retaining the existing
+        // per-stage service observation budgets for the first submission.
+        const waitReceipt = async (read) => {
+            if (restoring)
+                return waitForPage(read);
+            const deadline = Date.now() + 12000;
+            for (;;) {
+                await load.check();
+                const { pathname } = location();
+                if (/^\/(?:member\/(?:login|register|signup)|users\/verification)(?:\/|$)/.test(pathname))
+                    throw new Error('申诉回执要求重新登录或验证，保留已有提交记录');
+                await consent();
+                if (await read())
+                    return true;
+                if (Date.now() >= deadline)
+                    throw new Error('申诉已尝试提交，观察期内未识别到对应的官方客服回执；保留记录，后续只恢复核查');
+                await new Promise(resolve => setTimeout(resolve, 200));
+            }
+        };
+        await waitReceipt(async () => isThread(location()) ? true : undefined);
         // Vinted now acknowledges appeals in the original moderation conversation.
         // Match the saved decision and exact outgoing body before accepting a receipt.
         const sameDecision = location().pathname === attempt.decision;
         if (!sameDecision)
-            await page.getByText(labels.support).filter({ visible: true }).first().waitFor({ timeout: 12000 });
+            await waitReceipt(async () => await page.getByText(labels.support).filter({ visible: true }).first().isVisible() ? true : undefined);
         const normalize = (value) => value.replace(/\s+/g, ' ').trim();
-        await page.waitForFunction(body => [...document.querySelectorAll('p, div, span')].some(element => element.getClientRects().length && element.textContent?.replace(/\s+/g, ' ').trim() === body), normalize(attempt.body), { timeout: 12000 });
-        const deadline = Date.now() + 12000;
-        while (!isAppealAcknowledgement(await page.locator('body').innerText())) {
-            if (Date.now() > deadline)
-                throw new Error('未识别到对应申诉的官方客服回执');
-            await new Promise(resolve => setTimeout(resolve, 200));
-        }
+        await waitReceipt(async () => await page.evaluate(body => [...document.querySelectorAll('p, div, span')].some(element => element.getClientRects().length && element.textContent?.replace(/\s+/g, ' ').trim() === body), normalize(attempt.body)) ? true : undefined);
+        await waitReceipt(async () => isAppealAcknowledgement(await page.evaluate(() => document.body?.innerText ?? '')) ? true : undefined);
         await capture('appeal-support-receipt');
     };
     if (pending) {
@@ -107,9 +124,9 @@ async function runAppeal(page, platformUrl, country, step, pending, persist, loa
                 const target = saved.decision;
                 if (!/^\/inbox\/[a-z0-9-]+\/?$/i.test(target))
                     throw new Error('保存的申诉通知无效');
-                await page.goto(new URL(target, platformUrl).href, { waitUntil: 'commit', timeout: 0 });
+                await waitForVintedPage(page, platformUrl, async () => isThread(location()) ? true : undefined, { navigate: new URL(target, platformUrl).href, step, phase: 'appeal' });
             }
-            await receipt(saved);
+            await receipt(saved, true);
             await persist(saved, true);
         });
         return;
@@ -120,7 +137,7 @@ async function runAppeal(page, platformUrl, country, step, pending, persist, loa
             const conversation = current.searchParams.get('conversation_id');
             if (!conversation || !/^[a-z0-9-]+$/i.test(conversation))
                 throw new Error('无法识别当前申诉对应的封禁通知');
-            await page.goto(new URL(`/inbox/${conversation}`, current).href, { waitUntil: 'commit', timeout: 0 });
+            await waitForVintedPage(page, platformUrl, async () => isThread(location()) ? true : undefined, { navigate: new URL(`/inbox/${conversation}`, current).href, step, phase: 'appeal' });
             location();
             return;
         }
@@ -222,7 +239,7 @@ async function runAppeal(page, platformUrl, country, step, pending, persist, loa
         await consent();
         await submit.click({ trial: true, timeout: 8000 });
         await persist(attempt, false);
-        await clickAppealControl(submit, { timeout: 8000 }, consent);
+        await clickAppealControl(submit, { timeout: 8000, noWaitAfter: true }, consent);
     });
     await step('核对客服回执', async () => {
         await receipt(attempt);

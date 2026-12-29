@@ -3,6 +3,9 @@ import { registrationFormRejection } from './registration-result.js';
 import {scenarioScreenshot} from './registration-evidence.js';
 import { clickRegistrationControl, enterRegistrationText } from './human-input.js';
 import { acceptVintedPrivacy, hasSecurityChallenge, isHandlingVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
+import { vintedPageLoad, waitForVintedContent, waitForVintedPage } from './vinted-page-wait.js';
+import { SessionBlockedError, sessionBlocked, sessionBlockedResult } from './session-blocked.js';
+import { classifyRegistrationRejection, type SubmissionResponse } from './registration-rejection.js';
 export type RegistrationPreparation = {
   stage: 'email-form' | 'waiting-user-input';
   emailEntered: boolean;
@@ -31,7 +34,9 @@ export async function prepareEmailRegistration(page: any, email: string, platfor
       const entry = page.getByRole('link', { name: /^Sign up \| Log in$/i });
       if (await entry.count() !== 1 || !await entry.isVisible()) throw new Error('Vinted 注册入口不唯一或不可见');
       await clickRegistrationControl(entry);
-      await page.waitForURL(/\/member\/(?:register|signup)\/select_type/, { timeout: 10000 });
+      if (!/\/member\/(?:register|signup)\/select_type/.test(registrationHost().pathname)) {
+        await waitForVintedPage(page, platformUrl, async () => /\/member\/(?:register|signup)\/select_type/.test(registrationHost().pathname) ? true : undefined, { step });
+      }
     });
     url = registrationHost();
   }
@@ -40,7 +45,9 @@ export async function prepareEmailRegistration(page: any, email: string, platfor
       const choice = page.getByTestId('auth-select-type--register-email');
       if (await choice.count() !== 1 || !await choice.isVisible()) throw new Error('邮箱注册选项不唯一或不可见');
       await clickRegistrationControl(choice);
-      await page.waitForURL(/\/member\/register\/email/, { timeout: 10000 });
+      if (!/\/member\/register\/email/.test(registrationHost().pathname)) {
+        await waitForVintedPage(page, platformUrl, async () => /\/member\/register\/email/.test(registrationHost().pathname) ? true : undefined, { step });
+      }
     });
     url = registrationHost();
   }
@@ -63,7 +70,13 @@ import type { Locator, Page, Request } from 'playwright';
 import { EmailVerificationBlockedError, emailVerificationSessionBlocked } from './slider-challenge.js';
 
 export type RegistrationResult = {
-  status: '已封禁' | '已申诉' | '正常' | '待验证邮箱' | '验证邮箱失败' | '待验证手机号' | '待验证身份ID' | '注册失败' | '未知';
+  status: '已封禁' | '已申诉' | '正常' | '待验证邮箱' | '验证邮箱失败' | '待验证手机号' | '待验证身份ID' | '注册失败' | '未知' | 'session blocked' | '未注册';
+  registrationResponseStatus?: number;
+  registrationResponsePath?: string;
+  registrationResponseAt?: string;
+  registrationUnregistered?: boolean;
+  loginFailure?: 'incorrect-credentials';
+  candidatePasswordRejected?: boolean;
   preserveStatus?: boolean;
   /** Protected settings still showed this account's email as unverified. */
   emailPendingObserved?: boolean;
@@ -98,25 +111,36 @@ const languages = {
 
 async function uniqueVisible(locator: Locator) {
   const candidates = locator.filter({ visible: true });
-  return await candidates.count() === 1 ? candidates : null;
+  const count = await candidates.count();
+  if (count > 1) throw new Error('注册页面匹配到多个可见控件，停止操作');
+  return count === 1 ? candidates : null;
 }
 
 type RegistrationOptions = {
     country: keyof typeof countryPages; platformUrl: string; email: string; password?: string;
     registrationPassword?: string; attemptedUsername?: string; registrationSubmittedAt?: string;
     verifyEmail?: (openFromConfirmedSettings?: boolean) => Promise<void>;
-    onSubmissionResponse?: (response: { status: number; url: string }) => void;
+    onSubmissionResponse?: (response: { status: number; url: string }) => void | Promise<void>;
 };
 
 export function registerEmail(page: Page, options: RegistrationOptions, step: RegistrationStepRunner,
   save: (result: RegistrationResult, beforeSubmit?: boolean) => Promise<void>) {
-  return withVintedPrivacy(page, options.platformUrl, step, 'registration', () => runRegistration(page, options, step, save));
+  const load = vintedPageLoad(page);
+  let response: SubmissionResponse | undefined;
+  const observedOptions = { ...options, onSubmissionResponse: async (value: { status: number; url: string }) => {
+    response = { status: value.status, path: new URL(value.url).pathname, at: new Date().toISOString() };
+    await options.onSubmissionResponse?.(value);
+  } };
+  return withVintedPrivacy(page, options.platformUrl, step, 'registration', () => runRegistration(page, observedOptions, step, save, load))
+    .then(result => classifyRegistrationRejection(result, response, verifyVintedPage(page.url(), options.platformUrl).pathname))
+    .finally(() => load.dispose());
 }
 
 async function runRegistration(
   page: Page, options: RegistrationOptions,
   step: RegistrationStepRunner,
   save: (result: RegistrationResult, beforeSubmit?: boolean) => Promise<void>,
+  load: ReturnType<typeof vintedPageLoad>,
 ): Promise<RegistrationResult> {
   const paths = countryPages[options.country];
   const location = () => verifyVintedPage(page.url(), options.platformUrl).pathname;
@@ -127,12 +151,14 @@ async function runRegistration(
   let registrationSubmittedAt = options.registrationSubmittedAt;
   let submissionRequest: Request | undefined;
   let responseWait: Promise<void> | undefined;
-  const accepted = (result: RegistrationResult): RegistrationResult => ({
+  const accepted = (result: RegistrationResult): RegistrationResult => result.status === 'session blocked'
+    ? { ...result, attemptedUsername, registrationSubmittedAt } : ({
     ...result, submitted: true, registrationSubmittedAt,
     attemptedUsername, username: attemptedUsername,
     ...(registrationPassword ? { shopPassword: registrationPassword } : {}),
   });
-  const deadlineMs = 22000;
+  // Independent post-submit observation; never reused for page loading.
+  const observationMs = 30000;
   const observedCases=new Set<string>();
   const observeScenario=async(name:string,key:string)=>{
     if(observedCases.has(key))return;
@@ -148,7 +174,7 @@ async function runRegistration(
   };
   const securityChallenge = () => hasSecurityChallenge(page);
   const inspect = async (): Promise<RegistrationResult> => {
-    let end = Date.now() + deadlineMs + 8000;
+    let end = Date.now() + observationMs;
     let current = '';
     let signedInSince = 0;
     let rechecked = false;
@@ -161,6 +187,7 @@ async function runRegistration(
       if (current.startsWith('/users/verification/email') && await emailVerificationSessionBlocked(page)) {
         return blockedEmailResult();
       }
+      if (await sessionBlocked(page)) return { ...await sessionBlockedResult(page, step), attemptedUsername, registrationSubmittedAt };
       // A service challenge can cover a late consent popup after submission.
       // Wait passively within the existing observation window; never click
       // through it or retry the registration submission.
@@ -195,12 +222,12 @@ async function runRegistration(
             // The service can ban or finish verification between detection and
             // mailbox setup. Reclassify the live page before declaring failure.
             if (!location().startsWith('/users/verification/email')) {
-              end = Date.now() + deadlineMs + 8000;
+              end = Date.now() + observationMs;
               continue;
             }
             return accepted({ status: '待验证邮箱', remark: '注册提交已接受，邮箱验证尚未完成，详情见执行记录' });
           }
-          end = Date.now() + deadlineMs + 8000;
+          end = Date.now() + observationMs;
           continue;
         }
         const remark = current.startsWith('/users/verification/email') ? '提交后进入邮箱验证页面' : '提交后进入邮箱或手机验证页面';
@@ -223,7 +250,10 @@ async function runRegistration(
         const elapsed = Date.now() - signedInSince;
         if (!rechecked && elapsed >= 8000) {
           // Request the public home page with GET to recheck the session after registration.
-          await page.goto(options.platformUrl, { waitUntil: 'commit', timeout: 20000 });
+          // This is a post-submit observation, not a new public-startup gate.
+          // A skeleton must still reach the protected-settings ownership check.
+          await waitForVintedPage(page, options.platformUrl, async () => true,
+            { navigate: options.platformUrl, step });
           end = Math.max(end, Date.now() + 15000);
           rechecked = true;
           signedInSince = 0;
@@ -254,6 +284,7 @@ async function runRegistration(
       await pause();
     }
     const finalPath = location();
+    if (await sessionBlocked(page)) return { ...await sessionBlockedResult(page, step), attemptedUsername, registrationSubmittedAt };
     if (paths.blocked.test(finalPath) || await uniqueVisible(page.getByRole('heading', { name: (await labels()).blocked }))) {
       return accepted({ status: '已封禁', remark: '观察期结束时确认封禁' });
     }
@@ -272,7 +303,7 @@ async function runRegistration(
     return { status: '未知', remark: [reason, verificationError].filter(Boolean).join('；'), attemptedUsername };
   };
   async function labels() {
-    const lang = await page.locator('html').getAttribute('lang');
+    const lang = await page.evaluate(() => document.documentElement?.lang);
     return lang?.toLowerCase().startsWith('it') || (!lang && options.country === 'IT') ? languages.it : languages.en;
   }
   async function consent() {
@@ -280,21 +311,27 @@ async function runRegistration(
     return acceptVintedPrivacy(page, step, 'registration');
   }
   async function locate(action: () => Promise<Locator | null>, pointerAction = true) {
-    const end = Date.now() + deadlineMs;
-    while (Date.now() < end) {
-      location();
+    return waitForVintedContent(load, async () => {
+      const path = location();
+      if (!/^\/(?:catalog(?:\/.*)?)?$/.test(path) && !paths.choice.test(path) && !paths.form.test(path)) {
+        throw new Error(`注册控件等待期间跳转到非预期路径：${path}`);
+      }
+      if (await page.getByRole('heading', { name: (await labels()).blocked }).filter({ visible: true }).count()) {
+        throw new Error('注册前页面显示账号封禁，停止操作');
+      }
       await consent();
+      if (await securityChallenge()) throw new Error('注册前页面要求安全验证，停止操作');
       const target = await action();
-      if (target && await target.isEnabled() && (!pointerAction || await target.click({ trial: true, timeout: 450 }).then(() => true, () => false))) return target;
-      await pause();
-    }
-    throw new Error('注册控件不可用或无法唯一识别');
+      if (target && await target.evaluateAll(elements => elements.length === 1 && !elements[0].matches(':disabled'))
+          && (!pointerAction || await target.click({ trial: true, timeout: 450 }).then(() => true, () => false))) return target;
+    });
   }
   async function navigate(target: Locator, reached: () => boolean) {
-    const end = Date.now() + deadlineMs;
-    while (Date.now() < end) {
+    for (;;) {
+      await load.check();
       if (reached()) return;
       await consent();
+      if (await securityChallenge()) throw new Error('注册前页面要求安全验证，停止导航');
       try {
         await clickRegistrationControl(target, { timeout: 2000 });
         return;
@@ -306,21 +343,32 @@ async function runRegistration(
         await pause();
       }
     }
-    throw new Error('注册页面导航超时');
   }
+  const waitForRoute = (reached: () => boolean) => waitForVintedContent(load, async () => {
+    const path = location();
+    await consent();
+    if (await securityChallenge()) throw new Error('注册前页面要求安全验证，停止等待');
+    if (reached()) return true;
+    if (!/^\/(?:catalog(?:\/.*)?)?$/.test(path) && !paths.choice.test(path) && !paths.form.test(path)) {
+      throw new Error(`注册页面跳转到非预期路径：${path}`);
+    }
+  });
 
   if (attemptedUsername) return step('核查上一次提交结果', inspect);
   if (!options.email.trim()) return { status: '注册失败', remark: '缺少店铺邮箱' };
   let stage = '识别注册页面';
   try {
+    if (await sessionBlocked(page)) return sessionBlockedResult(page, step);
     if (await uniqueVisible(page.getByTestId('user-menu-button'))) return { status: '未知', remark: '窗口已有登录会话，需核对账号归属' };
     if (/^\/(?:catalog(?:\/.*)?)?$/.test(location())) {
       stage = '打开注册入口';
       await step(stage, async () => {
-        const entry = await locate(async () => await uniqueVisible(page.locator('header [data-testid="header--login-button-fallback"], header a[href*="/select_type"]'))
+        // "Sell now" also links to select_type on the real homepage.
+        // Prefer the identified login control; never combine all route links.
+        const entry = await locate(async () => await uniqueVisible(page.locator('header [data-testid="header--login-button"], header [data-testid="header--login-button-fallback"]'))
           ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).entry })));
         await navigate(entry, () => paths.choice.test(location()) || paths.form.test(location()));
-        await page.waitForURL(url => paths.choice.test(url.pathname) || paths.form.test(url.pathname), { timeout: deadlineMs, waitUntil: 'commit' });
+        await waitForRoute(() => paths.choice.test(location()) || paths.form.test(location()));
       });
     }
     if (paths.choice.test(location())) {
@@ -330,7 +378,7 @@ async function runRegistration(
           ?? await uniqueVisible(page.locator('main a[href*="/register/email"]'))
           ?? await uniqueVisible(page.getByRole('link', { name: (await labels()).email })));
         await navigate(choice, () => paths.form.test(location()));
-        await page.waitForURL(url => paths.form.test(url.pathname), { timeout: deadlineMs, waitUntil: 'commit' });
+        await waitForRoute(() => paths.form.test(location()));
       });
     }
     if (!paths.form.test(location())) return { status: '未知', remark: `无法识别当前注册页面：${location()}` };
@@ -419,7 +467,7 @@ async function runRegistration(
       const onRequest=(request:Request)=>{
         if(clickingSubmit&&!isHandlingVintedPrivacy(page)&&request.method()==='POST'&&new URL(request.url()).origin===new URL(options.platformUrl).origin){
           posts++;
-          submissionRequest ??= request;
+          if (!submissionRequest || new URL(request.url()).pathname === '/web/api/auth/email-register') submissionRequest = request;
         }
       };
       page.on('request',onRequest);
@@ -429,7 +477,12 @@ async function runRegistration(
             await consent();
             if(await securityChallenge())throw new Error('提交前显示安全验证，停止提交');
             clickingSubmit=true;
-            await clickRegistrationControl(submit, {timeout:8000});
+            await clickRegistrationControl(submit, {timeout:8000, noWaitAfter:true});
+            const untouched = await button.evaluate(element => {
+              const state = (element as HTMLElement & {__autoVintedSubmit?:{pointer:number;click:number}}).__autoVintedSubmit;
+              return element.isConnected && !!state && state.pointer === 0 && state.click === 0;
+            }).catch(() => false);
+            if (untouched && !posts) throw new Error('提交点击未派发，重新核对迟到弹窗');
             break;
           }catch(error){
             clickingSubmit=false;
@@ -453,12 +506,15 @@ async function runRegistration(
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const response = await Promise.race([
-            submissionRequest!.response(),
+            (async () => {
+              const response = await submissionRequest!.response();
+              if (response) await response.finished().catch(() => null);
+              return response;
+            })(),
             new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 20000); }),
           ]);
           if (!response) return;
-          await response.finished().catch(() => null);
-          options.onSubmissionResponse?.({ status: response.status(), url: response.url() });
+          await options.onSubmissionResponse?.({ status: response.status(), url: response.url() });
         } finally { if (timer) clearTimeout(timer); }
       })().catch(() => {});
     }
@@ -467,9 +523,12 @@ async function runRegistration(
     return result;
   } catch (error) {
     if (responseWait) await responseWait;
+    if (error instanceof SessionBlockedError || await sessionBlocked(page)) {
+      return { ...await sessionBlockedResult(page, step), attemptedUsername, registrationSubmittedAt };
+    }
     if (attemptedUsername) return step('核查提交结果', inspect).catch(() => ({
       status: '未知', remark: `${stage}后无法核查结果`, attemptedUsername,
     }));
-    return { status: '注册失败', remark: `${stage}失败：${error instanceof Error && error.name === 'TimeoutError' ? '操作超时' : '控件或页面校验未通过'}` };
+    return { status: '注册失败', remark: `${stage}失败：${error instanceof Error ? error.message : String(error)}` };
   }
 }

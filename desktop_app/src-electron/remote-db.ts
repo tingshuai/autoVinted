@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { requestBudgets } from './request-budgets.js';
 
 type QueryResult<Row = Record<string, unknown>> = { rows: Row[]; rowCount: number | null };
 type QueryValue = unknown;
@@ -35,7 +36,7 @@ export class RemotePool {
 
   get authenticated(): boolean { return Boolean(this.token); }
 
-  private async request<T>(path: string, method = 'GET', body?: unknown, timeoutMs = 30000): Promise<T> {
+  private async request<T>(path: string, method = 'GET', body?: unknown, timeoutMs: number = requestBudgets.online): Promise<T> {
     const controller = new AbortController();
     const requestToken = this.token;
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -102,7 +103,7 @@ export class RemotePool {
       throw new Error('心蓝服务请求路径无效');
     }
     await this.ensureSession();
-    return this.request<T>(path, method, body, 120000);
+    return this.request<T>(path, method, body, requestBudgets.xinlan);
   }
 
   async query<Row = Record<string, unknown>>(sql: string, values: QueryValue[] = []): Promise<QueryResult<Row>> {

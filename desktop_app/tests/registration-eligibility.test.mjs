@@ -21,6 +21,9 @@ test('ambiguous submissions and historical evidence require review without infer
     assert.throws(() => accountForRegistration({ row: 1, windowId: 'bound' }, { id: 1, bitbrowser_window_id: 'bound', fields }), /先使用.*打开.*复核/);
   }
   assert.equal(registrationEligibility({ shop_status: '未知' }), 'review');
+  assert.equal(registrationEligibility({ shop_status: 'session blocked' }), 'review');
+  assert.throws(() => assertRegistrationEligible({ shop_status: 'session blocked' }), /先使用.*打开.*复核/);
+  assert.equal(registrationEligibility({ shop_status: 'session blocked', registration_confirmed: 'true' }), 'registered');
   assert.equal(registrationEligibility({ shop_status: '新状态' }), 'review');
   assert.equal(registrationEligibility({}), 'review');
   const beforeSubmit = registrationFieldPatch({ status: '未知', remark: '', registrationSubmittedAt: new Date().toISOString() });

@@ -83,11 +83,56 @@ export class BitBrowserApi {
     if (result.success === false) throw new Error(`BitBrowser ${route} rejected the request`);
     return result;
   }
-  async list() { const result = await this.post('/browser/list', { page: 0, pageSize: 100 }); return result.data?.list ?? result.data ?? []; }
+  async list(): Promise<any[]> {
+    const profiles = new Map<string, any>();
+    const pageSize = 100;
+    let total: number | undefined;
+    for (let page = 0; ; page++) {
+      const result = await this.post('/browser/list', { page, pageSize });
+      const data = result.data;
+      const batch = Array.isArray(data) ? data : data?.list;
+      if (!Array.isArray(batch)) throw new Error('比特浏览器窗口列表响应不完整');
+      const rawTotal = data?.totalNum;
+      if (rawTotal !== undefined) total = Number(rawTotal);
+      if (total !== undefined && (!Number.isSafeInteger(total) || total < 0)) {
+        throw new Error('比特浏览器窗口列表总数无效');
+      }
+      const previousSize = profiles.size;
+      for (const profile of batch) {
+        if (!profile?.id) throw new Error('比特浏览器窗口列表缺少窗口 ID');
+        profiles.set(String(profile.id), profile);
+      }
+      if (batch.length && profiles.size === previousSize) {
+        throw new Error('比特浏览器窗口列表分页未推进，无法确认完整清单');
+      }
+      if (total !== undefined && profiles.size >= total) return [...profiles.values()];
+      if (total === undefined && batch.length < pageSize) return [...profiles.values()];
+      if (profiles.size === previousSize) throw new Error('比特浏览器窗口列表分页未推进，无法确认完整清单');
+    }
+  }
   async detail(id: string) { const result = await this.post('/browser/detail', { id }); return result.data; }
   async pids(id: string) { const result = await this.post('/browser/pids/alive', { ids: [id] }); return result.data?.[id] ?? null; }
   async open(id: string) { return this.post('/browser/open', { id }); }
   async close(id: string) { return this.post('/browser/close', { id }); }
+}
+
+export type BitBrowserWindowSource = { kind: 'existing' | 'baseline'; id: string };
+
+/** Resolve the account window or required baseline before refreshing its IP. */
+export async function resolveBitBrowserWindowSource(
+  api: BitBrowserApi,
+  groupId: string,
+  binding: { name: string; remark: string },
+  windowId?: string,
+): Promise<BitBrowserWindowSource> {
+  if (windowId) return { kind: 'existing', id: windowId };
+  const profiles = await api.list();
+  const existing = profiles.find(profile => String(profile.groupId) === groupId
+    && (profile.name === binding.name || profile.remark === binding.remark));
+  if (existing) return { kind: 'existing', id: String(existing.id) };
+  const baseline = profiles.find(profile => profile.name === 'VintedDesktop-Profile-001');
+  if (!baseline?.id) throw new Error('缺少比特浏览器基准配置 VintedDesktop-Profile-001，尚未刷新 IP 或创建窗口');
+  return { kind: 'baseline', id: String(baseline.id) };
 }
 const requiredFingerprint = {
   ostype: 'PC', os: 'Win32', osVersion: '10', coreVersion: '156', version: '156',

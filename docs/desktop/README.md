@@ -4,6 +4,12 @@
 
 ## 文档
 
+- [Session blocked 与明确未注册后的窗口清理](session-blocked.md)：注册拒绝证据、删窗解绑、备注语义、失败恢复与真实验收。
+
+- [比特浏览器分页与基准检查](bitbrowser-pagination.md)：完整读取窗口列表，在刷新 IP 前核实基准，以及回归和重启生效证据。
+
+- [页面等待整改](page-wait-remediation.md)：统一桌面端页面加载、独立提交与服务预算，以及长加载回归和部署验收证据。
+
 - [比特与 iOS 共用账号和设备列表](ios-integration.md) 记录集成分支的路线归属、工作台、设备展示和验收口径。
 
 - [共享心蓝服务](xinlan-shared-service.md) 说明共享配置、独立导入、任务前邮箱准备、严格取码与换机验收。

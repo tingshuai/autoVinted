@@ -2,7 +2,7 @@ import type { ImportProgress, ImportResult, ImportStep } from './import-progress
 import { archiveNewEmails, initializeEmailImportIdentity, planEmailImport, prepareEmailSource, verifyArchivedEmails, withEmailImportLock } from './email-import.js';
 import { app, BrowserWindow, dialog, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile, execFileSync, fork, ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hostname } from 'node:os';
@@ -38,6 +38,7 @@ import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pa
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedClientPath, nativeUiPython, savedClientPaths, windowsClients, type WindowsClient } from './windows-clients.js';
 import { RecorderService } from './recorder-service.js';
+import { cleanupUnregisteredWindow } from './unregistered-cleanup.js';
 import { setupAppUpdates } from './app-updates.js';
 import { UpdateDrain } from './update-drain.js';
 import { UpdateQueueCheckpoint } from './update-queue-checkpoint.js';
@@ -62,6 +63,7 @@ type TaskRun = { token: string; country: string; id: string; action: string; res
   child?: ChildProcess; autoAppealId?: string; error?: string; hadError: boolean; finishing?: boolean; stopped?: boolean;
   recordingIds: Set<string>; recordingWritten?: boolean; recordingError?: string;
   awaitingRegistrationResult?: boolean; persistedRegistrationStatus?: string;
+  windowRemoved?: boolean;
   completion: Promise<string>; complete: (status: string) => void };
 const activeRuns = new Map<string, TaskRun>();
 type WorkbenchBatch = { stopped: boolean; waiting?: TaskRun };
@@ -442,6 +444,12 @@ async function initializeDatabase() {
     const {rows:[networkSchema]}=await client.query(`SELECT EXISTS(SELECT 1 FROM information_schema.columns
       WHERE table_name='desktop_ios_jobs' AND column_name='network_state') AS ready`);
     if(!networkSchema.ready)await client.query(await fs.promises.readFile(path.join(app.getAppPath(),'..','online_service','migrations','009_ios_network.sql'),'utf8'));
+    const { rows: [cleanupSchema] } = await client.query(`SELECT POSITION('unregistered_cleanup' IN
+      pg_get_functiondef('desktop_guard_account_route()'::regprocedure))>0 AS ready`);
+    if (!cleanupSchema.ready) {
+      if (!fixtureDatabase) throw new Error('线上业务库尚未安装未注册窗口清理约束，请先执行迁移 010');
+      await client.query(await fs.promises.readFile(path.join(app.getAppPath(),'..','online_service','migrations','010_unregistered_window_cleanup.sql'),'utf8'));
+    }
     await client.query(`CREATE TABLE IF NOT EXISTS desktop_update_queues (
       device_id TEXT NOT NULL, country_code TEXT NOT NULL REFERENCES countries(code), checkpoint UUID NOT NULL,
       account_ids JSONB NOT NULL CHECK (jsonb_typeof(account_ids)='array'), PRIMARY KEY(device_id,country_code))`);
@@ -605,6 +613,40 @@ async function finishRun(run: TaskRun, status: string, error?: string) {
   }
   if (run.network && !shuttingDown) await reconcileNetworkWindows();
   return status;
+}
+
+async function removeUnregisteredWindow(country: string, row: string | number, windowId: string, taskToken?: string) {
+  await requireRecorder();
+  const runId = randomUUID();
+  let seq = 0;
+  await recorder.request('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop',
+    flow_name: '明确未注册账号的窗口删除与解除绑定', flow_version: 'unregistered-cleanup-v1', status: 'running',
+    app_name: 'AutoVinted', app_version: app.getVersion(), metadata_json: { country, account_row: row, window_id: windowId,
+      module_hash: createHash('sha256').update(fs.readFileSync(path.join(__dirname, 'unregistered-cleanup.js'))).digest('hex') } });
+  const step = async <T,>(action: string, operation: () => Promise<T>) => {
+    const id = randomUUID(), started = Date.now();
+    await recorder.request('POST', '/steps', { id, run_id: runId, seq: ++seq, action, status: 'running', started_at: new Date(started).toISOString() });
+    try {
+      const result = await operation();
+      await recorder.request('PATCH', '/steps/' + id, { status: 'passed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started });
+      return result;
+    } catch (error) {
+      await recorder.request('PATCH', '/steps/' + id, { status: 'failed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started,
+        error_message: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+  };
+  try {
+    await cleanupUnregisteredWindow(database, openingApi, { country, row, windowId, deviceId }, step);
+    await recorder.request('PATCH', '/runs/' + runId, { status: 'passed', ended_at: new Date().toISOString(), result_code: 'unregistered_window_deleted',
+      summary: '本次注册未成功；窗口及缓存已删除，线上绑定解除，账号和历史证据保留' });
+    publish(country, { type: 'account', runId: taskToken, account: { row, status: '失败', detail: '本次注册未成功，已删除窗口并解除绑定；详情见备注',
+      windowId: undefined, windowSeq: undefined, cleanupStatus: 'deleted', recordingStatus: 'saved', recordingDetail: `Recorder ${runId}` } });
+  } catch (error) {
+    await recorder.request('PATCH', '/runs/' + runId, { status: 'failed', ended_at: new Date().toISOString(), result_code: 'unregistered_cleanup_failed',
+      summary: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
 }
 async function withTask<T>(country:string, resources:AccountResource[], action:string, operation:(run:TaskRun)=>Promise<T>) {
   const run=reserveTask(country,resources,action);
@@ -822,7 +864,7 @@ function launchWorker(run?:TaskRun) {
       return;
     }
     if(message.type==='account-task-finished') return;
-    if(message.type==='account'&&message.account?.status==='失败') {
+    if(message.type==='account'&&['失败','session blocked'].includes(message.account?.status)) {
       run.hadError=true;
       if(run.action==='open')run.error=message.account.detail;
     }
@@ -876,6 +918,16 @@ function launchWorker(run?:TaskRun) {
             await bindRegistrationNetwork(client, country, message.row, message.windowId, run.token, deviceId);
           }
           const { status } = message.result;
+          if (message.result.registrationUnregistered) {
+            const { rows: [prior] } = await client.query(`SELECT fields FROM email_accounts
+              WHERE country_code=$1 AND id=$2 AND bitbrowser_window_id=$3 AND bitbrowser_device_id=$4 FOR UPDATE`,
+            [country, message.row, message.windowId, deviceId]);
+            if (!prior || registrationEligibility(prior.fields) === 'registered'
+                || ['shop_name','shop_password','registration_date'].some(key => Boolean(fieldValue(prior.fields, key)))
+                || fieldValue(prior.fields, 'registration_submitted_at') !== message.result.registrationSubmittedAt) {
+              throw new Error('已有注册事实或本次提交归属不符，禁止删除窗口');
+            }
+          }
           const fields = registrationFieldPatch(message.result);
           const remark = fields.registration_remark?.value ?? null;
           delete fields.registration_remark;
@@ -899,6 +951,11 @@ function launchWorker(run?:TaskRun) {
             await scheduleAutoAppeal(client, country, message.row, message.windowId, 'registration-or-open');
           }
           await client.query('COMMIT');
+          if (message.result.registrationUnregistered) {
+            await removeUnregisteredWindow(country, message.row, message.windowId, run.token);
+            run.windowRemoved = true;
+            run.retainUntil = 0;
+          }
           if (message.beforeSubmit === true) run.awaitingRegistrationResult = true;
           else if (run.action !== 'open' && !message.result.preserveStatus) {
             run.awaitingRegistrationResult = status === '未知';
@@ -1491,7 +1548,7 @@ countryHandler('email-accounts:set-enabled', async (country, id: number, enabled
 countryHandler('email-accounts:set-shop-status', async (country, id: number, shopStatus: string) => {
   if(locks.busy(country,id))throw new Error('该账号正在执行任务，请等待该账号完成');
   await ensureDatabase();
-  if (!['已注册', '未注册', '已封禁', '正常', '复查正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID'].includes(shopStatus)) throw new Error('店铺状态无效');
+  if (!['已注册', '未注册', '已封禁', '正常', '复查正常', '已申诉', '未核实', '注册失败', '未知', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID', 'session blocked'].includes(shopStatus)) throw new Error('店铺状态无效');
   const fact = registrationEligibility({ shop_status: shopStatus }) === 'registered' ? { registration_confirmed: { value: 'true' } } : {};
   const result = await database.query(`UPDATE email_accounts SET fields = jsonb_set(COALESCE(fields, '{}'::jsonb), '{shop_status}', jsonb_build_object('label','店铺状态','value',$2::text), true) || $4::jsonb WHERE id=$1 AND country_code=$3 RETURNING id, fields`, [id, shopStatus, country, JSON.stringify(fact)]);
   if (!result.rowCount) throw new Error('邮箱账号不存在');
@@ -1782,6 +1839,12 @@ countryHandler('email-accounts:open-window', async (country, id: number | string
   if (!windowId) throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
   assertDeviceOwner(result.rows[0].bitbrowser_device_id, windowId);
   locks.bind(task.token,rowId,windowId);
+  if (fieldValue(result.rows[0].fields, 'registration_unregistered_confirmed') === 'true'
+      && ['pending','failed'].includes(fieldValue(result.rows[0].fields, 'registration_cleanup_state'))) {
+    await removeUnregisteredWindow(country, rowId, windowId, task.token);
+    publish(country, { type: 'registration-saved', status: '未注册', row: rowId });
+    return { outcome: 'unregistered-cleanup' as const };
+  }
   const api = new BitBrowserApi();
   await ensureBitBrowser(api);
   await assignNetwork(task,{row:rowId,windowId},true);
@@ -1816,6 +1879,7 @@ countryHandler('email-accounts:open-window', async (country, id: number | string
   }},undefined,task);
   // Completion belongs to this child only; another account cannot resolve it.
   if(await task.completion!=='completed')throw new Error(task.error || '登录核查失败，详见该账号执行记录');
+  return task.windowRemoved ? { outcome: 'unregistered-cleanup' as const } : { outcome: 'opened' as const };
   });
 });
 countryHandler('bitbrowser:close', async (country, windowId: string) => {

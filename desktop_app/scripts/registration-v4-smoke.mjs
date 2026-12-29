@@ -13,10 +13,17 @@ try {
   const opened = app.waitForEvent('window');
   await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: true }); win.focus(); void win.loadURL('about:blank'); });
   const page = await opened;
-  page.context().newPage = async () => {
-    const opened = app.waitForEvent('window');
-    await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: true }); void win.loadURL('about:blank'); });
-    return opened;
+  // Wallet and protected-settings probes may open concurrently. Each emulated
+  // context.newPage call must receive its own Electron window event.
+  let opening = Promise.resolve();
+  page.context().newPage = () => {
+    const next = opening.then(async () => {
+      const opened = app.waitForEvent('window');
+      await app.evaluate(({ BrowserWindow }) => { const win = new BrowserWindow({ show: true }); void win.loadURL('about:blank'); });
+      return opened;
+    });
+    opening = next.then(() => {}, () => {});
+    return next;
   };
   let scenario = 'ban', submittedPassword, posts = 0, consentPosts = 0, activations = 0, midInputVerified = false;
   let settingsEmailVerified = false;
@@ -39,7 +46,7 @@ try {
       if (url.pathname === '/activate') activations++;
       const result = url.searchParams.get('scenario');
       const target = ['home','home-email','challenge-home','skeleton-home-email'].includes(result) ? '/' : ['ban','ban-challenge'].includes(result) ? '/main/banned' : result === 'reject' ? '/member/register/email?invalid=1' : result === 'other-page' ? '/unexpected/step' : result === 'block-direct' ? '/users/verification/email_code?view=enterCode' : ['phone','late-consent'].includes(result) ? '/users/verification/phone' : '/users/verification/email';
-      await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body><script>location.replace(${JSON.stringify(target)})</script></body></html>` });
+      await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><head><title>Vinted</title></head><body><script>location.replace(${JSON.stringify(target)})</script></body></html>` });
       return;
     }
     if (url.pathname === '/slow-page-script' || url.pathname === '/slow-page-image') return;
@@ -85,11 +92,12 @@ try {
     else if (url.pathname === '/wallet/setup') html = '<form method="POST" action="/activate"><input name="first_name"><p>Your Vinted Balance is managed by VintedPay, a licensed payment service provider (PSP).</p><button>Activate Balance</button></form>';
     else if (url.pathname === '/unexpected/step') html = '<h1>Account processing</h1><p>Continue in your account</p>';
     else html = '<h1>Your account is blocked</h1>'+(scenario==='ban-challenge'?'<iframe title="Verification system" src="/challenge-frame" style="position:fixed;inset:0;width:100%;height:100%;z-index:9999"></iframe>':'');
-    await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><body>${style}${html}</body></html>` });
+    await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><head><title>Vinted</title></head><body>${style}${html}</body></html>` });
   });
   let settingsVerificationCalls=0;
   const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'block-direct', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent','styled-checkbox','checkbox-consent','navigation-pending-load'];
   for (scenario of scenarios) {
+    submittedPassword = undefined;
     settingsEmailVerified=false;
     let walletStarted = false;
     let walletStartedPath = '';
@@ -121,6 +129,7 @@ try {
         })();
       } : undefined,
     }, async (name, operation) => {
+      if (process.env.VINTED_FIXTURE_TRACE) console.log('STEP', scenario, name);
       if (['styled-checkbox','checkbox-consent'].includes(scenario) && name === '提交注册表单') {
         assert.equal(await page.locator('#newsletter').isChecked(), true);
         assert.equal(await page.locator('#terms').isChecked(), true);
