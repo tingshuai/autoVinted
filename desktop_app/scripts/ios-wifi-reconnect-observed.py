@@ -27,7 +27,7 @@ with Recorder('iPhone saved Wi-Fi recovery regression',project='AutoVinted-bit-i
             print(json.dumps({'headers':[(n.get('name'),n.get('visible')) for n in root.iter('XCUIElementTypeStaticText') if n.get('name') in {'MY NETWORKS','OTHER NETWORKS'}],
                 'candidateCount':len(wlan._saved_network_candidates(source))}),flush=True)
             connected,count=wlan.reconnect_saved_network(client)
-            run.record_evidence(sid,{'connected':connected,'saved_network_selections':count,'network_name_recorded':False,'password_entered':False})
+            run.record_evidence(sid,{'connected':connected,'saved_network_selections':count,'network_name_recorded':False,'password_entered':False,'touch_proofs':getattr(client,'saved_wifi_recovery_proofs',[])})
             if not connected:raise RuntimeError('Existing saved network did not connect')
         path=Path('D:/CodexData/CodexDownloads/ios-network-evidence')/('wifi-recovery-'+run.run_id+'.png')
         path.write_bytes(base64.b64decode(client.request('GET',client._session_path('/screenshot'))['value']))

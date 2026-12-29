@@ -8,7 +8,9 @@ const browser=await chromium.connectOverCDP('http://127.0.0.1:'+port);
 try{
   const page=browser.contexts()[0].pages().find(p=>p.url().startsWith('file:'));
   assert.ok(page);
-  await page.getByRole('tab',{name:'iOS 设备',exact:true}).click();
+  const tab=page.getByRole('tab',{name:/^iOS 设备/});
+  if(!await tab.count())await page.getByRole('button',{name:/^(?:展开)?消息栏$/}).click();
+  await tab.click();
   const inventory=page.getByRole('region',{name:'本机 iOS 设备'});
   await inventory.waitFor();
   await page.waitForTimeout(3500);

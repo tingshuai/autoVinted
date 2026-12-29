@@ -70,7 +70,8 @@ def record_device_context(run, lease, *, desktop_device: bool):
         from .device_routes import resolve_device_route
         route=resolve_device_route(lease.product_type,lease.os_version)
         metadata.update(device_route=route.id,device_route_transport=route.transport,
-            amg_strategy=route.amg_strategy,wlan_row_strategy=route.wlan_row)
+            amg_strategy=route.amg_strategy,wlan_row_strategy=route.wlan_row,
+            shadowrocket_touch_strategy=route.shadowrocket_touch,vinted_checkbox_touch_strategy=route.vinted_checkbox_touch)
     run.update_context(device_id=device_id,metadata=metadata)
 
 
@@ -104,7 +105,7 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str,
             run.record_evidence(step_id, {"screenshot_saved": False,
                                           "reason": "accessibility_tree_unreadable"})
             return None
-        if require_ban_notice and not account_review.has_visible_ban_notice(root):
+        if require_ban_notice and not account_review.has_visible_ban_notice(root,getattr(client,'device_route',None)):
             run.record_evidence(step_id, {"screenshot_saved": False, "reason": "ban_notice_no_longer_visible"})
             return None
         if any(node.get("visible") not in {"false", "0"} and node.tag in {

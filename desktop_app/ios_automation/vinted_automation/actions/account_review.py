@@ -113,8 +113,16 @@ def _notices(nodes):
             for label in _labels(node) if label.rstrip(".!。") in _ACCOUNT_NOTICES}
 
 
-def has_visible_ban_notice(root):
-    return "已封禁" in _notices(_visible_nodes(root))
+def has_visible_ban_notice(root, route=None):
+    nodes=_visible_nodes(root)
+    if "已封禁" in _notices(nodes):return True
+    if getattr(route,'id',None)!='iphone12-ios16.6-legacy-v1':return False
+    # This native app exposes its ban heading as Other on iOS 16.6, rather
+    # than StaticText. Require the exact heading and native ban actions.
+    headings=[n for n in nodes if n.tag=='XCUIElementTypeOther' and n.get('name')=='banned_account_title'
+              and n.get('label','').casefold()=='your account is blocked']
+    actions={n.get('name') for n in nodes if n.tag=='XCUIElementTypeButton' and n.get('enabled')!='false'}
+    return len(headings)==1 and {'banned_account_logout','banned_account_action_inbox'}.issubset(actions)
 
 
 def _wallet_provider(nodes):

@@ -5,16 +5,33 @@ import {writeFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
 import {onlineLoginStore} from '../dist-electron/online-login-store.js';
 import {RemotePool} from '../dist-electron/remote-db.js';
 import {claimIosJob,finishIosJob,releaseIosNetwork,setIosJobPhase} from '../dist-electron/ios-jobs.js';
 import {IosNetwork} from '../dist-electron/ios-network.js';
 const directory='D:/CodexData/CodexDownloads/ios-network-evidence';
+// The production refresh controller imports Electron's session API. Run this
+// harness in Electron as well, rather than accidentally testing it under Node.
+if(!process.versions.electron){
+  const executable=(await import('electron')).default;
+  const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
+  const child=spawn(executable,[fileURLToPath(import.meta.url)],{stdio:'inherit',windowsHide:true,env});
+  const code=await new Promise((resolve,reject)=>{child.once('close',resolve);child.once('error',reject);});
+  process.exit(code??1);
+}
+const {app}=await import('electron');
+async function main(){
+app.setPath('userData',directory+'/network-diagnostic-profile');
+await app.whenReady();
 const endpoint='https://43.139.54.101/api/v1';
 const auth=await onlineLoginStore(process.env.APPDATA+'/autovinted',endpoint).read();
 const db=new RemotePool(endpoint);await db.login(auth.username,auth.password);
 const trial=Date.now(),instance=randomUUID();
-const receipt={startedAt:new Date().toISOString(),targetedNetworkOnly:true,accountRegistrations:0,jobs:[]};
+const devices=process.env.AUTOVINTED_IOS_NETWORK_DIAGNOSTIC_DEVICES?.split(',')??['00008030-00192D4402D9802E','00008101-000A4D4C116A001E'];
+assert.ok(devices.length>=1&&devices.length<=2&&new Set(devices).size===devices.length);
+assert.ok(devices.every(d=>['00008030-00192D4402D9802E','00008101-000A4D4C116A001E'].includes(d)));
+const receipt={startedAt:new Date().toISOString(),devices,targetedNetworkOnly:true,twoPhoneTest:devices.length===2,accountRegistrations:0,jobs:[]};
 const save=()=>writeFile(directory+'/parallel-network-'+trial+'.json',JSON.stringify(receipt,null,2));
 const recorder={request:async(method,path)=>{
   const r=await fetch('http://127.0.0.1:8765'+path,{method});if(!r.ok)throw Error('Recorder read failed');return r.json();
@@ -50,14 +67,17 @@ async function execute(job,cleanupOnly){
   await save();return result;
 }
 try{
-  const settled=await Promise.allSettled(['00008030-00192D4402D9802E','00008101-000A4D4C116A001E'].map(
+  const settled=await Promise.allSettled(devices.map(
     udid=>claimIosJob(db,'GB',udid,'ios-network-parallel-acceptance',instance)));
   const jobs=settled.flatMap(r=>r.status==='fulfilled'?[r.value]:[]);
   receipt.allocationErrors=settled.flatMap(r=>r.status==='rejected'?[String(r.reason)]:[]);
-  const results=await Promise.all(jobs.map(job=>execute(job,jobs.length!==2)));
-  assert.equal(jobs.length,2,'Both real devices and pairs must be available');
-  assert.notEqual(jobs[0].pairKey,jobs[1].pairKey);
+  const results=await Promise.all(jobs.map(job=>execute(job,jobs.length!==devices.length)));
+  assert.equal(jobs.length,devices.length,'All selected real devices and pairs must be available');
+  if(jobs.length===2)assert.notEqual(jobs[0].pairKey,jobs[1].pairKey);
   receipt.passed=results.every(r=>r.status==='passed');
-  assert.ok(receipt.passed,'Both phones must pass configuration, exit change, AMG and actual disconnect');
+  assert.ok(receipt.passed,'All selected phones must pass configuration, exit change, AMG and actual disconnect');
 }catch(error){receipt.error=String(error);process.exitCode=1;}
-finally{receipt.endedAt=new Date().toISOString();await save();await db.end();console.log(JSON.stringify({trial,passed:receipt.passed,error:receipt.error}));}
+finally{receipt.endedAt=new Date().toISOString();await save();await db.end();console.log(JSON.stringify({trial,passed:receipt.passed,error:receipt.error}));app.exit(process.exitCode??0);}
+}
+// Let Electron finish evaluating its main module before waiting for readiness.
+main().catch(error=>{console.error(error);app.exit(1);});

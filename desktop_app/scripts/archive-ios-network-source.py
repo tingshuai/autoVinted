@@ -47,7 +47,10 @@ with sqlite3.connect('file:'+source_db.as_posix()+'?mode=ro',uri=True) as source
         'running':backup.execute("select count(*) from test_runs where status='running'").fetchone()[0]}
     if manifest['recorder']['integrity']!='ok':raise RuntimeError('Recorder backup failed integrity check')
 prefixes=('full-live','postgres-acceptance','usb-','devices-concurrent-live','amg-diagnostic',
-          'wifi-recovery-','cleanup-diagnostic','desktop-final-tests','refresh-diagnostic')
+          'wifi-recovery-','cleanup-diagnostic','desktop-final-tests','refresh-diagnostic',
+          'sr-readonly-','settings-visibility-','parallel-network-','cleanup-recovery-',
+          'recovery-readback-','desktop-resume','ios-resume-','vinted-form-',
+          'devices-second-network-passed')
 target_evidence=destination/'evidence';target_evidence.mkdir(exist_ok=True)
 for path in evidence.iterdir():
     if path.is_file() and path.name.startswith(prefixes) and path.suffix in {'.json','.png','.log'}:
@@ -55,7 +58,7 @@ for path in evidence.iterdir():
         manifest['evidenceFiles'].append({'path':'evidence/'+path.name,'sha256':hashlib.sha256(path.read_bytes()).hexdigest()})
 original_scenes=Path('D:/CodexData/vinted-automation/evidence')
 scene_files=[]
-for folder in ('network-scenes','amg-scenes'):
+for folder in ('network-scenes','amg-scenes','wifi-scenes','registration-scenes'):
     scene_files.extend((path,Path(folder)/path.name) for path in (original_scenes/folder).glob('*.png'))
 with sqlite3.connect('file:'+(destination/'recorder.sqlite3').as_posix()+'?mode=ro',uri=True) as backup:
     from uuid import UUID

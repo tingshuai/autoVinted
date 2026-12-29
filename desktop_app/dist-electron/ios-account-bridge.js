@@ -245,6 +245,46 @@ export class IosAccountBridge {
         }
         if (method === 'prepare-code')
             return this.prepareCode();
+        if (method === 'account-banned') {
+            await this.checkJob();
+            const runId = String(payload.runId), stepId = String(payload.stepId);
+            if (!this.recorder || ![runId, stepId].every(id => /^[a-f\d-]{36}$/i.test(id)))
+                throw new Error('缺少本账号封禁现场证据。');
+            const { rows: [saved] } = await this.db.query('SELECT recorder_runs,evidence FROM desktop_ios_jobs WHERE id=$1 AND status=\'running\'', [this.job.id]);
+            if (![saved?.recorder_runs?.['task-three'], saved?.recorder_runs?.['email-verification']].includes(runId)
+                || saved.evidence?.mail_strictly_verified !== true || saved.evidence?.mail_digit_length !== 6)
+                throw new Error('封禁现场缺少本次已核实收码归属。');
+            const run = await this.recorder.request('GET', '/runs/' + runId);
+            const labels = typeof run.labels_json === 'string' ? JSON.parse(run.labels_json) : run.labels_json;
+            if (run.id !== runId || !['running', 'passed'].includes(run.status)
+                || run.device_id !== createHash('sha256').update(this.job.udid.toLowerCase()).digest('hex').slice(0, 24)
+                || !Array.isArray(labels) || !labels.includes('cycle:' + this.job.id))
+                throw new Error('封禁现场设备或会话不匹配。');
+            const steps = await this.recorder.request('GET', '/steps?run_id=' + runId);
+            const notice = steps.find(s => s.id === stepId && s.run_id === runId && s.status === 'passed'
+                && s.action === 'Record explicit Vinted account ban during verification');
+            const decode = (s) => typeof s?.evidence_json === 'string' ? JSON.parse(s.evidence_json) : s?.evidence_json;
+            const evidence = decode(notice);
+            const input = steps.find(s => s.run_id === runId && s.status === 'passed' && s.seq < notice?.seq
+                && s.action === 'Enter the mailbox verification code' && decode(s)?.code_readback_verified === true
+                && decode(s)?.mailbox_code_length === 6 && decode(s)?.email_verification_page_advanced === true
+                && (decode(s)?.explicit_submit_clicks === 1 || decode(s)?.explicit_submit_clicks === 0 && decode(s)?.page_changed_without_manual_submit === true));
+            if (!notice || !input || evidence?.account_ban_visible !== true || evidence.post_email_transition !== true
+                || evidence.notice !== 'Your account is blocked')
+                throw new Error('缺少本账号填码提交后的明确封禁判据。');
+            return this.write(async (client, row) => {
+                const fields = fieldsOf(row);
+                if (fields.registration_confirmed !== 'true' || !fields.registration_submitted_at)
+                    throw new Error('缺少已确认注册及原提交事实。');
+                if (saved.evidence?.account_ban?.runId === runId && saved.evidence?.account_ban?.stepId === stepId)
+                    return { saved: true, already_saved: true };
+                const remark = formatRemarkEntry(`iOS 本账号验证码回读并单次提交后明确显示 Your account is blocked，已停止后续操作，保留注册事实。Recorder ${runId}/${stepId}`);
+                await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb WHERE country_code=$1 AND id=$2`, [this.job.country, this.job.accountId, JSON.stringify({ shop_status: { label: '店铺状态', value: fields.shop_status === '已申诉' ? '已申诉' : '已封禁' },
+                        registration_remark: { label: '备注', value: [fields.registration_remark, remark].filter(Boolean).join('\n') } })]);
+                await client.query(`UPDATE desktop_ios_jobs SET evidence=evidence || jsonb_build_object('account_ban',$2::jsonb) WHERE id=$1 AND status='running'`, [this.job.id, JSON.stringify({ runId, stepId, inputStepId: input.id, accountId: this.job.accountId, udid: this.job.udid })]);
+                return { saved: true, shop_status: fields.shop_status === '已申诉' ? '已申诉' : '已封禁' };
+            });
+        }
         if (method === 'challenge-failed') {
             await this.checkJob();
             const runId = String(payload.runId), stepId = String(payload.stepId);

@@ -11,6 +11,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -138,8 +139,30 @@ def set_switch(client, enabled, label=None):
     node, root = _switch(client, label)
     if (node.get('value') == '1') == enabled:
         return
-    if visible(node):
+    route = getattr(client, 'device_route', None)
+    if label is None and getattr(route, 'shadowrocket_touch', None) == 'live-frame':
+        # iPhone13,2/16.6 invalidates switch handles after AMG. Use the current
+        # semantic switch frame; no saved coordinate or element UID is reused.
+        if not visible(node):
+            raise WDAError('Legacy Shadowrocket switch is not currently visible')
+        active = client.request('POST', client._session_path('/execute/sync'),
+            {'script': 'mobile: activeAppInfo', 'args': []}).get('value', {})
+        if active.get('bundleId') != SHADOWROCKET:
+            raise WDAError('Shadowrocket is not the foreground app; no touch sent')
+        window = client.request('GET', client._session_path('/window/rect')).get('value', {})
+        try:
+            x, y, width, height = (float(node.get(k, 'nan')) for k in ('x', 'y', 'width', 'height'))
+            screen_width, screen_height = float(window['width']), float(window['height'])
+        except (ValueError, TypeError, KeyError) as error:
+            raise WDAError('Legacy Shadowrocket switch geometry is unreadable') from error
+        if not all(math.isfinite(v) for v in (x, y, width, height, screen_width, screen_height)) or not (
+                x >= 0 and y >= 0 and width > 0 and height > 0 and
+                x + width <= screen_width and y + height <= screen_height):
+            raise WDAError('Legacy Shadowrocket switch lies outside the current window')
+        client.request('POST', client._session_path('/wda/tap'), {'x': x + width / 2, 'y': y + height / 2})
+    elif visible(node):
         target = named(client, node.get('name', ''), 'XCUIElementTypeSwitch')
+        client.click(target)
     else:
         # iOS 18.5 reports the home switch invisible; its accessible, visible row
         # is the actual toggle. This uses live hierarchy, never a screen coordinate.
@@ -149,7 +172,7 @@ def set_switch(client, enabled, label=None):
             raise WDAError('Shadowrocket switch has no visible actionable parent')
         target = unique(client, '//XCUIElementTypeCell[XCUIElementTypeSwitch' +
                         ('[@name=' + literal(label) + ']' if label else '') + '][@visible="true"]')
-    client.click(target)
+        client.click(target)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         current = root_of(client)
@@ -158,6 +181,26 @@ def set_switch(client, enabled, label=None):
             return
         time.sleep(.3)
     raise WDAError('Shadowrocket switch did not reach the requested state')
+
+
+def restore_assigned_connection(client, assignment):
+    """Resume only the already assigned node, without rewriting any settings."""
+    assignment = validate_assignment(assignment)
+    remarks = node_name(assignment)
+    home(client)
+    selection = verify_selection(client, remarks)
+    rows = [n for n in root_of(client).iter('XCUIElementTypeCell')
+            if any(c.get('name') == 'Global Routing' for c in n.iter())]
+    if len(rows) != 1 or not any(c.get('name') == 'Proxy' for c in rows[0].iter()):
+        raise WDAError('Assigned Shadowrocket routing is no longer Proxy')
+    initial = _switch(client)[0].get('value') == '1'
+    set_switch(client, True)
+    switch, _ = _switch(client)
+    if switch.get('value') != '1' or switch.get('name') != remarks:
+        raise WDAError('Restored Shadowrocket connection does not belong to the assigned node')
+    return {'proxy_enabled_after_all_phases': True, 'proxy_reenabled_after_interruption': not initial,
+            'pair_key': assignment['pairKey'], 'global_routing': 'Proxy',
+            'touch_strategy': client.device_route.shadowrocket_touch, **selection}
 
 
 def home(client):

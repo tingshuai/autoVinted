@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import secrets
 import re
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 import xml.etree.ElementTree as ET
@@ -31,6 +32,33 @@ NEW_DEVICE_XPATH = ("//XCUIElementTypeButton[@label='一键新机' or @name='一
                     "//XCUIElementTypeOther[@label='一键新机' or @name='一键新机']")
 IP_RESULT_TIMEOUT_SECONDS = 180
 IP_REFRESH_READY_TIMEOUT_SECONDS = 60
+
+
+def _click_proxy_with_evidence(run, sid, client, element):
+    """Preserve the native failure before cleanup changes the phone screen."""
+    try:
+        client.click(element)
+    except WDAError as error:
+        _record_proxy_failure(run, sid, client, error)
+        raise
+
+
+def _record_proxy_failure(run, sid, client, error):
+    diagnostic = {"proxy_restore_failed": True, "error_type": type(error).__name__}
+    cause = error.__cause__
+    if isinstance(cause, HTTPError):
+        diagnostic["http_status"] = cause.code
+        try:
+            value = json.loads(cause.read()).get("value", {})
+            diagnostic["protocol_error"] = sanitize_diagnostic(value.get("error"), limit=120)
+            diagnostic["protocol_message"] = sanitize_diagnostic(value.get("message"), limit=1200)
+        except (ValueError, AttributeError, OSError):
+            diagnostic["protocol_body_unreadable"] = True
+    try:
+        diagnostic["scene_path"] = shadowrocket_network.capture_scene(run, client, "proxy-post-amg-click-failed")
+    except Exception as scene_error:
+        diagnostic["scene_capture_error"] = type(scene_error).__name__
+    run.record_evidence(sid, diagnostic)
 
 
 def _unique_visible(client: WDAClient, xpath: str,
@@ -654,32 +682,17 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                       target="Shadowrocket proxy switch",
                       metadata={"action_id": "environment.refresh", "phase": "proxy_postcondition"}) as sid:
             client.create_session(bundle_id=SHADOWROCKET, udid=udid, preserve_app=True)
-            element, diagnostic = _unique_visible(client, SWITCH_XPATH, resources)
-            final_enabled = _switch_state(client) == "1"
-            restored = False
-            if not final_enabled:
-                if diagnostic["reference_geometry_used"]:
-                    x, y, width, height = resources.shadowrocket_switch_reference_frame
-                    client.request("POST", client._session_path("/wda/tap"), {
-                        "x": x + width / 2, "y": y + height / 2,
-                    })
-                else:
-                    client.click(element)
-                deadline = time.monotonic() + switch_timeout
-                while time.monotonic() < deadline:
-                    try:
-                        if _switch_state(client) == "1":
-                            final_enabled = True
-                            restored = True
-                            break
-                    except WDAError:
-                        pass
-                    sleep(.25)
-            run.record_evidence(sid, {"proxy_enabled_after_all_phases": final_enabled,
-                                      "proxy_reenabled_after_interruption": restored,
-                                      **diagnostic})
-            if not final_enabled:
-                raise WDAError("Shadowrocket proxy was not enabled at task completion")
+            route = getattr(client, 'device_route', None)
+            if network_assignment is not None and getattr(route, 'shadowrocket_touch', None) == 'live-frame':
+                try:
+                    diagnostic = shadowrocket_network.restore_assigned_connection(client, network_assignment)
+                except (WDAError, HumanRequired) as error:
+                    _record_proxy_failure(run, sid, client, error)
+                    raise
+                run.record_evidence(sid, diagnostic)
+                final_enabled = True
+            else:
+                final_enabled = _restore_native_proxy(run, sid, client, resources, switch_timeout, sleep)
         if network_assignment is not None:
             final_exit = shadowrocket_network.phone_exit(run, client, network_assignment, 'after-amg', expected=phone_after)
             if final_exit['ip'] != phone_after['ip']:
@@ -696,3 +709,33 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                 # The app may hand control to an iOS system surface while the
                 # VPN service starts; do not mask the actual failed step.
                 pass
+
+
+def _restore_native_proxy(run, sid, client, resources, switch_timeout, sleep):
+    """Preserve the existing native-route interaction and its timing."""
+    element, diagnostic = _unique_visible(client, SWITCH_XPATH, resources)
+    final_enabled = _switch_state(client) == "1"
+    restored = False
+    if not final_enabled:
+        if diagnostic["reference_geometry_used"]:
+            x, y, width, height = resources.shadowrocket_switch_reference_frame
+            client.request("POST", client._session_path("/wda/tap"), {
+                "x": x + width / 2, "y": y + height / 2,
+            })
+        else:
+            _click_proxy_with_evidence(run, sid, client, element)
+        deadline = time.monotonic() + switch_timeout
+        while time.monotonic() < deadline:
+            try:
+                if _switch_state(client) == "1":
+                    final_enabled = True
+                    restored = True
+                    break
+            except WDAError:
+                pass
+            sleep(.25)
+    run.record_evidence(sid, {"proxy_enabled_after_all_phases": final_enabled,
+                            "proxy_reenabled_after_interruption": restored, **diagnostic})
+    if not final_enabled:
+        raise WDAError("Shadowrocket proxy was not enabled at task completion")
+    return final_enabled

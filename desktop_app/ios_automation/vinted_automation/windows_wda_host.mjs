@@ -62,14 +62,20 @@ function legacyRunner() {
   if (!tool || !path.isAbsolute(tool)) throw new Error('The legacy USB XCTest tool is not configured');
   let child;
   let finished;
+  let diagnostic = '';
   return {
     run() {
       child = spawn(tool, ['runwda', `--udid=${udid}`, `--bundleid=${runnerBundleId}`,
         `--testrunnerbundleid=${runnerBundleId}`, '--xctestconfig=WebDriverAgentRunner.xctest',
         '--env=USE_PORT=8100', `--env=WDA_PRODUCT_BUNDLE_IDENTIFIER=${productBundleId}`],
-      { stdio: 'ignore', windowsHide: true });
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      // Keep a bounded startup tail so exit code 1 is diagnosable. The command
+      // only starts the already installed runner; no account credentials enter it.
+      const remember = data => { diagnostic = (diagnostic + data.toString('utf8')).slice(-6000); };
+      child.stdout.on('data', remember);
+      child.stderr.on('data', remember);
       finished = new Promise((resolve, reject) => {
-        child.once('exit', (status, signal) => resolve({ status: status ?? signal }));
+        child.once('close', (status, signal) => resolve({ status: status ?? signal, detail: diagnostic }));
         child.once('error', reject);
       });
       return finished;
@@ -122,14 +128,14 @@ try {
     amgPort = amgForwarder.server.address().port;
   }
   const runnerFinished = runner.run().then(
-    (result) => ({ ok: true, status: result.status }),
+    (result) => ({ ok: true, status: result.status, detail: result.detail }),
     (error) => ({ ok: false, error: `${error.name}: ${error.message}` }),
   );
   const deadline = Date.now() + 60_000;
   let lastHeartbeat = 0;
   while (!stopping && Date.now() < deadline) {
     const finished = await Promise.race([runnerFinished, new Promise((resolve) => setTimeout(() => resolve(null), 350))]);
-    if (finished) throw new Error(finished.ok ? `XCTest runner ended (${finished.status}) before WDA became ready` : finished.error);
+    if (finished) throw new Error(finished.ok ? `XCTest runner ended (${finished.status}) before WDA became ready: ${finished.detail ?? ''}` : finished.error);
     if (Date.now() - lastHeartbeat > 900) {
       process.stdout.write('WAITING\n');
       lastHeartbeat = Date.now();
@@ -145,7 +151,7 @@ try {
   }
   if (!ready) throw new Error('WDA did not become ready within 60 seconds');
   await Promise.race([stopRequested, runnerFinished.then((result) => {
-    if (!stopping) throw new Error(result.ok ? `XCTest runner ended (${result.status})` : result.error);
+    if (!stopping) throw new Error(result.ok ? `XCTest runner ended (${result.status}): ${result.detail ?? ''}` : result.error);
   })]);
 } catch (error) {
   process.stderr.write(`${error.name}: ${error.message}\n`);

@@ -260,6 +260,7 @@ def _ensure_wifi_enabled(run, client: WDAClient):
                                       "wifi_enabled_after": wlan._switch(client) == "1",
                                       "network_connected_after": connected_after,
                                       "saved_network_selections":saved_selections,
+                                      "saved_network_touch_proofs":getattr(client,'saved_wifi_recovery_proofs',[]),
                                       "network_name_recorded": False})
         if not connected_after:
             raise WDAError("Wi-Fi is enabled but no saved network reconnected")

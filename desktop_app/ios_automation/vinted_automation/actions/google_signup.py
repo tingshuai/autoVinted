@@ -741,6 +741,16 @@ def _wait_for_post_email_phone_gate(run, client: WDAClient, *, action_id: str) -
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             source = client.source()
+            from .account_review import has_visible_ban_notice
+            if has_visible_ban_notice(ET.fromstring(source),getattr(client,'device_route',None)):
+                with run.step('Record explicit Vinted account ban during verification',
+                              target='current account post-email page') as notice_step:
+                    run.record_evidence(notice_step, {'account_ban_visible':True,
+                        'post_email_transition':True,'notice':'Your account is blocked'})
+                binding=active_account.get()
+                if binding is not None and hasattr(binding,'request'):
+                    binding.request('account-banned', {'runId':run.run_id,'stepId':notice_step})
+                raise WDAError('Vinted explicitly blocked this account after the email code submission; no further action sent')
             if phone_registration_gate_visible(source):
                 run.record_evidence(step, {"phone_gate_visible": True,
                                            "email_verification_transition_confirmed": True})
@@ -1419,6 +1429,7 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
                       and (node.tag == "XCUIElementTypeCheckBox"
                            or node.get("name", "").casefold().endswith("_checkbox"))]
         checked = 0
+        checkbox_proofs = []
         for index, node in enumerate(checkboxes, 1):
             state = (node.get("value") or "").strip().casefold()
             if state in {"1", "true", "yes", "checked"}:
@@ -1427,7 +1438,11 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
                 continue
             label = (node.get("label") or node.get("name") or "").strip()
             name = node.get("name", "").strip()
-            if name:
+            if getattr(getattr(client,'device_route',None),'vinted_checkbox_touch',None) == 'screenshot-square':
+                from .vinted_controls import check_registration_box
+                checkbox_proofs.append(check_registration_box(client,name))
+                run.record_evidence(step_id,{'checkbox_touch_proofs':checkbox_proofs})
+            elif name:
                 client.click(_find_vinted_form_control(client, name, node.tag, timeout=4))
             elif label:
                 selector = f"//XCUIElementTypeCheckBox[@label={_xpath_literal(label)} or @name={_xpath_literal(label)}]"
@@ -1519,7 +1534,8 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
                                       "password_entered_and_verified": True,
                                       "visible_checkbox_count": len(verified_boxes),
                                       "unchecked_checkbox_count_checked": checked,
-                                      "all_visible_checkboxes_checked": True})
+                                      "all_visible_checkboxes_checked": True,
+                                      "checkbox_touch_proofs": checkbox_proofs})
     if account.sheet_row is None:
         raise WDAError("Task 3 email registration cannot bind its username to a workbook row")
     with run.step("Save row-bound Vinted username checkpoint",

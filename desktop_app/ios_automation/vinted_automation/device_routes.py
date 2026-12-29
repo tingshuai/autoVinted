@@ -10,9 +10,11 @@ class DeviceRoute:
     store_redownload:bool
     amg_strategy:str
     saved_wifi_fallback:bool=False
+    shadowrocket_touch:str='native'
+    vinted_checkbox_touch:str='native'
 ROUTES={
     ('iPhone12,1','18.5'):DeviceRoute('iphone11-ios18.5-native-v1','remotexpc','button','checkmark',False,'native-ax'),
-    ('iPhone13,2','16.6'):DeviceRoute('iphone12-ios16.6-legacy-v1','legacy-usb','cell','selected',True,'springboard-ocr',True),
+    ('iPhone13,2','16.6'):DeviceRoute('iphone12-ios16.6-legacy-v1','legacy-usb','cell','selected',True,'springboard-ocr',True,'live-frame','screenshot-square'),
 }
 def resolve_device_route(product_type,os_version):
     route=ROUTES.get((product_type,os_version))

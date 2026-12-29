@@ -179,18 +179,17 @@ def _network_connected(source: str,route=None) -> bool:
     return value not in ('off', '关闭', '關閉')
 
 
-def _saved_network_candidates(source):
+def _saved_network_candidates(source, *, include_invisible=False):
     """Read only the observed MY NETWORKS section, excluding nearby networks."""
     root=ET.fromstring(source);inside=False;choices=[]
     for node in root.iter():
-        if node.get('visible')!='true':continue
         name=node.get('name','')
         if node.tag=='XCUIElementTypeStaticText' and name=='MY NETWORKS':inside=True
         elif node.tag=='XCUIElementTypeStaticText' and name=='OTHER NETWORKS':inside=False
-        elif inside and node.tag=='XCUIElementTypeCell' and name and any(
+        elif inside and (include_invisible or node.get('visible')=='true') and node.tag=='XCUIElementTypeCell' and name and any(
             child.get('name')=='More Info' for child in node.iter('XCUIElementTypeButton')):
             labels=[child.get('name') for child in node.iter('XCUIElementTypeStaticText')
-                    if child.get('visible')=='true' and child.get('name')]
+                    if (include_invisible or child.get('visible')=='true') and child.get('name')]
             if len(labels)==1:choices.append(labels[0])
     return list(dict.fromkeys(choices))
 
@@ -199,23 +198,30 @@ def reconnect_saved_network(client):
     """Legacy route: select a saved network; never enter a new Wi-Fi password."""
     route=getattr(client,'device_route',None)
     if route is None or not route.saved_wifi_fallback:return False,0
+    client.saved_wifi_recovery_proofs=[]
     source=client.source()
     if _network_connected(source,route):return True,0
-    choices=_saved_network_candidates(source)[:2]
+    root=ET.fromstring(source)
+    if any(n.get('visible')=='true' for tag in ('XCUIElementTypeAlert','XCUIElementTypeSecureTextField')
+           for n in root.iter(tag)):
+        raise WDAError('Settings requires confirmation; no network recovery touch sent')
+    # On this route a Settings transition can briefly expose only hidden rows.
+    # Reactivate the actual app and re-read its page, rather than treating an
+    # empty snapshot as proof that no saved networks exist.
+    client.launch(SETTINGS_BUNDLE_ID)
+    _open_wlan(client)
+    deadline=time.monotonic()+10
+    while True:
+        source=client.source()
+        if _network_connected(source,route):return True,0
+        choices=_saved_network_candidates(source,include_invisible=True)[:2]
+        if choices or time.monotonic()>=deadline:break
+        time.sleep(.3)
     selected=0
     for name in choices:
-        from .shadowrocket_network import literal
-        # The row name includes changing signal strength; its SSID child is stable.
-        path='//XCUIElementTypeCell[@visible="true" and .//XCUIElementTypeStaticText[@name='+literal(name)+']]'
-        deadline=time.monotonic()+4
-        while True:
-            matches=client.request('POST',client._session_path('/elements'),{'using':'xpath','value':path}).get('value',[])
-            if len(matches)==1:break
-            if len(matches)>1 or time.monotonic()>=deadline:raise WDAError('Saved Wi-Fi row is not uniquely visible (matches='+str(len(matches))+')')
-            time.sleep(.25)
-        element=matches[0].get('ELEMENT') or matches[0].get('element-6066-11e4-a52e-4f735466cecf')
-        if not element:raise WDAError('Saved Wi-Fi element identifier is unavailable')
-        client.click(element);selected+=1
+        from .wifi_controls import tap_saved_network
+        client.saved_wifi_recovery_proofs.append(tap_saved_network(client,name))
+        selected+=1
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
             source=client.source();root=ET.fromstring(source)
