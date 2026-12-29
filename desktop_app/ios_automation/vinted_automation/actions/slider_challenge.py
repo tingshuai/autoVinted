@@ -287,8 +287,8 @@ def _note_slider_source(client: WDAClient) -> dict:
             "host_count": len(hosts)}
 
 
-def solve_slider(client: WDAClient, *, attempts: int = 2) -> dict:
-    """Drag the live slider with a human-like path. Max two tries with one reload."""
+def solve_slider(client: WDAClient, *, attempts: int = 6, on_attempt=None) -> dict:
+    """Keep the existing gesture; try once plus five retries in this session."""
     last = {"cleared": False, "attempts": 0, "puzzle_seen": False, "gap_ratio": None,
             "full_slide": True}
     for attempt in range(1, attempts + 1):
@@ -303,27 +303,30 @@ def solve_slider(client: WDAClient, *, attempts: int = 2) -> dict:
             geometry = locate_slider(image, screen_width=float(rect.get("width", 0)),
                                      screen_height=float(rect.get("height", 0)))
         if geometry is None:
-            if attempt == 1:
-                return {**last, "cleared": False, "reason": "slider_not_visible"}
-            break
+            return {**last, "cleared": False, "reason": "slider_not_visible"}
         if attempt == 1:
             last = {**last, **_note_slider_source(client)}
         # Documented plan: slide to the right target. Optional gap only shortens
         # release; missing gap means a full slide, not a reload.
         release = geometry.release
+        drag_started=time.monotonic()
         client.drag(geometry.handle[0], geometry.handle[1], release[0], release[1],
                     steps=48)
+        drag_elapsed_ms=round((time.monotonic()-drag_started)*1000)
         time.sleep(2.4)
         blocked = _session_blocked(client)
         still_slider = slider_visible(client)
         still_page = _challenge_page_visible(client)
         last = {"cleared": (not still_slider) and (not still_page) and not blocked,
                 "attempts": attempt,
+                "retries": attempt-1,"attempt_limit":attempts,
+                "drag_elapsed_ms":drag_elapsed_ms,"drag_steps":48,
                 "puzzle_seen": geometry.gap_ratio is not None,
                 "gap_ratio": None if geometry.gap_ratio is None else round(geometry.gap_ratio, 3),
                 "full_slide": geometry.gap_ratio is None,
                 "session_blocked": blocked,
                 "puzzle_variance": round(geometry.puzzle_variance, 1)}
+        if on_attempt:on_attempt(dict(last))
         if last["cleared"]:
             return last
         if blocked:

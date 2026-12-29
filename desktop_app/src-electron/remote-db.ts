@@ -35,10 +35,10 @@ export class RemotePool {
 
   get authenticated(): boolean { return Boolean(this.token); }
 
-  private async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  private async request<T>(path: string, method = 'GET', body?: unknown, timeoutMs = 30000): Promise<T> {
     const controller = new AbortController();
     const requestToken = this.token;
-    const timeout = setTimeout(() => controller.abort(), 30000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {
         method,
@@ -95,6 +95,14 @@ export class RemotePool {
   async ping(): Promise<void> {
     if (!this.token) throw new Error('请先登录线上数据服务');
     await this.query('SELECT 1 AS ready');
+  }
+
+  async xinlanRequest<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+    if (!/^\/xinlan\/(?:profiles|tasks)(?:\/[a-zA-Z0-9-]+)*(?:\/(?:check|code))?$/.test(path)) {
+      throw new Error('心蓝服务请求路径无效');
+    }
+    await this.ensureSession();
+    return this.request<T>(path, method, body, 120000);
   }
 
   async query<Row = Record<string, unknown>>(sql: string, values: QueryValue[] = []): Promise<QueryResult<Row>> {

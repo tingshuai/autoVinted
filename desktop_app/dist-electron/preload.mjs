@@ -12,6 +12,10 @@ const updates = {
 };
 contextBridge.exposeInMainWorld('desktop', {
     ...updates,
+    listSharedXinlan: () => ipcRenderer.invoke('xinlan-shared:list'),
+    connectSharedXinlan: (input) => ipcRenderer.invoke('xinlan-shared:connect', input),
+    updateSharedXinlan: (id, input) => ipcRenderer.invoke('xinlan-shared:update', id, input),
+    checkSharedXinlan: (id) => ipcRenderer.invoke('xinlan-shared:check', id),
     beginEmailImport: (id, country) => ipcRenderer.invoke('email-accounts:begin-import', id, country),
     endEmailImport: (id) => ipcRenderer.invoke('email-accounts:end-import', id),
     getWindowsClients: () => ipcRenderer.invoke('windows-clients:get'),
@@ -26,7 +30,8 @@ contextBridge.exposeInMainWorld('desktop', {
     readIosTaskTwo: (udid) => ipcRenderer.invoke('ios-task-two:read', udid),
     startIosTaskThree: (udid, accountId, country = 'GB') => ipcRenderer.invoke('ios-task-three:start', udid, accountId, country),
     startIosAccount: (accountId, country = 'GB') => ipcRenderer.invoke('ios-account:start', accountId, country),
-    startIosQueue: (country = 'GB') => ipcRenderer.invoke('ios-queue:start', country),
+    continueIosEmailVerification: (accountId, country = 'GB') => ipcRenderer.invoke('ios-account:continue-email-verification', accountId, country),
+    startIosQueue: (country = 'GB', concurrency) => ipcRenderer.invoke('ios-queue:start', country, concurrency),
     readIosTaskThree: (jobId) => ipcRenderer.invoke('ios-task-three:read', jobId),
     lastIosTaskThree: (udid, country = 'GB') => ipcRenderer.invoke('ios-task-three:last', udid, country),
     inspectIosDevice: (udid) => ipcRenderer.invoke('ios-devices:inspect', udid),
@@ -49,7 +54,7 @@ contextBridge.exposeInMainWorld('desktop', {
     setShopStatus: (id, shopStatus, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
     updateRefreshUrl: (id, refreshUrl, country = 'GB') => ipcRenderer.invoke('email-accounts:update-refresh-url', country, id, refreshUrl),
     deleteEmailAccount: (id, country = 'GB') => ipcRenderer.invoke('email-accounts:delete', country, id),
-    importEmailFile: (filename, contents, country = 'GB', id, connection) => ipcRenderer.invoke('email-accounts:import', country, filename, contents, id, connection),
+    importEmailFile: (filename, contents, country = 'GB', id) => ipcRenderer.invoke('email-accounts:import', country, filename, contents, id),
     onImportProgress: (callback) => {
         const listener = (_event, progress) => callback(progress);
         ipcRenderer.on('email-accounts:import-progress', listener);

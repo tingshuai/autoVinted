@@ -125,9 +125,15 @@ def _wallet_provider(nodes):
 
 
 def _contact_evidence(nodes, email):
+    pending, verified, _matches = _contact_evidence_details(nodes, email)
+    return pending, verified
+
+
+def _contact_evidence_details(nodes, email):
     expected_email = email.strip().casefold()
     verified = set()
     pending = set()
+    email_addresses = set()
     for node in nodes:
         if node.tag not in {"XCUIElementTypeCell", "XCUIElementTypeButton", "XCUIElementTypeStaticText"}:
             continue
@@ -141,6 +147,8 @@ def _contact_evidence(nodes, email):
         if has_email_field == has_phone_field:
             continue
         addresses = {address for label_text in labels for address in _EMAIL_ADDRESS.findall(label_text)}
+        if has_email_field:
+            email_addresses.update(addresses)
         field = "待验证邮箱" if has_email_field else "待验证手机号"
         if has_email_field and addresses and addresses != {expected_email}:
             continue
@@ -148,7 +156,7 @@ def _contact_evidence(nodes, email):
             pending.add(field)
         elif "verified" in labels and (has_phone_field or addresses == {expected_email}):
             verified.add(field)
-    return pending, verified - pending
+    return pending, verified - pending, bool(expected_email and email_addresses == {expected_email})
 
 
 def _verification_status(notices, email_verified, phone_verified):
@@ -215,6 +223,7 @@ def run(run, client, *, bundle_id, store_name, email="", require_verified_email=
     if not expected:
         raise ValueError("Mobile review requires a verified shop name")
     with run.step("Open Vinted Profile and verify the selected shop identity") as step:
+        identity_step_id = step
         client.launch(bundle_id)
         deadline = time.monotonic() + timeout
         next_alert_check = 0
@@ -285,6 +294,7 @@ def run(run, client, *, bundle_id, store_name, email="", require_verified_email=
         run.record_evidence(step, {"payment_provider": provider, "wallet_entry_visible": wallet is not None})
 
     with run.step("Read verification notices on the selected account's settings") as step:
+        settings_step_id = step
         settings_nodes = []
         if "已封禁" not in notices:
             wallet_bar = _navigation(nodes, _WALLET)
@@ -305,13 +315,16 @@ def run(run, client, *, bundle_id, store_name, email="", require_verified_email=
             if on_profile:
                 settings_nodes = _account_settings(client, nodes, subpage_timeout, sleep)
             notices |= _notices(settings_nodes)
-        pending, verified = _contact_evidence(settings_nodes, email)
+        pending, verified, bound_email_matches = _contact_evidence_details(settings_nodes, email)
         notices |= pending
-        email_verified = "待验证邮箱" in verified
+        settings_reached = _navigation(settings_nodes, _ACCOUNT_SETTINGS) is not None
+        email_verified = "待验证邮箱" in verified and bound_email_matches and settings_reached
         phone_verified = "待验证手机号" in verified
         status = _verification_status(notices, email_verified, phone_verified)
         run.record_evidence(step, {"explicit_status": status, "verification_notices": sorted(notices),
-                                   "account_settings_reached": _navigation(settings_nodes, _ACCOUNT_SETTINGS) is not None,
+                                   "account_settings_reached": settings_reached,
+                                   "bound_email_matches_selected": bound_email_matches,
+                                   "phone_pending_in_settings": "待验证手机号" in pending,
                                    "selected_email_verified": email_verified, "phone_verified": phone_verified})
         if require_verified_email and not email_verified:
             raise HumanRequired("The selected store's verified email could not be confirmed",
@@ -320,4 +333,8 @@ def run(run, client, *, bundle_id, store_name, email="", require_verified_email=
     result = {"account_status": status, "payment_method": provider}
     if require_verified_email:
         result["selected_email_verified"] = email_verified
+        result["protected_settings_evidence"] = {
+            "runId": run.run_id, "identityStepId": identity_step_id,
+            "settingsStepId": settings_step_id,
+        }
     return result

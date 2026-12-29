@@ -1,0 +1,63 @@
+// Targeted real two-phone network regression. Does not register accounts and
+// never counts as a substitute for a full UI-started task-one/two/three cycle.
+import assert from 'node:assert/strict';
+import {writeFile} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
+import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
+import {onlineLoginStore} from '../dist-electron/online-login-store.js';
+import {RemotePool} from '../dist-electron/remote-db.js';
+import {claimIosJob,finishIosJob,releaseIosNetwork,setIosJobPhase} from '../dist-electron/ios-jobs.js';
+import {IosNetwork} from '../dist-electron/ios-network.js';
+const directory='D:/CodexData/CodexDownloads/ios-network-evidence';
+const endpoint='https://43.139.54.101/api/v1';
+const auth=await onlineLoginStore(process.env.APPDATA+'/autovinted',endpoint).read();
+const db=new RemotePool(endpoint);await db.login(auth.username,auth.password);
+const trial=Date.now(),instance=randomUUID();
+const receipt={startedAt:new Date().toISOString(),targetedNetworkOnly:true,accountRegistrations:0,jobs:[]};
+const save=()=>writeFile(directory+'/parallel-network-'+trial+'.json',JSON.stringify(receipt,null,2));
+const recorder={request:async(method,path)=>{
+  const r=await fetch('http://127.0.0.1:8765'+path,{method});if(!r.ok)throw Error('Recorder read failed');return r.json();
+}};
+async function execute(job,cleanupOnly){
+  const result={id:job.id,udid:job.udid,pairKey:job.pairKey,pairRow:job.pairRow,runs:{}};
+  receipt.jobs.push(result);await save();
+  const network=new IosNetwork(db,job,recorder,()=>{});let requests=Promise.resolve();
+  const child=spawn('runtime/python/python.exe',['-I','-B','-X','utf8',
+    'ios_automation/'+(cleanupOnly?'run_network_cleanup.py':'run_task_two.py'),job.udid,job.id],
+    {windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,VINTED_TEST_DB_URL:'http://127.0.0.1:8765',PYTHONIOENCODING:'utf-8'}});
+  child.stderr.resume();
+  createInterface({input:child.stdout}).on('line',line=>{
+    let event;try{event=JSON.parse(line);}catch{return;}
+    if(event.type==='started'&&event.runId)requests=requests.then(async()=>{
+      result.runs[event.phase]=event.runId;await setIosJobPhase(db,job,event.phase,event.runId);await save();
+      console.log(JSON.stringify({id:job.id,phase:event.phase,runId:event.runId}));
+    });
+    if(event.type==='result')result.status=event.status;
+    if(event.type==='error'||event.type==='cleanup-error')result.error=event.detail;
+    if(event.type==='rpc')requests=requests.then(async()=>{
+      try{const value=await network.request(event.method,event.payload??{});child.stdin.write(JSON.stringify({requestId:event.requestId,result:value})+'\n');}
+      catch(error){child.stdin.write(JSON.stringify({requestId:event.requestId,error:error.message})+'\n');}
+    });
+  });
+  const code=await new Promise((resolve,reject)=>{child.once('close',resolve);child.once('error',reject);});await requests;
+  const {rows:[saved]}=await db.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
+  const disconnected=saved?.evidence?.network_cleanup?.disconnected===true;
+  const passed=!cleanupOnly&&code===0&&result.status==='passed'&&disconnected;
+  await finishIosJob(db,job,passed?'passed':'failed',cleanupOnly?'Parallel allocation did not complete; actual disconnect verified.':result.error??'Targeted two-phone network regression');
+  await releaseIosNetwork(db,job,disconnected,'Targeted real network regression actual disconnect');
+  result.status=passed?'passed':'failed';result.networkReleased=disconnected;result.evidence=saved?.evidence;
+  await save();return result;
+}
+try{
+  const settled=await Promise.allSettled(['00008030-00192D4402D9802E','00008101-000A4D4C116A001E'].map(
+    udid=>claimIosJob(db,'GB',udid,'ios-network-parallel-acceptance',instance)));
+  const jobs=settled.flatMap(r=>r.status==='fulfilled'?[r.value]:[]);
+  receipt.allocationErrors=settled.flatMap(r=>r.status==='rejected'?[String(r.reason)]:[]);
+  const results=await Promise.all(jobs.map(job=>execute(job,jobs.length!==2)));
+  assert.equal(jobs.length,2,'Both real devices and pairs must be available');
+  assert.notEqual(jobs[0].pairKey,jobs[1].pairKey);
+  receipt.passed=results.every(r=>r.status==='passed');
+  assert.ok(receipt.passed,'Both phones must pass configuration, exit change, AMG and actual disconnect');
+}catch(error){receipt.error=String(error);process.exitCode=1;}
+finally{receipt.endedAt=new Date().toISOString();await save();await db.end();console.log(JSON.stringify({trial,passed:receipt.passed,error:receipt.error}));}

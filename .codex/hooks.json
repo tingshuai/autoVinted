@@ -1,27 +1,4 @@
 {
-  "description": "核对本轮 Windows 源码桌面端变更是否已在当前实例生效。",
-  "hooks": {
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node -e \"import(require('node:url').pathToFileURL(require('node:child_process').execFileSync('git',['rev-parse','--show-toplevel'],{encoding:'utf8'}).trim()+'/desktop_app/scripts/desktop-restart-hook.mjs').href)\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node -e \"import(require('node:url').pathToFileURL(require('node:child_process').execFileSync('git',['rev-parse','--show-toplevel'],{encoding:'utf8'}).trim()+'/desktop_app/scripts/desktop-restart-hook.mjs').href)\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ]
-  }
+  "description": "项目级 Codex 钩子配置；已移除自动交付检查钩子。",
+  "hooks": {}
 }

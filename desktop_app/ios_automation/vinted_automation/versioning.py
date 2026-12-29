@@ -6,8 +6,10 @@ import os
 
 ROOT = Path(__file__).resolve().parent
 ACTION_FILES = {
+    'network.prepare': ('actions/shadowrocket_network.py',),
+    'network.disconnect': ('actions/shadowrocket_network.py',),
     'wlan.toggle': ('actions/wlan.py', 'localization.py', 'locales/eu_candidates.json'),
-    'environment.refresh': ('actions/environment_refresh.py', 'workflow_config.py',
+    'environment.refresh': ('actions/environment_refresh.py', 'actions/shadowrocket_network.py', 'actions/amg_controls.py', 'workflow_config.py',
                             'native/chrome_ip_page_status.swift', 'native/chrome_ip_page_status.ps1'),
     'vinted.reinstall': ('actions/reinstall.py', 'actions/wlan.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
     'vinted.google_signup': ('actions/google_signup.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
@@ -28,6 +30,9 @@ ACTION_FILES = {
                                'actions/amg_backup_rename.py', 'workflow_config.py',
                                'clipboard.py', 'actions/account_review.py'),
     'vinted.account_review': ('actions/account_review.py', 'offline_ocr.py'),
+    'vinted.email_verify': ('actions/email_verification_resume.py', 'actions/mailbox_verification.py',
+                            'actions/mailbox_code_provider.py', 'actions/account_review.py', 'offline_ocr.py',
+                            '../run_email_verification.py'),
     'vinted.appeal_receipt': ('actions/appeal_receipt.py',),
     'vinted.appeal_open': ('actions/appeal_receipt.py',),
 }
@@ -39,7 +44,7 @@ def _ocr_dependency_digest():
     windows_tessdata = BINARY.parent / 'tessdata'
     tessdata = (windows_tessdata if windows_tessdata.is_dir()
                 else BINARY.parent.parent / 'share' / 'tessdata')
-    for path in (BINARY, *(tessdata / f'{name}.traineddata' for name in sorted(set(FALLBACKS)))):
+    for path in (BINARY, *(tessdata / f'{name}.traineddata' for name in sorted(set(FALLBACKS)|{'chi_sim'}))):
         digest.update(path.name.encode())
         if path.is_file():
             with path.open('rb') as stream:
@@ -52,7 +57,7 @@ def _ocr_dependency_digest():
 
 def action_version(action_id: str) -> str:
     digest = sha256()
-    for name in ('wda.py', 'wda_bootstrap.py', 'windows_wda_host.mjs', 'ios_version_guard.py', 'paths.py',
+    for name in ('wda.py', 'wda_bootstrap.py', 'device_routes.py', 'windows_wda_host.mjs', 'ios_version_guard.py', 'paths.py',
                  'desktop_account.py', 'desktop_store.py', 'desktop_mail.py',
                  'actions/errors.py',
                  'runner.py', '../db/client.py',
@@ -61,6 +66,6 @@ def action_version(action_id: str) -> str:
             continue
         digest.update(name.encode())
         digest.update((ROOT / name).resolve().read_bytes())
-    if action_id in {'vinted.reinstall', 'vinted.google_signup', 'vinted.google_register', 'vinted.account_review'}:
+    if action_id in {'environment.refresh','vinted.reinstall', 'vinted.google_signup', 'vinted.google_register', 'vinted.account_review', 'vinted.email_verify'}:
         digest.update(_ocr_dependency_digest())
     return digest.hexdigest()[:16]

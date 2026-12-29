@@ -1,6 +1,7 @@
 import type { Page, Request, Response } from 'playwright';
 import type { RegistrationResult, RegistrationStepRunner } from './registration.js';
-import { XinlanMailbox, parseMailboxOAuth } from './adapters.js';
+import { parseMailboxOAuth } from './adapters.js';
+import type { VerificationMailbox } from './shared-mailbox.js';
 import { createHmac } from 'node:crypto';
 import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 import { pendingVerificationFromSettings } from './verification-status.js';
@@ -28,7 +29,7 @@ export type MailboxCredentials = {
   recoveryEmail?: string;
   platformUrl: string;
   timeoutMs?: number;
-  mailbox?: XinlanMailbox | null;
+  mailbox?: VerificationMailbox | null;
   openFromConfirmedSettings?: boolean;
   maxMailRequests?: number;
   requestedAfter?: number;
@@ -107,8 +108,10 @@ async function verifyEmail(
   step: RegistrationStepRunner,
 ): Promise<void> {
   const origin = new URL(options.platformUrl).origin;
-  const mailbox = options.mailbox ?? XinlanMailbox.fromEnv();
-  if (!mailbox) throw new Error('心蓝 HTTP API 未配置，无法自动取码');
+  const mailbox = options.mailbox;
+  if (!mailbox) throw new Error('共享心蓝未连接，无法自动取码');
+  const prepared = await step('取码前核对并准备共享心蓝邮箱', () => mailbox.prepare?.(options.email, () => throwIfSessionBlocked(page, step)) ?? Promise.resolve());
+  if (prepared) await step('关联共享心蓝配置与本次取码任务', async () => {}, prepared);
   let requestedAfter = options.requestedAfter;
   if (options.openFromConfirmedSettings) {
     await step('打开已核实账号的邮箱确认入口', async () => {
@@ -132,7 +135,8 @@ async function verifyEmail(
   else await resolveVisibleSlider(page, step);
   // A restored window may already show the resend form. Ask for a fresh code
   // before choosing the code input; the form contains an email input instead.
-  if (!Number.isFinite(requestedAfter)) requestedAfter = await step('请求当前邮箱的新验证码', () => requestVintedEmailCode(page, options.email, options.platformUrl, step, options.skipSlider));
+  // Shared delivery always starts after mailbox preparation, including newly registered accounts.
+  if ((mailbox.prepare && !options.openFromConfirmedSettings) || !Number.isFinite(requestedAfter)) requestedAfter = await step('请求当前邮箱的新验证码', () => requestVintedEmailCode(page, options.email, options.platformUrl, step, options.skipSlider));
   await page.locator('input:visible').first().waitFor({timeout:15000});
   if (!(await page.locator('body').innerText()).toLowerCase().includes(options.email.toLowerCase())) throw new Error('邮箱验证页面账号不匹配');
   const explicitInput = page.locator('input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"]').filter({ visible: true });
@@ -142,23 +146,24 @@ async function verifyEmail(
   await step('保存邮箱验证码页场景截图',async()=>{},await scenarioScreenshot(page,{email:options.email,action:'email-code-entry'},'email-code-entry'));
 
   const oauth = parseMailboxOAuth(options.loginCredentials);
+  const checkVerificationPage = async () => {
+    await throwIfSessionBlocked(page, step);
+    if (new URL(page.url()).origin !== origin || !new URL(page.url()).pathname.startsWith('/users/verification/email')) {
+      throw new Error('取码期间页面已离开邮箱验证');
+    }
+    await acceptVintedPrivacy(page, step, 'registration');
+  };
   const code = await step('从心蓝读取当前账号 Vinted 验证码', () => pollVintedCodeMail({
     timeoutMs: options.timeoutMs,
     maxRequests: options.maxMailRequests,
     wait: milliseconds => page.waitForTimeout(milliseconds),
-    checkPage: async () => {
-      await throwIfSessionBlocked(page, step);
-      if (new URL(page.url()).origin !== origin || !new URL(page.url()).pathname.startsWith('/users/verification/email')) {
-        throw new Error('取码期间页面已离开邮箱验证');
-      }
-      await acceptVintedPrivacy(page, step, 'registration');
-    },
+    checkPage: checkVerificationPage,
     read: () => mailbox.codeFor(options.email, {
       pass: options.mailPassword,
       tfakey: options.twoFactorAuth,
       proofemail: options.recoveryEmail,
       ...oauth,
-    }, { platformUrl: options.platformUrl, requestedAfter, onReceipt: async receipt => {
+    }, { platformUrl: options.platformUrl, requestedAfter, checkPage: checkVerificationPage, onReceipt: async receipt => {
       const {code: _code, ...evidence} = receipt;
       await step('核对验证码邮件邮箱、发件人、收件人和本次请求时间', async () => {}, evidence);
     } }),

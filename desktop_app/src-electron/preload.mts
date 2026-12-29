@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { ImportProgress, XinlanConnection } from './import-progress.js';
+import type { ImportProgress } from './import-progress.js';
 import type { WindowsClient } from './windows-clients.js';
 import type { UpdateBridge, UpdateState } from './update-types.js';
 const updates: UpdateBridge = {
@@ -15,6 +15,10 @@ const updates: UpdateBridge = {
 };
 contextBridge.exposeInMainWorld('desktop', {
   ...updates,
+  listSharedXinlan: () => ipcRenderer.invoke('xinlan-shared:list'),
+  connectSharedXinlan: (input?: { profileId?: string; name?: string }) => ipcRenderer.invoke('xinlan-shared:connect', input),
+  updateSharedXinlan: (id: string, input: { enabled?: boolean; name?: string }) => ipcRenderer.invoke('xinlan-shared:update', id, input),
+  checkSharedXinlan: (id: string) => ipcRenderer.invoke('xinlan-shared:check', id),
   beginEmailImport: (id: string, country: string) => ipcRenderer.invoke('email-accounts:begin-import', id, country),
   endEmailImport: (id: string) => ipcRenderer.invoke('email-accounts:end-import', id),
   getWindowsClients: () => ipcRenderer.invoke('windows-clients:get'),
@@ -29,7 +33,8 @@ contextBridge.exposeInMainWorld('desktop', {
   readIosTaskTwo: (udid: string) => ipcRenderer.invoke('ios-task-two:read', udid),
   startIosTaskThree: (udid: string, accountId: number, country = 'GB') => ipcRenderer.invoke('ios-task-three:start', udid, accountId, country),
   startIosAccount: (accountId: number, country = 'GB') => ipcRenderer.invoke('ios-account:start', accountId, country),
-  startIosQueue: (country = 'GB') => ipcRenderer.invoke('ios-queue:start', country),
+  continueIosEmailVerification: (accountId:number,country='GB')=>ipcRenderer.invoke('ios-account:continue-email-verification',accountId,country),
+  startIosQueue: (country = 'GB',concurrency?:number) => ipcRenderer.invoke('ios-queue:start', country,concurrency),
   readIosTaskThree: (jobId: string) => ipcRenderer.invoke('ios-task-three:read', jobId),
   lastIosTaskThree: (udid: string, country = 'GB') => ipcRenderer.invoke('ios-task-three:last', udid, country),
   inspectIosDevice: (udid: string) => ipcRenderer.invoke('ios-devices:inspect', udid),
@@ -52,8 +57,8 @@ contextBridge.exposeInMainWorld('desktop', {
   setShopStatus: (id: number, shopStatus: string, country = 'GB') => ipcRenderer.invoke('email-accounts:set-shop-status', country, id, shopStatus),
   updateRefreshUrl: (id: number, refreshUrl: string, country = 'GB') => ipcRenderer.invoke('email-accounts:update-refresh-url', country, id, refreshUrl),
   deleteEmailAccount: (id: number, country = 'GB') => ipcRenderer.invoke('email-accounts:delete', country, id),
-  importEmailFile: (filename: string, contents: string | ArrayBuffer, country = 'GB', id?: string, connection?: XinlanConnection) =>
-    ipcRenderer.invoke('email-accounts:import', country, filename, contents, id, connection),
+  importEmailFile: (filename: string, contents: string | ArrayBuffer, country = 'GB', id?: string) =>
+    ipcRenderer.invoke('email-accounts:import', country, filename, contents, id),
   onImportProgress: (callback: (progress: ImportProgress) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, progress: ImportProgress) => callback(progress);
     ipcRenderer.on('email-accounts:import-progress', listener);

@@ -31,7 +31,9 @@ const nativeCommand = Buffer.from([
 export function runNativePowerShell(script: string, parameters: Record<string, string>, timeout: number) {
   const env: NodeJS.ProcessEnv = { ...process.env, AUTOVINTED_NATIVE_COMMAND: JSON.stringify({ script: path.join(nativeScripts, script), parameters }) };
   // Windows PowerShell uses its own built-in modules when launched from PowerShell 7.
-  delete env.PSModulePath;
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'psmodulepath') delete env[key];
+  }
   return execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', nativeCommand], {
     windowsHide: true, timeout, maxBuffer: 100000, env,
   });

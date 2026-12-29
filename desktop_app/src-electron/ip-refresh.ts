@@ -95,10 +95,12 @@ export class IpRefresh {
   private active = false;
   private readonly cooldowns = new Map<string, number>();
   private readonly publish: (status: RefreshStatus) => void;
+  private readonly apiMode:boolean;
   private browserSession?: Electron.Session;
 
-  constructor(publish: (status: RefreshStatus) => void) {
+  constructor(publish: (status: RefreshStatus) => void,apiMode=false) {
     this.publish = publish;
+    this.apiMode=apiMode;
   }
 
   private getSession() {
@@ -119,6 +121,7 @@ export class IpRefresh {
     this.active = true;
     let view: BrowserWindow | undefined;
     let last: RefreshStatus | undefined;
+    let apiAttempted=false;
     try {
       const candidate = URL.parse(value);
       if (candidate?.protocol === 'http:' && /^\/r\/[a-z\d_-]+$/i.test(candidate.pathname) &&
@@ -129,8 +132,9 @@ export class IpRefresh {
           const response = await fetch(candidate, { redirect: 'error', signal: AbortSignal.timeout(65_000) });
           const body = await response.json() as { status?: string; message?: unknown } | null;
           if (response.ok && body?.status === 'ok') {
-            this.publish({ phase: 'changed', valid: true });
-            return;
+            const result:RefreshStatus={ phase: 'changed', valid: true };
+            this.publish(result);
+            return result;
           }
           if ((!response.ok && response.status !== 429) || body?.status !== 'cooldown') break;
           const seconds = httpCooldownSeconds(response, body.message);
@@ -148,6 +152,29 @@ export class IpRefresh {
       if (readyAt > Date.now()) {
         this.publish({ phase: 'cooldown', valid: true, readyAt });
         await delay(readyAt - Date.now());
+      }
+      if(this.apiMode) {
+        apiAttempted=true;
+        const deadline=Date.now()+600000;
+        while(Date.now()<deadline) {
+          this.publish({phase:'running'});
+          const response=await fetch(url,{redirect:'error',headers:{Accept:'application/json'},signal:AbortSignal.timeout(120000)});
+          const body=await response.text();
+          if(!response.ok&&response.status!==429)throw new Error(`刷新接口返回 HTTP ${response.status}`);
+          const status=readRefreshStatus(body,Date.now());
+          if(!status)throw new Error('刷新接口没有返回可核实的成功、失败或冷却回执。');
+          last=status;this.publish(status);
+          if(status.readyAt)this.cooldowns.set(key,status.readyAt);
+          if(status.phase==='changed')return status;
+          if(status.phase==='failed')throw new Error(status.detail);
+          if(status.phase==='cooldown'&&status.readyAt) {
+            const wait=Math.max(0,status.readyAt-Date.now())+1000;
+            if(Date.now()+wait+120000>deadline)throw new Error('刷新接口冷却时间超出本次等待上限。');
+            await delay(wait);continue;
+          }
+          throw new Error('刷新接口尚未确认本次 IP 更换。');
+        }
+        throw new Error('刷新接口未在本次等待上限内完成。');
       }
       this.publish({ phase: 'running' });
       view = new BrowserWindow({ show: false, webPreferences: {
@@ -170,7 +197,7 @@ export class IpRefresh {
             last = status;
             this.publish(status);
             if (status.readyAt) this.cooldowns.set(key, status.readyAt);
-            if (status.phase === 'changed') return;
+            if (status.phase === 'changed') return status;
             if (status.phase === 'failed') throw new Error(status.detail);
             if (status.phase === 'cooldown' && status.readyAt) {
               // The service does not start a rotation for a request during cooldown.
@@ -190,8 +217,11 @@ export class IpRefresh {
         clearTimeout(timer);
       }
       throw new Error('刷新服务未在 120 秒内确认 IP 已更换');
-    } catch {
-      const detail = value.startsWith('http:') ? 'HTTP 刷新服务不可达或未确认 IP 已更换' :
+    } catch(error) {
+      const detail = apiAttempted ? last?.phase==='failed'?last.detail!:
+        error instanceof Error&&error.message!=='fetch failed'?error.message:
+        `刷新接口连接失败（${(error as {cause?:{code?:string}}).cause?.code??'网络错误'}）` :
+        value.startsWith('http:') ? 'HTTP 刷新服务不可达或未确认 IP 已更换' :
         !view ? '请配置有效的已授权 IP 刷新链接' :
         last?.phase === 'failed' ? last.detail! : '未能确认 IP 已更换，请检查刷新服务状态';
       this.publish({ ...last, phase: 'failed', detail });

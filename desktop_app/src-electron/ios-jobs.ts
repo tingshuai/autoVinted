@@ -1,11 +1,68 @@
 import { randomUUID, createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import { fieldValue, registrationEligibility } from './registration-eligibility.js';
-import { getNetworkPairs, isCompletePair, networkPairKey } from './network-config.js';
+import { getNetworkPairs, isCompletePair, networkPairKey, networkResourceKeys } from './network-config.js';
 import type { NetworkPair } from './network-pair-types.js';
+import { canContinueIosEmailVerification } from './ios-verification-eligibility.js';
+import { IosResourceUnavailable } from './ios-scheduler.js';
 
 export type IosJob = { id: string; country: string; accountId?: number; udid: string;
-  pair: NetworkPair; pairKey: string; phase: string };
+  pair: NetworkPair; pairKey: string; phase: string; kind?: 'registration' | 'email-verification';
+  originalJobId?: string; previousMailboxTaskId?: string; completionSourceJobId?: string; pairRow?: number };
+
+export async function resolveIosEmailVerification(db: Pick<Pool,'query'>,country: string,accountId: number,lockAccount=false) {
+  if (country !== 'GB' || !Number.isSafeInteger(accountId) || accountId<1) throw new Error('请选择英国站有效的 iOS 邮箱账号。');
+  const {rows:[account]}=await db.query(`SELECT fields,enabled,registration_route,ios_device_udid,bitbrowser_window_id
+    FROM email_accounts WHERE country_code=$1 AND id=$2${lockAccount?' FOR UPDATE':''}`,[country,accountId]);
+  if (!account || account.bitbrowser_window_id || !canContinueIosEmailVerification(account)) {
+    throw new Error('仅已确认注册且待验证邮箱或验证邮箱失败的 iOS 账号可以继续邮箱验证。');
+  }
+  const submitted=fieldValue(account.fields,'registration_submitted_at');
+  if (!Number.isFinite(Date.parse(submitted))) throw new Error('缺少可信的原注册提交时间，不能选择恢复设备。');
+  const {rows}=await db.query<{id:string;udid:string;pair_key:string;evidence:Record<string,any>}>(`SELECT id,udid,pair_key,evidence
+    FROM desktop_ios_jobs WHERE country_code=$1 AND account_id=$2 AND action='vinted.google_register'
+    AND COALESCE(evidence->>'kind','registration')='registration' AND recorder_runs ? 'task-three'
+    AND created_at <= $3::timestamptz AND updated_at >= $3::timestamptz ORDER BY created_at DESC`,[country,accountId,submitted]);
+  const devices=new Set(rows.map(row=>row.udid.toLowerCase()));
+  const pairs=new Set(rows.map(row=>row.pair_key));
+  if (devices.size!==1 || pairs.size!==1 || !rows.length || !/^(?:[a-f\d]{40}|[a-f\d]{8}-[a-f\d]{16})$/i.test(rows[0].udid)) {
+    throw new Error('原注册任务不能唯一确认设备及网络配置，停止恢复。');
+  }
+  const original=rows[0];
+  if (account.ios_device_udid && account.ios_device_udid.toLowerCase()!==original.udid.toLowerCase()) {
+    throw new Error('已绑定设备与可信原注册任务不一致，停止恢复。');
+  }
+  const previous=original.evidence?.mailbox_prepared?.taskId;
+  const {rows:[completion]}=await db.query<{id:string}>(`SELECT id FROM desktop_ios_jobs
+    WHERE country_code=$1 AND account_id=$2 AND lower(udid)=lower($3) AND pair_key=$4
+    AND status<>'running' AND evidence ? 'mail' ORDER BY created_at DESC LIMIT 1`,[country,accountId,original.udid,original.pair_key]);
+  return {udid:original.udid,pairKey:original.pair_key,originalJobId:original.id,
+    completionSourceJobId:completion?.id,
+    previousMailboxTaskId:typeof previous==='string'&&/^[a-f\d-]{36}$/i.test(previous)?previous:undefined};
+}
+
+export async function claimIosEmailVerificationJob(db:Pool,country:string,accountId:number,ownerDeviceId:string,ownerInstanceId:string):Promise<IosJob> {
+  const client=await db.connect();
+  try {
+    await client.query('BEGIN');await client.query('SELECT pg_advisory_xact_lock(631292702)');
+    const context=await resolveIosEmailVerification(client,country,accountId,true);
+    const pairs=await getNetworkPairs(client,country);
+    const pair=pairs.find(candidate=>candidate.refreshUrl&&(isCompletePair(candidate)?networkPairKey(candidate):
+      createHash('sha256').update('ios-fixed:'+candidate.refreshUrl).digest('hex'))===context.pairKey);
+    if (!pair) throw new Error('原注册网络配置已移除，须恢复原配置才能继续邮箱验证。');
+    const id=randomUUID();
+    await client.query(`INSERT INTO desktop_ios_jobs
+      (id,country_code,account_id,udid,pair_key,action,status,phase,owner_device_id,owner_instance_id,evidence,network_state,network_snapshot,resource_keys)
+      VALUES($1,$2,$3,$4,$5,'vinted.google_register','running','email-verification',$6,$7,$8::jsonb,'held',$9::jsonb,$10)`,
+      [id,country,accountId,context.udid,context.pairKey,ownerDeviceId,ownerInstanceId,
+        JSON.stringify({kind:'email-verification',original_job_id:context.originalJobId,
+          ...(context.completionSourceJobId?{completion_source_job_id:context.completionSourceJobId}:{})}),
+        JSON.stringify(pair),isCompletePair(pair)?networkResourceKeys(pair):[]]);
+    await client.query('COMMIT');
+    return {id,country,accountId,udid:context.udid,pair,pairKey:context.pairKey,phase:'email-verification',kind:'email-verification',
+      originalJobId:context.originalJobId,previousMailboxTaskId:context.previousMailboxTaskId,completionSourceJobId:context.completionSourceJobId};
+  }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+}
 
 export async function claimIosJob(db: Pool, country: string, udid: string,
   ownerDeviceId: string, ownerInstanceId: string, accountId?: number): Promise<IosJob> {
@@ -15,16 +72,16 @@ export async function claimIosJob(db: Pool, country: string, udid: string,
   try {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(631292702)');
-    const pairs = await getNetworkPairs(client, country);
-    const {rows:[configuration]} = await client.query('SELECT ios_fixed_pair_key FROM country_config WHERE country_code=$1',[country]);
-    const pairKey: string | null = configuration?.ios_fixed_pair_key ?? null;
-    if (!pairKey) throw new Error('当前国家尚未指定 iOS 首轮固定刷新链接。');
-    const pair = pairs.find(candidate => candidate.refreshUrl &&
-      (isCompletePair(candidate) ? networkPairKey(candidate) :
-        createHash('sha256').update('ios-fixed:' + candidate.refreshUrl).digest('hex')) === pairKey);
-    if (!pair) throw new Error('iOS 首轮固定刷新链接已从系统配置中移除。');
+    const configured = await getNetworkPairs(client, country);
+    const pairs = configured.filter(isCompletePair);
+    const {rows:used} = await client.query(`SELECT pair_key,resource_keys FROM desktop_network_windows
+      UNION ALL SELECT pair_key,resource_keys FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'`);
+    const {rows:devices} = await client.query(`SELECT id FROM desktop_ios_jobs WHERE lower(udid)=lower($1)
+      AND (status='running' OR network_state<>'released')`,[udid]);
+    if (devices.length) throw new IosResourceUnavailable('该手机仍被任务或未完成的网络收尾占用。');
+    let requiredKey:string|undefined;
     if (accountId !== undefined) {
-      const {rows:[account]} = await client.query(`SELECT fields,registration_route,bitbrowser_window_id,ios_device_udid
+      const {rows:[account]} = await client.query(`SELECT fields,registration_route,bitbrowser_window_id,ios_device_udid,registration_network_pair_key
         FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled FOR UPDATE`, [country, accountId]);
       if (!account) throw new Error('所选邮箱账号不存在或已停用。');
       if (account.bitbrowser_window_id || account.registration_route === 'bit') {
@@ -36,29 +93,43 @@ export async function claimIosJob(db: Pool, country: string, udid: string,
       }
       const eligibility = registrationEligibility(account.fields ?? {});
       if (eligibility === 'registered') throw new Error('该账号已注册，不得再次提交。');
-      if (eligibility === 'review' && account.registration_route !== 'ios') {
-        throw new Error('该账号提交记录待核实，不能选择 iOS 路线。');
-      }
+      const {rows:activeAccount}=await client.query(`SELECT id FROM desktop_ios_jobs
+        WHERE country_code=$1 AND account_id=$2 AND status='running'`,[country,accountId]);
+      if(activeAccount.length)throw new IosResourceUnavailable('该账号已有 iOS 任务，等待该任务结束。');
+      if (eligibility !== 'eligible') throw new Error('该账号提交记录待核实，禁止重新注册。');
       if (account.registration_route === null) {
         if (eligibility !== 'eligible') throw new Error('该账号没有明确的未注册证据。');
         const changed = await client.query(`UPDATE email_accounts SET registration_route='ios'
           WHERE country_code=$1 AND id=$2 AND registration_route IS NULL`, [country, accountId]);
         if (!changed.rowCount) throw new Error('账号注册路线被其他任务占用。');
       }
-      if (eligibility === 'review' && !fieldValue(account.fields ?? {}, 'registration_attempt')) {
-        throw new Error('该账号缺少本次 iOS 注册尝试的检查点。');
-      }
+      requiredKey=account.registration_network_pair_key ?? undefined;
     }
+    if (!pairs.length) throw new Error('请先保存完整的刷新链接和 SOCKS5 配置。');
+    if (requiredKey && !pairs.some(pair=>networkPairKey(pair)===requiredKey)) {
+      throw new Error('账号原注册网络配置已移除，须恢复原配置。');
+    }
+    const pair=pairs.find(candidate=>{
+      const key=networkPairKey(candidate),resources=networkResourceKeys(candidate);
+      return (!requiredKey||key===requiredKey) && !used.some(row=>row.pair_key===key ||
+        row.resource_keys?.some((resource:string)=>resources.includes(resource)));
+    });
+    if (!pair) throw new IosResourceUnavailable(requiredKey?'原网络配置仍在使用，等待释放。':'暂无空闲刷新链接和 SOCKS5，等待释放。');
+    const pairKey=networkPairKey(pair);
     const id = randomUUID();
     await client.query(`INSERT INTO desktop_ios_jobs
-      (id,country_code,account_id,udid,pair_key,action,status,phase,owner_device_id,owner_instance_id)
-      VALUES($1,$2,$3,$4,$5,$6,'running',$9,$7,$8)`,
+      (id,country_code,account_id,udid,pair_key,action,status,phase,owner_device_id,owner_instance_id,network_state,network_snapshot,resource_keys,evidence)
+      VALUES($1,$2,$3,$4,$5,$6,'running',$9,$7,$8,'held',$10::jsonb,$11,$12::jsonb)`,
       [id,country,accountId ?? null,udid,pairKey,accountId === undefined ? 'environment.refresh' : 'vinted.google_register',
-        ownerDeviceId,ownerInstanceId,accountId === undefined ? 'task-two' : 'task-one']);
+        ownerDeviceId,ownerInstanceId,accountId === undefined ? 'task-two' : 'task-one',
+        JSON.stringify(pair),networkResourceKeys(pair),JSON.stringify({network_pair_row:configured.indexOf(pair)+1})]);
     await client.query('COMMIT');
-    return {id,country,accountId,udid,pair,pairKey,phase:accountId === undefined ? 'task-two' : 'task-one'};
+    return {id,country,accountId,udid,pair,pairKey,pairRow:configured.indexOf(pair)+1,phase:accountId === undefined ? 'task-two' : 'task-one'};
   } catch (error) {
     await client.query('ROLLBACK');
+    const failure=error as {code?:string;constraint?:string;message?:string};
+    if(failure.code==='23505'||
+      failure.code==='P0001'&&/占用/.test(failure.message??''))throw new IosResourceUnavailable('账号、手机或网络配置正由另一任务占用，等待释放。');
     throw error;
   } finally { client.release(); }
 }
@@ -67,7 +138,7 @@ export async function setIosJobPhase(db: Pool, job: IosJob, phase: string, runId
   const changed = await db.query(`UPDATE desktop_ios_jobs SET phase=$2,
     recorder_runs=CASE WHEN $3::text IS NULL THEN recorder_runs
       ELSE recorder_runs || jsonb_build_object($2::text,$3::text) END
-    WHERE id=$1 AND status='running' RETURNING id`, [job.id,phase,runId ?? null]);
+    WHERE id=$1 AND (status='running' OR network_state<>'released') RETURNING id`, [job.id,phase,runId ?? null]);
   if (!changed.rowCount) throw new Error('iOS 任务已结束，不能继续执行。');
   job.phase = phase;
 }
@@ -80,4 +151,11 @@ export async function finishIosJob(db: Pool, job: IosJob, status: string, detail
 export async function recoverOwnIosJobs(db: Pool, ownerDeviceId: string, ownerInstanceId: string) {
   await db.query(`UPDATE desktop_ios_jobs SET status='interrupted',phase='finished',detail='桌面端上次退出时任务未完成'
     WHERE owner_device_id=$1 AND owner_instance_id<>$2 AND status='running'`, [ownerDeviceId,ownerInstanceId]);
+}
+
+export async function releaseIosNetwork(db:Pool,job:IosJob,disconnected:boolean,detail='') {
+  const state=disconnected?'released':'blocked';
+  await db.query(`UPDATE desktop_ios_jobs SET network_state=$2,
+    evidence=evidence || jsonb_build_object('network_cleanup',COALESCE(evidence->'network_cleanup','{}'::jsonb) || $3::jsonb)
+    WHERE id=$1 AND status<>'running' AND network_state<>'released'`,[job.id,state,JSON.stringify({disconnected,detail,checkedAt:new Date().toISOString()})]);
 }

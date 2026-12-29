@@ -32,7 +32,7 @@ from ..clipboard import copy_text, paste_text
 from .reinstall import _detect_install_sheet
 from .errors import HumanRequired
 from .mailbox_verification import (email_verification_visible, phone_registration_gate_visible,
-                                   verify_with_mailbox_code)
+                                   verify_with_mailbox_code, confirm_phone_gate_after_code)
 from .tencent_docs import (TencentDocsReviewRequired, increment_trailing_number,
                            update_store_record, _read_xlsx_sheet)
 
@@ -676,29 +676,39 @@ def _stop_at_human_verification(run, client: WDAClient, source: str, *, action_i
     from .human_verification import challenge_visible, resolve_human_verification
     if not challenge_visible(client, source):
         return False
-    with run.step("Pause at Vinted human verification", target="Vinted human verification",
+    attempt_log=[]
+    with run.step("Resolve Vinted human verification", target="Vinted human verification",
                   metadata={"action_id": action_id, "page_text_recorded": False,
                             "challenge_answer_recorded": False}) as step_id:
-        result = resolve_human_verification(client)
+        def record_attempt(value):
+            attempt_log.append(value)
+            run.record_evidence(step_id,{'attempt_log':list(attempt_log),'retry_limit':5,
+                'attempts':value.get('attempts',0),'retries':value.get('retries',0)})
+        try:result = resolve_human_verification(client,on_attempt=record_attempt)
+        except WDAError:
+            result={'cleared':False,'mode':'slider','attempts':len(attempt_log),'reason':'verification_control_unavailable'}
         run.record_evidence(step_id, {
             "page_category": "vinted_human_verification",
             "cleared": bool(result.get("cleared")),
             "mode": result.get("mode"),
             "attempts": result.get("attempts"),
+            "retries":max(0,int(result.get('attempts',0))-1),"retry_limit":5,
+            "attempt_log":attempt_log,
             "slider_attempts": result.get("slider_attempts"),
             "digits_recorded": False,
             "reason": result.get("reason"),
         })
     if result.get("cleared"):
         return True
-    if result.get("reason") == "human_action_required":
-        raise HumanRequired("Complete Vinted's human verification on the iPhone, then resume this registration",
-                            page="Vinted human verification",
-                            options=["complete_on_device_then_resume_registration"])
     if result.get("reason") == "slider_not_visible" and not challenge_visible(client):
         return True
-    raise HumanRequired("Vinted human verification was not cleared after slider and audio attempts",
-                        page="Vinted CAPTCHA", options=["review_live_verification_page"])
+    binding=active_account.get()
+    if binding is not None and hasattr(binding,'request'):
+        with run.step('Save human verification failure and append the account remark') as sid:
+            saved=binding.request('challenge-failed',{'runId':run.run_id,'stepId':step_id})
+            run.record_evidence(sid,{'saved':bool(saved.get('saved')),'shop_status':saved.get('shop_status')})
+    raise WDAError('Vinted 人机验证未通过；已结束该账号。实际尝试 '+str(result.get('attempts',0))+
+                   ' 次，重试 '+str(max(0,int(result.get('attempts',0))-1))+' 次；原因 '+str(result.get('reason')))
 
 
 def _wait_for_post_slider_email_page(run, client: WDAClient, *, action_id: str) -> str:
@@ -1823,17 +1833,12 @@ def _complete_at_phone_registration_gate(run, source, action_id, *, account_row,
         raise HumanRequired("Vinted phone gate needs the selected account's saved username",
                             page="Vinted phone registration gate",
                             options=["review_registration_identity"])
-    with run.step("Confirm Vinted email verification advanced to phone security",
-                  target="Vinted phone registration gate",
-                  metadata={"action_id": action_id}) as step:
-        try:
-            result = binding.complete_at_phone_gate(account_row, username)
-        except DesktopReviewRequired as exc:
-            raise HumanRequired(str(exc), page="Vinted phone registration gate",
-                                options=["review_registration_identity"]) from exc
-        run.record_evidence(step, {**result, "email_verification_advanced": True,
-                                   "phone_number_required": True,
-                                   "username_value_recorded": False})
+    try:
+        result = confirm_phone_gate_after_code(run, source, binding, account_row, username,
+                                               action_id=action_id)
+    except DesktopReviewRequired as exc:
+        raise HumanRequired(str(exc), page="Vinted phone registration gate",
+                            options=["review_registration_identity"]) from exc
     with run.step("Remove the completed Task 3 username checkpoint",
                   target="local Task 3 checkpoint",
                   metadata={"action_id": action_id, "account_row": account_row}):

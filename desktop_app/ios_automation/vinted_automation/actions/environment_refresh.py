@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 from ..wda import WDAClient, WDAError
 from ..workflow_config import WorkflowResources
 from .errors import HumanRequired
+from . import shadowrocket_network
 from db.client import sanitize_diagnostic
 
 SHADOWROCKET = "com.liguangming.Shadowrocket"
@@ -35,6 +36,7 @@ IP_REFRESH_READY_TIMEOUT_SECONDS = 60
 def _unique_visible(client: WDAClient, xpath: str,
                     resources: WorkflowResources | None = None, *,
                     wait_timeout: float | None = None,
+                    reference_window=None,
                     sleep=time.sleep) -> tuple[str, dict]:
     """Find one visible semantic control; wait for AMG's main screen to settle."""
     resources = resources or WorkflowResources()
@@ -45,6 +47,18 @@ def _unique_visible(client: WDAClient, xpath: str,
     while True:
         try:
             root = ET.fromstring(client.source())
+        except WDAError:
+            route=getattr(client,'device_route',None)
+            if xpath!=NEW_DEVICE_XPATH or route is None or route.amg_strategy!='springboard-ocr':raise
+            from .amg_controls import one_tap_target
+            previous=client.request('GET',client._session_path('/appium/settings')).get('value',{}).get('defaultActiveApplication','auto')
+            client.request('POST',client._session_path('/appium/settings'),{'settings':{'defaultActiveApplication':'com.apple.springboard'}})
+            try:target=one_tap_target(client,reference_window)
+            except Exception:
+                client.request('POST',client._session_path('/appium/settings'),{'settings':{'defaultActiveApplication':previous}})
+                raise
+            target['previous_active_application']=previous
+            return target,{'accessibility_visible':False,'reference_geometry_used':False,'ocr':target}
         except ET.ParseError as exc:
             raise WDAError("Invalid app accessibility source") from exc
         pmap = {child: parent for parent in root.iter() for child in parent}
@@ -376,6 +390,7 @@ class DesktopRefresh:
     def reload_existing(self) -> bool:
         self.observe("pending", 0)
         receipt = self.execute()
+        self.last_receipt = receipt
         state, seconds = receipt.get("state"), receipt.get("cooldown")
         if type(seconds) is not int or not 0 <= seconds <= 604800:
             raise WDAError("桌面刷新回执无效，需核实供应商结果")
@@ -460,12 +475,14 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
         client_factory=WDAClient, sleep=time.sleep,
         switch_timeout: float = 12,
         amg_current_record_reader=_current_amg_record_name,
-        amg_api_url: str | None = None) -> dict:
+        amg_api_url: str | None = None, network_assignment=None,
+        network_reference=None, network_evidence=None) -> dict:
     """Run only environment.refresh; no backup rename or other Vinted actions."""
     resources = WorkflowResources()
     browser = browser or ChromeRefresh(resources)
     client = None
     current_record_before = None
+    amg_reference_window = None
     record_reader_options = {"api_url": amg_api_url} if amg_api_url else {}
     try:
         if isinstance(browser, WindowsChromeRefresh) and browser.selector:
@@ -492,6 +509,8 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                       metadata={"action_id": "environment.refresh", "phase": "proxy"}) as sid:
             client = client_factory(wda_url)
             client.create_session(bundle_id=SHADOWROCKET, udid=udid, preserve_app=True)
+            if network_assignment is not None:
+                shadowrocket_network.configure(run, client, network_assignment)
             _, switch_diagnostic = _unique_visible(client, SWITCH_XPATH, resources)
             start = _switch_state(client)
             run.record_evidence(sid, {"switch_unique_visible": True,
@@ -521,8 +540,14 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
             run.record_evidence(sid, {"proxy_enabled": enabled})
             if not enabled:
                 raise WDAError("Shadowrocket proxy did not become enabled")
+        phone_before = phone_after = None
+        if network_assignment is not None:
+            reference = network_reference()
+            phone_before = shadowrocket_network.phone_exit(run, client, network_assignment, 'before-refresh', expected=reference)
+            shadowrocket_network.home(client)
         # Preserve the Shadowrocket AUT across WDA session teardown. On this
         # device WDA's default termination behavior disconnects its VPN service.
+        amg_reference_window=client.request('GET',client._session_path('/window/rect')).get('value')
         client.quit()
         client = None
 
@@ -566,12 +591,22 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                     raise WDAError("Authorized IP refresh tab was not found or did not finish reloading")
                 raise WDAError("IP refresh page did not confirm a valid link, changed IP, and two distinct IPv6 addresses")
 
+        if network_assignment is not None:
+            client = client_factory(wda_url)
+            client.create_session(bundle_id=SHADOWROCKET, udid=udid, preserve_app=True)
+            receipt = getattr(browser, 'last_receipt', {})
+            phone_after = shadowrocket_network.phone_exit(run, client, network_assignment, 'after-refresh',
+                previous=phone_before, expected=receipt.get('reference'))
+            shadowrocket_network.home(client)
+            client.quit()
+            client = None
+
         with run.step("Open AMG and inspect one-tap new-device control", target=resources.amg_bundle_id,
                       metadata={"action_id": "environment.refresh", "phase": "amg_preflight"}) as sid:
             client = client_factory(wda_url)
             client.create_session(bundle_id=resources.amg_bundle_id, udid=udid)
-            button, button_diagnostic = _unique_visible(client, NEW_DEVICE_XPATH, resources)
             current_record_before = amg_current_record_reader(wda_url, **record_reader_options)
+            button, button_diagnostic = _unique_visible(client, NEW_DEVICE_XPATH, resources,reference_window=amg_reference_window)
             # Confirmation dialogs are not guessed or accepted: only the known unique control is tapped.
             run.record_evidence(sid, {"one_tap_control_unique_visible": True,
                                       **button_diagnostic,
@@ -580,7 +615,11 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                                       "pre_action_confirmation_present": False})
         with run.step("Trigger AMG one-tap new device", target="AMG 一键新机",
                       metadata={"action_id": "environment.refresh", "phase": "amg_execute"}) as sid:
-            client.click(button)
+            if isinstance(button,dict):
+                from .amg_controls import click_one_tap
+                try:click_one_tap(client,button)
+                finally:client.request('POST',client._session_path('/appium/settings'),{'settings':{'defaultActiveApplication':button['previous_active_application']}})
+            else:client.click(button)
             run.record_evidence(sid, {"tap_command_sent": True, "triggered_once": True})
         with run.step("Verify AMG selected a newly created backup", target="AMG current-record API",
                       metadata={"action_id": "environment.refresh", "phase": "amg_postcondition",
@@ -641,6 +680,12 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                                       **diagnostic})
             if not final_enabled:
                 raise WDAError("Shadowrocket proxy was not enabled at task completion")
+        if network_assignment is not None:
+            final_exit = shadowrocket_network.phone_exit(run, client, network_assignment, 'after-amg', expected=phone_after)
+            if final_exit['ip'] != phone_after['ip']:
+                raise WDAError('Phone proxy exit changed unexpectedly after AMG')
+            shadowrocket_network.home(client)
+            network_evidence({'runId': run.run_id, 'before': phone_before, 'after': phone_after, 'final': final_exit})
         return {"action_id": "environment.refresh", "proxy_enabled": True,
                 "ip_refresh_reloaded": True, "amg_triggered_once": True}
     finally:

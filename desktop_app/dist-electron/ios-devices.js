@@ -2,6 +2,12 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
+export const iosDeviceRoute = (device) => ({
+    'iPhone12,1/18.5': 'iphone11-ios18.5-native-v1',
+    'iPhone13,2/16.6': 'iphone12-ios16.6-legacy-v1',
+}[`${device.productType}/${device.osVersion}`] ?? null);
+export const supportedIosDevice = (device) => Boolean(iosDeviceRoute(device));
+export const compatibleIosNetworkDevice = supportedIosDevice;
 const execute = promisify(execFile);
 let pending;
 async function probe() {

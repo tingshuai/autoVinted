@@ -185,7 +185,10 @@ class RemoteAccountBinding:
         self.account_id = account_id
         self.country = country
         self.request = request
-        self.mailbox = {'provider': 'bit'}
+        self.mailbox = {'provider': 'shared-xinlan'}
+        self.shared_mailbox = True
+        self.prepared_task_id = None
+        self.fresh_code_for_current_task = False
         self.verification_requested_at = None
         self.action = 'vinted.google_register'
 
@@ -215,27 +218,44 @@ class RemoteAccountBinding:
         return root / self.country / f'account-{self.account_id}.json'
 
     def mark_submitted(self):
-        self.request('attempt', {})
-        self.verification_requested_at = time.time()
+        # The desktop prepares the shared mailbox and records the request time
+        # before this call returns and before the action clicks Continue.
+        result = self.request('attempt', {})
+        self.verification_requested_at = result['requested_at']
+        self.fresh_code_for_current_task = True
 
     def record_submission(self):
         result = self.request('submission', {})
         self.verification_requested_at = result['requested_at']
+        self.fresh_code_for_current_task = True
+
+    def prepare_code(self):
+        prepared = self.request('prepare-code', {})
+        if not isinstance(prepared, dict) or not prepared.get('taskId'):
+            raise DesktopReviewRequired('共享心蓝邮箱尚未准备完成')
+        if self.prepared_task_id and self.prepared_task_id != prepared['taskId']:
+            self.verification_requested_at = None
+            self.fresh_code_for_current_task = False
+        self.prepared_task_id = prepared['taskId']
+        return prepared
 
     def code_requested_at(self):
-        if self.verification_requested_at is not None:
-            return self.verification_requested_at
-        row = self.read()
-        return row.get('email_code_requested_at') or row.get('registration_ui_submitted_at')
+        # A previous process's registration/request time does not establish a
+        # fresh request on this task's selected shared profile.
+        return self.verification_requested_at if self.fresh_code_for_current_task else None
 
     def read_code(self, email):
         if email.strip().casefold() != self.read()['email'].casefold():
             raise DesktopReviewRequired('验证码邮箱和当前桌面账号不匹配')
+        if not self.fresh_code_for_current_task or not self.code_requested_at():
+            raise DesktopReviewRequired('本次共享心蓝任务尚未请求新的验证码')
         return self.request('code', {'email': email, 'requested_after': self.code_requested_at()})['code']
 
     def mark_code_resent(self):
         result = self.request('resent', {})
         self.verification_requested_at = result['requested_at']
+        self.prepared_task_id = result['taskId']
+        self.fresh_code_for_current_task = True
 
     def accepted_email_checkpoint(self, email):
         if email.strip().casefold() != self.read()['email'].casefold():
@@ -253,15 +273,32 @@ class RemoteAccountBinding:
             raise DesktopReviewRequired('本次注册缺少已核实的用户名')
         return self.request('accepted', {'username': username.strip()})
 
-    def complete_at_phone_gate(self, slot, username):
+    def complete_at_phone_gate(self, slot, username, *, proof=None):
         self.require_slot(slot)
         if not username or not username.strip():
             raise DesktopReviewRequired('手机号验证页缺少已绑定的店铺名检查点')
-        return self.request('complete', {'username': username})
+        result = self.request('complete', {'username': username, **({'proof': proof} if proof else {})})
+        if not result or result.get('verified') is not True:
+            raise DesktopReviewRequired('手机号关卡尚未与本账号本次取码和填码提交证据核实关联')
+        return result
+
+    def complete_verified_email(self, review):
+        row = self.read()
+        username = row.get('fields', {}).get('shop_name', '')
+        proof = review.get('protected_settings_evidence') if isinstance(review, dict) else None
+        if not username or not isinstance(proof, dict) or not review.get('selected_email_verified'):
+            raise DesktopReviewRequired('缺少当前账号的受保护邮箱设置核实证据')
+        result = self.request('verified-email', {'username': username, 'proof': proof})
+        if not result or result.get('verified') is not True:
+            raise DesktopReviewRequired('受保护邮箱设置证据尚未通过线上读回核实')
+        return result
 
     def update(self, slot, *, store_name, store_password, expected_store_password,
                device_number, expected_device_number):
         self.require_slot(slot)
         if not store_name or store_password is not None or device_number is not None:
             raise DesktopReviewRequired('任务三只允许从已核实的 Vinted 主页写回店铺名')
-        return self.request('complete_home', {'username': store_name})
+        result = self.request('complete_home', {'username': store_name})
+        if not result or result.get('verified') is not True:
+            raise DesktopReviewRequired('主页跳转不足以确认邮箱验证，需核实受保护账号设置')
+        return result

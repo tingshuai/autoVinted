@@ -15,12 +15,17 @@ class WDAError(RuntimeError):
 class WDAClient:
     def __init__(self, base_url: str, *, session_id: str | None = None, timeout: float = 20,
                  appium_mode: bool = False, platform_version: str | None = None,
-                 appium_wda_url: str | None = None):
+                 appium_wda_url: str | None = None, product_type: str | None = None):
         self.base_url = base_url.rstrip("/")
         self.session_id = session_id
         self.timeout = timeout
         self.appium_mode = appium_mode
         self.platform_version = platform_version
+        self.product_type=product_type
+        self.device_route=None
+        if product_type:
+            from .device_routes import resolve_device_route
+            self.device_route=resolve_device_route(product_type,platform_version)
         self.appium_wda_url = appium_wda_url or "http://127.0.0.1:8100"
 
     def request(self, method: str, path: str, payload: dict | None = None):

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { app } from 'electron';
-import { getIosDevices } from './ios-devices.js';
+import { getIosDevices, supportedIosDevice, compatibleIosNetworkDevice,iosDeviceRoute } from './ios-devices.js';
 import { nativeUiPython } from './windows-clients.js';
 import type { RecorderService } from './recorder-service.js';
 
@@ -13,21 +13,28 @@ export type IosTaskOneReceipt = { run: Run; steps: Step[] };
 
 export class IosTaskOne {
   private active = new Map<string, ChildProcess>();
+  private starting=new Set<string>();
   private completions = new Map<string, Promise<void>>();
-  private outcomes = new Map<string, {status: string; phase?: string; exitCode?: number}>();
+  private outcomes = new Map<string, {status: string; phase?: string; exitCode?: number;detail?:string;cleanupDetail?:string}>();
   private latest = new Map<string, string>();
   private latestTwo = new Map<string, string>();
 
   constructor(private recorder: RecorderService) {}
-  get busy() { return this.active.size > 0; }
-  isDeviceBusy(udid: string) { return this.active.has(udid.toLowerCase()); }
+  get busy() { return this.active.size > 0||this.starting.size>0; }
+  isDeviceBusy(udid: string) { return this.active.has(udid.toLowerCase())||this.starting.has(udid.toLowerCase()); }
 
   async start(udid: string) {
     return this.startAction(udid, 'run_task_one.py');
   }
 
-  async startTwo(udid: string, refresh: () => Promise<{state: string; cooldown: number}>) {
-    return this.startAction(udid, 'run_task_two.py', refresh);
+  async startTwo(udid:string,cycleId:string,rpc:(method:string,payload:Record<string,unknown>)=>Promise<unknown>,
+    onEvent:(event:{type?:string;phase?:string;runId?:string;status?:string})=>void) {
+    return this.startAction(udid, 'run_task_two.py', undefined,{args:[cycleId],rpc,onEvent});
+  }
+
+  async cleanupNetwork(udid:string,cycleId:string,rpc:(method:string,payload:Record<string,unknown>)=>Promise<unknown>,
+    onEvent:(event:{type?:string;phase?:string;runId?:string;status?:string})=>void) {
+    return this.startAction(udid,'run_network_cleanup.py',undefined,{args:[cycleId],rpc,onEvent});
   }
 
   async startThree(udid: string, cycleId: string, country: string, accountId: number,
@@ -38,15 +45,29 @@ export class IosTaskOne {
     });
   }
 
+  async startEmailVerification(udid:string,cycleId:string,country:string,accountId:number,
+    rpc:(method:string,payload:Record<string,unknown>)=>Promise<unknown>,
+    onEvent:(event:{type?:string;phase?:string;runId?:string;status?:string})=>void) {
+    return this.startAction(udid,'run_email_verification.py',undefined,{
+      args:[cycleId,country,String(accountId)],rpc,onEvent,
+    });
+  }
+
   private async startAction(udid: string, scriptName: string,
     refresh?: () => Promise<{state: string; cooldown: number}>,
     options?: {args: string[]; rpc: (method: string, payload: Record<string, unknown>) => Promise<unknown>;
       onEvent: (event: {type?: string; phase?: string; runId?: string; status?: string}) => void}) {
+    if(typeof udid!=='string'||!udid)throw new Error('请选择有效的 iOS 设备。');
+    const startingKey=udid.toLowerCase();
+    if(this.isDeviceBusy(udid))throw new Error('该设备已有 iOS 任务在执行。');
+    this.starting.add(startingKey);
+    try {
     const inventory = await getIosDevices();
     if (inventory.status !== 'ok') throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
     const device = inventory.devices.find(row => row.udid.toLowerCase() === udid?.toLowerCase());
-    if (!device || device.osVersion !== '18.5' || device.productType !== 'iPhone12,1') {
-      throw new Error('请选择已连接、iOS 18.5 的 iPhone 11。');
+    const supports=scriptName==='run_network_cleanup.py'||scriptName==='run_task_two.py'?compatibleIosNetworkDevice:supportedIosDevice;
+    if (!device || !supports(device)) {
+      throw new Error('请选择已连接且在当前流程支持范围内的 iOS 设备。');
     }
     if (this.active.has(device.udid.toLowerCase())) throw new Error('该设备已有 iOS 任务在执行。');
     const python = nativeUiPython();
@@ -62,6 +83,7 @@ export class IosTaskOne {
     const child = spawn(python, ['-I', '-X', 'utf8', '-B', script, device.udid, ...(options?.args ?? [])], {
       cwd: root, windowsHide: true, stdio: [refresh || options ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env: { ...process.env, VINTED_TEST_DB_URL: endpoint.url,
+        AUTOVINTED_IOS_ROUTE:iosDeviceRoute(device)!,
         AUTOVINTED_RECORDER_KEY: endpoint.key ?? '', PYTHONIOENCODING: 'utf-8',
         AUTOVINTED_IOS_CHECKPOINT_DIR: path.join(app.getPath('userData'), 'ios-checkpoints'),
         ...(app.isPackaged ? {
@@ -71,6 +93,7 @@ export class IosTaskOne {
         } : {}) },
     });
     this.active.set(key, child);
+    this.starting.delete(startingKey);
     this.outcomes.delete(key);
     this.completions.set(key, new Promise<void>(resolve => child.once('close', code => {
       this.active.delete(key);
@@ -82,11 +105,13 @@ export class IosTaskOne {
     const lines = createInterface({ input: child.stdout! });
     const started = new Promise<string>((resolve, reject) => {
       let acknowledged = false;
+      let currentPhase:string|undefined;
       const timer = setTimeout(() => reject(new Error('真机任务未能启动。')), 90000);
       lines.on('line', line => {
         let event: { type?: string; runId?: string; detail?: string; requestId?: string;
           method?: string; payload?: Record<string, unknown>; status?: string; phase?: string };
         try { event = JSON.parse(line); } catch { return; }
+        if(event.type==='stage'&&['task-one','task-two','task-three','email-verification'].includes(event.phase??''))currentPhase=event.phase;
         options?.onEvent(event);
         if (event.type === 'rpc' && options?.rpc && event.requestId && event.method) {
           const requestId = event.requestId;
@@ -116,9 +141,12 @@ export class IosTaskOne {
         }
         if (event.type === 'result' && event.status) this.outcomes.set(key, {status:event.status,phase:event.phase});
         if (event.type === 'error') {
-          this.outcomes.set(key, {status:'failed',phase:event.phase});
+          this.outcomes.set(key, {status:'failed',phase:event.phase??currentPhase,detail:event.detail});
           clearTimeout(timer);
           reject(new Error(event.detail || '真机任务失败。'));
+        }
+        if(event.type==='cleanup-error') {
+          this.outcomes.set(key,{...(this.outcomes.get(key)??{status:'unknown',phase:currentPhase}),cleanupDetail:event.detail});
         }
       });
       child.once('error', reject);
@@ -128,6 +156,7 @@ export class IosTaskOne {
       });
     });
     return { runId: await started };
+    }finally{this.starting.delete(startingKey);}
   }
 
   waitForDevice(udid: string) {

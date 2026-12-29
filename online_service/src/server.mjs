@@ -2,6 +2,7 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { MAX_BODY_BYTES, encodeValue, queryConfig } from './protocol.mjs';
 import { newToken, normalizeUsername, tokenHash, verifyPassword } from './security.mjs';
+import { createXinlanService, XinlanError } from './xinlan.mjs';
 
 const TOKEN_MS = 15 * 60 * 1000;
 const CONNECTION_IDLE_MS = 30 * 60 * 1000;
@@ -76,11 +77,19 @@ function sqlError(error) {
   return error;
 }
 
-export function createOnlineService({ authPool, businessPool, requireHttpsProxy = true }) {
+export function createOnlineService({ authPool, businessPool, requireHttpsProxy = true, xinlanService }) {
   if (!authPool || !businessPool) throw new Error('Both database pools are required');
   const connections = new Map();
   const loginRates = new Map();
   const queryRates = new Map();
+  const xinlan = xinlanService ?? createXinlanService({authPool,businessPool});
+  let refreshingXinlan = false;
+  const xinlanRefresh = setInterval(() => {
+    if (refreshingXinlan || !xinlan.configured) return;
+    refreshingXinlan = true;
+    void xinlan.refresh().catch(() => {}).finally(() => { refreshingXinlan = false; });
+  }, 60_000);
+  xinlanRefresh.unref();
 
   function releaseConnection(id, entry) {
     connections.delete(id);
@@ -147,6 +156,19 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       }
 
       const user = await authenticate(request);
+      if (route.startsWith('/api/v1/xinlan/')) {
+        rateLimit(queryRates, 'xinlan:'+user.user_id, 300, 60_000);
+        const path=route.slice('/api/v1/xinlan'.length);
+        if (request.method === 'GET' && path === '/profiles') return send(response,200,await xinlan.listProfiles());
+        if (request.method === 'POST' && path === '/profiles') return send(response,200,await xinlan.saveProfile(await readJson(request)));
+        const profilePath=path.match(/^\/profiles\/([0-9a-f-]{36})(\/check)?$/i);
+        if (profilePath && request.method === 'PATCH' && !profilePath[2]) return send(response,200,await xinlan.saveProfile(await readJson(request),profilePath[1]));
+        if (profilePath && request.method === 'POST' && profilePath[2]) return send(response,200,await xinlan.checkProfile(profilePath[1]));
+        if (request.method === 'POST' && path === '/tasks') return send(response,200,await xinlan.prepare(user.user_id,await readJson(request)));
+        const codePath=path.match(/^\/tasks\/([0-9a-f-]{36})\/code$/i);
+        if (request.method === 'POST' && codePath) return send(response,200,await xinlan.code(user.user_id,codePath[1],await readJson(request)));
+        throw new HttpError(404,'Not found');
+      }
       if (route.startsWith('/api/v1/sql/')) rateLimit(queryRates, user.user_id, MAX_QUERIES_PER_MINUTE, 60_000);
       if (request.method === 'POST' && route === '/api/v1/sessions/refresh') {
         const oldHash = tokenHash(bearer(request));
@@ -216,9 +238,10 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       }
       throw new HttpError(404, 'Not found');
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : 503;
-      send(response, status, { error: error instanceof HttpError ? error.message : 'Service unavailable',
-        ...(error instanceof HttpError && error.code ? { code: error.code } : {}) });
+      const known = error instanceof HttpError || error instanceof XinlanError;
+      const status = known ? error.status : 503;
+      send(response, status, { error: known ? error.message : 'Service unavailable',
+        ...(known && error.code ? { code: error.code } : {}) });
     }
   }
 
@@ -229,6 +252,7 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
     server,
     async close() {
       clearInterval(cleanup);
+      clearInterval(xinlanRefresh);
       for (const [id, entry] of connections) releaseConnection(id, entry);
       await new Promise(resolve => server.close(resolve));
       await Promise.all([authPool.end(), businessPool.end()]);

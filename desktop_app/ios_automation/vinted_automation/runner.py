@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from .actions import account_review, appeal_receipt, environment_refresh, google_signup, reinstall, safari_register, wlan
+from .actions import account_review, appeal_receipt, email_verification_resume, environment_refresh, google_signup, reinstall, safari_register, shadowrocket_network, wlan
 from .actions.errors import HumanRequired
 from .ios_version_guard import assert_ios_version_unchanged
 from .ios_flow import IOS_FLOW_ACTIONS, IOS_FLOW_NAME
@@ -20,6 +20,10 @@ from .workflow_config import WorkflowResources
 from .versioning import action_version
 
 ACTION_CONFIG = {
+    "network.prepare": ("iOS assigned proxy preparation", shadowrocket_network.SHADOWROCKET,
+                         shadowrocket_network.configure, "shadowrocket-socks5-v1", "network.prepare"),
+    "network.disconnect": ("iOS proxy disconnect", shadowrocket_network.SHADOWROCKET,
+                            shadowrocket_network.disconnect, "shadowrocket-disconnect-v1", "network.disconnect"),
     "wlan.toggle": ("WLAN off/on", wlan.SETTINGS_BUNDLE_ID, wlan.run,
                     "wda-settings-accessibility-v2", "wlan.toggle"),
     "environment.refresh": ("Environment refresh", "environment.refresh", environment_refresh.run,
@@ -39,6 +43,8 @@ ACTION_CONFIG = {
                                "vinted-password-number-v6", "vinted.password_number"),
     "vinted.account_review": ("Vinted mobile account review", google_signup.VINTED_BUNDLE_ID,
                               account_review.run, "vinted-mobile-profile-v1", "vinted.account_review"),
+    "vinted.email_verify": ("Vinted confirmed account email verification", google_signup.VINTED_BUNDLE_ID,
+                           email_verification_resume.run, "vinted-shared-email-recovery-v1", "vinted.email_verify"),
     "vinted.appeal_receipt": ("Vinted official appeal receipt review", appeal_receipt.SAFARI,
                                appeal_receipt.run, "vinted-safari-appeal-receipt-v2", "vinted.appeal_receipt"),
     "vinted.appeal_open": ("Open Vinted's official appeal page", appeal_receipt.SAFARI,
@@ -56,10 +62,16 @@ def record_device_context(run, lease, *, desktop_device: bool):
         device_id = f"iphone11-ios{lease.os_version}"
         model = "iPhone 11"
         fingerprint = lease.environment_fingerprint
-    run.update_context(device_id=device_id, metadata={
+    metadata={
         "environment_fingerprint": fingerprint, "device_model": model,
         "ios_version": lease.os_version, "driver": driver,
-    })
+    }
+    if desktop_device:
+        from .device_routes import resolve_device_route
+        route=resolve_device_route(lease.product_type,lease.os_version)
+        metadata.update(device_route=route.id,device_route_transport=route.transport,
+            amg_strategy=route.amg_strategy,wlan_row_strategy=route.wlan_row)
+    run.update_context(device_id=device_id,metadata=metadata)
 
 
 def _verify_ios_version(run, lease):
@@ -95,6 +107,12 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str,
         if require_ban_notice and not account_review.has_visible_ban_notice(root):
             run.record_evidence(step_id, {"screenshot_saved": False, "reason": "ban_notice_no_longer_visible"})
             return None
+        if any(node.get("visible") not in {"false", "0"} and node.tag in {
+                "XCUIElementTypeSecureTextField", "XCUIElementTypeTextField", "XCUIElementTypeTextView"}
+               for node in root.iter()):
+            run.record_evidence(step_id, {"screenshot_saved": False,
+                                          "reason": "sensitive_input_field_visible"})
+            return None
         encoded = client.request("GET", client._session_path("/screenshot")).get("value", "")
         image = base64.b64decode(encoded, validate=True)
         if not image.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -125,7 +143,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                    on_refresh_state=None, review_shop_name: str | None = None,
                    review_email: str | None = None, on_review_result=None, review_requires_verified_email=False,
                    appeal_subject=None, on_appeal_result=None, desktop_refresh=None,
-                   stop_at_email_verification=False):
+                   stop_at_email_verification=False, network_assignment=None,
+                   network_reference=None, network_evidence=None):
     if resume_registration and action_id not in {"vinted.google_register", "vinted.safari_register"}:
         raise ValueError("Registration resume is valid only for registration tasks")
     if action_id in {"vinted.google_register", "vinted.safari_register"} and use_existing_google_account:
@@ -136,6 +155,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     if action_id == "vinted.account_review" and (
             not desktop_device or not review_shop_name or not review_email or on_review_result is None):
         raise ValueError("The mobile account review requires a selected desktop account and iPhone")
+    if action_id == "vinted.email_verify" and (not desktop_device or not udid):
+        raise ValueError("Email verification recovery requires an explicitly selected desktop account and iPhone")
     if action_id in {"vinted.appeal_open", "vinted.appeal_receipt"} and (
             not desktop_device or not appeal_subject or on_appeal_result is None):
         raise ValueError("The official appeal task requires a selected case and iPhone")
@@ -181,8 +202,22 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     })
                 client = WDAClient(lease.url, appium_mode=lease.appium_mode,
                                    platform_version=lease.os_version,
-                                   appium_wda_url=lease.appium_wda_url)
+                                   appium_wda_url=lease.appium_wda_url,product_type=lease.product_type)
                 client.udid = lease.udid
+
+            if action_id in {'network.prepare', 'network.disconnect'}:
+                client.create_session(bundle_id=shadowrocket_network.SHADOWROCKET, udid=lease.udid, preserve_app=True)
+                if action_id == 'network.prepare':
+                    result = shadowrocket_network.configure(action_run, client, network_assignment)
+                    exit_result = shadowrocket_network.phone_exit(action_run, client, network_assignment,
+                        'assigned-proxy', expected=network_reference())
+                    shadowrocket_network.home(client)
+                    result = {**result, 'exit': exit_result}
+                else:
+                    result = shadowrocket_network.disconnect(action_run, client)
+                _verify_ios_version(action_run, lease)
+                action_run.finish('passed', result_code='network_verified', summary=action_id + ' verified on assigned phone')
+                return {'status': 'passed', 'run_id': action_run.run_id, **result}
 
             if action_id == "environment.refresh":
                 browser = None
@@ -196,11 +231,12 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = action_fn(action_run, wda_url=lease.url, udid=lease.udid,
                                    device_id=lease.device_id, browser=browser,
                                    client_factory=lambda _: client,
-                                   amg_api_url=lease.amg_api_url)
+                                   amg_api_url=lease.amg_api_url, network_assignment=network_assignment,
+                                   network_reference=network_reference, network_evidence=network_evidence)
                 _verify_ios_version(action_run, lease)
                 action_run.finish("passed", result_code="action_passed",
                                   summary="Proxy enabled, authorized refresh verified, and AMG one-tap action checked.")
-                return {"status": "passed", **result}
+                return {"status": "passed", "run_id": action_run.run_id, **result}
 
             with action_run.step("Create target iOS automation session", target=bundle_id,
                                  metadata={"action_id": label, "strategy_id": strategy_id}):
@@ -212,6 +248,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                             "vinted.safari_register",
                                                             "vinted.password_number",
                                                             "vinted.account_review",
+                                                            "vinted.email_verify",
                                                             "vinted.appeal_receipt",
                                                             "vinted.appeal_open",
                                                         }))
@@ -241,6 +278,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 result = action_fn(action_run, client, bundle_id=bundle_id,
                                    store_name=review_shop_name, email=review_email,
                                    require_verified_email=review_requires_verified_email)
+            elif action_id == "vinted.email_verify":
+                result = action_fn(action_run, client)
             elif action_id == "vinted.appeal_receipt":
                 result = action_fn(action_run, client, conversation=appeal_subject["conversation"],
                                    digest=appeal_subject["body_digest"], shop_name=appeal_subject["shop_name"])
@@ -318,7 +357,10 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             if lease:
                 _verify_ios_version(action_run, lease)
             try:
-                _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
+                if action_id in {'environment.refresh', 'network.prepare', 'network.disconnect'}:
+                    shadowrocket_network.capture_scene(action_run, client, str(exc))
+                else:
+                    _capture_safe_blocked_screenshot(client, action_run, action_run.run_id)
             except Exception:
                 pass
             # Do not collect page source: authentication screens can contain secrets.

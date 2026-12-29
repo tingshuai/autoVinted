@@ -269,7 +269,7 @@ def _enter_digits_and_submit(client: WDAClient, digits: list[str]) -> dict:
             "digits_count": len(digits)}
 
 
-def solve_audio(client: WDAClient, *, attempts: int = 2) -> dict:
+def solve_audio(client: WDAClient, *, attempts: int = 6, on_attempt=None) -> dict:
     """Capture, transcribe, and submit the audio challenge. Digits are not recorded."""
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     last = {"cleared": False, "attempts": 0, "mode": "audio"}
@@ -291,6 +291,8 @@ def solve_audio(client: WDAClient, *, attempts: int = 2) -> dict:
         except WDAError as exc:
             last = {"cleared": False, "attempts": attempt, "mode": "audio",
                     "reason": "transcription_failed", "detail": str(exc)}
+            last.update(retries=attempt-1,attempt_limit=attempts)
+            if on_attempt:on_attempt(dict(last))
             if attempt < attempts:
                 reload_challenge(client)
                 switch_to_audio(client)
@@ -300,6 +302,8 @@ def solve_audio(client: WDAClient, *, attempts: int = 2) -> dict:
         last = {"cleared": bool(result["cleared"]), "attempts": attempt, "mode": "audio",
                 "incorrect": bool(result.get("incorrect")),
                 "digits_count": 6, "digits_recorded": False}
+        last.update(retries=attempt-1,attempt_limit=attempts)
+        if on_attempt:on_attempt(dict(last))
         if last["cleared"]:
             return last
         if attempt < attempts:

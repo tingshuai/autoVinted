@@ -1,0 +1,20 @@
+"""Explicit routes for observed physical model/iOS combinations."""
+from dataclasses import dataclass
+from .wda import WDAError
+@dataclass(frozen=True)
+class DeviceRoute:
+    id:str
+    transport:str
+    wlan_row:str
+    wifi_marker:str
+    store_redownload:bool
+    amg_strategy:str
+    saved_wifi_fallback:bool=False
+ROUTES={
+    ('iPhone12,1','18.5'):DeviceRoute('iphone11-ios18.5-native-v1','remotexpc','button','checkmark',False,'native-ax'),
+    ('iPhone13,2','16.6'):DeviceRoute('iphone12-ios16.6-legacy-v1','legacy-usb','cell','selected',True,'springboard-ocr',True),
+}
+def resolve_device_route(product_type,os_version):
+    route=ROUTES.get((product_type,os_version))
+    if route is None:raise WDAError(f'No verified route for {product_type or "unknown model"} / iOS {os_version or "unknown"}')
+    return route

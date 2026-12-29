@@ -17,6 +17,12 @@ BEGIN
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO autovinted_api_business', relation_name);
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM autovinted_api_auth', relation_name);
   END LOOP;
+  FOR relation_name IN SELECT tablename FROM pg_tables
+    WHERE schemaname='public' AND tablename LIKE 'online_auth_%'
+  LOOP
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO autovinted_api_auth', relation_name);
+    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, autovinted_api_business', relation_name);
+  END LOOP;
   FOR relation_name IN SELECT sequencename FROM pg_sequences WHERE schemaname='public'
   LOOP
     EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE public.%I TO autovinted_api_business', relation_name);

@@ -201,6 +201,10 @@ def _wifi_overview_state(source: str) -> str:
         else:
             rows.append("unknown")
     if len(rows) != 1:
+        cells=[n for n in root.iter('XCUIElementTypeCell') if n.get('visible')=='true'
+               and (n.get('label') or n.get('name') or '').casefold() in {'wlan','wi-fi','wifi','无线局域网'}]
+        if len(cells)==1 and cells[0].get('value'):
+            return 'off' if cells[0].get('value','').casefold() in {'off','disabled','关闭','關閉'} else 'enabled'
         return "unknown"
     return rows[0]
 
@@ -220,9 +224,9 @@ def _ensure_wifi_enabled(run, client: WDAClient):
                 pass
             if not already_on_wifi_page:
                 raise WDAError("Wi-Fi state could not be uniquely verified from Settings")
-            connected_before = wlan._network_connected(source)
+            connected_before = wlan._network_connected(source,getattr(client,'device_route',None))
         else:
-            connected_before = wlan._network_connected(source)
+            connected_before = wlan._network_connected(source,getattr(client,'device_route',None))
         if before not in {"enabled", "off"}:
             if not already_on_wifi_page:
                 raise WDAError("Wi-Fi state could not be uniquely verified from Settings")
@@ -244,14 +248,18 @@ def _ensure_wifi_enabled(run, client: WDAClient):
         deadline = time.monotonic() + 20
         connected_after = False
         while time.monotonic() < deadline:
-            connected_after = wlan._network_connected(client.source())
+            connected_after = wlan._network_connected(client.source(),getattr(client,'device_route',None))
             if connected_after:
                 break
             time.sleep(0.5)
+        saved_selections=0
+        if not connected_after:
+            connected_after,saved_selections=wlan.reconnect_saved_network(client)
         run.record_evidence(step_id, {"navigation": navigation,
                                       "wifi_enabled_before": switch_before == "1",
                                       "wifi_enabled_after": wlan._switch(client) == "1",
                                       "network_connected_after": connected_after,
+                                      "saved_network_selections":saved_selections,
                                       "network_name_recorded": False})
         if not connected_after:
             raise WDAError("Wi-Fi is enabled but no saved network reconnected")
@@ -329,6 +337,14 @@ def _store_action_button(client: WDAClient, key: str, *, source: str | None = No
         if node.get("visible", "true").lower() in {"false", "0"}:
             continue
         if node.get("enabled", "true").lower() in {"false", "0"}:
+            continue
+        # iOS 16.6's real product page exposes the purchased-app cloud button
+        # as this exact native offer control. The caller first verifies Vinted's
+        # official product/developer page; do not broaden other Get selectors.
+        if (key == "get" and getattr(getattr(client,'device_route',None),'store_redownload',False)
+                and node.get("name") == "UIA.AppStore.OfferButton"
+                and normalize(node.get("label", "")) == "redownload"):
+            matches.append((node.tag, node.get("label")))
             continue
         for attr in ("label", "name"):
             value = normalize(node.get(attr, ""))

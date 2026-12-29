@@ -1,3 +1,4 @@
+import { SharedXinlanMailbox } from './shared-mailbox.js';
 import { enrichBoundLoginWallet, loginBoundAccount } from './login.js';
 import { closeEmptyStartupTabs } from './browser-tabs.js';
 import { launchAccount } from './account-launch.js';
@@ -16,7 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { browserBinding, runQueue, type Account } from './shared.js';
-import { reconcileWindowGroup, reconcileBrowserProfile, type BrowserProfilePolicy, BitBrowserApi, configureWindowFingerprint, configureWindowNetwork, createBitBrowserWindow, fillBoundVerificationCode, parseSocks5Config, reconcileWindowOsVersion, verifyWindowFingerprint, XinlanMailbox } from './adapters.js';
+import { reconcileWindowGroup, reconcileBrowserProfile, type BrowserProfilePolicy, BitBrowserApi, configureWindowFingerprint, configureWindowNetwork, createBitBrowserWindow, parseSocks5Config, reconcileWindowOsVersion, verifyWindowFingerprint } from './adapters.js';
 import { verifyVintedPage, registerEmail, type RegistrationResult } from './registration.js';
 import { banInterval, collectBanTiming } from './ban-timing.js';
 import { ensureBitBrowser } from './bitbrowser-service.js';
@@ -26,14 +27,25 @@ import { nativeScripts, nativeUiPython } from './windows-clients.js';
 import { writeRecorder } from './recorder-worker.js';
 import { openCdpEndpoint } from './bitbrowser-cdp.js';
 const timeoutMs = Number(process.env.BITBROWSER_TIMEOUT_MS ?? 15000);
-const mailbox = XinlanMailbox.fromEnv()
-  ?? (process.env.XINLAN_API_URL && process.env.XINLAN_API_KEY
-    ? new XinlanMailbox(process.env.XINLAN_API_URL, process.env.XINLAN_API_KEY, timeoutMs)
-    : null);
+const mailboxWaiters = new Map<string, {resolve: (value: any) => void; reject: (error: Error) => void}>();
+const mailbox = new SharedXinlanMailbox(payload => new Promise((resolve, reject) => {
+  const requestId = randomUUID();
+  const timer = setTimeout(() => { if (mailboxWaiters.delete(requestId)) reject(new Error('共享心蓝服务响应超时')); }, 120000);
+  timer.unref();
+  mailboxWaiters.set(requestId, {resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); }});
+  emit({type: 'xinlan-mailbox', requestId, ...payload});
+}));
+process.on('message', (message: any) => {
+  if (message?.type !== 'xinlan-mailbox-result') return;
+  const waiter = mailboxWaiters.get(message.requestId);
+  if (!waiter) return;
+  mailboxWaiters.delete(message.requestId);
+  if (message.error) waiter.reject(new Error(message.error)); else waiter.resolve(message.result);
+});
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map<string, { browser: Browser; context: BrowserContext; page: import('playwright').Page }>();
-const flowHashes = Object.fromEntries(['registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','privacy-consent.js','human-input.js','wallet-provider.js','wallet-enrichment.js','ban-review-page.js','ban-timing.js','late-ban-review.js','vinted-page-wait.js','window-cleanup.js','bitbrowser-cdp.js','worker.js'].map(name =>
+const flowHashes = Object.fromEntries(['shared-mailbox.js','registration.js','email-verification.js','login.js','appeal.js','registration-result.js','registration-evidence.js','privacy-consent.js','human-input.js','wallet-provider.js','wallet-enrichment.js','ban-review-page.js','ban-timing.js','late-ban-review.js','vinted-page-wait.js','window-cleanup.js','bitbrowser-cdp.js','worker.js'].map(name =>
   [name,createHash('sha256').update(fs.readFileSync(new URL(name,import.meta.url))).digest('hex')]));
 const emit = (event: unknown) => { if (process.connected) process.send?.(event, () => {}); };
 const execFileAsync = promisify(execFile);
@@ -298,10 +310,7 @@ async function runOne(account: WindowAccount, systemConfig: {refreshUrl:string;s
     unlock(); unlock = undefined;
     status('网页已打开', `已绑定独立 CDP 会话；登录入口可见：${loginVisible}`, { windowId: account.windowId, windowSeq: account.windowSeq, url: new URL(page.url()).origin });
     if (prepareOnly && loginVisible) status('等待人工指示', '仅验证公开首页；真实登录未执行');
-    if (prepareOnly && mailbox) {
-      const result = await fillBoundVerificationCode(page, mailbox, account.fields['shop_email'] ?? '');
-      if (result.filled) { status('等待人工指示', '验证码已填入当前账号绑定的唯一验证码输入框；未提交登录表单'); emit({ type: 'code-ready', row: account.row, windowId: account.windowId }); }
-    }
+
   } catch (error) {
     terminal = 'failed'; resultCode = 'window_startup_or_binding_failed'; summary = error instanceof Error ? error.message : String(error);
     status('失败', summary);

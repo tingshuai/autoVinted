@@ -33,10 +33,10 @@ export class RemotePool {
         this.baseUrl = baseUrl.replace(/\/$/, '');
     }
     get authenticated() { return Boolean(this.token); }
-    async request(path, method = 'GET', body) {
+    async request(path, method = 'GET', body, timeoutMs = 30000) {
         const controller = new AbortController();
         const requestToken = this.token;
-        const timeout = setTimeout(() => controller.abort(), 30000);
+        const timeout = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const response = await fetch(`${this.baseUrl}${path}`, {
                 method,
@@ -100,6 +100,13 @@ export class RemotePool {
         if (!this.token)
             throw new Error('请先登录线上数据服务');
         await this.query('SELECT 1 AS ready');
+    }
+    async xinlanRequest(path, method = 'GET', body) {
+        if (!/^\/xinlan\/(?:profiles|tasks)(?:\/[a-zA-Z0-9-]+)*(?:\/(?:check|code))?$/.test(path)) {
+            throw new Error('心蓝服务请求路径无效');
+        }
+        await this.ensureSession();
+        return this.request(path, method, body, 120000);
     }
     async query(sql, values = []) {
         await this.ensureSession();

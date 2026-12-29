@@ -4,6 +4,12 @@ import { promisify } from 'node:util';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
 
 export type IosDevice = { udid: string; name: string; osVersion: string | null; productType: string | null };
+export const iosDeviceRoute=(device:IosDevice)=>({
+  'iPhone12,1/18.5':'iphone11-ios18.5-native-v1',
+  'iPhone13,2/16.6':'iphone12-ios16.6-legacy-v1',
+} as Record<string,string>)[`${device.productType}/${device.osVersion}`]??null;
+export const supportedIosDevice=(device:IosDevice)=>Boolean(iosDeviceRoute(device));
+export const compatibleIosNetworkDevice=supportedIosDevice;
 export type IosInspectionReceipt = IosDevice & {
   id: string;
   checkedAt: string;

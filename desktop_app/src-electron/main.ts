@@ -1,10 +1,5 @@
-import { syncStoredXinlanAccounts } from './xinlan-inventory.js';
-import { prepareXinlanImport, XinlanConnectionNeeded } from './xinlan-client.js';
-import { BhMailerApi } from './bhmailer-api.js';
-import { verifyXinlanDesktopGroup } from './xinlan-settings-ui.js';
-import { readXinlanSourceMembers, xinlanSourceGroup } from './xinlan-groups.js';
-import type { ImportProgress, ImportResult, ImportStep, XinlanConnection } from './import-progress.js';
-import { archiveNewEmails, initializeEmailImportIdentity, planEmailImport, prepareEmailSource, withEmailImportLock } from './email-import.js';
+import type { ImportProgress, ImportResult, ImportStep } from './import-progress.js';
+import { archiveNewEmails, initializeEmailImportIdentity, planEmailImport, prepareEmailSource, verifyArchivedEmails, withEmailImportLock } from './email-import.js';
 import { app, BrowserWindow, dialog, ipcMain, Tray } from 'electron';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -15,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { RemotePool } from './remote-db.js';
+import { registerXinlanShareHandlers } from './xinlan-share.js';
 import { onlineLoginStore } from './online-login-store.js';
 import { migrateCountries, workflowStages } from './countries.js';
 import { BitBrowserApi, BitBrowserConnectionError, configureWindowNetwork, profileUsesSocks5, reconcileBrowserProfile, reconcileWindowGroup, type BrowserProfilePolicy } from './adapters.js';
@@ -28,11 +24,13 @@ import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
 import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
-import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
+import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
-import { getIosDevices } from './ios-devices.js';
+import { getIosDevices, supportedIosDevice } from './ios-devices.js';
 import { IosTaskOne } from './ios-task-one.js';
-import { claimIosJob, finishIosJob, recoverOwnIosJobs, setIosJobPhase } from './ios-jobs.js';
+import { claimIosJob, claimIosEmailVerificationJob,resolveIosEmailVerification,finishIosJob, recoverOwnIosJobs, releaseIosNetwork, setIosJobPhase, type IosJob } from './ios-jobs.js';
+import { IosResourceUnavailable, runIosQueue, waitForIosAllocation } from './ios-scheduler.js';
+import { IosNetwork } from './ios-network.js';
 import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './network-window-observation.js';
@@ -71,6 +69,8 @@ const workbenchBatches = new Map<string, WorkbenchBatch>();
 const workbenchPending = new Map<string, string[]>();
 const iosQueueRunning = new Set<string>();
 const iosQueueStopping = new Set<string>();
+const iosJobCompletions=new Map<string,Promise<void>>();
+const iosManualWaiting=new Set<string>();
 
 function publishWorkbench(country: string) {
   const batch = workbenchBatches.get(country);
@@ -203,8 +203,8 @@ const latestRefreshes = new Map<string, Map<string, RefreshEvent>>();
 async function networkAvailability(country: string): Promise<NetworkAvailability> {
   const [configured, { rows }, { rows: bound }, results, {rows: iosRows}] = await Promise.all([
     getNetworkPairs(database, country),
-    database.query<WindowLease & { pair_key: string; server_time: string }>(`
-      SELECT n.pair_key,n.country_code,n.account_id,n.device_id,n.window_id,n.run_token,n.owner_pid,n.keep_open,n.retain_until,
+    database.query<WindowLease & { pair_key: string; resource_keys:string[]; server_time: string }>(`
+      SELECT n.pair_key,n.resource_keys,n.country_code,n.account_id,n.device_id,n.window_id,n.run_token,n.owner_pid,n.keep_open,n.retain_until,
         to_jsonb(n)->'window_observation' AS window_observation, a.bitbrowser_window_seq AS window_seq,
         (EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint AS server_time
       FROM desktop_network_windows n LEFT JOIN email_accounts a
@@ -212,12 +212,14 @@ async function networkAvailability(country: string): Promise<NetworkAvailability
     database.query('SELECT id,registration_network_pair_key,bitbrowser_window_id,bitbrowser_window_seq,bitbrowser_device_id FROM email_accounts WHERE country_code=$1', [country]),
     database.query<{ pair_key: string; event: RefreshEvent; ready_at: Date | null }>(`SELECT r.pair_key,r.event,c.ready_at
       FROM desktop_network_refresh_results r LEFT JOIN desktop_network_refreshes c USING(pair_key) WHERE r.country_code=$1`, [country]).catch(() => null),
-    database.query<{pair_key:string;udid:string;account_id:number|null}>(`SELECT pair_key,udid,account_id
-      FROM desktop_ios_jobs WHERE status='running'`),
+    database.query<{pair_key:string;resource_keys:string[];udid:string;account_id:number|null;id:string;retain_until:Date|null}>(`SELECT id,pair_key,resource_keys,udid,account_id,retain_until
+      FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'`),
   ]);
   const pairs = configured.filter(isCompletePair);
-  const occupancy = new Map(rows.map(row => [row.pair_key, row]));
-  const iosOccupancy = new Map(iosRows.map(row => [row.pair_key,row]));
+  const overlap=(pair:typeof pairs[number],row:{pair_key:string;resource_keys?:string[]})=>
+    row.pair_key===networkPairKey(pair)||row.resource_keys?.some(key=>networkResourceKeys(pair).includes(key));
+  const occupancy = new Map(pairs.flatMap(pair=>{const row=rows.find(row=>overlap(pair,row));return row?[[networkPairKey(pair),row] as const]:[]}));
+  const iosOccupancy = new Map(pairs.flatMap(pair=>{const row=iosRows.find(row=>overlap(pair,row));return row?[[networkPairKey(pair),row] as const]:[]}));
   const saved = new Map(results?.rows.map(row => [row.pair_key, row]));
   const refreshPairs = configured.flatMap((pair, index): RefreshPair[] => {
     if (!pair.refreshUrl) return [];
@@ -229,10 +231,12 @@ async function networkAvailability(country: string): Promise<NetworkAvailability
       iosOccupancy.has(key) ? {state:'in-use' as const,row:'iOS 任务',deviceId:iosOccupancy.get(key)!.udid} : undefined;
     const history = saved.get(key);
     const live = latestRefreshes.get(country)?.get(key);
-    const current = live && (live.finishedAt ? live.startedAt >= (history?.event.startedAt ?? 0) : occupied?.run_token === live.runId);
+    const current = live && (live.finishedAt ? live.startedAt >= (history?.event.startedAt ?? 0) :
+      occupied?.run_token === live.runId || iosOccupancy.get(key)?.id===live.runId);
     return [{ key, row, complete: true, refresh: current ? live : history?.event,
       occupancy: occupied?.country_code === country || iosOccupancy.has(key) ? usage : usage && { state: usage.state },
-      readyAt: occupied?.retain_until ? +new Date(occupied.retain_until) : history?.ready_at?.getTime(),
+      readyAt: occupied?.retain_until ? +new Date(occupied.retain_until) :
+        iosOccupancy.get(key)?.retain_until ? +new Date(iosOccupancy.get(key)!.retain_until!) : history?.ready_at?.getTime(),
     }];
   });
   const keys = new Set(pairs.map(networkPairKey));
@@ -356,6 +360,14 @@ if (fixtureDatabase && ['postgres', 'template0', 'template1'].includes(fixtureDa
 }
 const onlineEndpoint = process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101/api/v1';
 const remoteDatabase = fixtureDatabase ? null : new RemotePool(onlineEndpoint);
+registerXinlanShareHandlers({
+  ipcMain, service: () => remoteDatabase,
+  assertAllowed: event => {
+    if (!isTrustedSender(event)) throw new Error('请从 AutoVinted 应用内管理共享心蓝');
+    updateDrain.assertOpen();
+  },
+  track: (label, operation) => updateDrain.track(label, operation),
+});
 const rememberedLogin = onlineLoginStore(app.getPath('userData'), onlineEndpoint);
 const recorderDirectory = path.join(app.getPath('userData'), 'recorder');
 const externalRecorderUrl = !app.isPackaged && process.env.VINTED_TEST_DB_URL?.trim();
@@ -381,9 +393,13 @@ function ensureDatabase() {
        ('desktop_network_windows'::regclass,'desktop_bit_route_guard'),
        (to_regclass('desktop_ios_jobs'),'desktop_ios_job_guard'))`);
     if (schema.rows[0]?.guards !== 3) throw new Error('线上 iOS 任务保护尚未就绪，请先安装数据库迁移 006 和 007');
+    const networkSchema=await database.query(`SELECT EXISTS(SELECT 1 FROM information_schema.columns
+      WHERE table_name='desktop_ios_jobs' AND column_name='network_state') AS ready`);
+    if(!networkSchema.rows[0]?.ready)throw new Error('线上多手机网络保护尚未就绪，请安装数据库迁移 009。');
     if (process.env.AUTOVINTED_ACCEPTANCE_MODE !== '1') await recoverAutoAppeals(database, deviceId);
   })() : initializeDatabase()).then(async () => {
     await recoverOwnIosJobs(database, deviceId, iosInstanceId);
+    scheduleIosRecovery();
     for (const row of await updateQueue.restore(database, deviceId)) {
       workbenchPending.set(row.country_code, row.account_ids);
       publishWorkbench(row.country_code);
@@ -423,6 +439,9 @@ async function initializeDatabase() {
       const migration = path.join(app.getAppPath(), '..', 'online_service', 'migrations', '007_ios_jobs.sql');
       await client.query(await fs.promises.readFile(migration, 'utf8'));
     }
+    const {rows:[networkSchema]}=await client.query(`SELECT EXISTS(SELECT 1 FROM information_schema.columns
+      WHERE table_name='desktop_ios_jobs' AND column_name='network_state') AS ready`);
+    if(!networkSchema.ready)await client.query(await fs.promises.readFile(path.join(app.getAppPath(),'..','online_service','migrations','009_ios_network.sql'),'utf8'));
     await client.query(`CREATE TABLE IF NOT EXISTS desktop_update_queues (
       device_id TEXT NOT NULL, country_code TEXT NOT NULL REFERENCES countries(code), checkpoint UUID NOT NULL,
       account_ids JSONB NOT NULL CHECK (jsonb_typeof(account_ids)='array'), PRIMARY KEY(device_id,country_code))`);
@@ -719,6 +738,7 @@ function launchWorker(run?:TaskRun) {
   if(!run&&worker&&!worker.killed)worker.kill();
   const child=fork(path.join(__dirname,'worker.js'),run?[run.token]:[],{stdio:['ignore','ignore','ignore','ipc']});
   if(run)run.child=child;else worker=child;
+  const mailboxTasks = new Set<string>();
   const failed=(error?:Error)=>{
     if(run&&!run.finishing) {
       run.error=error?.message??'账号 Worker 已中断';
@@ -741,6 +761,31 @@ function launchWorker(run?:TaskRun) {
     }
     if(!run||run.finishing)return;
     const country=run.country;
+    if (message.type === 'xinlan-mailbox') {
+      void updateDrain.track('心蓝取码', async () => {
+        if (!remoteDatabase) throw new Error('共享心蓝仅可通过已登录的线上服务使用');
+        if (message.operation === 'prepare') {
+          const ids = run.resources.map(resource => String(resource.row));
+          const { rows } = await database.query<{id: string}>(`SELECT id FROM email_accounts
+            WHERE country_code=$1 AND id=ANY($2::bigint[]) AND desktop_email_key(email)=$3`,
+            [country, ids, String(message.email ?? '').trim().toLowerCase()]);
+          if (rows.length !== 1) throw new Error('心蓝目标邮箱与当前任务账号不匹配');
+          const result = await remoteDatabase.xinlanRequest<{id: string;ready:boolean}>('/xinlan/tasks', 'POST', {
+            requestId: message.taskRequestId, accountId: Number(rows[0].id), countryCode: country,
+          });
+          if (result.ready) mailboxTasks.add(result.id);
+          return result;
+        }
+        if (message.operation === 'code' && mailboxTasks.has(message.taskId)) {
+          return remoteDatabase.xinlanRequest(`/xinlan/tasks/${encodeURIComponent(message.taskId)}/code`, 'POST', {
+            requestedAfter: message.requestedAfter,
+          });
+        }
+        throw new Error('心蓝取码请求不属于当前任务');
+      }).then(result => sendWorkerReply(child, {type:'xinlan-mailbox-result',requestId:message.requestId,result}),
+        error => sendWorkerReply(child, {type:'xinlan-mailbox-result',requestId:message.requestId,error:error instanceof Error ? error.message : '共享心蓝失败'}));
+      return;
+    }
     if(message.type==='recorder-write') { saveWorkerEvidence(child, message, run);return; }
     if(message.type==='recorder-failure') { noteRecordingFailure(run, new Error(message.detail));return; }
     if(message?.type==='close-result'||message?.type==='window-closed')return;
@@ -906,7 +951,9 @@ function updateBlockers() {
   if (schedulingAppeal || backgroundReviews.size) reasons.add('后台账号复核');
   if (reconcilingNetwork) reasons.add('窗口占用核对');
   if (recorder.busy) reasons.add('Recorder 证据读写');
-  if (iosTaskOne.busy) reasons.add('iOS 任务一');
+  if (iosTaskOne.busy) reasons.add('iOS 任务');
+  if (iosJobCompletions.size) reasons.add('iOS 业务写回与网络收尾');
+  if (reconcilingIos) reasons.add('iOS 遗留网络占用核对');
   return [...reasons];
 }
 
@@ -967,10 +1014,60 @@ app.whenReady().then(async () => {
   setInterval(checkRecorder, 5000).unref();
   tickBanReviews();
   setInterval(tickBanReviews, 5000).unref();
+  setInterval(()=>{if(databaseSetup)scheduleIosRecovery();},30000).unref();
 });
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
 const iosInspection = new IosInspection(recorder, getIosDevices);
 const iosTaskOne = new IosTaskOne(recorder);
+function networkForIos(job:IosJob) {
+  return new IosNetwork(database,job,recorder,event=>{
+    const records=latestRefreshes.get(job.country)??new Map<string,RefreshEvent>();
+    latestRefreshes.set(job.country,records);records.set(job.pairKey,event);publish(job.country,event);
+  });
+}
+async function finishIosExecution(job:IosJob,status:string,detail:string) {
+  await finishIosJob(database,job,status,detail);
+  const {rows:[saved]}=await database.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
+  await releaseIosNetwork(database,job,saved?.evidence?.network_cleanup?.disconnected===true,
+    saved?.evidence?.network_cleanup?.disconnected===true?'手机代理已通过 Recorder 核实断开。':
+      iosTaskOne.outcome(job.udid)?.cleanupDetail??'未能核实手机代理断开，继续保留配置占用。');
+  publish(job.country,{type:'ios-account-updated'});
+}
+let reconcilingIos=false;
+let iosRecovery:Promise<void>|undefined;
+function scheduleIosRecovery() {
+  if(remoteDatabase&&!remoteDatabase.authenticated)return;
+  iosRecovery??=reconcileIosNetworkLeases().catch(error=>console.error('iOS 网络收尾恢复失败',error))
+    .finally(()=>{iosRecovery=undefined;});
+}
+async function reconcileIosNetworkLeases() {
+  if(reconcilingIos||shuttingDown||updateDrain.paused)return;
+  reconcilingIos=true;
+  try {
+    const inventory=await getIosDevices();if(inventory.status!=='ok')return;
+    const {rows}=await database.query(`SELECT id,country_code,account_id,udid,pair_key,network_snapshot,evidence
+      FROM desktop_ios_jobs WHERE owner_device_id=$1 AND status<>'running' AND network_state<>'released'`,[deviceId]);
+    for(const row of rows) {
+      if(iosJobCompletions.has(row.id))continue;
+      if(!inventory.devices.some(device=>device.udid.toLowerCase()===row.udid.toLowerCase())||iosTaskOne.isDeviceBusy(row.udid))continue;
+      const pair:NetworkPair|undefined=row.network_snapshot??(await getNetworkPairs(database,row.country_code))
+        .find(candidate=>isCompletePair(candidate)&&networkPairKey(candidate)===row.pair_key);
+      if(!pair)continue;
+      const job:IosJob={id:row.id,country:row.country_code,accountId:row.account_id??undefined,udid:row.udid,
+        pair,pairKey:row.pair_key,phase:'network-cleanup'};
+      const network=networkForIos(job);
+      const events:Promise<unknown>[]=[];
+      try {
+        await iosTaskOne.cleanupNetwork(job.udid,job.id,(method,payload)=>network.request(method,payload),event=>{
+          if(event.type==='started'&&event.runId)events.push(setIosJobPhase(database,job,'network-cleanup',event.runId));
+        });
+        await iosTaskOne.waitForDevice(job.udid);await Promise.all(events);
+        const {rows:[saved]}=await database.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
+        await releaseIosNetwork(database,job,saved?.evidence?.network_cleanup?.disconnected===true,'重启后核实实际手机代理断开结果。');
+      }catch(error){await releaseIosNetwork(database,job,false,error instanceof Error?error.message:'网络收尾恢复失败');}
+    }
+  }finally{reconcilingIos=false;}
+}
 function requireDeviceAccess(event: Electron.IpcMainInvokeEvent) {
   if (!isTrustedSender(event) || (remoteDatabase && !remoteDatabase.authenticated)) {
     throw new Error('请登录桌面端后查看本机设备。');
@@ -979,7 +1076,7 @@ function requireDeviceAccess(event: Electron.IpcMainInvokeEvent) {
 async function runningIosDeviceIds() {
   await ensureDatabase();
   const { rows } = await database.query<{udid: string}>(
-    "SELECT udid FROM desktop_ios_jobs WHERE status='running'");
+    "SELECT udid FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'");
   return new Set(rows.map(row => row.udid.toLowerCase()));
 }
 ipcMain.handle('ios-devices:list', async event => {
@@ -1019,21 +1116,24 @@ ipcMain.handle('ios-task-two:start', async (event, udid: string, country = 'GB')
   updateDrain.assertOpen();
   await ensureDatabase();
   const job = await claimIosJob(database,country,udid,deviceId,iosInstanceId);
-  const client = new IpRefresh(() => {});
+  const network=networkForIos(job);
+  let events=Promise.resolve();
   try {
-    const started = await iosTaskOne.startTwo(udid, async () => {
-      await client.run(job.pair.refreshUrl);
-      return {state: 'verified', cooldown: job.pair.intervalMinutes * 60};
+    const started = await iosTaskOne.startTwo(udid,job.id,async(method,payload)=>{await events;return network.request(method,payload);},event=>{
+      if(event.phase&&event.type==='started'&&event.runId)events=events.then(()=>setIosJobPhase(database,job,event.phase!,event.runId));
     });
     await setIosJobPhase(database,job,'task-two',started.runId);
-    void iosTaskOne.waitForDevice(udid).then(async () => {
+    const completion=iosTaskOne.waitForDevice(udid).then(async () => {
+      await events;
       const receipt = await iosTaskOne.readTwo(udid);
-      await finishIosJob(database,job,receipt?.run.status === 'passed' ? 'passed' :
+      await finishIosExecution(job,receipt?.run.status === 'passed' ? 'passed' :
         receipt?.run.status === 'blocked' ? 'blocked' : 'failed',receipt?.run.summary ?? '任务二进程结束');
-    }).catch(error => finishIosJob(database,job,'failed',error instanceof Error ? error.message : String(error)));
+    }).catch(error => finishIosExecution(job,'failed',error instanceof Error ? error.message : String(error)));
+    iosJobCompletions.set(job.id,completion);void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(()=>{});
     return started;
   } catch (error) {
-    await finishIosJob(database,job,'failed',error instanceof Error ? error.message : String(error));
+    await iosTaskOne.waitForDevice(udid);
+    await finishIosExecution(job,'failed',error instanceof Error ? error.message : String(error));
     throw error;
   }
 });
@@ -1047,51 +1147,51 @@ async function startIosAccount(udid: string, accountId: number, country: string)
   const inventory = await getIosDevices();
   if (inventory.status !== 'ok') throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
   const device = inventory.devices.find(row => row.udid.toLowerCase() === udid?.toLowerCase());
-  if (!device || device.osVersion !== '18.5' || device.productType !== 'iPhone12,1') {
-    throw new Error('请选择已连接、iOS 18.5 的 iPhone 11。');
+  if (!device || !supportedIosDevice(device)) {
+    throw new Error('请选择已连接且在当前流程支持范围内的 iOS 设备。');
   }
   await ensureDatabase();
   await requireRecorder();
   await prepareIosMailbox(database,country,accountId);
   const job = await claimIosJob(database,country,device.udid,deviceId,iosInstanceId,accountId);
   publish(country,{type:'ios-account-updated'});
-  const account = new IosAccountBridge(database,job);
-  const refreshClient = new IpRefresh(() => {});
+  const account = new IosAccountBridge(database,job,remoteDatabase,recorder);
+  const network=networkForIos(job);
   let events = Promise.resolve();
   let eventError: Error | undefined;
   const onEvent = (message: {type?: string; phase?: string; runId?: string}) => {
-    if (!message.phase || !['task-one','task-two','task-three'].includes(message.phase) ||
+    if (!message.phase || !['task-one','task-two','task-three','network-cleanup'].includes(message.phase) ||
         !['stage','started'].includes(message.type ?? '')) return;
     events = events.then(() => setIosJobPhase(database,job,message.phase!,message.runId))
       .catch(error => { eventError = error instanceof Error ? error : new Error(String(error)); });
   };
   try {
     await iosTaskOne.startThree(device.udid,job.id,country,accountId,async (method,payload) => {
-      if (method === 'refresh') {
-        await refreshClient.run(job.pair.refreshUrl);
-        return {state:'verified',cooldown:job.pair.intervalMinutes*60};
-      }
+      await events;if(eventError)throw eventError;
+      if (method==='refresh'||method.startsWith('network-'))return network.request(method,payload);
       const result = await account.request(method,payload);
       if (method === 'attempt' || method === 'submission' || method === 'accepted' ||
-          method === 'complete' || method === 'complete_home') {
+          method === 'complete' || method === 'complete_home' || method==='verified-email' || method==='email-blocked') {
         publish(country,{type:'ios-account-updated'});
       }
       return result;
     },onEvent);
     await events;
     if (eventError) throw eventError;
-    void iosTaskOne.waitForDevice(device.udid).then(async () => {
+    const completion=iosTaskOne.waitForDevice(device.udid).then(async () => {
       await events;
       const outcome = iosTaskOne.outcome(device.udid);
       const status = eventError ? 'failed' :
         outcome?.status === 'passed' ? 'passed' : outcome?.status === 'blocked' ? 'blocked' : 'failed';
-      await finishIosJob(database,job,status,eventError?.message ??
+      await finishIosExecution(job,status,eventError?.message ?? outcome?.detail ??
         (status === 'passed' ? '任务一、任务二、任务三均已通过' :
           `任务在 ${outcome?.phase ?? job.phase} 阶段结束`));
-    }).catch(error => finishIosJob(database,job,'failed',error instanceof Error ? error.message : String(error)));
+    }).catch(error => finishIosExecution(job,'failed',error instanceof Error ? error.message : String(error)));
+    iosJobCompletions.set(job.id,completion);void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(()=>{});
     return {jobId:job.id};
   } catch (error) {
-    await finishIosJob(database,job,'failed',error instanceof Error ? error.message : String(error));
+    await iosTaskOne.waitForDevice(device.udid);
+    await finishIosExecution(job,'failed',error instanceof Error ? error.message : String(error));
     throw error;
   }
 }
@@ -1103,46 +1203,125 @@ async function availableIosDevice() {
   const inventory = await getIosDevices();
   if (inventory.status !== 'ok') throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
   const busy = await runningIosDeviceIds();
-  const device = inventory.devices.find(row => row.osVersion === '18.5' &&
-    row.productType === 'iPhone12,1' && !busy.has(row.udid.toLowerCase()));
-  if (!device) throw new Error('没有空闲且已连接的 iPhone 11（iOS 18.5）。');
+  const device = inventory.devices.find(row => supportedIosDevice(row)&&!iosTaskOne.isDeviceBusy(row.udid)&&!busy.has(row.udid.toLowerCase()));
+  if (!device) throw new IosResourceUnavailable('没有空闲且已连接的受支持 iOS 设备，等待设备释放。');
   return device.udid;
 }
 ipcMain.handle('ios-account:start', async (event, accountId: number, country = 'GB') => {
   requireDeviceAccess(event);
-  return startIosAccount(await availableIosDevice(), accountId, country);
+  if(country!=='GB'||!Number.isSafeInteger(accountId)||accountId<1)throw new Error('请选择英国站有效的 iOS 账号。');
+  await ensureDatabase();await requireRecorder();await prepareIosMailbox(database,country,accountId);
+  const key=country+':'+accountId;
+  if(iosManualWaiting.has(key))throw new Error('该账号已在等待 iOS 资源。');
+  iosManualWaiting.add(key);
+  const id=String(accountId),pending=workbenchPending.get(country)??[];
+  if(!pending.includes(id))workbenchPending.set(country,[...pending,id]);
+  publishWorkbench(country);
+  try {
+    const result=await waitForIosAllocation({stopped:()=>shuttingDown,wait:()=>delay(1000),start:async()=>{
+      if(updateDrain.paused)await updateDrain.waitForDispatch();
+      if(shuttingDown)throw new Error('桌面端正在退出，账号保留待执行。');
+      return startIosAccount(await availableIosDevice(),accountId,country);
+    }});
+    workbenchPending.set(country,(workbenchPending.get(country)??[]).filter(row=>row!==id));publishWorkbench(country);
+    return result;
+  }catch(error){
+    if(!shuttingDown){workbenchPending.set(country,(workbenchPending.get(country)??[]).filter(row=>row!==id));publishWorkbench(country);}
+    throw error;
+  }finally{iosManualWaiting.delete(key);}
 });
-ipcMain.handle('ios-queue:start', async (event, country = 'GB') => {
+async function continueIosEmailVerification(accountId:number,country:string) {
+  updateDrain.assertOpen();await ensureDatabase();await requireRecorder();
+  const original=await resolveIosEmailVerification(database,country,accountId);
+  const inventory=await getIosDevices();
+  const device=inventory.status==='ok'?inventory.devices.find(row=>row.udid.toLowerCase()===original.udid.toLowerCase()):undefined;
+  if (!device || !supportedIosDevice(device)) throw new Error('请连接原注册任务的受支持 iOS 设备，不能改用其他设备。');
+  if (iosTaskOne.isDeviceBusy(device.udid)) throw new Error('原 iOS 设备仍有任务执行中。');
+  const job=await claimIosEmailVerificationJob(database,country,accountId,deviceId,iosInstanceId);
+  if (job.udid.toLowerCase()!==device.udid.toLowerCase()) {
+    await finishIosJob(database,job,'blocked','原设备归属在派发前变化');throw new Error('原设备归属发生变化，停止恢复。');
+  }
+  const account=new IosAccountBridge(database,job,remoteDatabase,recorder);
+  const network=networkForIos(job);
+  let events=Promise.resolve(),eventError:Error|undefined;
+  publish(country,{type:'task-state',row:accountId,runId:job.id,action:'ios-email-verification',active:true});
+  publish(country,{type:'ios-account-updated'});
+  const onEvent=(event:{type?:string;phase?:string;runId?:string})=>{
+    if (!['email-verification','network-prepare','network-cleanup'].includes(event.phase??'')||!['stage','started'].includes(event.type??'')) return;
+    events=events.then(()=>setIosJobPhase(database,job,event.phase!,event.runId))
+      .catch(error=>{eventError=error instanceof Error?error:new Error('邮箱验证阶段记录失败');});
+  };
+  const finished=()=>{
+    publish(country,{type:'task-state',row:accountId,runId:job.id,action:'ios-email-verification',active:false});
+    publish(country,{type:'ios-account-updated'});
+  };
+  try {
+    await iosTaskOne.startEmailVerification(device.udid,job.id,country,accountId,async(method,payload)=>{
+      await events;if(eventError)throw eventError;
+      if (method==='refresh') throw new Error('继续邮箱验证不刷新 IP 或重建环境。');
+      if(method.startsWith('network-'))return network.request(method,payload);
+      const result=await account.request(method,payload);
+      if (['accepted','verified-email','email-blocked','complete','complete_home'].includes(method)) publish(country,{type:'ios-account-updated'});
+      return result;
+    },onEvent);
+    await events;if(eventError)throw eventError;
+    const completion=iosTaskOne.waitForDevice(device.udid).then(async()=>{
+      await events;
+      const outcome=iosTaskOne.outcome(device.udid);
+      const {rows:[saved]}=await database.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
+      const completed=saved?.evidence?.email_verification?.completionVerified===true;
+      const status=eventError?'failed':outcome?.status==='passed'?(completed?'passed':'blocked'):outcome?.status==='blocked'?'blocked':'failed';
+      await finishIosExecution(job,status,eventError?.message??(status==='passed'?'邮箱验证已通过并到达手机号验证页；未实际绑手机号、重装或重新注册':'邮箱验证恢复受阻，原注册事实保留'));
+    }).catch(error=>finishIosExecution(job,'failed',error instanceof Error?error.message:'邮箱验证恢复失败')).finally(finished);
+    iosJobCompletions.set(job.id,completion);void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(()=>{});
+    return {jobId:job.id};
+  }catch(error){await iosTaskOne.waitForDevice(device.udid);await finishIosExecution(job,'failed',error instanceof Error?error.message:'邮箱验证恢复未启动');finished();throw error;}
+}
+ipcMain.handle('ios-account:continue-email-verification',(event,accountId:number,country='GB')=>{
+  requireDeviceAccess(event);return continueIosEmailVerification(accountId,country);
+});
+ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurrency?:number) => {
   requireDeviceAccess(event);
+  if(country!=='GB')throw new Error('当前完整 iOS 流程仅支持英国站。');
   if (iosQueueRunning.has(country) || workbenchBatches.has(country)) throw new Error('当前国家已有队列正在执行。');
+  await ensureDatabase();
   await requireRecorder();
-  const ids = workbenchPending.get(country)?.length ? [...workbenchPending.get(country)!] :
-    (await readWorkbenchAccounts(country)).filter(account => account.enabled &&
+  const eligibleIds=(await readWorkbenchAccounts(country,'ios')).filter(account => account.enabled &&
       (account.registration_route === null || account.registration_route === 'ios') &&
       registrationEligibility(account.fields) === 'eligible' && !account.bitbrowser_window_id)
       .map(account => String(account.id));
+  const eligible=new Set(eligibleIds),previous=workbenchPending.get(country)??[];
+  const ids=previous.length?previous.filter(id=>eligible.has(id)):eligibleIds;
   if (!ids.length) throw new Error('当前国家没有可启动的 iOS 邮箱账号。');
-  await availableIosDevice();
-  workbenchPending.set(country, ids);
+  await ensureDatabase();
+  const inventory=await getIosDevices();
+  if(inventory.status!=='ok'||!inventory.devices.some(supportedIosDevice))throw new Error('没有已连接且在当前完整流程支持范围内的 iOS 设备。');
+  const pairCount=(await getNetworkPairs(database,country)).filter(isCompletePair).length;
+  if(!pairCount)throw new Error('请先保存完整的刷新链接和 SOCKS5 配置。');
+  const concurrency=requestedConcurrency??pairCount;
+  if(!Number.isSafeInteger(concurrency)||concurrency<1)throw new Error('iOS 并发上限须为正整数。');
+  workbenchPending.set(country, previous.length?previous:ids);
   iosQueueRunning.add(country);
   publishWorkbench(country);
   void (async () => {
     try {
-      for (const id of ids) {
-        if (shuttingDown || iosQueueStopping.has(country)) break;
-        if (updateDrain.paused) await updateDrain.waitForDispatch();
-        const udid = await availableIosDevice();
-        const { jobId } = await startIosAccount(udid, Number(id), country);
-        workbenchPending.set(country, (workbenchPending.get(country) ?? ids).filter(row => row !== id));
-        publishWorkbench(country);
-        await iosTaskOne.waitForDevice(udid);
-        const { rows: [job] } = await database.query<{status: string; detail: string}>(
-          'SELECT status,detail FROM desktop_ios_jobs WHERE id=$1', [jobId]);
-        if (job?.status !== 'passed') {
-          publish(country, { type: 'ios-queue-error', detail: job?.detail ?? 'iOS 任务失败。' });
-          break;
-        }
-      }
+      await runIosQueue({
+        pending:()=>(workbenchPending.get(country)??[]).filter(id=>eligible.has(id)&&!iosManualWaiting.has(country+':'+id)),capacity:()=>concurrency,
+        stopped:()=>shuttingDown||iosQueueStopping.has(country),
+        waitForDispatch:async()=>{if(updateDrain.paused)await updateDrain.waitForDispatch();},
+        accepted:id=>{workbenchPending.set(country,(workbenchPending.get(country)??[]).filter(row=>row!==id));publishWorkbench(country);},
+        failed:(id,error)=>publish(country,{type:'ios-queue-error',detail:`账号 #${id}：${error instanceof Error?error.message:String(error)}`}),
+        wait:()=>delay(1000),
+        start:async id=>{
+          const udid=await availableIosDevice();
+          const {jobId}=await startIosAccount(udid,Number(id),country);
+          const completion=(iosJobCompletions.get(jobId)??Promise.resolve()).then(async()=>{
+            const {rows:[job]}=await database.query('SELECT status,detail,network_state FROM desktop_ios_jobs WHERE id=$1',[jobId]);
+            if(job?.status!=='passed'||job.network_state!=='released')throw new Error(job?.detail??'任务或网络收尾未通过。');
+          });
+          return {completion};
+        },
+      });
     } catch (error) {
       publish(country, { type: 'ios-queue-error', detail: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -1157,8 +1336,8 @@ ipcMain.handle('ios-task-three:read', async (event, jobId: string) => {
   requireDeviceAccess(event);
   if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(jobId)) throw new Error('iOS 任务编号无效。');
   await ensureDatabase();
-  const {rows:[job]} = await database.query(`SELECT id,country_code,account_id,udid,phase,status,
-    recorder_runs,detail,created_at,updated_at FROM desktop_ios_jobs WHERE id=$1`,[jobId]);
+  const {rows:[job]} = await database.query(`SELECT id,country_code,account_id,udid,pair_key,phase,status,network_state,retain_until,
+    recorder_runs,evidence,detail,created_at,updated_at FROM desktop_ios_jobs WHERE id=$1`,[jobId]);
   if (!job) return null;
   const runs: Record<string, unknown> = {};
   for (const [phase,runId] of Object.entries(job.recorder_runs ?? {})) {
@@ -1166,7 +1345,9 @@ ipcMain.handle('ios-task-three:read', async (event, jobId: string) => {
     runs[phase] = {run:await recorder.request('GET','/runs/'+runId),
       steps:await recorder.request('GET','/steps?run_id='+runId)};
   }
-  return {job,runs};
+  const pairRow=(await getNetworkPairs(database,job.country_code)).findIndex(pair=>isCompletePair(pair)&&networkPairKey(pair)===job.pair_key);
+  return {job:{...job,network_pair_row:pairRow<0?null:pairRow+1,
+    kind:job.evidence?.kind==='email-verification'?'email-verification':'registration'},runs};
 });
 ipcMain.handle('ios-task-three:last', async (event, udid: string, country = 'GB') => {
   requireDeviceAccess(event);
@@ -1271,7 +1452,7 @@ countryHandler('email-accounts:list', async country => {
   pairs.forEach((pair, index) => {
     if (isCompletePair(pair)) configRows.set(networkPairKey(pair), index + 1);
   });
-  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, COALESCE(e.xinlan_inventory_confirmed, e.xinlan_verified_group=i.filename, false) AS xinlan_imported, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.registration_route, e.ios_device_udid, e.registration_network_pair_key, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id) WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
+  const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.registration_route, e.ios_device_udid, e.registration_network_pair_key, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id) WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
   return { imports: result.rows, emails: emails.rows.map(({ registration_network_pair_key: key, ...email }) => ({
     ...email, network_config_row: key ? configRows.get(key) ?? 'missing' : null,
   })) };
@@ -1354,13 +1535,13 @@ ipcMain.handle('email-accounts:begin-import', (event, id: string, country: strin
 ipcMain.handle('email-accounts:end-import', (event, id: string) => {
   if (importSessions.get(id)?.sender === event.sender.id) importSessions.delete(id);
 });
-ipcMain.handle('email-accounts:import', async (event, country: string, filename: string, input: string | ArrayBuffer, id?: string, connection?: XinlanConnection): Promise<ImportResult> => {
+ipcMain.handle('email-accounts:import', async (event, country: string, filename: string, input: string | ArrayBuffer, id?: string): Promise<ImportResult> => {
   const session = id ? importSessions.get(id) : undefined;
   if (!session || session.country !== country || session.sender !== event.sender.id) updateDrain.assertOpen();
-  return updateDrain.track('导入邮箱', () => importEmailFile(event, country, filename, input, id, connection));
+  return updateDrain.track('导入邮箱', () => importEmailFile(event, country, filename, input, id));
 });
 async function importEmailFile(event: Electron.IpcMainInvokeEvent, country: string, filename: string,
-  input: string | ArrayBuffer, id?: string, connection?: XinlanConnection): Promise<ImportResult> {
+  input: string | ArrayBuffer, id?: string): Promise<ImportResult> {
   let step: ImportStep = 'prepare';
   const report = (status: ImportProgress['status'], detail?: string) => {
     if (!id || event.sender.isDestroyed()) return;
@@ -1375,107 +1556,30 @@ async function importEmailFile(event: Electron.IpcMainInvokeEvent, country: stri
   await requireCountry(country);
   return withEmailImportLock(database, async client => {
     const plan = await planEmailImport(client,country,source);
-    const result: ImportResult = { imported:0, skipped:plan.skipped, resumed:0, verified:0, groupVerified:0, desktopVerified:0 };
+    const result: ImportResult = { imported: 0, skipped: plan.skipped, resumed: 0 };
     if (plan.kind === 'skip') {
       if (plan.batch) result.importId = Number(plan.batch.id);
-      for (const phase of ['prepare','sourceGroup','archive','inventory','membership','desktopGroup'] as const) {
-        step = phase;
-        report('skipped', phase === 'archive' && plan.batch ? `复用原批次 #${plan.batch.id}` : '没有新增邮箱或待同步步骤');
-      }
+      report('done', '格式校验与国家查重通过');
+      advance('archive');
+      report('skipped', plan.batch ? `复用原批次 #${plan.batch.id}` : '全部邮箱已存在，无需新增批次');
+      advance('readback');
+      await verifyArchivedEmails(client, country, [...source.unique.keys()]);
+      report('done', `线上已核实 ${source.unique.size} 个邮箱，跳过 ${result.skipped} 条重复记录`);
       return result;
     }
-
-    if (!connection && !BhMailerApi.fromEnv()) {
-      report('waiting', '等待连接心蓝');
-      return { ...result, connectionRequired: {} };
-    }
-
-    let importId = plan.batch ? Number(plan.batch.id) : undefined;
-    if (importId) {
-      result.importId = importId;
-      result.resumed = plan.accounts.length;
-      result.skipped -= result.resumed;
-    }
+    report('done', '格式校验与国家查重通过');
     try {
-      const sourceFilename = plan.batch?.filename ?? path.basename(filename);
-      const groupName = xinlanSourceGroup(country,sourceFilename);
-      result.groupName = groupName;
-      let members: string[] | undefined;
-      if (plan.kind === 'desktop') {
-        if (connection) await prepareXinlanImport(undefined, undefined, connection);
-        for (const phase of ['prepare','sourceGroup','archive','inventory','membership'] as const) {
-          step = phase;
-          report('skipped', phase === 'archive' ? `复用原批次 #${importId}` : '本批次已完成心蓝 API 核对');
-        }
-        advance('desktopGroup');
-        members = await readXinlanSourceMembers(plan.accounts.map(account => account.shop_email.value!), groupName);
-        result.verified = result.groupVerified = plan.accounts.length;
-      } else {
-        result.preflight = await prepareXinlanImport(groupName, () => {
-          report('done','辅助邮箱设置和 HTTP API 已确认');
-          advance('sourceGroup');
-        }, connection);
-        report('done',groupName);
-        if (!importId) {
-          advance('archive');
-          importId = await archiveNewEmails(client,country,sourceFilename,source.source,plan.accounts);
-          result.importId = importId;
-          result.imported = plan.accounts.length;
-          report('done', `已存档原文件和 ${result.imported} 个新增邮箱，跳过 ${result.skipped} 条重复记录`);
-        } else {
-          step = 'archive';
-          report('skipped', `复用原批次 #${importId}，继续同步 ${result.resumed} 个邮箱`);
-        }
-        advance('inventory');
-        const receipt = await syncStoredXinlanAccounts(database,country,plan.accounts,{name:groupName,importId},inventory => {
-          result.verified = inventory.confirmed.length;
-          result.inventoryError = inventory.error;
-          report(inventory.error ? inventory.confirmed.length ? 'partial' : 'failed' : 'done',
-            [`心蓝已核实 ${result.verified} 个邮箱`,inventory.error].filter(Boolean).join('。'));
-          if (result.verified) advance('membership');
-        });
-        result.groupError = receipt.groupError;
-        result.groupVerified = receipt.groupVerified;
-        if (result.verified) {
-          report(receipt.groupError ? 'failed' : 'done', receipt.groupError ?? `分组已核实 ${receipt.groupVerified} 个邮箱`);
-        } else {
-          step = 'membership';
-          report('skipped','没有已核实的邮箱可归组');
-        }
-        if (!result.inventoryError && !result.groupError && receipt.groupVerified === plan.accounts.length) {
-          await client.query("UPDATE email_imports SET xinlan_sync_state='api-verified' WHERE country_code=$1 AND id=$2",[country,importId]);
-        }
-        members = receipt.groupMembers;
-      }
-      if (members) {
-        try {
-          if (step !== 'desktopGroup') advance('desktopGroup');
-          const desktop = await verifyXinlanDesktopGroup(groupName,members);
-          result.desktopVerified = desktop.count;
-          if (!result.inventoryError && !result.groupError && result.groupVerified === plan.accounts.length) {
-            await client.query("UPDATE email_imports SET xinlan_sync_state='done' WHERE country_code=$1 AND id=$2",[country,importId]);
-          }
-          report('done', `桌面分组与 API 一致，已核对 ${desktop.count} 个邮箱`);
-        } catch (error) {
-          result.desktopError = error instanceof Error ? error.message : '心蓝桌面分组核对失败';
-          report('failed',result.desktopError);
-        }
-      } else {
-        step = 'desktopGroup';
-        report('skipped','心蓝 API 分组尚未核实');
-      }
+      advance('archive');
+      result.importId = await archiveNewEmails(client, country, path.basename(filename), source.source, plan.accounts);
+      result.imported = plan.accounts.length;
+      report('done', `已保存原文件和 ${result.imported} 个新增邮箱，跳过 ${result.skipped} 条重复记录`);
+      advance('readback');
+      await verifyArchivedEmails(client, country, [...source.unique.keys()], result.importId, source.source, result.imported);
+      report('done', `线上已读回 ${source.unique.size} 个邮箱和原始文件`);
       return result;
     } catch (error) {
-      const reason = error instanceof Error ? error.message : '导入失败';
-      if (error instanceof XinlanConnectionNeeded || connection && step === 'prepare') {
-        report('waiting', reason);
-        return { ...result, connectionRequired: { detail: reason, allowManual: error instanceof XinlanConnectionNeeded && error.allowManual } };
-      }
-      report('failed',reason);
-      if (!importId) throw error;
-      if (step === 'desktopGroup') result.desktopError = reason;
-      else result.inventoryError = reason;
-      return result;
+      report('failed', error instanceof Error ? error.message : '线上导入失败');
+      throw error;
     }
   });
 }
@@ -1484,11 +1588,12 @@ countryHandler('worker:restart', () => {
   launchWorker();
   return { ok: true };
 });
-async function readWorkbenchAccounts(country: string) {
-  const {rows}=await database.query(`SELECT e.id,e.enabled,e.fields,e.bitbrowser_window_id,e.bitbrowser_device_id,i.filename
+async function readWorkbenchAccounts(country: string,route:'bit'|'ios'|'all'='bit') {
+  const {rows}=await database.query(`SELECT e.id,e.enabled,e.fields,e.registration_route,e.bitbrowser_window_id,e.bitbrowser_device_id,i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
-    WHERE e.country_code=$1 AND (e.registration_route IS NULL OR e.registration_route='bit')
-    ORDER BY i.imported_at DESC,e.id`,[country]);
+    WHERE e.country_code=$1 AND (e.registration_route IS NULL OR e.registration_route=$2 OR
+      ($2='all' AND e.registration_route IN ('bit','ios')))
+    ORDER BY i.imported_at DESC,e.id`,[country,route]);
   return rows;
 }
 
@@ -1518,7 +1623,7 @@ countryHandler('queue:start', async (country, accounts: {row:number|string}[], _
 countryHandler('workbench:add', async (country, ids: (string|number)[]) => {
   if (!Array.isArray(ids) || !ids.length) throw new Error('请选择要加入队列的账号');
   const requested=new Set(ids.map(String));
-  const accounts=await readWorkbenchAccounts(country);
+  const accounts=await readWorkbenchAccounts(country,'all');
   const accepted=accounts.filter(a=>requested.has(String(a.id)) && a.enabled && registrationEligibility(a.fields)==='eligible'
     && (!a.bitbrowser_window_id || a.bitbrowser_device_id===deviceId)
     && !locks.busy(country,a.id,a.bitbrowser_window_id));
@@ -1600,16 +1705,19 @@ countryHandler('workbench:start', async (country, concurrency:number) => {
     await requireRecorder();
     const limit=Math.min((await getNetworkPairs(database,country)).filter(isCompletePair).length,concurrency);
     if (!limit) throw new Error('请先保存一对完整的刷新链接和 SOCKS5 配置');
-    let ids=workbenchPending.get(country) ?? [];
+    const bitIds=new Set((await readWorkbenchAccounts(country)).map(a=>String(a.id)));
+    const previous=workbenchPending.get(country)??[];
+    let ids=previous.filter(id=>bitIds.has(id));
+    if(previous.length&&!ids.length)throw new Error('待执行项不属于比特路线，请使用对应的 iOS 启动。');
     if (!ids.length) {
       ids=(await readWorkbenchAccounts(country)).filter(a=>a.enabled && registrationEligibility(a.fields)==='eligible'
         && (!a.bitbrowser_window_id || a.bitbrowser_device_id===deviceId)
         && !locks.busy(country,a.id,a.bitbrowser_window_id)).map(a=>String(a.id));
       // An explicit selection made while the inventory was being read takes precedence.
-      ids=(workbenchPending.get(country)?.length ? workbenchPending.get(country)! : ids);
+      ids=(workbenchPending.get(country)?.length ? workbenchPending.get(country)!.filter(id=>bitIds.has(id)) : ids);
     }
     if (!ids.length) throw new Error('当前国家没有可启动的邮箱账号');
-    workbenchPending.set(country,ids);
+    workbenchPending.set(country,previous.length?previous:ids);
     publishWorkbench(country);
     void runWorkbenchBatch(country,batch,ids,limit).catch(error=>console.error('工作台队列收尾失败',error));
     return {accepted:true};
@@ -1749,7 +1857,7 @@ app.on('before-quit', event => {
   if (tray && !tray.isDestroyed()) tray.destroy();
   tray = null;
   void (async () => {
-    try { await iosTaskOne.drain(); await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
+    try { await iosTaskOne.drain(); await Promise.allSettled([...iosJobCompletions.values()]); await iosRecovery; await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
     finally { await recorder.stop(); await database.end(); }
   })().catch(console.error).finally(() => { shutdownComplete = true; app.quit(); });
 });

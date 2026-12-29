@@ -46,13 +46,18 @@ const statusNames: Record<string, string> = {
 function DeviceTask({ task }: { task: Task }) {
   const { job, runs } = task;
   const running = job.status === 'running';
-  const passed = phases.filter(([id]) => runs[id]?.run.status === 'passed').length;
+  const visiblePhases:readonly (readonly [string,string])[]=job.kind==='email-verification'
+    ? [['email-verification','邮箱验证']] : phases;
+  const passed = visiblePhases.filter(([id]) => runs[id]?.run.status === 'passed').length;
   return <section className="ios-device-task" aria-label="设备任务">
     <div className="ios-task-heading">
-      <strong>{running ? '当前任务' : '最近任务'} · 账号 #{job.account_id}</strong>
-      <span className={passed === 3 ? 'ios-all-passed' : undefined}>{passed}/3 项通过</span>
+      <strong>{running ? '当前任务' : '最近任务'} · 账号 #{job.account_id}{job.kind==='email-verification'?' · 邮箱验证恢复':''}</strong>
+      <span className={passed === visiblePhases.length ? 'ios-all-passed' : undefined}>{passed}/{visiblePhases.length} 项通过</span>
     </div>
-    <ol className="ios-task-phases">{phases.map(([id, name]) => {
+    {job.network_pair_row && <div>网络配置 · 第 {job.network_pair_row} 行</div>}
+    {job.network_pair_row===null && <div>原网络配置已移除</div>}
+    {job.network_state && job.network_state!=='released' && <div>{job.network_state==='blocked'?'网络收尾受阻，配置继续占用':job.network_state==='releasing'?'等待保留期及手机代理断开':'网络配置占用中'}</div>}
+    <ol className="ios-task-phases">{visiblePhases.map(([id, name]) => {
       const receipt = runs[id];
       const status = receipt?.run.status ?? (running && job.phase === id ? 'running' : 'pending');
       const failed = ['failed', 'blocked', 'interrupted'].includes(status);

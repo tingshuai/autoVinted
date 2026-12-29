@@ -35,6 +35,7 @@ exports.default = async ({ electronPlatformName, arch, appOutDir }) => {
   }
   await fs.cp(path.join(ocr, 'tessdata'), path.join(ocrTarget, 'tessdata'), { recursive: true });
   await fs.access(path.join(ocrTarget, 'tessdata', 'configs', 'tsv'));
+  await fs.access(path.join(ocrTarget, 'tessdata', 'chi_sim.traineddata'));
   execFileSync(node, [path.join(tools, 'node_modules', 'appium', 'index.js'), '--version'],
     { windowsHide: true, env: { ...process.env, APPIUM_HOME: path.join(tools, 'appium-home') } });
 };

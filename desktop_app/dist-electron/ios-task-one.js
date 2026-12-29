@@ -3,11 +3,12 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { app } from 'electron';
-import { getIosDevices } from './ios-devices.js';
+import { getIosDevices, supportedIosDevice, compatibleIosNetworkDevice, iosDeviceRoute } from './ios-devices.js';
 import { nativeUiPython } from './windows-clients.js';
 export class IosTaskOne {
     recorder;
     active = new Map();
+    starting = new Set();
     completions = new Map();
     outcomes = new Map();
     latest = new Map();
@@ -15,117 +16,145 @@ export class IosTaskOne {
     constructor(recorder) {
         this.recorder = recorder;
     }
-    get busy() { return this.active.size > 0; }
-    isDeviceBusy(udid) { return this.active.has(udid.toLowerCase()); }
+    get busy() { return this.active.size > 0 || this.starting.size > 0; }
+    isDeviceBusy(udid) { return this.active.has(udid.toLowerCase()) || this.starting.has(udid.toLowerCase()); }
     async start(udid) {
         return this.startAction(udid, 'run_task_one.py');
     }
-    async startTwo(udid, refresh) {
-        return this.startAction(udid, 'run_task_two.py', refresh);
+    async startTwo(udid, cycleId, rpc, onEvent) {
+        return this.startAction(udid, 'run_task_two.py', undefined, { args: [cycleId], rpc, onEvent });
+    }
+    async cleanupNetwork(udid, cycleId, rpc, onEvent) {
+        return this.startAction(udid, 'run_network_cleanup.py', undefined, { args: [cycleId], rpc, onEvent });
     }
     async startThree(udid, cycleId, country, accountId, rpc, onEvent) {
         return this.startAction(udid, 'run_task_three.py', undefined, {
             args: [cycleId, country, String(accountId)], rpc, onEvent,
         });
     }
+    async startEmailVerification(udid, cycleId, country, accountId, rpc, onEvent) {
+        return this.startAction(udid, 'run_email_verification.py', undefined, {
+            args: [cycleId, country, String(accountId)], rpc, onEvent,
+        });
+    }
     async startAction(udid, scriptName, refresh, options) {
-        const inventory = await getIosDevices();
-        if (inventory.status !== 'ok')
-            throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
-        const device = inventory.devices.find(row => row.udid.toLowerCase() === udid?.toLowerCase());
-        if (!device || device.osVersion !== '18.5' || device.productType !== 'iPhone12,1') {
-            throw new Error('请选择已连接、iOS 18.5 的 iPhone 11。');
-        }
-        if (this.active.has(device.udid.toLowerCase()))
+        if (typeof udid !== 'string' || !udid)
+            throw new Error('请选择有效的 iOS 设备。');
+        const startingKey = udid.toLowerCase();
+        if (this.isDeviceBusy(udid))
             throw new Error('该设备已有 iOS 任务在执行。');
-        const python = nativeUiPython();
-        if (!python)
-            throw new Error('找不到桌面端共用的 Python。');
-        await this.recorder.checkWritable();
-        const endpoint = await this.recorder.connection();
-        const root = app.isPackaged
-            ? path.join(process.resourcesPath, 'ios-automation')
-            : path.join(app.getAppPath(), 'ios_automation');
-        const script = path.join(root, scriptName);
-        const tools = path.join(process.resourcesPath, 'ios-tools');
-        const key = device.udid.toLowerCase();
-        const child = spawn(python, ['-I', '-X', 'utf8', '-B', script, device.udid, ...(options?.args ?? [])], {
-            cwd: root, windowsHide: true, stdio: [refresh || options ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-            env: { ...process.env, VINTED_TEST_DB_URL: endpoint.url,
-                AUTOVINTED_RECORDER_KEY: endpoint.key ?? '', PYTHONIOENCODING: 'utf-8',
-                AUTOVINTED_IOS_CHECKPOINT_DIR: path.join(app.getPath('userData'), 'ios-checkpoints'),
-                ...(app.isPackaged ? {
-                    APPIUM_HOME: path.join(tools, 'appium-home'),
-                    VINTED_TESSERACT: path.join(tools, 'ocr', 'tesseract.exe'),
-                    PATH: tools + path.delimiter + (process.env.PATH ?? ''),
-                } : {}) },
-        });
-        this.active.set(key, child);
-        this.outcomes.delete(key);
-        this.completions.set(key, new Promise(resolve => child.once('close', code => {
-            this.active.delete(key);
-            const outcome = this.outcomes.get(key) ?? { status: code === 0 ? 'unknown' : 'failed' };
-            this.outcomes.set(key, { ...outcome, exitCode: code ?? undefined });
-            resolve();
-        })));
-        child.stderr.resume();
-        const lines = createInterface({ input: child.stdout });
-        const started = new Promise((resolve, reject) => {
-            let acknowledged = false;
-            const timer = setTimeout(() => reject(new Error('真机任务未能启动。')), 90000);
-            lines.on('line', line => {
-                let event;
-                try {
-                    event = JSON.parse(line);
-                }
-                catch {
-                    return;
-                }
-                options?.onEvent(event);
-                if (event.type === 'rpc' && options?.rpc && event.requestId && event.method) {
-                    const requestId = event.requestId;
-                    void options.rpc(event.method, event.payload ?? {}).then(result => {
-                        child.stdin?.write(JSON.stringify({ requestId, result }) + '\n');
-                    }, error => {
-                        const detail = error instanceof Error ? error.message : '桌面操作失败';
-                        child.stdin?.write(JSON.stringify({ requestId, error: detail,
-                            errorCode: event.method === 'code' && /未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(detail)
-                                ? 'no_fresh_code' : undefined }) + '\n');
-                    });
-                }
-                if (event.type === 'refresh' && refresh && event.requestId) {
-                    const requestId = event.requestId;
-                    void refresh().then(result => {
-                        child.stdin?.write(JSON.stringify({ requestId, ...result }) + '\n');
-                    }, error => {
-                        child.stdin?.write(JSON.stringify({ requestId, state: 'error', detail: error instanceof Error ? error.message : '刷新失败' }) + '\n');
-                    });
-                }
-                if (event.type === 'started' && event.runId) {
-                    acknowledged = true;
-                    clearTimeout(timer);
-                    if (event.phase === 'task-one' || !refresh && !options)
-                        this.latest.set(key, event.runId);
-                    if (event.phase === 'task-two' || refresh)
-                        this.latestTwo.set(key, event.runId);
-                    resolve(event.runId);
-                }
-                if (event.type === 'result' && event.status)
-                    this.outcomes.set(key, { status: event.status, phase: event.phase });
-                if (event.type === 'error') {
-                    this.outcomes.set(key, { status: 'failed', phase: event.phase });
-                    clearTimeout(timer);
-                    reject(new Error(event.detail || '真机任务失败。'));
-                }
+        this.starting.add(startingKey);
+        try {
+            const inventory = await getIosDevices();
+            if (inventory.status !== 'ok')
+                throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
+            const device = inventory.devices.find(row => row.udid.toLowerCase() === udid?.toLowerCase());
+            const supports = scriptName === 'run_network_cleanup.py' || scriptName === 'run_task_two.py' ? compatibleIosNetworkDevice : supportedIosDevice;
+            if (!device || !supports(device)) {
+                throw new Error('请选择已连接且在当前流程支持范围内的 iOS 设备。');
+            }
+            if (this.active.has(device.udid.toLowerCase()))
+                throw new Error('该设备已有 iOS 任务在执行。');
+            const python = nativeUiPython();
+            if (!python)
+                throw new Error('找不到桌面端共用的 Python。');
+            await this.recorder.checkWritable();
+            const endpoint = await this.recorder.connection();
+            const root = app.isPackaged
+                ? path.join(process.resourcesPath, 'ios-automation')
+                : path.join(app.getAppPath(), 'ios_automation');
+            const script = path.join(root, scriptName);
+            const tools = path.join(process.resourcesPath, 'ios-tools');
+            const key = device.udid.toLowerCase();
+            const child = spawn(python, ['-I', '-X', 'utf8', '-B', script, device.udid, ...(options?.args ?? [])], {
+                cwd: root, windowsHide: true, stdio: [refresh || options ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+                env: { ...process.env, VINTED_TEST_DB_URL: endpoint.url,
+                    AUTOVINTED_IOS_ROUTE: iosDeviceRoute(device),
+                    AUTOVINTED_RECORDER_KEY: endpoint.key ?? '', PYTHONIOENCODING: 'utf-8',
+                    AUTOVINTED_IOS_CHECKPOINT_DIR: path.join(app.getPath('userData'), 'ios-checkpoints'),
+                    ...(app.isPackaged ? {
+                        APPIUM_HOME: path.join(tools, 'appium-home'),
+                        VINTED_TESSERACT: path.join(tools, 'ocr', 'tesseract.exe'),
+                        PATH: tools + path.delimiter + (process.env.PATH ?? ''),
+                    } : {}) },
             });
-            child.once('error', reject);
-            child.once('close', code => {
-                clearTimeout(timer);
-                if (!acknowledged)
-                    reject(new Error(`真机任务提前退出（${code}）。`));
+            this.active.set(key, child);
+            this.starting.delete(startingKey);
+            this.outcomes.delete(key);
+            this.completions.set(key, new Promise(resolve => child.once('close', code => {
+                this.active.delete(key);
+                const outcome = this.outcomes.get(key) ?? { status: code === 0 ? 'unknown' : 'failed' };
+                this.outcomes.set(key, { ...outcome, exitCode: code ?? undefined });
+                resolve();
+            })));
+            child.stderr.resume();
+            const lines = createInterface({ input: child.stdout });
+            const started = new Promise((resolve, reject) => {
+                let acknowledged = false;
+                let currentPhase;
+                const timer = setTimeout(() => reject(new Error('真机任务未能启动。')), 90000);
+                lines.on('line', line => {
+                    let event;
+                    try {
+                        event = JSON.parse(line);
+                    }
+                    catch {
+                        return;
+                    }
+                    if (event.type === 'stage' && ['task-one', 'task-two', 'task-three', 'email-verification'].includes(event.phase ?? ''))
+                        currentPhase = event.phase;
+                    options?.onEvent(event);
+                    if (event.type === 'rpc' && options?.rpc && event.requestId && event.method) {
+                        const requestId = event.requestId;
+                        void options.rpc(event.method, event.payload ?? {}).then(result => {
+                            child.stdin?.write(JSON.stringify({ requestId, result }) + '\n');
+                        }, error => {
+                            const detail = error instanceof Error ? error.message : '桌面操作失败';
+                            child.stdin?.write(JSON.stringify({ requestId, error: detail,
+                                errorCode: event.method === 'code' && /未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(detail)
+                                    ? 'no_fresh_code' : undefined }) + '\n');
+                        });
+                    }
+                    if (event.type === 'refresh' && refresh && event.requestId) {
+                        const requestId = event.requestId;
+                        void refresh().then(result => {
+                            child.stdin?.write(JSON.stringify({ requestId, ...result }) + '\n');
+                        }, error => {
+                            child.stdin?.write(JSON.stringify({ requestId, state: 'error', detail: error instanceof Error ? error.message : '刷新失败' }) + '\n');
+                        });
+                    }
+                    if (event.type === 'started' && event.runId) {
+                        acknowledged = true;
+                        clearTimeout(timer);
+                        if (event.phase === 'task-one' || !refresh && !options)
+                            this.latest.set(key, event.runId);
+                        if (event.phase === 'task-two' || refresh)
+                            this.latestTwo.set(key, event.runId);
+                        resolve(event.runId);
+                    }
+                    if (event.type === 'result' && event.status)
+                        this.outcomes.set(key, { status: event.status, phase: event.phase });
+                    if (event.type === 'error') {
+                        this.outcomes.set(key, { status: 'failed', phase: event.phase ?? currentPhase, detail: event.detail });
+                        clearTimeout(timer);
+                        reject(new Error(event.detail || '真机任务失败。'));
+                    }
+                    if (event.type === 'cleanup-error') {
+                        this.outcomes.set(key, { ...(this.outcomes.get(key) ?? { status: 'unknown', phase: currentPhase }), cleanupDetail: event.detail });
+                    }
+                });
+                child.once('error', reject);
+                child.once('close', code => {
+                    clearTimeout(timer);
+                    if (!acknowledged)
+                        reject(new Error(`真机任务提前退出（${code}）。`));
+                });
             });
-        });
-        return { runId: await started };
+            return { runId: await started };
+        }
+        finally {
+            this.starting.delete(startingKey);
+        }
     }
     waitForDevice(udid) {
         return this.completions.get(udid.toLowerCase()) ?? Promise.resolve();

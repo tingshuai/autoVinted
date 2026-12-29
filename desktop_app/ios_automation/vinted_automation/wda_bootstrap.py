@@ -375,7 +375,11 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     if not device_udid or not os_version:
         raise WDAError("Windows USB inventory did not report the device identity and iOS version")
 
-    legacy_usb = desktop_device and os_version == "16.6"
+    from .device_routes import resolve_device_route
+    route=resolve_device_route(row.get('productType'),os_version)
+    expected_route=os.environ.get('AUTOVINTED_IOS_ROUTE')
+    if expected_route and route.id!=expected_route:raise WDAError('Selected device route changed before WDA startup')
+    legacy_usb = desktop_device and route.transport=='legacy-usb'
     if legacy_usb:
         if not legacy_tool.is_file() or not row.get("legacyWdaInstalled"):
             raise WDAError("The selected iOS 16.6 iPhone requires the legacy USB tool and a preinstalled signed WDA")

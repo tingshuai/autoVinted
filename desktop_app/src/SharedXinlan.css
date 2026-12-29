@@ -1,0 +1,10 @@
+.shared-xinlan { font-size: 14px; }
+.shared-xinlan .mantine-Text-root,
+.shared-xinlan .mantine-Button-root,
+.shared-xinlan .mantine-Input-input,
+.shared-xinlan .mantine-InputWrapper-label { font-size: 14px; }
+.shared-xinlan .mantine-Badge-root,
+.shared-xinlan .mantine-Switch-label { font-size: 13px; }
+.shared-xinlan-card { overflow-wrap: anywhere; }
+.shared-xinlan-metadata { display: flex; flex-wrap: wrap; gap: 6px 20px; color: #59675f; font-size: 13px; }
+.shared-xinlan-rename .mantine-InputWrapper-root { flex: 1; min-width: 180px; }

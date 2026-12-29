@@ -6,7 +6,8 @@
 
 - [比特与 iOS 共用账号和设备列表](ios-integration.md) 记录集成分支的路线归属、工作台、设备展示和验收口径。
 
-- [心蓝邮箱 API 接入与验收](xinlan-integration-assessment.md) 说明客户端和凭据配置、导入读回与邮件投递核查。
+- [共享心蓝服务](xinlan-shared-service.md) 说明共享配置、独立导入、任务前邮箱准备、严格取码与换机验收。
+- [心蓝邮箱 API 历史接入与验收](xinlan-integration-assessment.md) 保留旧本机同步、分组和邮件投递现场；旧分组要求不再适用。
 
 - [封禁间隔与识别等待报告](ban-timing.md)：统计规则、等待与提前结束分支、历史账号回填及验收。
 

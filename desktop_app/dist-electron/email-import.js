@@ -43,13 +43,7 @@ export function prepareEmailSource(country, filename, input) {
 export async function planEmailImport(client, country, source) {
     const { rows: [batch] } = await client.query('SELECT id,filename,xinlan_sync_state FROM email_imports WHERE country_code=$1 AND sha256(source_contents)=sha256($2::bytea)', [country, source.source]);
     if (batch) {
-        const { rows } = await client.query(`SELECT fields,
-      xinlan_inventory_confirmed IS TRUE AND xinlan_verified_group IS NOT NULL AS verified
-      FROM email_accounts WHERE country_code=$1 AND import_id=$2 ORDER BY id`, [country, batch.id]);
-        const pending = batch.xinlan_sync_state === 'pending' || batch.xinlan_sync_state === 'legacy' && rows.some(row => !row.verified);
-        const accounts = rows.map(row => row.fields);
-        return { kind: pending && accounts.length ? 'resume' : batch.xinlan_sync_state === 'api-verified' && accounts.length ? 'desktop' : 'skip',
-            batch, accounts, skipped: source.unique.size + source.repeated };
+        return { kind: 'skip', batch, accounts: [], skipped: source.unique.size + source.repeated };
     }
     const { rows } = await client.query(`SELECT desktop_email_key(email) AS email FROM email_accounts
     WHERE country_code=$1 AND desktop_email_key(email)=ANY($2::text[])`, [country, [...source.unique.keys()]]);
@@ -61,7 +55,7 @@ export async function archiveNewEmails(client, country, filename, source, accoun
     await client.query('BEGIN');
     try {
         const { rows: [batch] } = await client.query(`INSERT INTO email_imports
-      (filename,email_count,country_code,source_contents,xinlan_sync_state) VALUES($1,$2,$3,$4,'pending') RETURNING id`, [filename, accounts.length, country, source]);
+      (filename,email_count,country_code,source_contents,xinlan_sync_state) VALUES($1,$2,$3,$4,'done') RETURNING id`, [filename, accounts.length, country, source]);
         await client.query(`INSERT INTO email_accounts(import_id,email,fields,country_code)
       SELECT $1,entry->'shop_email'->>'value',entry,$2 FROM jsonb_array_elements($3::jsonb) AS entry`, [batch.id, country, JSON.stringify(accounts)]);
         await client.query('COMMIT');
@@ -73,6 +67,23 @@ export async function archiveNewEmails(client, country, filename, source, accoun
             throw new Error('同一文件或邮箱已被另一笔导入保存，请重新选择文件核对结果');
         }
         throw error;
+    }
+}
+export async function verifyArchivedEmails(client, country, addresses, importId, source, expectedNew) {
+    const keys = [...new Set(addresses.map(emailKey))];
+    const { rows } = await client.query(`SELECT desktop_email_key(email) AS email FROM email_accounts
+    WHERE country_code=$1 AND desktop_email_key(email)=ANY($2::text[])`, [country, keys]);
+    if (rows.length !== keys.length || new Set(rows.map(row => row.email)).size !== keys.length) {
+        throw new Error('线上邮箱读回不完整，已保存的数据保留，请重新导入原文件核对');
+    }
+    if (importId !== undefined) {
+        const { rows: [batch] } = await client.query(`SELECT source_contents,email_count,
+      (SELECT count(*)::int FROM email_accounts WHERE country_code=$1 AND import_id=$2) AS account_count
+      FROM email_imports WHERE country_code=$1 AND id=$2`, [country, importId]);
+        if (!batch || !Buffer.isBuffer(batch.source_contents) || !batch.source_contents.equals(source)
+            || Number(batch.email_count) !== expectedNew || Number(batch.account_count) !== expectedNew) {
+            throw new Error('线上原始文件或批次读回不一致，已保存的数据保留，请核对后重试');
+        }
     }
 }
 // Runs inside the startup migration transaction. Preserve former rows and

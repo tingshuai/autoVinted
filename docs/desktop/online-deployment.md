@@ -35,9 +35,11 @@ Nginx 已改为 80 端口只接收明文 HTTP，443 端口处理 HTTPS；旧 TLS
 
 需要专项回归 Recorder 时，可在原故障设备和无预装 Python 的 Windows 上用隔离账号及同一安装包执行测试。核对 Worker、Recorder、线上 API 状态、证据库故障时的队列拦截、恢复后并行运行、业务结果和窗口收尾，并记录实际结果。此项不再是官网发布前置条件。
 
-需要专项回归邮箱导入时，可在无开发环境的 Windows 上使用已授权的测试邮箱，从「导入 TXT」执行完整导入，核对线上账号与批次、心蓝 API 和桌面分组，并检查重启保留及重复导入。此项不再是官网发布前置条件。
+需要专项回归邮箱导入时，可在无开发环境的 Windows 上使用已授权的测试邮箱，从「导入 TXT」执行格式校验、国家查重、线上存档及应用读回，检查全心蓝离线、重启保留及重复导入。心蓝连接、API 同步和桌面分组不再属于导入验收。此项不再是官网发布前置条件。
 
-可由 `desktop_app/scripts/packaged-online-import.mjs` 驱动实际界面。提供已安装的 `AUTOVINTED_PACKAGED_EXE`、受保护的 `AUTOVINTED_OPERATOR_PASSWORD_FILE`、专用的 `AUTOVINTED_ONLINE_IMPORT_PROFILE`、`AUTOVINTED_ONLINE_IMPORT_FILE` 和 `AUTOVINTED_ONLINE_EVIDENCE_DIR`。首次连接测试设置 `AUTOVINTED_ONLINE_CONNECT_XINLAN=1`，使用全新用户数据目录和已登录且有 HTTP API 授权的心蓝。分别核对 MS 邮箱辅助插件总开关原来关闭和原来启用时的回执。提供另一份新的 `AUTOVINTED_ONLINE_SECOND_IMPORT_FILE` 验证重启后复用。记录 Windows 测试环境、安装包 SHA-256 和实际导入结果。
+以下为旧版导入验收脚本说明，只用于回溯历史，不能直接作为当前共享流程的执行指令；新验收范围见[共享心蓝服务](xinlan-shared-service.md)。
+
+旧版可由 `desktop_app/scripts/packaged-online-import.mjs` 驱动实际界面。提供已安装的 `AUTOVINTED_PACKAGED_EXE`、受保护的 `AUTOVINTED_OPERATOR_PASSWORD_FILE`、专用的 `AUTOVINTED_ONLINE_IMPORT_PROFILE`、`AUTOVINTED_ONLINE_IMPORT_FILE` 和 `AUTOVINTED_ONLINE_EVIDENCE_DIR`。首次连接测试设置 `AUTOVINTED_ONLINE_CONNECT_XINLAN=1`，使用全新用户数据目录和已登录且有 HTTP API 授权的心蓝。分别核对 MS 邮箱辅助插件总开关原来关闭和原来启用时的回执。提供另一份新的 `AUTOVINTED_ONLINE_SECOND_IMPORT_FILE` 验证重启后复用。记录 Windows 测试环境、安装包 SHA-256 和实际导入结果。
 
 ## v0.1.3 更新（2026-12-27）
 

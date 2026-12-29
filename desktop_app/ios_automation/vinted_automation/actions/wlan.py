@@ -14,7 +14,8 @@ SWITCH_XPATH = ("//XCUIElementTypeSwitch[@label='WLAN' or @name='WLAN' or "
 ROW_XPATH = ("//XCUIElementTypeButton[@label='WLAN' or @label='Wi-Fi' or "
              "starts-with(@label,'WLAN,') or starts-with(@label,'Wi-Fi,') or "
              "starts-with(@label,'WLAN，') or starts-with(@label,'Wi-Fi，') or "
-             "@label='无线局域网' or starts-with(@label,'无线局域网，')]")
+             "@label='无线局域网' or starts-with(@label,'无线局域网，')] | "
+             "//XCUIElementTypeCell[@label='WLAN' or @label='Wi-Fi' or @label='无线局域网']")
 BACK_XPATH = '//XCUIElementTypeNavigationBar/XCUIElementTypeButton[1]'
 
 
@@ -126,7 +127,9 @@ def _open_wlan(client: WDAClient) -> str:
         except WDAError:
             pass
         try:
-            row = client.find('xpath', ROW_XPATH, timeout=2)
+            route=getattr(client,'device_route',None)
+            row_xpath=ROW_XPATH if route is None else ROW_XPATH.split(' | ')[0 if route.wlan_row=='button' else 1]
+            row = client.find('xpath', row_xpath, timeout=2)
         except WDAError:
             back = client.find('xpath', BACK_XPATH, timeout=2)
             client.click(back)
@@ -137,7 +140,7 @@ def _open_wlan(client: WDAClient) -> str:
     raise WDAError('Could not navigate safely to the WLAN page')
 
 
-def _network_connected(source: str) -> bool:
+def _network_connected(source: str,route=None) -> bool:
     try:
         root = ET.fromstring(source)
     except ET.ParseError as exc:
@@ -153,7 +156,7 @@ def _network_connected(source: str) -> bool:
             return False
         selected = [n for n in root.iter('XCUIElementTypeCell') if visible(n)
                     and 'Selected' in n.get('traits', '').split(', ')
-                    and any(visible(c) and c.get('name') == 'checkmark'
+                    and any(visible(c) and c.get('name') in ({route.wifi_marker} if route else {'checkmark','selected'})
                             for c in n.iter('XCUIElementTypeImage'))]
         return len(selected) == 1
     rows = []
@@ -162,7 +165,11 @@ def _network_connected(source: str) -> bool:
         if visible(n) and re.match(r'^(?:WLAN|Wi-Fi|无线局域网)[,，:]\s*', label, re.I):
             rows.append(label)
     if len(rows) != 1:
-        return False
+        summaries=[n.get('value','') for n in root.iter('XCUIElementTypeCell') if visible(n)
+                   and (n.get('label') or n.get('name') or '').casefold() in {'wlan','wi-fi','wifi','无线局域网'}]
+        if len(summaries)!=1:return False
+        value=normalize(summaries[0])
+        return bool(value) and value not in {'off','关闭','關閉'} and not any(term in value for term in labels('not_connected'))
     # Check only WLAN's own summary. Bluetooth or another disconnected row
     # must not be mistaken for WLAN; never persist the network name.
     summary = re.split(r'[,，:]', rows[0], maxsplit=1)[-1].strip()
@@ -170,6 +177,55 @@ def _network_connected(source: str) -> bool:
     if not value or any(term in value for term in labels('not_connected')):
         return False
     return value not in ('off', '关闭', '關閉')
+
+
+def _saved_network_candidates(source):
+    """Read only the observed MY NETWORKS section, excluding nearby networks."""
+    root=ET.fromstring(source);inside=False;choices=[]
+    for node in root.iter():
+        if node.get('visible')!='true':continue
+        name=node.get('name','')
+        if node.tag=='XCUIElementTypeStaticText' and name=='MY NETWORKS':inside=True
+        elif node.tag=='XCUIElementTypeStaticText' and name=='OTHER NETWORKS':inside=False
+        elif inside and node.tag=='XCUIElementTypeCell' and name and any(
+            child.get('name')=='More Info' for child in node.iter('XCUIElementTypeButton')):
+            labels=[child.get('name') for child in node.iter('XCUIElementTypeStaticText')
+                    if child.get('visible')=='true' and child.get('name')]
+            if len(labels)==1:choices.append(labels[0])
+    return list(dict.fromkeys(choices))
+
+
+def reconnect_saved_network(client):
+    """Legacy route: select a saved network; never enter a new Wi-Fi password."""
+    route=getattr(client,'device_route',None)
+    if route is None or not route.saved_wifi_fallback:return False,0
+    source=client.source()
+    if _network_connected(source,route):return True,0
+    choices=_saved_network_candidates(source)[:2]
+    selected=0
+    for name in choices:
+        from .shadowrocket_network import literal
+        # The row name includes changing signal strength; its SSID child is stable.
+        path='//XCUIElementTypeCell[@visible="true" and .//XCUIElementTypeStaticText[@name='+literal(name)+']]'
+        deadline=time.monotonic()+4
+        while True:
+            matches=client.request('POST',client._session_path('/elements'),{'using':'xpath','value':path}).get('value',[])
+            if len(matches)==1:break
+            if len(matches)>1 or time.monotonic()>=deadline:raise WDAError('Saved Wi-Fi row is not uniquely visible (matches='+str(len(matches))+')')
+            time.sleep(.25)
+        element=matches[0].get('ELEMENT') or matches[0].get('element-6066-11e4-a52e-4f735466cecf')
+        if not element:raise WDAError('Saved Wi-Fi element identifier is unavailable')
+        client.click(element);selected+=1
+        deadline=time.monotonic()+20
+        while time.monotonic()<deadline:
+            source=client.source();root=ET.fromstring(source)
+            if any(n.get('visible')=='true' for n in root.iter('XCUIElementTypeSecureTextField')):
+                raise WDAError('Saved Wi-Fi requires a password; no credentials were entered')
+            if any(n.get('visible')=='true' for n in root.iter('XCUIElementTypeAlert')):
+                raise WDAError('Saved Wi-Fi reported a connection alert; existing settings were preserved')
+            if _network_connected(source,route):return True,selected
+            time.sleep(.5)
+    return False,selected
 
 
 def run(run, client: WDAClient, *, strategy_id: str = 'wda-settings-accessibility-v2',
@@ -217,7 +273,7 @@ def run(run, client: WDAClient, *, strategy_id: str = 'wda-settings-accessibilit
         client.click(client.find('xpath', BACK_XPATH, timeout=5))
         deadline = time.monotonic() + reconnect_wait
         while True:
-            connected = _network_connected(client.source())
+            connected = _network_connected(client.source(),getattr(client,'device_route',None))
             if connected or time.monotonic() >= deadline:
                 break
             time.sleep(.5)
