@@ -59,7 +59,7 @@ if __name__ == '__main__':
             emit({'type': 'result', 'status': first['status'], 'phase': 'task-one'})
             sys.exit(0)
         second = execute('task-two', 'environment.refresh', udid, cycle_id,
-                         desktop_refresh=lambda: request('refresh', {}),
+                         desktop_refresh=lambda family: request('refresh', {'family': family}),
                          network_assignment=request('network-config', {}),
                          network_reference=lambda: request('network-reference', {}),
                          network_evidence=lambda proof: request('network-evidence', proof),

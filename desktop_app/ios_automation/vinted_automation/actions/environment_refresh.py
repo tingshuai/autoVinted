@@ -415,9 +415,9 @@ class DesktopRefresh:
         self.observe = observe
         self.last_result = {"verification_mode": "desktop_background", "refresh_request_sent": None}
 
-    def reload_existing(self) -> bool:
+    def reload_existing(self, family=None) -> bool:
         self.observe("pending", 0)
-        receipt = self.execute()
+        receipt = self.execute(family)
         self.last_receipt = receipt
         state, seconds = receipt.get("state"), receipt.get("cooldown")
         if type(seconds) is not int or not 0 <= seconds <= 604800:
@@ -586,7 +586,7 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                       metadata={"action_id": "environment.refresh", "phase": "ip_refresh",
                                 "url_query_recorded": False}) as sid:
             try:
-                refreshed = browser.reload_existing()
+                refreshed = browser.reload_existing(phone_before['family']) if desktop_refresh else browser.reload_existing()
             except Exception:
                 state = getattr(browser, "last_result", {}) or {}
                 safe_keys = ("page_loaded", "link_valid", "ip_changed", "ipv6_address_count",
