@@ -145,6 +145,7 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
   background: #f6f9f6;
 }
 .mail-filter-bar .mantine-Input-input, .mail-filter-bar .mantine-Button-root { min-height: 36px; font-size: 14px; }
+.mail-scope .mantine-SegmentedControl-label { min-width: 48px; font-size: 14px; }
 .mail-filter-bar .mantine-Input-input::placeholder,
 .mail-filter-bar .mantine-DatePickerInput-placeholder { color: #637168; opacity: 1; }
 .mail-id-filter { width: 148px; }

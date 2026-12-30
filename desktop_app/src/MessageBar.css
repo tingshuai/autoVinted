@@ -116,10 +116,18 @@
 }
 .ios-occupancy[data-busy="true"], .refresh-occupancy[data-busy="true"] { color: #815009; background: #fff1cf; }
 .ios-device-list strong, .ios-device-id code { overflow-wrap: anywhere; }
+.ios-device-connection span { color: #28613e; font-weight: 600; }
 .ios-device-id { margin-top: 3px; }
 .ios-device-id code { font-size: 13px; user-select: all; }
 .ios-device-task { border-top: 1px solid var(--message-border); margin-top: 11px; padding-top: 10px; }
+.ios-device-task[data-history="true"] {
+  padding: 10px; border: 1px solid var(--message-border); border-radius: 6px; background: #f5f7f5;
+}
 .ios-task-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; }
+.ios-task-heading svg { margin-right: 5px; vertical-align: -2px; }
+.ios-task-detail { margin-top: 7px; border-top: 1px solid var(--message-border); padding-top: 6px; }
+.ios-task-detail summary { width: fit-content; color: #405b49; cursor: pointer; font-weight: 600; }
+.ios-task-detail p { margin: 5px 0 0; overflow-wrap: anywhere; }
 .ios-all-passed { color: #24723c; font-weight: 650; }
 .ios-task-phases { display: grid; gap: 0; margin: 7px 0 0; padding: 0; list-style: none; }
 .ios-task-phases li { display: grid; grid-template-columns: 16px 1fr auto; gap: 7px; align-items: center; padding-block: 4px; position: relative; }

@@ -51,11 +51,12 @@ export async function planEmailImport(client, country, source) {
     const accounts = [...source.unique].filter(([key]) => !existing.has(key)).map(([, account]) => account);
     return { kind: accounts.length ? 'new' : 'skip', batch: undefined, accounts, skipped: existing.size + source.repeated };
 }
-export async function archiveNewEmails(client, country, filename, source, accounts) {
+export async function archiveNewEmails(client, country, filename, source, accounts, deviceId) {
     await client.query('BEGIN');
     try {
         const { rows: [batch] } = await client.query(`INSERT INTO email_imports
-      (filename,email_count,country_code,source_contents,xinlan_sync_state) VALUES($1,$2,$3,$4,'done') RETURNING id`, [filename, accounts.length, country, source]);
+      (filename,email_count,country_code,source_contents,xinlan_sync_state,import_device_id)
+      VALUES($1,$2,$3,$4,'done',$5) RETURNING id`, [filename, accounts.length, country, source, deviceId]);
         await client.query(`INSERT INTO email_accounts(import_id,email,fields,country_code)
       SELECT $1,entry->'shop_email'->>'value',entry,$2 FROM jsonb_array_elements($3::jsonb) AS entry`, [batch.id, country, JSON.stringify(accounts)]);
         await client.query('COMMIT');
@@ -69,19 +70,20 @@ export async function archiveNewEmails(client, country, filename, source, accoun
         throw error;
     }
 }
-export async function verifyArchivedEmails(client, country, addresses, importId, source, expectedNew) {
+export async function verifyArchivedEmails(client, country, addresses, expected) {
     const keys = [...new Set(addresses.map(emailKey))];
     const { rows } = await client.query(`SELECT desktop_email_key(email) AS email FROM email_accounts
     WHERE country_code=$1 AND desktop_email_key(email)=ANY($2::text[])`, [country, keys]);
     if (rows.length !== keys.length || new Set(rows.map(row => row.email)).size !== keys.length) {
         throw new Error('线上邮箱读回不完整，已保存的数据保留，请重新导入原文件核对');
     }
-    if (importId !== undefined) {
-        const { rows: [batch] } = await client.query(`SELECT source_contents,email_count,
+    if (expected) {
+        const { rows: [batch] } = await client.query(`SELECT source_contents,email_count,import_device_id,
       (SELECT count(*)::int FROM email_accounts WHERE country_code=$1 AND import_id=$2) AS account_count
-      FROM email_imports WHERE country_code=$1 AND id=$2`, [country, importId]);
-        if (!batch || !Buffer.isBuffer(batch.source_contents) || !batch.source_contents.equals(source)
-            || Number(batch.email_count) !== expectedNew || Number(batch.account_count) !== expectedNew) {
+      FROM email_imports WHERE country_code=$1 AND id=$2`, [country, expected.id]);
+        if (!batch || !Buffer.isBuffer(batch.source_contents) || !batch.source_contents.equals(expected.source)
+            || batch.import_device_id !== expected.deviceId.toLowerCase()
+            || Number(batch.email_count) !== expected.count || Number(batch.account_count) !== expected.count) {
             throw new Error('线上原始文件或批次读回不一致，已保存的数据保留，请核对后重试');
         }
     }

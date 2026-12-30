@@ -12,8 +12,8 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
     window.inventoryFixture = { status: 'ok', checkedAt: new Date().toISOString(), devices: [
-      { name: 'iPhone', udid: '00008030-00192D4402D9802E', osVersion: '18.5', occupied: true },
-      { name: 'iPhone', udid: '00008101-000A4D4C116A001E', osVersion: '16.6', occupied: false },
+      { name: 'iPhone', udid: '00008030-00192D4402D9802E', productType: 'iPhone12,1', osVersion: '18.5', occupied: true },
+      { name: 'iPhone', udid: '00008101-000A4D4C116A001E', productType: 'iPhone13,2', osVersion: '16.6', occupied: false },
     ] };
     window.taskFixture = { job: { account_id: 134, phase: 'task-two', status: 'running' },
       runs: { 'task-one': { run: { status: 'passed' }, steps: Array(33).fill({}) } } };
@@ -45,8 +45,8 @@ try {
         window.startedAccount = { id, country };
         return { jobId: 'fixture-job' };
       },
-      lastIosTaskThree: async udid => udid.endsWith('802E') ? 'fixture-job' : null,
-      readIosTaskThree: async () => window.taskFixture,
+      lastIosTaskThree: async udid => udid.endsWith('802E') ? 'fixture-job' : window.previousTask?.job.id,
+      readIosTaskThree: async id => id === 'fixture-job' ? window.taskFixture : window.previousTask,
     };
   });
   await page.goto(server.resolvedUrls.local[0]);
@@ -86,8 +86,10 @@ try {
   assert.equal(await page.evaluate(() => window.queuedCountry), 'GB');
   const devices = page.getByRole('tabpanel', { name: 'iOS 设备' });
   await devices.getByText('USB 已连接 2 台').waitFor();
-  const active = devices.locator('.ios-device-card').filter({ hasText: 'iPhone · 802E' });
-  const idle = devices.locator('.ios-device-card').filter({ hasText: 'iPhone · 001E' });
+  const active = devices.locator('.ios-device-card').filter({ hasText: 'iPhone 11 · 802E' });
+  const idle = devices.locator('.ios-device-card').filter({ hasText: 'iPhone 12 · 001E' });
+  await active.getByText('USB 已连接', { exact: true }).waitFor();
+  await idle.getByText('USB 已连接', { exact: true }).waitFor();
   await active.getByText('占用', { exact: true }).waitFor();
   await idle.getByText('空闲', { exact: true }).waitFor();
   await active.getByText('当前任务 · 账号 #134').waitFor();
@@ -95,11 +97,22 @@ try {
   await active.getByText('执行中', { exact: true }).waitFor();
   assert.equal(await idle.locator('.ios-device-task').count(), 0);
   await page.evaluate(() => {
+    window.previousTask = { job: { id: 'previous-job', account_id: 299, phase: 'finished', status: 'failed',
+      detail: '验收测试在注册输入前结束' }, runs: { 'task-one': { run: {}, steps: [] } } };
     Object.assign(window.taskFixture.job, { status: 'passed', phase: 'finished' });
     window.taskFixture.runs['task-three'] = { run: { status: 'passed' }, steps: Array(22).fill({}) };
     window.taskFixture.runs['task-two'] = { run: { status: 'passed' }, steps: Array(10).fill({}) };
   });
-  await active.getByText('最近任务 · 账号 #134').waitFor();
+  const history = idle.getByRole('region', { name: '上次任务失败' });
+  await history.getByText('上次任务失败 · 账号 #299').waitFor();
+  await history.getByText('本机无阶段回执').waitFor();
+  assert.equal(await history.getByText('0 步', { exact: false }).count(), 0);
+  const reason = history.getByText('验收测试在注册输入前结束');
+  assert.equal(await reason.isVisible(), false);
+  await history.getByText('查看上次任务原因').click();
+  await reason.waitFor();
+  await history.getByText('查看上次任务原因').click();
+  await active.getByText('上次任务已通过 · 账号 #134').waitFor();
   await active.getByText('3/3 项通过').waitFor();
   await active.getByText('占用', { exact: true }).waitFor();
   assert.deepEqual(await active.locator('.ios-phase-result').allTextContents(), ['33 步', '10 步', '22 步']);
@@ -125,9 +138,15 @@ try {
   });
   await devices.getByRole('alert').filter({ hasText: '占用情况读取失败' }).waitFor();
   assert.equal(await active.locator('.ios-occupancy').count(), 0);
-  await active.getByText('受阻 · 设备连接中断').waitFor();
+  await active.getByText('上次任务受阻 · 账号 #134').waitFor();
+  await active.getByText('查看上次任务原因').click();
+  await active.getByText('设备连接中断', { exact: true }).waitFor();
   await active.getByText('1/3 项通过').waitFor();
   assert.equal(await devices.locator('button,select').count(), 0);
+  await page.evaluate(() => { window.inventoryFixture.devices[1].productType = 'iPhone99,1'; });
+  await devices.getByText('iPhone99,1 · 001E').waitFor();
+  await page.evaluate(() => { window.inventoryFixture.devices[1].productType = null; });
+  await devices.getByText('iPhone · 001E').waitFor();
   await page.locator('.rail-link[aria-label="邮箱账号"]').click();
   await page.getByRole('row').filter({ hasText: 'fixture@example.test' }).getByRole('button', { name: '启动', exact: true }).click();
   await page.getByRole('menuitem', { name:'iOS 启动', exact:true }).click();

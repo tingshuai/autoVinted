@@ -39,6 +39,8 @@ This transport is for one authorized operator sharing a single business database
 
 ## Server setup
 
+Apply [migration 013](migrations/013_email_import_device.sql) to the business database before deploying the desktop import-scope filter. New clients record the importing desktop UUID on each new batch. Old clients can still insert batches with unknown provenance. Backfill a historical batch only from a verified import record for the originating desktop.
+
 The bit/iOS branch requires [account routes](migrations/006_account_routes.sql) followed by [iOS job and network-pair guards](migrations/007_ios_jobs.sql), applied with the migration role in order. Review historical route counts and keep ambiguous rows marked `review` until ownership can be verified. Reapply restricted business-role DML grants for `desktop_ios_jobs` and `desktop_ios_import_exclusions`. The desktop checks all route and job guards after login. The GB `ios_fixed_pair_key` must identify the already saved and verified network pair; do not put a refresh URL or SOCKS5 credential in source or release notes. These migrations were applied to the production business database on 2026-12-28 after a verified custom-format backup and scratch-restore preflight.
 
 Before enabling the first Windows self-update feed, apply [the pending queue migration](migrations/005_update_pending_queue.sql) to the business database and reapply the business table grants below. The client saves each device's pending account IDs by country, verifies them before restarting, then restores them after login. A queue checkpoint failure is shown in the old client and postpones installation.

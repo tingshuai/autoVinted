@@ -19,7 +19,7 @@ import { sortRemarkEntriesNewestFirst } from './remark-order';
 import { Activity, CalendarDays, ChevronDown, CircleCheck, CircleX, FileUp, Link, Mail, RefreshCw, Settings } from 'lucide-react';
 import {
   AppShell, Badge, Button, Checkbox, CloseButton, FileButton, Group, NavLink, Notification, Paper, Switch,
-  Menu, Modal, PasswordInput, Portal, ScrollArea, Select, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip,
+  Menu, Modal, PasswordInput, Portal, ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip,
 } from '@mantine/core';
 import { DatePickerInput } from '@mantine/dates';
 
@@ -136,7 +136,7 @@ declare global {
       setShopStatus: (id:number,shopStatus:string,country?:string) => Promise<{id:number;fields:Record<string,{label:string;value:string|null}>}>;
       updateRefreshUrl: (id:number,refreshUrl:string,country?:string) => Promise<{id:number;ip_refresh_url:string|null}>;
       deleteEmailAccount: (id:number,country?:string) => Promise<{ok:boolean}>;
-      listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;registration_route:'bit'|'ios'|'review'|null;ios_device_udid:string|null;network_config_row:number|'missing'|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
+      listEmailAccounts: (country?:string) => Promise<{imports: {id:number;filename:string;imported_at:string;email_count:number;imported_here:boolean}[];emails:{id:number;email:string;import_id:number;filename:string;imported_at:string;enabled:boolean;ip_refresh_url:string|null;bitbrowser_window_id:string|null;bitbrowser_window_seq:string|null;registration_route:'bit'|'ios'|'review'|null;ios_device_udid:string|null;network_config_row:number|'missing'|null;fields: Record<string,{label:string;value:string|null}>}[]}>;
       getHistoricalNetworkRows: (ids: string[], country?:string) => Promise<Record<string, number>>;
       beginEmailImport: (id: string, country: string) => Promise<void>;
       endEmailImport: (id: string) => Promise<void>;
@@ -192,6 +192,7 @@ function LocalClients() {
 
 const fields = FIELD_DEFINITIONS;
 const emptyMailFilters = { id: '', windowNumber: '', startDate: '', endDate: '', paymentMethod: '', shopStatus: '', importId: '' };
+type MailScope = 'all' | 'local';
 const mailDatePickerProps = {
   locale: 'zh-cn',
   valueFormat: 'YYYY-MM-DD',
@@ -646,6 +647,8 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   }, [page]);
   const [mail, setMail] = useState<Awaited<ReturnType<typeof window.desktop.listEmailAccounts>>>({imports:[],emails:[]});
   const [mailFilters, setMailFilters] = useState(emptyMailFilters);
+  const [mailScope, setMailScope] = useState<MailScope>('all');
+  const [missingTaskAccount, setMissingTaskAccount] = useState('');
   const [mailDateDraft, setMailDateDraft] = useState<string | null>(null);
   const mailIdInput = useRef<HTMLInputElement>(null);
   const mailWindowNumberInput = useRef<HTMLInputElement>(null);
@@ -764,18 +767,24 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   const running = queue === 'running' || workbench.status !== 'idle' || queueCommand !== null;
   const { id: mailId, windowNumber: windowNumberFilter, startDate, endDate, paymentMethod, shopStatus, importId } = mailFilters;
   const hasMailFilters = Object.values(mailFilters).some(Boolean);
-  const paymentMethods = useMemo(() => [...new Set([...mail.emails.map(paymentMethodFor), paymentMethod].filter(Boolean))]
-    .sort((a, b) => a.localeCompare(b, 'zh-CN')), [mail.emails, paymentMethod]);
+  const localImports = useMemo(() => mail.imports.filter(batch => batch.imported_here), [mail.imports]);
+  const localImportIds = useMemo(() => new Set(localImports.map(batch => String(batch.id))), [localImports]);
+  const scopedImports = mailScope === 'local' ? localImports : mail.imports;
+  const scopedEmails = useMemo(() => mailScope === 'local'
+    ? mail.emails.filter(item => localImportIds.has(String(item.import_id)))
+    : mail.emails, [mailScope, mail.emails, localImportIds]);
+  const paymentMethods = useMemo(() => [...new Set([...scopedEmails.map(paymentMethodFor), paymentMethod].filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b, 'zh-CN')), [scopedEmails, paymentMethod]);
   const shopStatuses = useMemo(() => [...new Set([
-    ...Object.keys(shopStatusColors), ...mail.emails.map(shopStatusFor), shopStatus,
-  ].filter(Boolean))], [mail.emails, shopStatus]);
+    ...Object.keys(shopStatusColors), ...scopedEmails.map(shopStatusFor), shopStatus,
+  ].filter(Boolean))], [scopedEmails, shopStatus]);
   const selectedEmails = useMemo(() => {
     const id = mailId.trim();
     const windowNumber = windowNumberFilter.trim();
     const startTime = startDate ? new Date(`${startDate}T00:00:00`).getTime() : -Infinity;
     const end = endDate ? new Date(`${endDate}T00:00:00`) : null;
     const endTime = end ? end.setDate(end.getDate() + 1) : Infinity;
-    return mail.emails.filter(item => {
+    return scopedEmails.filter(item => {
       if (importId && String(item.import_id) !== importId) return false;
       if (id && String(item.id) !== id) return false;
       if (windowNumber && windowNumberFor(item) !== windowNumber) return false;
@@ -785,7 +794,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
       const importedAt = new Date(item.imported_at).getTime();
       return importedAt >= startTime && importedAt < endTime;
     });
-  }, [mail.emails, importId, mailId, windowNumberFilter, startDate, endDate, paymentMethod, shopStatus]);
+  }, [scopedEmails, importId, mailId, windowNumberFilter, startDate, endDate, paymentMethod, shopStatus]);
   const mailPageCount = Math.max(1, Math.ceil(selectedEmails.length / 20));
   const mailPage = Math.min(requestedMailPage, mailPageCount);
   if (requestedMailPage > mailPageCount) setMailPage(mailPageCount);
@@ -832,9 +841,39 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   const canSelect = (item: (typeof mail.emails)[number]) => eligibleForQueue(item) && !queuedIds.has(String(item.id));
   const selectableIds = visibleEmails.filter(canSelect).map(item=>String(item.id));
   const selectedCount = selectableIds.filter(id=>checkedAccounts.includes(id)).length;
-  const selectedForQueue = mail.emails.filter(item=>checkedAccounts.includes(String(item.id)) && canSelect(item)).map(item=>String(item.id));
+  const selectedForQueue = scopedEmails.filter(item=>checkedAccounts.includes(String(item.id)) && canSelect(item)).map(item=>String(item.id));
+
+  function changeMailScope(scope: MailScope) {
+    setMissingTaskAccount('');
+    setMailScope(scope);
+    setMailPage(1);
+    if (scope === 'local') {
+      if (importId && !localImportIds.has(importId)) setMailFilters(filters => ({ ...filters, importId: '' }));
+      const localIds = new Set(mail.emails.filter(item => localImportIds.has(String(item.import_id))).map(item => String(item.id)));
+      setCheckedAccounts(current => current.filter(id => localIds.has(id)));
+    }
+  }
+
+  // A task from another desktop may have arrived since this country's list was read.
+  useEffect(() => {
+    if (!missingTaskAccount || page !== 'mail' || mailId !== missingTaskAccount) return;
+    let active = true;
+    void window.desktop.listEmailAccounts(country).then(fresh => {
+      if (!active) return;
+      setMail(fresh);
+      setDbStatus('已连接');
+      const target = fresh.emails.find(item => String(item.id) === missingTaskAccount);
+      if (target && !fresh.imports.some(batch => batch.imported_here && String(batch.id) === String(target.import_id))) {
+        setMailScope('all');
+      }
+      if (!target) setNotice('当前国家找不到这个邮箱账号。');
+    }).catch(() => { if (active) setNotice('无法读取目标邮箱账号，请刷新重试。'); })
+      .finally(() => { if (active) setMissingTaskAccount(''); });
+    return () => { active = false; };
+  }, [country, missingTaskAccount, mailId, page]);
 
   function updateMailFilters(changes: Partial<typeof emptyMailFilters>) {
+    setMissingTaskAccount('');
     setMailFilters(filters => ({ ...filters, ...changes }));
     setMailPage(1);
   }
@@ -842,6 +881,9 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   function showEmailAccount(id: Row['row']) {
     setMailDateDraft(null);
     updateMailFilters({ ...emptyMailFilters, id: String(id) });
+    const target = mail.emails.find(item => String(item.id) === String(id));
+    if (!target) setMissingTaskAccount(String(id));
+    else if (mailScope === 'local' && !localImportIds.has(String(target.import_id))) setMailScope('all');
     setPage('mail');
   }
 
@@ -998,7 +1040,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
               {Object.keys(rowActions).length > 0 && <Text role="status" c="dimmed">{Object.keys(rowActions).length} 个账号任务正在执行或排队。</Text>}
             </div>
             <Group gap="md" align="end">
-              <Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{mail.emails.length}</b></Text><Text><span>导入批次</span> <b>{mail.imports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group>
+              <Group className="mail-stats" gap="md"><Text><span>邮箱总数</span> <b>{scopedEmails.length}</b></Text><Text><span>导入批次</span> <b>{scopedImports.length}</b></Text><Text><span>数据库</span> <b>{dbStatus === '已连接' ? 1 : 0}</b></Text></Group>
               <Button variant="default" onClick={() => setSchemaHelpOpen(true)}>查看完整 JSON 映射</Button>
               <FileButton accept={emailImportExtensions} resetRef={importPickerReset} onChange={file => {
                 if (file) void importEmail([file]);
@@ -1019,6 +1061,8 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
             <Text mt="sm">切换文件下拉选项会筛选对应文件的邮箱；选择“全部”会显示所有文件中的邮箱。示例邮箱、密码和 2FA 均为占位内容。</Text>
           </Modal>
           <Group className="mail-filter-bar" gap="xs" role="group" aria-label="邮箱账号筛选和操作">
+            <SegmentedControl<MailScope> aria-label="账号导入范围" value={mailScope} onChange={changeMailScope}
+              className="mail-scope" data={[{ value: 'all', label: '全部' }, { value: 'local', label: '本机' }]} />
             <TextInput className="mail-id-filter" ref={mailIdInput} aria-label="邮箱账号 ID" placeholder="输入完整 ID" inputMode="numeric" value={mailId}
               onChange={event => updateMailFilters({ id: event.currentTarget.value })}
               rightSection={mailId && <CloseButton aria-label="清除邮箱账号 ID" onClick={() => {
@@ -1061,7 +1105,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
               renderOption={({ option }) => <span className="import-file-label" title={option.label}>{option.label}</span>}
               value={importId} clearable={Boolean(importId)} clearButtonProps={{ 'aria-label': '清除来源文件筛选', 'aria-hidden': false, tabIndex: 0 }}
               onChange={value => updateMailFilters({ importId: value ?? '' })}
-              data={[{ value: '', label: '全部来源文件' }, ...mail.imports.map(item => ({
+              data={[{ value: '', label: '全部来源文件' }, ...scopedImports.map(item => ({
                 value: String(item.id), label: `${item.filename} · ${item.email_count} 个账号`,
               }))]} />
             <Group className="mail-filter-actions" gap="xs">
@@ -1133,7 +1177,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
               </Menu.Dropdown>
             </Menu> : <Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || classifyRegistrationRetry(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'launch'} onClick={()=>void runRowAction(item.id, 'launch', () => startAccount(item), true)}>启动</Button>}
             {allowsBit(item) && <><Button variant="default" size="sm" disabled={!!rowActions[item.id] || (!canUseNetwork(item.id) && !mustFinishUnregisteredCleanup(item)) || !item.bitbrowser_window_id?.trim()} loading={rowActions[item.id] === 'open'} onClick={()=>void runRowAction(item.id, 'open', () => openAccountWindow(item))}>打开</Button><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || !item.bitbrowser_window_id || !canAutomaticallyStartRegistration(item.fields)} loading={rowActions[item.id] === 'registration'} onClick={()=>void runRowAction(item.id, 'registration', () => startRegistration(item), true)}>邮箱注册</Button><Button variant="default" size="sm" title={rowActions[item.id] ? '本账号正在执行任务，结束后恢复操作；其他账号可正常操作' : country !== 'GB' ? '该国家尚未配置申诉流程' : !item.bitbrowser_window_id ? '尚未绑定窗口' : item.fields?.shop_status?.value !== '已封禁' ? '仅已封禁账号可申诉' : '提交申诉或恢复核对已有回执'} disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || country !== 'GB' || !item.bitbrowser_window_id?.trim() || item.fields?.shop_status?.value !== '已封禁'} loading={rowActions[item.id] === 'appeal'} onClick={() => void runRowAction(item.id, 'appeal', () => window.desktop.startAppeal(item.id,country), true)}>申诉</Button></>}</> : item.registration_route === 'ios' ? canContinueIosEmailVerification(item) ? <Button size="sm" variant="default" disabled={!!rowActions[item.id] || country !== 'GB'} loading={rowActions[item.id] === 'ios-email-verification'} onClick={() => void runRowAction(item.id, 'ios-email-verification', () => window.desktop.continueIosEmailVerification(Number(item.id),country), true)}>继续邮箱验证</Button> : <Button size="sm" variant="default" disabled={!!rowActions[item.id] || country !== 'GB' || classifyRegistrationRetry(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'ios-launch'} onClick={() => void runRowAction(item.id, 'ios-launch', () => window.desktop.startIosAccount(Number(item.id), country), true)}>启动</Button> : <span>路线待核实</span>}<Switch className="mail-enabled-switch" aria-label={`${item.email} 启用`} onLabel="启用" offLabel="停用" checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled,country);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id,country);const fresh=await window.desktop.listEmailAccounts(country);setMail(fresh);setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>;
-          })}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+9} className="empty">{dbStatus === '连接中' ? '正在读取邮箱账号…' : dbStatus === '连接失败' ? '无法读取邮箱账号。' : hasMailFilters ? '没有符合筛选条件的邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">{hasMailFilters ? '匹配账号' : '邮箱总数'} {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
+          })}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+9} className="empty">{dbStatus === '连接中' ? '正在读取邮箱账号…' : dbStatus === '连接失败' ? '无法读取邮箱账号。' : mailScope === 'local' && !scopedEmails.length ? '当前国家暂无本机导入的邮箱账号。' : hasMailFilters ? '没有符合筛选条件的邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">{hasMailFilters ? '匹配账号' : '邮箱总数'} {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
         </> : <>
 
         <div className="workbench-header">

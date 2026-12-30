@@ -86,6 +86,7 @@ function publishWorkbench(country: string) {
 }
 const openingApi = new BitBrowserApi();
 let deviceId = LEGACY_DEVICE_ID;
+let importDeviceId: string;
 const iosInstanceId = randomUUID();
 function assertDeviceOwner(owner: unknown, windowId?: unknown) {
   if (windowId && owner !== deviceId) throw new Error('该账号的比特浏览器窗口绑定在另一台设备，不能在本机操作');
@@ -425,6 +426,7 @@ async function initializeDatabase() {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(631292701)');
   await client.query(`CREATE TABLE IF NOT EXISTS email_imports (id BIGSERIAL PRIMARY KEY, filename TEXT NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now(), email_count INTEGER NOT NULL DEFAULT 0)`);
+  await client.query('ALTER TABLE email_imports ADD COLUMN IF NOT EXISTS import_device_id UUID');
   await client.query(`CREATE TABLE IF NOT EXISTS email_accounts (id BIGSERIAL PRIMARY KEY, import_id BIGINT NOT NULL REFERENCES email_imports(id) ON DELETE CASCADE, email TEXT NOT NULL, UNIQUE(import_id,email))`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS fields JSONB`);
   await client.query(`ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE`);
@@ -1097,7 +1099,8 @@ app.whenReady().then(async () => {
   process.env.AUTOVINTED_APP_DATA = app.getPath('userData');
   if (app.isPackaged) process.env.VINTED_SCENARIO_SCREENSHOT_DIR ??= path.join(recorderDirectory, 'scenarios');
   process.env.AUTOVINTED_CLIENTS_CONFIG = path.join(app.getPath('userData'), 'windows-clients.json');
-  if (remoteDatabase) deviceId = await deviceIdForUserData(app.getPath('userData'));
+  importDeviceId = await deviceIdForUserData(app.getPath('userData'));
+  if (remoteDatabase) deviceId = importDeviceId;
   mainWindow = new BrowserWindow({ title: app.isPackaged ? 'AutoVinted' : 'AutoVinted Local', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
     icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
     webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
@@ -1609,13 +1612,15 @@ countryHandler('network-pairs:set-enabled', async (country, pairId: string, enab
 countryHandler('network-availability:get', networkAvailability);
 countryHandler('email-accounts:list', async country => {
   await ensureDatabase();
-  const result = await database.query('SELECT id, filename, imported_at, email_count FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC', [country]);
   const pairs = await getNetworkPairs(database, country);
   const configRows = new Map<string, number>();
   pairs.forEach((pair, index) => {
     if (isCompletePair(pair)) configRows.set(networkPairKey(pair), index + 1);
   });
   const emails = await database.query(`SELECT e.id, e.email, e.import_id, COALESCE(e.fields, '{}'::jsonb) || jsonb_build_object('country', jsonb_build_object('label', '国家', 'value', e.country_code)) AS fields, e.enabled, e.ip_refresh_url, e.bitbrowser_window_id, e.bitbrowser_window_seq, e.registration_route, e.ios_device_udid, e.registration_network_pair_key, i.filename, i.imported_at FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id) WHERE e.country_code=$1 ORDER BY i.imported_at DESC, e.id`, [country]);
+  const result = await database.query(`SELECT id, filename, imported_at, email_count,
+    COALESCE(import_device_id=$2::uuid, false) AS imported_here
+    FROM email_imports WHERE country_code=$1 ORDER BY imported_at DESC, id DESC`, [country, importDeviceId]);
   return { imports: result.rows, emails: emails.rows.map(({ registration_network_pair_key: key, ...email }) => ({
     ...email, network_config_row: key ? configRows.get(key) ?? 'missing' : null,
   })) };
@@ -1733,11 +1738,13 @@ async function importEmailFile(event: Electron.IpcMainInvokeEvent, country: stri
     report('done', '格式校验与国家查重通过');
     try {
       advance('archive');
-      result.importId = await archiveNewEmails(client, country, path.basename(filename), source.source, plan.accounts);
+      result.importId = await archiveNewEmails(client, country, path.basename(filename), source.source, plan.accounts, importDeviceId);
       result.imported = plan.accounts.length;
       report('done', `已保存原文件和 ${result.imported} 个新增邮箱，跳过 ${result.skipped} 条重复记录`);
       advance('readback');
-      await verifyArchivedEmails(client, country, [...source.unique.keys()], result.importId, source.source, result.imported);
+      await verifyArchivedEmails(client, country, [...source.unique.keys()], {
+        id: result.importId, source: source.source, count: result.imported, deviceId: importDeviceId,
+      });
       report('done', `线上已读回 ${source.unique.size} 个邮箱和原始文件`);
       return result;
     } catch (error) {

@@ -74,5 +74,18 @@ test('online readback fails if a target mailbox is missing or archived bytes dif
   await assert.rejects(verifyArchivedEmails({query:async()=>({rows:[]})},'GB',[email]),/不完整/);
   const client={query:async sql=>({rows:sql.includes('source_contents')
     ?[{source_contents:Buffer.from('wrong'),email_count:1,account_count:1}]:[{email}]})};
-  await assert.rejects(verifyArchivedEmails(client,'GB',[email],1,Buffer.from('original'),1),/不一致/);
+  await assert.rejects(verifyArchivedEmails(client,'GB',[email],{
+    id:1,source:Buffer.from('original'),count:1,deviceId:'3b72dede-a425-4a90-bb0b-f7067bfd3286',
+  }),/不一致/);
+});
+
+test('a new batch must read back with its originating device', async () => {
+  const expected = { id: 1, source: Buffer.from('fixture'), count: 1, deviceId: '3b72dede-a425-4a90-bb0b-f7067bfd3286' };
+  for (const deviceId of [null, '0fcb9c8f-19a3-4321-8345-509ea0a7e561', expected.deviceId]) {
+    const client = { query: async sql => ({ rows: sql.includes('source_contents')
+      ? [{ source_contents: expected.source, email_count: 1, account_count: 1, import_device_id: deviceId }] : [{ email }] }) };
+    const readback = verifyArchivedEmails(client, 'GB', [email], expected);
+    if (deviceId === expected.deviceId) await readback;
+    else await assert.rejects(readback, /不一致/);
+  }
 });

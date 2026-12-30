@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Smartphone, X } from 'lucide-react';
+import { Check, History, Smartphone, X } from 'lucide-react';
 import type { IosDeviceInventory } from '../src-electron/ios-devices';
 
 export function useIosDevices(enabled: boolean) {
@@ -42,24 +42,32 @@ const phases = [
 const statusNames: Record<string, string> = {
   passed: '已通过', running: '执行中', failed: '失败', blocked: '受阻', interrupted: '已中断',
 };
+const modelNames: Record<string, string> = {
+  'iPhone12,1': 'iPhone 11',
+  'iPhone13,2': 'iPhone 12',
+};
 
 function DeviceTask({ task }: { task: Task }) {
   const { job, runs } = task;
   const running = job.status === 'running';
   const visiblePhases:readonly (readonly [string,string])[]=job.kind==='email-verification'
     ? [['email-verification','邮箱验证']] : phases;
-  const passed = visiblePhases.filter(([id]) => runs[id]?.run.status === 'passed').length;
-  return <section className="ios-device-task" aria-label="设备任务">
+  const passed = visiblePhases.filter(([id]) => runs[id]?.run?.status === 'passed').length;
+  const hasReceipt = visiblePhases.some(([id]) => runs[id]?.run?.status);
+  const heading = running ? '当前任务' : `上次任务${statusNames[job.status] ?? job.status}`;
+  return <section className="ios-device-task" data-history={!running} aria-label={heading}>
     <div className="ios-task-heading">
-      <strong>{running ? '当前任务' : '最近任务'} · 账号 #{job.account_id}{job.kind==='email-verification'?' · 邮箱验证恢复':''}</strong>
-      <span className={passed === visiblePhases.length ? 'ios-all-passed' : undefined}>{passed}/{visiblePhases.length} 项通过</span>
+      <strong>{!running && <History size={14} aria-hidden="true" />}{heading} · 账号 #{job.account_id}{job.kind==='email-verification'?' · 邮箱验证恢复':''}</strong>
+      <span className={passed === visiblePhases.length ? 'ios-all-passed' : undefined}>
+        {running || hasReceipt ? `${passed}/${visiblePhases.length} 项通过` : '本机无阶段回执'}
+      </span>
     </div>
     {job.network_pair_row && <div>网络配置 · 第 {job.network_pair_row} 行</div>}
     {job.network_pair_row===null && <div>原网络配置已移除</div>}
     {job.network_state && job.network_state!=='released' && <div>{job.network_state==='blocked'?'网络收尾受阻，配置继续占用':job.network_state==='releasing'?'等待保留期及手机代理断开':'网络配置占用中'}</div>}
     <ol className="ios-task-phases">{visiblePhases.map(([id, name]) => {
       const receipt = runs[id];
-      const status = receipt?.run.status ?? (running && job.phase === id ? 'running' : 'pending');
+      const status = receipt?.run?.status ?? (running && job.phase === id ? 'running' : 'pending');
       const failed = ['failed', 'blocked', 'interrupted'].includes(status);
       const label = statusNames[status] ?? (status === 'pending' ? (running ? '待执行' : '无回执') : status);
       return <li key={id} data-status={status}>
@@ -68,12 +76,13 @@ function DeviceTask({ task }: { task: Task }) {
         </span>
         <span>{name}</span>
         <span className="ios-phase-result">{status !== 'passed' && label}
-          {receipt && <>{status !== 'passed' && ' · '}{receipt.steps.length} 步</>}</span>
+          {receipt?.run?.status && <>{status !== 'passed' && ' · '}{receipt.steps.length} 步</>}</span>
       </li>;
     })}</ol>
-    {!running && job.status !== 'passed' && <p className="ios-inspection-error">
-      {statusNames[job.status] ?? job.status}{job.detail && ` · ${job.detail}`}
-    </p>}
+    {!running && job.status !== 'passed' && job.detail && <details key={job.id} className="ios-task-detail">
+      <summary>查看上次任务原因</summary>
+      <p>{job.detail}</p>
+    </details>}
   </section>;
 }
 
@@ -111,15 +120,16 @@ export function IosDevices({ inventory, country }: { inventory?: IosDeviceInvent
     {inventory?.status === 'ok' && <ul className="ios-device-list">
       {inventory.devices.map(device => {
         const result = tasks[device.udid];
+        const model = modelNames[device.productType ?? ''] || device.productType || device.name || 'iOS 设备';
         return <li key={device.udid} className="ios-device-card">
           <div className="ios-device-heading">
             <Smartphone size={20} aria-hidden="true" />
-            <strong>{device.name || device.productType || 'iOS 设备'} · {device.udid.slice(-4).toUpperCase()}</strong>
+            <strong title={device.name}>{model} · {device.udid.slice(-4).toUpperCase()}</strong>
             {typeof device.occupied === 'boolean' && <span className="ios-occupancy" data-busy={device.occupied}>
               {device.occupied ? '占用' : '空闲'}
             </span>}
           </div>
-          <div>{device.osVersion ? `iOS ${device.osVersion}` : '系统版本未读出'}</div>
+          <div className="ios-device-connection"><span>USB 已连接</span> · {device.osVersion ? `iOS ${device.osVersion}` : '系统版本未读出'}</div>
           <div className="ios-device-id"><span>UDID</span> <code>{device.udid}</code></div>
           {result?.task && <DeviceTask task={result.task} />}
           {result?.error && <p role="alert" className="ios-inspection-error">任务读取失败 · {result.error}</p>}
