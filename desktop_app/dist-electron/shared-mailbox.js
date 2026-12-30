@@ -4,11 +4,13 @@ export class SharedXinlanMailbox {
     request;
     wait;
     timeoutMs;
+    syncTimeoutMs;
     tasks = new Map();
-    constructor(request, wait = (ms) => new Promise(resolve => setTimeout(resolve, ms)), timeoutMs = 300000) {
+    constructor(request, wait = (ms) => new Promise(resolve => setTimeout(resolve, ms)), timeoutMs = 20 * 60000, syncTimeoutMs = 2 * 60000) {
         this.request = request;
         this.wait = wait;
         this.timeoutMs = timeoutMs;
+        this.syncTimeoutMs = syncTimeoutMs;
     }
     async observeRequest(payload, checkPage, deadline = Date.now() + this.timeoutMs) {
         await checkPage?.();
@@ -17,7 +19,7 @@ export class SharedXinlanMailbox {
         while (!settled) {
             await Promise.race([pending.then(() => { }, () => { }), this.wait(1000)]);
             await checkPage?.();
-            if (Date.now() >= deadline)
+            if (!settled && Date.now() >= deadline)
                 throw new Error('共享心蓝服务响应超时');
         }
         return pending;
@@ -48,19 +50,16 @@ export class SharedXinlanMailbox {
         if (!Number.isFinite(verification.requestedAfter))
             throw new Error('缺少本次验证码请求时间');
         const deadline = Date.now() + this.timeoutMs;
-        let lastReason = '';
-        while (Date.now() < deadline) {
+        const syncDeadline = deadline + this.syncTimeoutMs;
+        let syncing = false;
+        while (Date.now() < syncDeadline) {
+            if (Date.now() >= deadline)
+                syncing = true;
             // Keep observing the bound page while the one remote operation is in flight.
             // Stopping observation never sends another vendor request.
-            let result;
-            try {
-                result = await this.observeRequest({ operation: 'code', taskId: id, requestedAfter: verification.requestedAfter }, verification.checkPage, deadline);
-            }
-            catch (error) {
-                if (lastReason && error instanceof Error && error.message === '共享心蓝服务响应超时')
-                    throw new Error(`${error.message}：${lastReason}`);
-                throw error;
-            }
+            // An incomplete sync or uncertain transport must not authorize a site resend.
+            const result = await this.observeRequest({ operation: 'code', taskId: id, requestedAfter: verification.requestedAfter,
+                ...(syncing ? { sync: true } : {}) }, verification.checkPage, syncDeadline);
             if (result?.status === 'received') {
                 const receipt = result.receipt;
                 const sender = 'no-reply@' + new URL(verification.platformUrl ?? 'https://www.vinted.co.uk/').hostname.replace(/^www\./, '');
@@ -73,12 +72,13 @@ export class SharedXinlanMailbox {
                 await verification.onReceipt?.(receipt);
                 return receipt.code;
             }
+            if (syncing && result?.status === 'empty') {
+                throw new Error(`本次共享心蓝取码超时，同步一次并复查后仍未收到本轮验证码${result.reason ? '：' + result.reason : ''}`);
+            }
             if (result?.status !== 'pending')
                 throw new Error('共享心蓝返回了无效取码状态');
-            if (typeof result.reason === 'string')
-                lastReason = result.reason;
             await this.wait(3000);
         }
-        throw new Error(`本次共享心蓝取码超时${lastReason ? '：' + lastReason : ''}`);
+        throw new Error('共享心蓝同步复查未完成，保留原任务，停止重发');
     }
 }

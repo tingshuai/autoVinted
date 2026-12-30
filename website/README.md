@@ -1,24 +1,12 @@
-# AutoVinted 下载站
+# AutoVinted 官网
 
-AutoVinted-bit 通过线上数据服务保存桌面业务数据。安装后须使用已授权的线上账号登录，安装包不包含数据库凭据。官网、安装包下载和业务 API 使用标准 HTTPS 443 端口；HTTP 官网及下载请求跳转至 HTTPS。
+官网提供同一个 Windows x64 桌面端，包含比特浏览器与 iOS 真机路线。产品展示使用 AutoVinted；兼容既有更新渠道，安装文件继续使用 AutoVinted-bit 名称。iOS 不是待推出的独立安装包，目前列出的设备组合为 iPhone 11 / iOS 18.5、iPhone 12 / iOS 16.6；其他型号和系统需先验证。
 
-静态站点入口为 `index.html`。从站点根目录预览页面和下载链接。工作台示意只使用虚构数据。
+两个下载按钮固定指向 `/downloads/AutoVinted-bit-Setup.exe`。发布时同步更新两处版本及实际大小、版本化安装包、blockmap 和 `downloads/updates/latest.yml`，保留旧更新文件。安装版和公网下载核验通过后，原子切换 `current`，核实 HTTPS、摘要、206 分段响应和 `Cache-Control: no-store`。
 
-AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windows 上的比特浏览器环境。iOS 版计划推出，发布前只展示版本信息。后续发布各平台版本时单独配置对应下载入口。
+页面、样式和 `assets/` 应同步发布；桌面及手机布局均须检查，正文和辅助文字至少 13px。导入 TXT 只包含格式校验、国家查重、线上存档和应用读回；心蓝连接与取码是独立流程。
 
-## 准备分发目录
-
-支持一键更新的 Windows 版本从同一份已验收构建生成官网下载文件和应用更新目录。运行 `desktop_app` 的 `npm run stage:update -- <构建输出> <新目录>`，将生成的 `downloads/` 随站点发布。更新清单设为禁用缓存，保留已发布的版本化安装包供正在下载的客户端继续使用。先在隔离候选源完成实际安装升级，正式切换后分别从官网固定地址和应用的 HTTPS 更新地址核实版本和文件摘要。首次引入更新器时，现有用户从官网下载覆盖安装一次。
-
-将本目录的 `index.html`、`styles.css` 和 `assets/` 放入分发目录。在同一目录下创建 `downloads/`，放入以下安装包。页面的两个下载按钮始终指向固定地址 `/downloads/AutoVinted-bit-Setup.exe`。
-
-| 文件名 | 平台 | 字节数 |
-| --- | --- | ---: |
-| `AutoVinted-bit-Setup.exe` | Windows x64 | 326031229 |
-
-当前正式发布的 AutoVinted-bit v0.1.11 使用 `D:/CodexData/CodexDownloads/autovinted-release-0.1.11-20261230/stage/downloads/AutoVinted-bit-Setup.exe`。该文件的 SHA-256 为 `10e13b89705cabd36c42733ae38fb75734ac057166841c27cc31893e066fade3`。完整发布及实装证据见 [v0.1.11 发布记录](../docs/desktop/release-0.1.11.md)。
-
-更换安装包时，保持上述下载地址不变。在新发布目录中放入新版安装包，命名为 `downloads/AutoVinted-bit-Setup.exe`，核对 SHA-256 后切换 `current`。同时更新 `index.html` 中两处版本和大小，安装指南中的文件名保持固定。切换后从公开地址实测文件大小、哈希及分段下载。下载响应配置 `Cache-Control: no-store`，避免固定地址被浏览器或中间缓存留存旧版。若改用独立下载服务，也应保持一个稳定的 HTTPS 下载地址并设置相同的缓存策略。
+当前发布见 [v0.1.12 发布记录](../docs/desktop/release-0.1.12.md)。 当前安装包为 326035219 字节，SHA-256 `96cd8e5e3c68e6c1e08b6bd8459f48636f177aa1dd5744d661510701fcb66193`；官网已切换至 `/var/www/autovinted/releases/20261230-v0.1.12-96cd8e5e3c68`。
 
 ## 配套软件
 

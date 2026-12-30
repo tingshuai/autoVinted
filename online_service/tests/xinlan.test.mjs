@@ -40,11 +40,12 @@ function fixture() {
     if (action === 'accountList') return {code:0,data:{total:mailboxes.size+(state.incomplete ? 1 : 0),value:parameters.page === '1' ? [...mailboxes].map(email => ({email})) : []}};
     if (action === 'accountSet') { mailboxes.add(parameters.email); if (state.failWrite) throw new XinlanError(503,'lost write response','XINLAN_TRANSPORT'); return {code:0}; }
     if (action === 'checkMail') {
-      const task=[...store.tasks.values()][0];
+      const task=[...store.tasks.values()].findLast(t=>createXinlanVault(key).open(t.state_secret).requestedAfter===Number(parameters.sent));
       assert.equal(createXinlanVault(key).open(task.state_secret).inflight,true,'dispatch marker committed before request');
       if (state.failCheck) throw new XinlanError(503,'lost mail response','XINLAN_TRANSPORT');
     }
-    if (action === 'checkMail' || action === 'getResult') return state.responses.shift() ?? {code:7};
+    if (action === state.failSyncAction) throw new XinlanError(503,'lost sync response','XINLAN_TRANSPORT');
+    if (['checkMail','getResult','mailReceive','mailFind'].includes(action)) return state.responses.shift() ?? {code:7};
     throw new Error('Unexpected action '+action);
   };
   const service=createXinlanService({store,api,businessPool,encryptionKey:key,now:()=>now});
@@ -53,6 +54,32 @@ function fixture() {
 const connect=f => f.service.saveProfile({uid:'123456789',sign:'synthetic-api-key',clientTimezone:'Asia/Shanghai'});
 const prepare=f => f.service.prepare('user-a',{requestId:randomUUID(),accountId:17,countryCode:'GB'});
 const mail=(stamp,overrides={}) => ({code:0,data:{time:stamp,result:'test@example.com||no-reply@vinted.co.uk||test@example.com||2026-12-29 08:00:02||Verify your email address||Use this code to verify your email address on Vinted: 456789This code expires',...overrides}});
+
+test('polling supports 20 minutes and a resend retains enough of the fixed context lifetime',async()=>{
+  const f=fixture();await connect(f);const first=await prepare(f),since=f.now();
+  for(let elapsed=0;elapsed<20*60_000;elapsed+=120000){
+    assert.equal((await f.service.code('user-a',first.id,{requestedAfter:since})).status,'pending');
+    f.advance(120000);
+  }
+  f.state.responses=[{code:0},{code:7}];
+  const body={requestedAfter:since,sync:true};
+  await f.service.code('user-a',first.id,body);assert.equal((await f.service.code('user-a',first.id,body)).status,'empty');
+  const second=await f.service.prepare('user-a',{requestId:randomUUID(),accountId:17,countryCode:'GB',previousTaskId:first.id});
+  assert.equal(second.profileId,first.profileId);
+  const expiry=Date.parse((await f.store.task(second.id)).expires_at);
+  assert.ok(expiry-f.now()>=22*60_000);
+  assert.equal(expiry,Date.parse((await f.store.task(first.id)).expires_at));
+  const secondSince=f.now();f.advance(17*60_000);f.state.responses=[mail(f.now())];
+  assert.equal((await f.service.code('user-a',second.id,{requestedAfter:secondSince})).status,'received');
+});
+
+test('offline sync stops before searching instead of allowing a resend',async()=>{
+  const f=fixture();await connect(f);const task=await prepare(f),body={requestedAfter:f.now(),sync:true};
+  f.advance(20*60_000);f.state.responses=[{code:4}];
+  await assert.rejects(f.service.code('user-a',task.id,body),err=>err.code==='XINLAN_OFFLINE');
+  assert.equal((await f.store.task(task.id)).status,'failed');
+  assert.equal(f.calls.filter(c=>c.action==='mailFind').length,0);
+});
 
 test('profiles share state without exposing authorization, and metadata alone is not online proof',async()=>{
   const f=fixture(); f.state.region='hongkong';
@@ -152,7 +179,7 @@ test('resend preparation preserves the original profile even after disablement a
   assert.deepEqual(await f.service.prepare('user-a',body),second);
   await assert.rejects(f.service.prepare('user-a',{...body,previousTaskId:null}),/其他取码上下文/);
   const initial=await prepare(f);assert.notEqual(initial.profileId,first.profileId,'new jobs obey disablement');
-  f.advance(15*60_000);
+  f.advance(60*60_000);
   await assert.rejects(f.service.prepare('user-a',{...body,requestId:randomUUID()}),/上下文已过期/);
 });
 
@@ -217,4 +244,80 @@ test('official receive/search transport preserves the 45-second budget and never
     await assert.rejects(callXinlan('mainland',{uid:'123',sign:'synthetic-key'},'checkMail'),error=>error.code==='XINLAN_TRANSPORT'&&!error.message.includes('synthetic-key'));
     assert.equal(calls,7,'one failed dispatch must not produce a hidden fallback request');
   }finally{globalThis.fetch=originalFetch;AbortSignal.timeout=originalTimeout;}
+});
+
+test('fallback sync follows original async IDs across restart, then strictly searches without another site request',async()=>{
+  const f=fixture();await connect(f);const task=await prepare(f),since=f.now();
+  f.state.responses=[{code:5,msg:'original-check'}, {code:7}, {code:5,msg:'sync-job'}, {code:5}, {code:0}, {code:5,msg:'search-job'},mail(since+18*60_000)];
+  await f.service.code('user-a',task.id,{requestedAfter:since});
+  f.advance(20*60_000);
+  const body={requestedAfter:since,sync:true};
+  await f.service.code('user-a',task.id,body); // finish original check before syncing
+  await f.service.code('user-a',task.id,body); // dispatch one receive
+  const restarted=createXinlanService({store:f.store,encryptionKey:f.key,now:f.now,
+    api:async(region,auth,action,parameters)=>{
+      f.calls.push({action,parameters});return f.state.responses.shift();
+    }});
+  for(let n=0;n<3;n++){f.advance(3000);await restarted.code('user-a',task.id,body);}
+  f.advance(3000);
+  const result=await restarted.code('user-a',task.id,body);
+  assert.equal(result.status,'received');assert.equal(result.receipt.code,'456789');
+  assert.deepEqual(f.calls.filter(c=>['checkMail','getResult','mailReceive','mailFind'].includes(c.action)).map(c=>[c.action,c.parameters.id]),
+    [['checkMail',undefined],['getResult','original-check'],['mailReceive',undefined],['getResult','sync-job'],['getResult','sync-job'],['mailFind',undefined],['getResult','search-job']]);
+  const search=f.calls.find(c=>c.action==='mailFind');
+  assert.equal(search.parameters.sent,String(since));assert.equal(search.parameters.exmode,'1');
+  assert.equal(search.parameters.email,'test@example.com');assert.equal(search.parameters.from,'no-reply@vinted.co.uk');
+  assert.equal((await restarted.code('user-a',task.id,body)).status,'received');
+  assert.equal(f.calls.filter(c=>c.action==='mailReceive').length,1);
+});
+
+test('empty sync is durable and concurrent retries cannot dispatch another receive or search',async()=>{
+  const f=fixture();await connect(f);const task=await prepare(f),since=f.now();
+  f.advance(20*60_000);f.state.responses=[{code:0},{code:7}];
+  const body={requestedAfter:since,sync:true};
+  await f.service.code('user-a',task.id,body);
+  const results=await Promise.all([f.service.code('user-a',task.id,body),f.service.code('user-a',task.id,body)]);
+  assert.ok(results.every(r=>r.status==='empty'));
+  assert.equal(f.calls.filter(c=>c.action==='mailReceive').length,1);
+  assert.equal(f.calls.filter(c=>c.action==='mailFind').length,1);
+  assert.equal((await f.service.code('user-a',task.id,{requestedAfter:since})).status,'empty');
+  const state=createXinlanVault(f.key).open((await f.store.task(task.id)).state_secret);
+  assert.equal(state.syncStage,'complete');assert.ok(state.syncStartedAt&&state.syncCompletedAt);
+});
+
+test('sync search rejects old mail, another recipient and links using the original request timestamp',async()=>{
+  for(const response of [mail(Date.parse('2026-12-29T00:00:00Z')),
+    mail(Date.parse('2026-12-29T00:00:02Z'),{result:'test@example.com||no-reply@vinted.co.uk||other@example.com||2026-12-29 08:00:02||Verify your email||verification code: 456789'}),
+    mail(Date.parse('2026-12-29T00:00:02Z'),{result:'test@example.com||no-reply@vinted.co.uk||test@example.com||2026-12-29 08:00:02||Confirm your email||Click https://www.vinted.co.uk/confirm'})]) {
+    const f=fixture();await connect(f);const task=await prepare(f),body={requestedAfter:f.now(),sync:true};
+    f.advance(20*60_000);f.state.responses=[{code:0},response];
+    await f.service.code('user-a',task.id,body);
+    assert.equal((await f.service.code('user-a',task.id,body)).status,'empty');
+    assert.notEqual((await f.store.task(task.id)).status,'received');
+  }
+});
+
+test('uncertain sync receive or search is not repeated after a lost response',async()=>{
+  for(const action of ['mailReceive','mailFind']) {
+    const f=fixture();await connect(f);const task=await prepare(f),body={requestedAfter:f.now(),sync:true};
+    f.advance(20*60_000);f.state.responses=[{code:0}];
+    if(action==='mailFind')await f.service.code('user-a',task.id,body);
+    f.state.failSyncAction=action;
+    await assert.rejects(f.service.code('user-a',task.id,body),/lost sync response/);
+    await assert.rejects(f.service.code('user-a',task.id,body),err=>err.code==='XINLAN_UNCERTAIN_REQUEST');
+    assert.equal(f.calls.filter(c=>c.action===action).length,1);
+  }
+});
+
+test('sync cannot bypass ownership, fixed timestamp, revision or expiry checks',async()=>{
+  const f=fixture();await connect(f);const task=await prepare(f),since=f.now();
+  await f.service.code('user-a',task.id,{requestedAfter:since});
+  await assert.rejects(f.service.code('other-user',task.id,{requestedAfter:since,sync:true}),err=>err.status===404);
+  await assert.rejects(f.service.code('user-a',task.id,{requestedAfter:since+1,sync:true}),/不能更换/);
+  await assert.rejects(f.service.code('user-a',task.id,{requestedAfter:since,sync:'yes'}),/参数无效/);
+  await f.service.saveProfile({uid:'123456789',sign:'new-synthetic-key'},task.profileId);
+  await assert.rejects(f.service.code('user-a',task.id,{requestedAfter:since,sync:true}),/授权已变更/);
+  f.advance(60*60_000+1);
+  await assert.rejects(f.service.code('user-a',task.id,{requestedAfter:since,sync:true}),/已过期/);
+  assert.equal(f.calls.filter(c=>c.action==='mailReceive').length,0);
 });

@@ -262,7 +262,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           if (!verified.has(row.email)) throw new XinlanError(503,'补入后未能从完整清单核实目标邮箱','XINLAN_MAILBOX_NOT_READY');
         }
         const task={id:randomUUID(),user_id:userId,request_id:body.requestId,account_id:row.id,country_code:row.country_code,
-          profile_id:p.id,status:'ready',created_at:stamp(),expires_at:new Date(Math.min(now()+15*60_000,
+          profile_id:p.id,status:'ready',created_at:stamp(),expires_at:new Date(Math.min(now()+60*60_000,
             ancestor ? new Date(ancestor.expires_at).getTime() : Infinity)).toISOString()};
         await saveTask(repository,task,{email:row.email,authorization,region:p.region,clientTimezone:p.client_timezone,
           profileRevision:p.revision,previousTaskId:body.previousTaskId ?? null,attempts:0,nextReadAt:0});
@@ -272,6 +272,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
     async code(userId,id,body) {
       requireVault();
       if (!UUID.test(id)) throw bad('取码任务编号无效');
+      if (body.sync !== undefined && typeof body.sync !== 'boolean') throw bad('同步复查参数无效');
       return locked('task:'+id,async repository => {
         const task=await repository.task(id);
         if (!task || task.user_id !== userId) throw new XinlanError(404,'取码任务不存在');
@@ -285,6 +286,11 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         const current=await repository.profile(task.profile_id);
         if (!current || current.revision !== state.profileRevision) throw new XinlanError(409,'共享授权已变更，请重新准备取码');
         if (state.inflight) throw new XinlanError(409,'上次收信请求结果不明，停止重复请求','XINLAN_UNCERTAIN_REQUEST');
+        if (state.syncStage === 'complete') return {status:'empty',reason:state.failureReason};
+        // Finish an existing checkMail/getResult before starting the one fallback sync.
+        if (body.sync && !state.syncStage && !state.checkId) {
+          state.syncStage='receiving';state.syncStartedAt=stamp();state.nextReadAt=0;
+        }
         if (now() < state.nextReadAt) return {status:'pending',retryAfterMs:state.nextReadAt-now()};
         state.requestedAfter=since;
         const sender='no-reply@'+(task.country_code === 'GB' ? 'vinted.co.uk' : 'vinted.it');
@@ -292,14 +298,15 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         try { if (state.checkId) {
           response=await api(state.region,state.authorization,'getResult',{id:state.checkId});
         } else {
-          if (state.attempts >= 5) throw new XinlanError(409,'本次收信已达到查询次数上限','XINLAN_POLL_LIMIT');
-          state.attempts++;
+          if (!state.syncStage && state.attempts >= 20) throw new XinlanError(409,'本次收信已达到查询次数上限','XINLAN_POLL_LIMIT');
+          if (!state.syncStage) state.attempts++;
           state.inflight=true;
           // Persist the dispatch marker outside this transaction before calling the vendor.
           // A lost process after dispatch must not silently send a second checkMail.
           await saveTask(repository,task,state);
-          response=await api(state.region,state.authorization,'checkMail',{email:state.email,from:sender,
-            sent:String(since),fields:MAIL_FIELDS,exmode:'1'});
+          const action=state.syncStage === 'receiving' ? 'mailReceive' : state.syncStage === 'searching' ? 'mailFind' : 'checkMail';
+          response=await api(state.region,state.authorization,action,action === 'mailReceive' ? {email:state.email} : {
+            email:state.email,from:sender,sent:String(since),fields:MAIL_FIELDS,exmode:'1'});
           state.inflight=false;
         } } catch (error) {
           if (error instanceof XinlanError) await repository.updateHealth(task.profile_id,state.profileRevision,healthOf(error),stamp(),error.message);
@@ -322,6 +329,11 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           }
           throw error;
         }
+        if (state.syncStage === 'receiving') {
+          state.syncStage='searching';state.nextReadAt=0;
+          await saveTask(repository,task,state);
+          return {status:'pending',retryAfterMs:0};
+        }
         if (response.code === 0) {
           try {
             state.receipt=parseCodeMail(response,state.email,sender,since,state.clientTimezone,now());
@@ -330,6 +342,11 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
             return {status:'received',receipt:state.receipt};
           } catch (error) { state.failureReason=error.message; }
         } else state.failureReason='尚未收到当前邮箱本次请求的数字验证码';
+        if (state.syncStage === 'searching') {
+          state.syncStage='complete';state.syncCompletedAt=stamp();
+          await saveTask(repository,task,state);
+          return {status:'empty',reason:state.failureReason};
+        }
         state.nextReadAt=now()+Math.min(20000*2**(state.attempts-1),120000);
         await saveTask(repository,task,state);
         return {status:'pending',retryAfterMs:state.nextReadAt-now(),reason:state.failureReason};
