@@ -6,7 +6,7 @@
 
 页面、样式和 `assets/` 应同步发布；桌面及手机布局均须检查，正文和辅助文字至少 13px。导入 TXT 只包含格式校验、国家查重、线上存档和应用读回；心蓝连接与取码是独立流程。
 
-当前发布见 [v0.1.15 发布记录](../docs/desktop/release-0.1.15.md)。当前安装包为 332506849 字节，SHA-256 `5907ffc8cdaaf0725be988323fe1e739b5020fad406dc6989e3762757f84f8a5`，官网已切换至 `/var/www/autovinted/releases/20261230-v0.1.15-5907ffc8cdaa`。iOS 检测和启用连接使用真实 Apple USB 响应，兼容 Store 新版「Apple 设备」及旧版 iTunes，不再因旧服务名不存在误报未安装。
+当前发布见 [v0.1.17 发布记录](../docs/desktop/release-0.1.17.md)。本次安装包为 332507778 字节，官网已切换至 `/var/www/autovinted/releases/20261230T160910Z-v0.1.17-f43b1e5`。按用户最新规则直接发布，未运行任何发布校验；旧版验收记录仅作为历史证据。iOS 检测和启用连接继续使用真实 Apple USB 响应，兼容 Store 新版「Apple 设备」及旧版 iTunes。
 
 ## 配套软件
 
