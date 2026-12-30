@@ -229,3 +229,11 @@
   .mail-accounts-table .mail-actions { right: auto; box-shadow: none; }
   .mail-accounts-table tbody .mail-actions { position: static; }
 }
+.ios-quota-notice {
+  color: #915400;
+  background: #fff4d1;
+  border-radius: 5px;
+  padding: 8px;
+  font-size: 13px;
+}
+.ios-task-phases li[data-status="quota-exhausted"] { color: #915400; }

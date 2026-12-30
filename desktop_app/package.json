@@ -104,6 +104,10 @@
         "to": "xinlan_credentials.py"
       },
       {
+        "from": "scripts/xinlan-ms-quota-read.py",
+        "to": "xinlan-ms-quota-read.py"
+      },
+      {
         "from": "scripts/run-xinlan-settings.ps1",
         "to": "run-xinlan-settings.ps1"
       },

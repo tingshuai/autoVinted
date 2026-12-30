@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { requestBudgets } from './request-budgets.js';
+import { readExistingMsQuota, matchedMsQuotaError } from './xinlan-ms-quota.js';
 function encode(value) {
     if (Buffer.isBuffer(value))
         return { __autovintedType: 'bytea', base64: value.toString('base64') };
@@ -27,6 +28,7 @@ export class RemotePool {
     token = '';
     tokenExpiresAt = 0;
     renewing = null;
+    xinlanTaskProfiles = new Map();
     baseUrl;
     constructor(baseUrl) {
         if (!baseUrl.startsWith('https://'))
@@ -59,6 +61,8 @@ export class RemotePool {
                 const error = new Error(message);
                 if (typeof payload.code === 'string')
                     error.code = payload.code;
+                if (payload.code === 'XINLAN_QUOTA_EXHAUSTED' && ['ms_helper', 'http_api', 'unknown'].includes(String(payload.quotaScope)))
+                    error.quotaScope = String(payload.quotaScope);
                 throw error;
             }
             return payload;
@@ -107,7 +111,24 @@ export class RemotePool {
             throw new Error('心蓝服务请求路径无效');
         }
         await this.ensureSession();
-        return this.request(path, method, body, requestBudgets.xinlan);
+        const result = await this.request(path, method, body, requestBudgets.xinlan);
+        const info = result;
+        if (path === '/xinlan/tasks' && method === 'POST' && info?.ready && typeof info.id === 'string' && typeof info.profileId === 'string') {
+            this.xinlanTaskProfiles.set(info.id, info.profileId);
+            if (this.xinlanTaskProfiles.size > 500)
+                this.xinlanTaskProfiles.delete(this.xinlanTaskProfiles.keys().next().value);
+        }
+        const task = path.match(/^\/xinlan\/tasks\/([a-f\d-]{36})\/code$/i);
+        const profile = task ? this.xinlanTaskProfiles.get(task[1]) : undefined;
+        if (method === 'POST' && profile && info?.status === 'pending' && info.reason) {
+            const observation = await readExistingMsQuota();
+            if (observation) {
+                const quota = await matchedMsQuotaError(this, profile, observation);
+                if (quota)
+                    throw quota;
+            }
+        }
+        return result;
     }
     async query(sql, values = []) {
         await this.ensureSession();

@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { requestBudgets } from './request-budgets.js';
+import {readExistingMsQuota,matchedMsQuotaError} from './xinlan-ms-quota.js';
 
 type QueryResult<Row = Record<string, unknown>> = { rows: Row[]; rowCount: number | null };
 type QueryValue = unknown;
@@ -27,6 +28,7 @@ export class RemotePool {
   private token = '';
   private tokenExpiresAt = 0;
   private renewing: Promise<void> | null = null;
+  private xinlanTaskProfiles=new Map<string,string>();
   private readonly baseUrl: string;
 
   constructor(baseUrl: string) {
@@ -58,8 +60,9 @@ export class RemotePool {
           this.tokenExpiresAt = 0;
         }
         const message = typeof payload.error === 'string' ? payload.error : `线上数据服务返回 ${response.status}`;
-        const error = new Error(message) as Error & { code?: string };
+        const error = new Error(message) as Error & { code?: string;quotaScope?:string };
         if (typeof payload.code === 'string') error.code = payload.code;
+        if(payload.code==='XINLAN_QUOTA_EXHAUSTED'&&['ms_helper','http_api','unknown'].includes(String(payload.quotaScope)))error.quotaScope=String(payload.quotaScope);
         throw error;
       }
       return payload as T;
@@ -103,7 +106,19 @@ export class RemotePool {
       throw new Error('心蓝服务请求路径无效');
     }
     await this.ensureSession();
-    return this.request<T>(path, method, body, requestBudgets.xinlan);
+    const result=await this.request<T>(path, method, body, requestBudgets.xinlan);
+    const info=result as {id?:string;profileId?:string;ready?:boolean;status?:string;reason?:string};
+    if(path==='/xinlan/tasks'&&method==='POST'&&info?.ready&&typeof info.id==='string'&&typeof info.profileId==='string'){
+      this.xinlanTaskProfiles.set(info.id,info.profileId);
+      if(this.xinlanTaskProfiles.size>500)this.xinlanTaskProfiles.delete(this.xinlanTaskProfiles.keys().next().value!);
+    }
+    const task=path.match(/^\/xinlan\/tasks\/([a-f\d-]{36})\/code$/i);
+    const profile=task?this.xinlanTaskProfiles.get(task[1]):undefined;
+    if(method==='POST'&&profile&&info?.status==='pending'&&info.reason){
+      const observation=await readExistingMsQuota();
+      if(observation){const quota=await matchedMsQuotaError(this,profile,observation);if(quota)throw quota;}
+    }
+    return result;
   }
 
   async query<Row = Record<string, unknown>>(sql: string, values: QueryValue[] = []): Promise<QueryResult<Row>> {

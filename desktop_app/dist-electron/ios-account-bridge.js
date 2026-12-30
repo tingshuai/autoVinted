@@ -4,6 +4,8 @@ import { registrationTaskContext } from './registration-tasks.js';
 import { formatRemarkEntry } from './registration-result.js';
 import { createHash } from 'node:crypto';
 import { generateRegistrationPassword } from './registration-credentials.js';
+import { IosAppealBridge } from './ios-appeal-bridge.js';
+import { isXinlanQuotaError, saveIosMailboxQuota, completeIosMailboxQuota } from './ios-mailbox-quota.js';
 function fieldsOf(row) {
     return Object.fromEntries(Object.entries(row.fields ?? {}).map(([key, value]) => [key, value?.value ?? '']));
 }
@@ -270,6 +272,20 @@ export class IosAccountBridge {
         }
     }
     async request(method, payload) {
+        try {
+            return await this.performRequest(method, payload);
+        }
+        catch (error) {
+            if (isXinlanQuotaError(error))
+                await saveIosMailboxQuota(this.db, this.job, error, method);
+            throw error;
+        }
+    }
+    async performRequest(method, payload) {
+        if (method === 'mailbox-quota-complete')
+            return completeIosMailboxQuota(this.db, this.job, this.recorder, payload);
+        if (method.startsWith('appeal-'))
+            return new IosAppealBridge(this.db, this.job, this.recorder).request(method, payload);
         if (this.job.kind === 'email-verification' && ['attempt', 'submission'].includes(method))
             throw new Error('继续邮箱验证不得重新注册或提交注册表单。');
         if (method === 'account') {

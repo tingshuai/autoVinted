@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { MAIL_FIELDS, parseCodeMail, validateTimezone } from './xinlan-mail.mjs';
 import { XinlanPgStore } from './xinlan-store.mjs';
+import {classifyXinlanQuota} from './xinlan-quota.mjs';
 
 export const XINLAN_REGIONS = Object.freeze({
   mainland: 'https://bsh.bhdata.com:30015/bhmailer',
@@ -60,7 +61,7 @@ async function inventory(api, region, authorization) {
   let total;
   for (let page=1;page<=1000;page++) {
     const response = await api(region,authorization,'accountList',{page:String(page),top:'1000'});
-    if (response.code !== 0) throw vendorError(response.code);
+    if (response.code !== 0) throw vendorError(response);
     const data = response.data;
     if (!Array.isArray(data?.value) || !Number.isSafeInteger(data.total) || data.total < 0 || data.total > 1000000
       || (total !== undefined && total !== data.total)) throw new XinlanError(503,'心蓝账号清单不完整','XINLAN_INCOMPLETE_INVENTORY');
@@ -75,7 +76,16 @@ async function inventory(api, region, authorization) {
   }
   throw new XinlanError(503,'心蓝账号清单不完整','XINLAN_INCOMPLETE_INVENTORY');
 }
-function vendorError(code) {
+function quotaError(response){
+  const quota=classifyXinlanQuota(response);
+  if(!quota)return null;
+  const error=new XinlanError(409,quota.message,quota.code);
+  error.quotaScope=quota.scope;
+  return error;
+}
+function vendorError(response) {
+  const quota=quotaError(response);if(quota)return quota;
+  const code=response.code;
   if (code === 4) return new XinlanError(503,'心蓝客户端未在线','XINLAN_OFFLINE');
   if (code === 3) return new XinlanError(503,'心蓝授权失效，请重新连接心蓝','XINLAN_AUTHORIZATION');
   return new XinlanError(503,`心蓝官方接口返回业务码 ${code}`,'XINLAN_VENDOR_ERROR');
@@ -106,7 +116,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
     for (const region of [p.region,...Object.keys(XINLAN_REGIONS).filter(r => r !== p.region)]) {
       try {
         info = await api(region,authorization,'getApiInfo');
-        if (info.code !== 0) throw vendorError(info.code);
+        if (info.code !== 0) throw vendorError(info);
         if (String(info.data?.uid) !== authorization.uid) throw new XinlanError(503,'心蓝授权身份不匹配','XINLAN_AUTHORIZATION');
         // Metadata can succeed in both regions even with an offline client.
         const emails = await inventory(api,region,authorization);
@@ -170,6 +180,13 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
   return {
     configured:Boolean(vault),
     async listProfiles() { requireVault(); return {profiles:(await store.listProfiles()).map(publicProfile)}; },
+    async matchLocalClient(id,body) {
+      requireVault();
+      if(!UUID.test(id)||!body||typeof body.uidHash!=='string'||!/^[a-f\d]{64}$/.test(body.uidHash))throw bad('本机心蓝身份摘要无效');
+      const profile=await store.profile(id);
+      if(!profile)throw new XinlanError(404,'心蓝配置不存在');
+      return {matched:profile.enabled===true&&profile.uid_hash===body.uidHash};
+    },
     async saveProfile(body,id) {
       requireVault();
       if (id && !UUID.test(id)) throw bad('心蓝配置编号无效');
@@ -282,7 +299,11 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         if (!Number.isFinite(since) || since < new Date(task.created_at).getTime()-60000 || since > now()+60000) throw bad('本次验证码请求时间无效');
         if (state.requestedAfter !== undefined && state.requestedAfter !== since) throw new XinlanError(409,'同一任务不能更换验证码请求时间');
         if (task.status === 'received') return {status:'received',receipt:state.receipt};
-        if (task.status === 'failed') throw new XinlanError(409,state.failureReason ?? '取码任务已停止');
+        if (task.status === 'failed') {
+          const error=new XinlanError(409,state.failureReason ?? '取码任务已停止',state.failureCode ?? 'XINLAN_ERROR');
+          if(state.quotaScope)error.quotaScope=state.quotaScope;
+          throw error;
+        }
         const current=await repository.profile(task.profile_id);
         if (!current || current.revision !== state.profileRevision) throw new XinlanError(409,'共享授权已变更，请重新准备取码');
         if (state.inflight) throw new XinlanError(409,'上次收信请求结果不明，停止重复请求','XINLAN_UNCERTAIN_REQUEST');
@@ -320,9 +341,15 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           return {status:'pending',retryAfterMs:3000};
         }
         state.checkId=null;
+        const quota=quotaError(response);
+        if(quota){
+          task.status='failed';state.failureReason=quota.message;state.failureCode=quota.code;state.quotaScope=quota.quotaScope;
+          await saveTask(repository,task,state);
+          throw quota;
+        }
         if (response.code !== 0 && response.code !== 7) {
-          const error=vendorError(response.code);
-          task.status='failed';state.failureReason=error.message;
+          const error=vendorError(response);
+          task.status='failed';state.failureReason=error.message;state.failureCode=error.code;
           await saveTask(repository,task,state);
           if (['XINLAN_OFFLINE','XINLAN_AUTHORIZATION'].includes(error.code)) {
             await repository.updateHealth(task.profile_id,state.profileRevision,healthOf(error),stamp(),error.message);

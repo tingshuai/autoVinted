@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createXinlanService, createXinlanVault, callXinlan, XinlanError } from '../src/xinlan.mjs';
 import { parseCodeMail, receivedUtc } from '../src/xinlan-mail.mjs';
 import { XinlanPgStore } from '../src/xinlan-store.mjs';
@@ -54,6 +54,45 @@ function fixture() {
 const connect=f => f.service.saveProfile({uid:'123456789',sign:'synthetic-api-key',clientTimezone:'Asia/Shanghai'});
 const prepare=f => f.service.prepare('user-a',{requestId:randomUUID(),accountId:17,countryCode:'GB'});
 const mail=(stamp,overrides={}) => ({code:0,data:{time:stamp,result:'test@example.com||no-reply@vinted.co.uk||test@example.com||2026-12-29 08:00:02||Verify your email address||Use this code to verify your email address on Vinted: 456789This code expires',...overrides}});
+
+test('local control observations match only the selected enabled shared client without vendor calls or secret output',async()=>{
+  const f=fixture();const {profile}=await connect(f);const calls=f.calls.length;
+  const hash=createHash('sha256').update('123456789').digest('hex');
+  assert.deepEqual(await f.service.matchLocalClient(profile.id,{uidHash:hash}),{matched:true});
+  assert.deepEqual(await f.service.matchLocalClient(profile.id,{uidHash:'0'.repeat(64)}),{matched:false});
+  await assert.rejects(f.service.matchLocalClient(profile.id,{uidHash:'123456789'}));
+  await assert.rejects(f.service.matchLocalClient(randomUUID(),{uidHash:hash}),e=>e.status===404);
+  f.store.profiles.get(profile.id).enabled=false;
+  assert.deepEqual(await f.service.matchLocalClient(profile.id,{uidHash:hash}),{matched:false});
+  assert.equal(f.calls.length,calls);
+});
+
+test('explicit quota failure from checkMail or original async result stops one task and preserves its typed reason',async()=>{
+  for(const asynchronous of [false,true]){
+    const f=fixture();await connect(f);const task=await prepare(f);const since=f.now();
+    f.state.responses.push(...(asynchronous?[{code:5,msg:'original-vendor-task'}]:[]),
+      {code:7,msg:'MS邮箱辅助插件调用次数不足，请充值'});
+    if(asynchronous){assert.equal((await f.service.code('user-a',task.id,{requestedAfter:since})).status,'pending');f.advance(3000);}
+    await assert.rejects(f.service.code('user-a',task.id,{requestedAfter:since}),e=>
+      e.code==='XINLAN_QUOTA_EXHAUSTED'&&e.quotaScope==='ms_helper');
+    const calls=f.calls.length;
+    await assert.rejects(f.service.code('user-a',task.id,{requestedAfter:since}),e=>e.code==='XINLAN_QUOTA_EXHAUSTED');
+    assert.equal(f.calls.length,calls,'a failed quota task sends no further vendor requests');
+    const saved=[...f.store.tasks.values()].find(t=>t.id===task.id);
+    const state=createXinlanVault(f.key).open(saved.state_secret);
+    assert.equal(saved.status,'failed');assert.equal(state.quotaScope,'ms_helper');
+    assert.equal([...f.store.profiles.values()][0].health,'available','MS quota is not an offline-client result');
+    assert.equal(f.calls.filter(c=>c.action==='checkMail').length,1);
+    if(asynchronous)assert.equal(f.calls.find(c=>c.action==='getResult').parameters.id,'original-vendor-task');
+  }
+});
+
+test('a successful API envelope containing an explicit failed plugin result is not retried as missing mail',async()=>{
+  const f=fixture();await connect(f);const task=await prepare(f);
+  f.state.responses.push({code:0,data:{result:{success:false,errorMessage:'MS邮箱辅助插件额度不足'}}});
+  await assert.rejects(f.service.code('user-a',task.id,{requestedAfter:f.now()}),e=>e.code==='XINLAN_QUOTA_EXHAUSTED');
+  assert.equal(f.calls.filter(c=>c.action==='checkMail').length,1);
+});
 
 test('polling supports 20 minutes and a resend retains enough of the fixed context lifetime',async()=>{
   const f=fixture();await connect(f);const first=await prepare(f),since=f.now();

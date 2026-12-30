@@ -26,7 +26,13 @@ if __name__ == '__main__':
         result = execute_action('vinted.email_verify', udid=udid, desktop_device=True,
                                 cycle_id=cycle_id, on_recorded=lambda run_id: emit({
                                     'type': 'started', 'phase': 'email-verification', 'runId': run_id}))
-        emit({'type': 'result', 'status': result['status'], 'phase': 'email-verification'})
+        final_phase='email-verification'
+        if result.get('result') == 'account_ban_handled':
+            final_phase='appeal'
+            emit({'type':'stage','phase':'appeal'})
+            result=execute_action('vinted.native_appeal',udid=udid,desktop_device=True,cycle_id=cycle_id,
+                on_recorded=lambda run_id:emit({'type':'started','phase':'appeal','runId':run_id}))
+        emit({'type': 'result', 'status': result['status'], 'phase': final_phase})
     except Exception as error:
         emit({'type': 'error', 'phase': 'email-verification', 'detail': str(error)[:400]})
         sys.exit(1)

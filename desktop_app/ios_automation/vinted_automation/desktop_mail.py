@@ -8,6 +8,13 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, build_opener
 
 from .actions.errors import HumanRequired
+from .wda import WDAError
+
+class MailboxQuotaExhausted(WDAError):
+    """The authenticated service returned an explicit vendor quota failure."""
+    def __init__(self,message,scope='unknown'):
+        super().__init__(message)
+        self.scope=scope if scope in {'ms_helper','http_api'} else 'unknown'
 
 
 class NoFreshMailboxCode(HumanRequired):

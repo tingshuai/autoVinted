@@ -117,7 +117,7 @@ declare global {
       startIosAccount: (accountId: number, country?: string) => Promise<{jobId:string}>;
       continueIosEmailVerification: (accountId:number,country?:string)=>Promise<{jobId:string}>;
       startIosQueue: (country?: string,concurrency?:number) => Promise<{accepted:boolean}>;
-      readIosTaskThree: (jobId: string) => Promise<{job:{id:string;account_id:number;phase:string;status:string;kind?:'registration'|'email-verification';detail?:string;network_pair_row?:number|null;network_state?:'held'|'releasing'|'blocked'|'released';evidence?:{network_pair_row?:number}};runs:Record<string,{run:{id:string;status:string;summary?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]}>} | null>;
+      readIosTaskThree: (jobId: string) => Promise<{job:{id:string;account_id:number;phase:string;status:string;kind?:'registration'|'email-verification';detail?:string;network_pair_row?:number|null;network_state?:'held'|'releasing'|'blocked'|'released';evidence?:{network_pair_row?:number;mailbox_quota?:{message:string;registrationConfirmed:boolean;emailPending?:boolean;handled?:boolean}}};runs:Record<string,{run:{id:string;status:string;summary?:string;result_code?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]}>} | null>;
       lastIosTaskThree: (udid: string, country?: string) => Promise<string | null>;
       inspectIosDevice: (udid: string) => Promise<IosInspectionReceipt>;
       readLastIosInspection: () => Promise<IosInspectionReceipt | null>;
@@ -744,6 +744,8 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
       }
       if (event.type === 'appeal-error') setNotice(event.detail ?? '申诉失败');
       if (event.type === 'ios-queue-error') setNotice(event.detail ?? 'iOS 队列执行受阻');
+      if(event.type==='ios-mailbox-quota')setNotice(event.detail??'心蓝额度不足，充值后继续邮箱验证。');
+      if(event.type==='xinlan-mailbox-quota')setNotice(event.detail??'心蓝额度不足，充值后继续邮箱验证。');
       if (event.type === 'queue') setQueue(event.status);
       if (event.type === 'workbench-queue') {
         setWorkbench({status:event.status,pending:event.pending});
@@ -1005,7 +1007,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
             --dragDepth.current === 0) resetFileDrag();
         }}
         onDrop={dropEmailFile}>
-        {notice && <Notification className="notice-notification" color="green" withCloseButton onClose={() => setNotice('')} aria-live="polite">{notice}</Notification>}
+        {notice && <Notification className="notice-notification" color={notice.includes('额度不足')?'yellow':'green'} withCloseButton onClose={() => setNotice('')} aria-live="polite">{notice}</Notification>}
         <div className="copy-toast-region" role="status">
           {toast && <div className="copy-toast" data-success={toast.success}>
             {toast.success ? <CircleCheck size={16} aria-hidden="true" /> : <CircleX size={16} aria-hidden="true" />}

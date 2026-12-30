@@ -111,7 +111,7 @@ export class IosTaskOne {
         let event: { type?: string; runId?: string; detail?: string; requestId?: string;
           method?: string; payload?: Record<string, unknown>; status?: string; phase?: string };
         try { event = JSON.parse(line); } catch { return; }
-        if(event.type==='stage'&&['task-one','task-two','task-three','email-verification'].includes(event.phase??''))currentPhase=event.phase;
+        if(event.type==='stage'&&['task-one','task-two','task-three','email-verification','appeal'].includes(event.phase??''))currentPhase=event.phase;
         // RPC payloads can contain account credentials; event observers only
         // need lifecycle metadata and must never receive the payload.
         options?.onEvent({type:event.type,phase:event.phase,runId:event.runId,status:event.status});
@@ -122,8 +122,9 @@ export class IosTaskOne {
           }, error => {
             const detail = error instanceof Error ? error.message : '桌面操作失败';
             child.stdin?.write(JSON.stringify({requestId, error: detail,
-              errorCode: event.method === 'code' && /未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(detail)
-                ? 'no_fresh_code' : undefined}) + '\n');
+              errorCode: (error as {code?:string})?.code==='XINLAN_QUOTA_EXHAUSTED'?'XINLAN_QUOTA_EXHAUSTED':
+                event.method === 'code' && /未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(detail)?'no_fresh_code':undefined,
+              ...((error as {code?:string})?.code==='XINLAN_QUOTA_EXHAUSTED'?{quotaScope:(error as {quotaScope?:string}).quotaScope}:{} )}) + '\n');
           });
         }
         if (event.type === 'refresh' && refresh && event.requestId) {

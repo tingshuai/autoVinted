@@ -33,6 +33,7 @@ import { IosResourceUnavailable, runIosQueue, waitForIosAllocation } from './ios
 import { IosNetwork } from './ios-network.js';
 import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
 import { saveUncertainIosOutcome } from './ios-registration-outcome.js';
+import { isXinlanQuotaError } from './xinlan-ms-quota.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy } from './network-window-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -965,7 +966,19 @@ function launchWorker(run) {
                     });
                 }
                 throw new Error('心蓝取码请求不属于当前任务');
-            }).then(result => sendWorkerReply(child, { type: 'xinlan-mailbox-result', requestId: message.requestId, result }), error => sendWorkerReply(child, { type: 'xinlan-mailbox-result', requestId: message.requestId, error: error instanceof Error ? error.message : '共享心蓝失败' }));
+            }).then(result => sendWorkerReply(child, { type: 'xinlan-mailbox-result', requestId: message.requestId, result }), error => {
+                if (isXinlanQuotaError(error)) {
+                    publish(country, { type: 'xinlan-mailbox-quota', detail: error.message });
+                    const batch = workbenchBatches.get(country);
+                    if (batch)
+                        batch.stopped = true;
+                    sendWorkerReply(child, { type: 'stop' });
+                    publishWorkbench(country);
+                }
+                sendWorkerReply(child, { type: 'xinlan-mailbox-result', requestId: message.requestId,
+                    error: error instanceof Error ? error.message : '共享心蓝失败',
+                    ...(isXinlanQuotaError(error) ? { errorCode: error.code, quotaScope: error.quotaScope } : {}) });
+            });
             return;
         }
         if (message.type === 'recorder-write') {
@@ -1487,6 +1500,16 @@ ipcMain.handle('ios-task-two:read', (event, udid) => {
     requireDeviceAccess(event);
     return iosTaskOne.readTwo(udid);
 });
+function notifyIosMailboxQuota(error, country, accountId) {
+    if (!isXinlanQuotaError(error))
+        return;
+    publish(country, { type: 'ios-mailbox-quota', row: accountId, detail: `账号 #${accountId}：${error.message} 本次已停止取码，正在收尾。` });
+    publish(country, { type: 'ios-account-updated' });
+    if (iosQueueRunning.has(country)) {
+        iosQueueStopping.add(country);
+        publishWorkbench(country);
+    }
+}
 async function startIosAccount(udid, accountId, country, onClaimed) {
     updateDrain.assertOpen();
     if (!Number.isSafeInteger(accountId) || accountId < 1)
@@ -1509,7 +1532,7 @@ async function startIosAccount(udid, accountId, country, onClaimed) {
     let events = Promise.resolve();
     let eventError;
     const onEvent = (message) => {
-        if (!message.phase || !['task-one', 'task-two', 'task-three', 'network-cleanup'].includes(message.phase) ||
+        if (!message.phase || !['task-one', 'task-two', 'task-three', 'appeal', 'network-cleanup'].includes(message.phase) ||
             !['stage', 'started'].includes(message.type ?? ''))
             return;
         events = events.then(() => setIosJobPhase(database, job, message.phase, message.runId))
@@ -1522,10 +1545,11 @@ async function startIosAccount(udid, accountId, country, onClaimed) {
                 throw eventError;
             if (method === 'refresh' || method.startsWith('network-'))
                 return network.request(method, payload);
-            const result = await account.request(method, payload);
+            const result = await account.request(method, payload).catch(error => { notifyIosMailboxQuota(error, country, accountId); throw error; });
             if (method === 'attempt' || method === 'submission' || method === 'accepted' ||
                 method === 'complete' || method === 'complete_home' || method === 'verified-email' || method === 'email-blocked' ||
-                method === 'existing-account' || method === 'existing-login-verified') {
+                method === 'existing-account' || method === 'existing-login-verified' || method === 'account-banned' ||
+                method === 'appeal-complete' || method === 'appeal-failure' || method === 'appeal-save-visible-ban') {
                 publish(country, { type: 'ios-account-updated' });
             }
             return result;
@@ -1662,7 +1686,7 @@ async function continueIosEmailVerification(accountId, country) {
     publish(country, { type: 'task-state', row: accountId, runId: job.id, action: 'ios-email-verification', active: true });
     publish(country, { type: 'ios-account-updated' });
     const onEvent = (event) => {
-        if (!['email-verification', 'network-prepare', 'network-cleanup'].includes(event.phase ?? '') || !['stage', 'started'].includes(event.type ?? ''))
+        if (!['email-verification', 'appeal', 'network-prepare', 'network-cleanup'].includes(event.phase ?? '') || !['stage', 'started'].includes(event.type ?? ''))
             return;
         events = events.then(() => setIosJobPhase(database, job, event.phase, event.runId))
             .catch(error => { eventError = error instanceof Error ? error : new Error('邮箱验证阶段记录失败'); });
@@ -1680,8 +1704,9 @@ async function continueIosEmailVerification(accountId, country) {
                 throw new Error('继续邮箱验证不刷新 IP 或重建环境。');
             if (method.startsWith('network-'))
                 return network.request(method, payload);
-            const result = await account.request(method, payload);
-            if (['accepted', 'verified-email', 'email-blocked', 'complete', 'complete_home', 'existing-account', 'existing-login-verified'].includes(method))
+            const result = await account.request(method, payload).catch(error => { notifyIosMailboxQuota(error, country, accountId); throw error; });
+            if (['accepted', 'verified-email', 'email-blocked', 'complete', 'complete_home', 'existing-account', 'existing-login-verified',
+                'account-banned', 'appeal-complete', 'appeal-failure', 'appeal-save-visible-ban'].includes(method))
                 publish(country, { type: 'ios-account-updated' });
             return result;
         }, onEvent);
@@ -1692,9 +1717,14 @@ async function continueIosEmailVerification(accountId, country) {
             await events;
             const outcome = iosTaskOne.outcome(device.udid);
             const { rows: [saved] } = await database.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1', [job.id]);
-            const completed = saved?.evidence?.email_verification?.completionVerified === true;
+            const appealed = saved?.evidence?.ios_appeal?.confirmed === true;
+            const quotaEnded = saved?.evidence?.mailbox_quota?.handled === true;
+            const completed = saved?.evidence?.email_verification?.completionVerified === true || appealed || quotaEnded;
             const status = eventError ? 'failed' : outcome?.status === 'passed' ? (completed ? 'passed' : 'blocked') : outcome?.status === 'blocked' ? 'blocked' : 'failed';
-            await finishIosExecution(job, status, eventError?.message ?? (status === 'passed' ? '邮箱验证已通过并到达手机号验证页；未实际绑手机号、重装或重新注册' : '邮箱验证恢复受阻，原注册事实保留'));
+            await finishIosExecution(job, status, eventError?.message ?? (status === 'passed' ?
+                (quotaEnded ? '心蓝额度不足，保留原账号验证状态并正常结束，充值后继续' :
+                    appealed ? '封禁分支已核实官方申诉回执；未认定解封或手机号验证' : '邮箱验证已通过并到达手机号验证页；未实际绑手机号、重装或重新注册') :
+                '邮箱验证恢复受阻，原注册事实保留'));
         }).catch(error => finishIosExecution(job, 'failed', error instanceof Error ? error.message : '邮箱验证恢复失败')).finally(finished);
         iosJobCompletions.set(job.id, completion);
         void completion.finally(() => iosJobCompletions.delete(job.id)).catch(() => { });
