@@ -2,6 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { IosAccountBridge, prepareIosMailbox } from '../dist-electron/ios-account-bridge.js';
 
+test('iOS forwards fallback sync on the existing task without a new registration or resend',async()=>{
+  const f=fixture(),bridge=new IosAccountBridge(f.db,f.job,f.service);
+  const attempt=await bridge.request('attempt',{});
+  await bridge.request('submission',{});await bridge.request('accepted',{username:'ios-shop'});
+  const before=f.events.length;
+  bridge.mailbox.timeoutMs=0;
+  const result=await bridge.request('code',{email:f.row.email,requested_after:attempt.requested_at});
+  assert.equal(result.code,'123456');
+  const requests=f.events.slice(before).filter(e=>e[0]==='service');
+  assert.equal(requests.length,1);assert.equal(requests[0][1],'/xinlan/tasks/task-1/code');
+  assert.equal(requests[0][3].sync,true);
+  assert.equal(requests[0][3].requestedAfter,Math.round(attempt.requested_at*1000));
+  assert.equal(f.row.fields.registration_confirmed.value,'true');
+});
+
 function fixture() {
   const events = [];
   const row = {email:'ios@example.invalid',registration_route:'ios',ios_device_udid:null,

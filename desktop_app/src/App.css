@@ -145,7 +145,28 @@ body { margin: 0; min-width: 1100px; min-height: 100vh; }
   background: #f6f9f6;
 }
 .mail-filter-bar .mantine-Input-input, .mail-filter-bar .mantine-Button-root { min-height: 36px; font-size: 14px; }
-.mail-scope .mantine-SegmentedControl-label { min-width: 48px; font-size: 14px; }
+.mail-filter-bar .mail-scope {
+  flex: none;
+  padding: 2px;
+  border: 1px solid #849e8e;
+  background: #fff;
+}
+.mail-scope .mantine-SegmentedControl-label {
+  display: grid;
+  place-items: center;
+  min-width: 72px;
+  min-height: 30px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.mail-scope .mantine-SegmentedControl-innerLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mail-scope .mantine-SegmentedControl-label[data-active] { font-weight: 700; }
+.mail-scope .mantine-SegmentedControl-label:not([data-active]):hover { background: #e9f1ec; }
+.mail-scope input:focus-visible + label { outline: 2px solid #fff; outline-offset: -3px; }
 .mail-filter-bar .mantine-Input-input::placeholder,
 .mail-filter-bar .mantine-DatePickerInput-placeholder { color: #637168; opacity: 1; }
 .mail-id-filter { width: 148px; }

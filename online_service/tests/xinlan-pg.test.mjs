@@ -47,6 +47,15 @@ test('real PostgreSQL verifies migration, auth/business isolation, cross-connect
         if(region!=='mainland')return {code:4};
         if(action==='accountList')return {code:0,data:{total:mailbox.size,value:[...mailbox].map(email=>({email}))}};
         if(action==='accountSet'){await new Promise(resolve=>setTimeout(resolve,50));mailbox.add(parameters.email);return {code:0};}
+        if(action==='mailReceive') {
+          const states=(await owner.query('SELECT state_secret FROM online_auth_xinlan_tasks')).rows;
+          assert.ok(states.some(row=>{
+            const state=createXinlanVault(key).open(row.state_secret);
+            return state.syncStage==='receiving'&&state.inflight===true;
+          }),'sync dispatch marker committed before vendor call');
+          return {code:0};
+        }
+        if(action==='mailFind')return {code:7};
         if(action==='checkMail'){
           if(failCheck)throw new XinlanError(503,'Synthetic lost response','XINLAN_TRANSPORT');
           return {code:5,msg:'synthetic-pending-id'};
@@ -82,6 +91,15 @@ test('real PostgreSQL verifies migration, auth/business isolation, cross-connect
       assert.ok(!stored.state_secret.includes('pg-synthetic-api-key'));
       const sqlLeak=await http('/sql/query',{sql:'SELECT secret_blob FROM online_auth_xinlan_profiles'});
       assert.equal(sqlLeak.status,400);assert.equal(sqlLeak.body.code,'42501');
+      const syncBody={requestedAfter:Date.now(),sync:true};
+      const syncPath=`/xinlan/tasks/${prepared[0].body.id}/code`;
+      const syncResults=await Promise.all([http(syncPath,syncBody),http(syncPath,syncBody)]);
+      assert.ok(syncResults.every(r=>r.status===200));
+      assert.deepEqual(syncResults.map(r=>r.body.status).sort(),['empty','pending']);
+      const restoredSync=createXinlanService({authPool,businessPool,encryptionKey:key,api});
+      assert.equal((await restoredSync.code(userId,prepared[0].body.id,syncBody)).status,'empty');
+      assert.equal(calls.filter(action=>action==='mailReceive').length,1);
+      assert.equal(calls.filter(action=>action==='mailFind').length,1);
       const uncertain=await http('/xinlan/tasks',{...body,requestId:randomUUID()});
       failCheck=true;
       const requestedAfter=Date.now();

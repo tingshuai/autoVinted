@@ -75,8 +75,19 @@ try {
   const second = refreshPanel.locator('article[data-pair-row="3"] button');
   const expand = page.getByRole('button', { name: '展开消息栏' });
   await expand.click();
-  await check(importTab).toHaveAttribute('aria-selected', 'true');
-  await refreshTab.click();
+  await check(refreshTab).toHaveAttribute('aria-selected', 'true');
+  const tabs = page.getByRole('tablist', { name: '消息类型' }).getByRole('tab');
+  await check(tabs).toHaveCount(3);
+  for (const tab of await tabs.all()) {
+    const offset = await tab.evaluate(button => {
+      const range = document.createRange();
+      range.selectNodeContents(button.querySelector('.mantine-Tabs-tabLabel'));
+      const label = range.getBoundingClientRect();
+      const bounds = button.getBoundingClientRect();
+      return (label.left + label.right - bounds.left - bounds.right) / 2;
+    });
+    assert.ok(Math.abs(offset) <= 1, `Tab label is off-center by ${offset}px`);
+  }
   await check(entries).toHaveCount(2);
   await check(first).toContainText('空闲');
   await check(second).toContainText('空闲');
@@ -172,7 +183,7 @@ try {
   app = await launch();
   page = await app.firstWindow();
   await page.getByRole('button', { name: '展开消息栏' }).click();
-  await page.getByRole('tab', { name: /^刷新 IP/ }).click();
+  await check(page.getByRole('tab', { name: /^刷新 IP/ })).toHaveAttribute('aria-selected', 'true');
   const restored = page.getByRole('tabpanel', { name: /^刷新 IP/ }).locator('article');
   await check(restored).toHaveCount(2);
   await check(restored.first()).toContainText('刷新成功');

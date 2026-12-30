@@ -892,6 +892,7 @@ function launchWorker(run?:TaskRun) {
         if (message.operation === 'code' && mailboxTasks.has(message.taskId)) {
           return remoteDatabase.xinlanRequest(`/xinlan/tasks/${encodeURIComponent(message.taskId)}/code`, 'POST', {
             requestedAfter: message.requestedAfter,
+            ...(message.sync === true ? {sync:true} : {}),
           });
         }
         throw new Error('心蓝取码请求不属于当前任务');

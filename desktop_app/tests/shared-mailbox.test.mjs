@@ -89,3 +89,60 @@ test('a new batch must read back with its originating device', async () => {
     else await assert.rejects(readback, /不一致/);
   }
 });
+
+test('default wait accepts a delivery after 17 minutes without starting fallback sync',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:since+5000});
+  const calls=[];const start=Date.now();
+  const box=new SharedXinlanMailbox(async p=>{
+    calls.push(p);
+    if(p.operation==='prepare')return {id:'late-task',ready:true};
+    return Date.now()-start>=17*60000?{status:'received',receipt}:{status:'pending'};
+  },async ms=>t.mock.timers.tick(ms));
+  await box.prepare(email);assert.equal(await box.codeFor(email,{}, {requestedAfter:since}),'123456');
+  assert.ok(Date.now()-start>=17*60000);assert.ok(calls.every(c=>!c.sync));
+});
+
+test('timeout retains task and request time through sync before accepting a fresh receipt',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:since+5000});
+  const calls=[];let syncCalls=0;
+  const box=new SharedXinlanMailbox(async p=>{
+    calls.push(p);if(p.operation==='prepare')return {id:'fixed-task',ready:true};
+    if(p.sync&&++syncCalls===2)return {status:'received',receipt};
+    return {status:'pending'};
+  },async ms=>t.mock.timers.tick(ms),6000,12000);
+  await box.prepare(email);assert.equal(await box.codeFor(email,{}, {requestedAfter:since}),'123456');
+  assert.equal(syncCalls,2);
+  assert.ok(calls.slice(1).every(c=>c.taskId==='fixed-task'&&c.requestedAfter===since));
+  assert.ok(calls.slice(1,3).every(c=>!c.sync));
+});
+
+test('only an explicit empty result after sync permits the caller to resend',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:since+5000});
+  const calls=[];
+  const box=new SharedXinlanMailbox(async p=>{
+    calls.push(p);if(p.operation==='prepare')return {id:'task',ready:true};
+    return p.sync?{status:'empty',reason:'尚未收到当前邮箱本次请求的数字验证码'}:{status:'pending'};
+  },async ms=>t.mock.timers.tick(ms),6000,12000);
+  await box.prepare(email);
+  await assert.rejects(box.codeFor(email,{}, {requestedAfter:since}),/同步一次并复查后仍未收到/);
+  assert.equal(calls.filter(c=>c.sync).length,1);
+});
+
+test('unfinished sync stops without returning the no-fresh-code reason that triggers resend',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:since+5000});
+  const box=new SharedXinlanMailbox(async p=>p.operation==='prepare'?{id:'task',ready:true}:{status:'pending'},
+    async ms=>t.mock.timers.tick(ms),3000,6000);
+  await box.prepare(email);
+  await assert.rejects(box.codeFor(email,{}, {requestedAfter:since}),err=>
+    /同步复查未完成/.test(err.message)&&!/未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(err.message));
+});
+
+test('fallback receipts keep the same strict address and freshness checks',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:since+5000});
+  for(const changes of [{recipient:'other@outlook.com'},{sender:'bad@example.com'},
+    {receivedAt:new Date(since).toISOString()},{requestedAfter:new Date(since-1).toISOString()}]){
+    const box=new SharedXinlanMailbox(async p=>p.operation==='prepare'?{id:'task',ready:true}:
+      {status:'received',receipt:{...receipt,...changes}},async()=>{},0,6000);
+    await box.prepare(email);await assert.rejects(box.codeFor(email,{}, {requestedAfter:since}),/回执/);
+  }
+});

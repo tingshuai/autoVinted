@@ -16,7 +16,7 @@ import { VersionBar } from './VersionBar';
 import { NetworkConfigModal } from './NetworkConfigModal';
 import type { UpdateBridge } from '../src-electron/update-types';
 import { sortRemarkEntriesNewestFirst } from './remark-order';
-import { Activity, CalendarDays, ChevronDown, CircleCheck, CircleX, FileUp, Link, Mail, RefreshCw, Settings } from 'lucide-react';
+import { Activity, CalendarDays, ChevronDown, CircleCheck, CircleX, FileUp, Layers, Link, Mail, Monitor, RefreshCw, Settings } from 'lucide-react';
 import {
   AppShell, Badge, Button, Checkbox, CloseButton, FileButton, Group, NavLink, Notification, Paper, Switch,
   Menu, Modal, PasswordInput, Portal, ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip,
@@ -276,7 +276,7 @@ export default function App() {
   const [pairSelectionOverride, setPairSelectionOverride] = useState<Record<string,boolean>>({});
   const [pairSelectionError, setPairSelectionError] = useState<{country:string;message:string;retryOnRead?:boolean}|null>(null);
   const iosInventory = useIosDevices(onlineStatus?.authenticated === true);
-  const [messageTab, setMessageTab] = useState<MessageTab>('email-import');
+  const [messageTab, setMessageTab] = useState<MessageTab>('ip-refresh');
   const [dock, setDock] = useState<Dock>('right');
   const [expanded, setExpanded] = useState(false);
   const [importingMail, setImportingMail] = useState(false);
@@ -1064,7 +1064,11 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
           </Modal>
           <Group className="mail-filter-bar" gap="xs" role="group" aria-label="邮箱账号筛选和操作">
             <SegmentedControl<MailScope> aria-label="账号导入范围" value={mailScope} onChange={changeMailScope}
-              className="mail-scope" data={[{ value: 'all', label: '全部' }, { value: 'local', label: '本机' }]} />
+              className="mail-scope" color="#245c40" radius={8} withItemsBorders={false}
+              data={[
+                { value: 'all', label: <><Layers size={16} aria-hidden="true" />全部</> },
+                { value: 'local', label: <><Monitor size={16} aria-hidden="true" />本机</> },
+              ]} />
             <TextInput className="mail-id-filter" ref={mailIdInput} aria-label="邮箱账号 ID" placeholder="输入完整 ID" inputMode="numeric" value={mailId}
               onChange={event => updateMailFilters({ id: event.currentTarget.value })}
               rightSection={mailId && <CloseButton aria-label="清除邮箱账号 ID" onClick={() => {

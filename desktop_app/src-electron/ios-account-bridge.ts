@@ -106,6 +106,7 @@ export class IosAccountBridge {
       if (payload.operation === 'code' && this.mailboxTasks.has(String(payload.taskId))) {
         return this.service.xinlanRequest(`/xinlan/tasks/${encodeURIComponent(String(payload.taskId))}/code`, 'POST', {
           requestedAfter: payload.requestedAfter,
+          ...(payload.sync === true ? {sync:true} : {}),
         });
       }
       throw new Error('取码请求不属于本次 iOS 账号任务。');
