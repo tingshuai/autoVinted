@@ -25,7 +25,10 @@ const service = createServer((request, response) => {
   request.resume();
   requests.push(request.url);
   if (request.url.startsWith('/r/')) pending.set(request.url, response);
-  else if (request.url === '/browser/list') respond(response, { success: true, data: [] });
+  else if (request.url === '/browser/list') respond(response, { success: true, data: [{ id: 'fixture-baseline', name: 'VintedDesktop-Profile-001' }] });
+  else if (request.url === '/group/list') respond(response, { success: true, data: {
+    list: [{ id: 'fixture-group', groupName: '[GB] refresh-source.txt' }], totalNum: 1,
+  } });
   else respond(response, { success: false }, 404);
 });
 await new Promise(resolve => service.listen(0, '127.0.0.1', resolve));
@@ -59,8 +62,8 @@ try {
   await page.getByRole('heading', { name: '账号任务' }).waitFor();
   const pairs = [
     { refreshUrl: '', socks5: '', intervalMinutes: 5 },
-    { refreshUrl: `${origin}/r/retry`, socks5: `127.0.0.1:${port}`, intervalMinutes: 1 },
-    { refreshUrl: `${origin}/r/failure`, socks5: `127.0.0.1:${port}`, intervalMinutes: 1 },
+    { refreshUrl: `${origin}/r/retry`, socks5: '127.0.0.1:1', intervalMinutes: 1 },
+    { refreshUrl: `${origin}/r/failure`, socks5: '127.0.0.1:2', intervalMinutes: 1 },
   ];
   await page.evaluate(pairs => window.desktop.setNetworkPairs(pairs, 'GB'), pairs);
   const queue = page.getByRole('button', { name: '比特启动' });
@@ -132,7 +135,7 @@ try {
   const completed = await page.evaluate(async () => (await window.desktop.getCountryEvents('GB')).filter(event => event.type === 'ip-refresh'));
   assert.deepEqual(completed.map(event => event.id).sort(), running.map(event => event.id).sort());
   assert.deepEqual(requests.filter(route => route.startsWith('/r/')).sort(), ['/r/failure', '/r/retry', '/r/retry']);
-  assert.ok(requests.every(route => route === '/browser/list' || route.startsWith('/r/')));
+  assert.ok(requests.every(route => route === '/browser/list' || route === '/group/list' || route.startsWith('/r/')));
   const finalScreenshot = path.join(profile, 'refresh-results.png');
   await page.screenshot({ path: finalScreenshot });
   evidence('Retry retains the same record, success and failure persist, and the inactive tab shows the red dot', {
