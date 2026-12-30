@@ -13,7 +13,7 @@ try {
   await remarks.first().waitFor();
   const accounts = await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
   const expectedRemarks = new Set(accounts.emails.map(account => account.fields?.registration_remark?.value).filter(Boolean).map(sortRemarkEntriesNewestFirst));
-  assert.ok([...expectedRemarks].some(value => (value.match(/\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\]/g) ?? []).length > 1), 'Need a real account with multiple timestamped remarks');
+  assert.ok([...expectedRemarks].some(value => (value.match(/\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]/g) ?? []).length > 1), 'Need a real account with multiple timestamped remarks');
   for (const index of [0, 1, await remarks.count() - 1]) {
     const remark = remarks.nth(index);
     const expected = await remark.textContent();

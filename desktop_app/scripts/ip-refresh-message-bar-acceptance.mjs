@@ -86,7 +86,8 @@ try {
   await check(importTab).toHaveAttribute('aria-selected', 'true');
 
   await refreshTab.click();
-  await check(first).toContainText('刷新中');
+  await check(first.locator('.refresh-entry-line .refresh-occupancy')).toHaveText('占用');
+  await check(first.locator('.refresh-entry-meta .refresh-result')).toHaveText('刷新中');
   await check(first).toContainText('账号行 1');
   await check(second).toContainText('刷新中');
   await check(second).toContainText('账号行 2');
@@ -119,15 +120,15 @@ try {
   await check(refreshPanel.locator('article').first()).toContainText('配置对 2');
   respond(pending.get('/r/retry'), { status: 'ok' });
   pending.delete('/r/retry');
-  await check(first).toContainText('刷新成功');
+  await check(first.locator('.refresh-entry-meta .refresh-result')).toHaveText('刷新成功');
   await check(details).toContainText('响应未提供刷新前后的 IP');
-  await check(second).toContainText('刷新失败');
+  await check(second.locator('.refresh-entry-meta .refresh-result')).toHaveText('刷新失败');
   await second.click();
   await check(refreshPanel.getByText(/HTTP 刷新服务不可达/)).toBeVisible();
   await check(refreshPanel.locator('article')).toHaveCount(2);
   await check(refreshTab.getByRole('img', { name: /项正在执行/ })).toHaveCount(0);
-  await check(first).toContainText('空闲');
-  await check(second).toContainText('空闲');
+  await check(first.locator('.refresh-entry-line .refresh-occupancy')).toHaveText('空闲');
+  await check(second.locator('.refresh-entry-line .refresh-occupancy')).toHaveText('空闲');
   const completed = await page.evaluate(async () => (await window.desktop.getCountryEvents('GB')).filter(event => event.type === 'ip-refresh'));
   assert.deepEqual(completed.map(event => event.id).sort(), running.map(event => event.id).sort());
   assert.deepEqual(requests.filter(route => route.startsWith('/r/')).sort(), ['/r/failure', '/r/retry', '/r/retry']);

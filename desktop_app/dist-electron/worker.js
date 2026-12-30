@@ -26,6 +26,7 @@ import { loadVintedHomepage, waitForVintedPage } from './vinted-page-wait.js';
 import { SessionBlockedError, sessionBlockedResult } from './session-blocked.js';
 import { classifyRegistrationRejection } from './registration-rejection.js';
 import { registrationEligibility } from './registration-eligibility.js';
+import { loginAfterExistingAccount } from './existing-account-login.js';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
 import { writeRecorder } from './recorder-worker.js';
 import { openCdpEndpoint } from './bitbrowser-cdp.js';
@@ -54,7 +55,7 @@ process.on('message', (message) => {
 const bitbrowser = new BitBrowserApi(undefined, timeoutMs);
 let stopped = false;
 const sessions = new Map();
-const flowHashes = Object.fromEntries(['adapters.js', 'shared-mailbox.js', 'registration.js', 'email-verification.js', 'login.js', 'appeal.js', 'registration-result.js', 'registration-evidence.js', 'privacy-consent.js', 'human-input.js', 'wallet-provider.js', 'wallet-enrichment.js', 'ban-review-page.js', 'ban-timing.js', 'late-ban-review.js', 'vinted-page-wait.js', 'window-cleanup.js', 'bitbrowser-cdp.js', 'request-budgets.js', 'session-blocked.js', 'registration-rejection.js', 'unregistered-cleanup.js', 'worker.js'].map(name => [name, createHash('sha256').update(fs.readFileSync(new URL(name, import.meta.url))).digest('hex')]));
+const flowHashes = Object.fromEntries(['adapters.js', 'shared-mailbox.js', 'registration.js', 'email-verification.js', 'login.js', 'existing-account-login.js', 'appeal.js', 'registration-result.js', 'registration-evidence.js', 'privacy-consent.js', 'human-input.js', 'wallet-provider.js', 'wallet-enrichment.js', 'ban-review-page.js', 'ban-timing.js', 'late-ban-review.js', 'vinted-page-wait.js', 'window-cleanup.js', 'bitbrowser-cdp.js', 'request-budgets.js', 'session-blocked.js', 'registration-rejection.js', 'unregistered-cleanup.js', 'worker.js'].map(name => [name, createHash('sha256').update(fs.readFileSync(new URL(name, import.meta.url))).digest('hex')]));
 const emit = (event) => { if (process.connected)
     process.send?.(event, () => { }); };
 const execFileAsync = promisify(execFile);
@@ -643,6 +644,10 @@ async function startRegistration(account, workflow) {
                     }, { responseStatus: response.status, responsePath: new URL(response.url).pathname }).catch(() => undefined);
                 },
             }, step, save);
+            result = await loginAfterExistingAccount(result, account.fields.shop_password, save, password => step('平台提示邮箱已注册，使用已保存的店铺凭据登录并核对归属', () => loginBoundAccount(session.page, {
+                platformUrl: workflow.browserProfile.platformUrl, email: account.fields.shop_email ?? '',
+                password, previousStatus: '未知',
+            }, step)));
             if (result.status !== '已封禁') {
                 const paymentMethod = await walletProbe;
                 if (result.submitted && paymentMethod)

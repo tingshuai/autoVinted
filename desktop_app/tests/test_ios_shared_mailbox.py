@@ -1,6 +1,8 @@
 """Offline ordering checks for the iOS adapter; no WDA or service is contacted."""
 import sys
 import unittest
+import hashlib
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -34,6 +36,31 @@ class SharedMailboxOrdering(unittest.TestCase):
             if method == 'code':
                 return {'code':'123456'}
         return RemoteAccountBinding(42, 'GB', request)
+
+    def test_new_signup_password_comes_from_bound_desktop_and_is_not_sent_again_at_acceptance(self):
+        calls=[]
+        def request(method,payload):
+            if method=='account': return {'email':'ios@example.invalid','fields':{}}
+            calls.append((method,payload))
+            return {'password':'signup-fixture-pass'} if method=='new-registration-password' else {'saved':True}
+        binding=RemoteAccountBinding(42,'GB',request)
+        class Checkpoint:
+            def read_text(self,**_kwargs):
+                return json.dumps({'row':42,'username':'actual-shop',
+                    'account_sha256':hashlib.sha256(b'ios@example.invalid').hexdigest()})
+        binding.checkpoint_path=lambda _slot:Checkpoint()
+        self.assertEqual(binding.registration_password(),'signup-fixture-pass')
+        binding.accepted_email_checkpoint('ios@example.invalid')
+        self.assertEqual(calls,[('new-registration-password',{}),('accepted',{'username':'actual-shop'})])
+
+    def test_existing_account_notice_never_sends_signup_candidate(self):
+        calls=[]
+        def request(method,payload):
+            if method=='account': return {'email':'ios@example.invalid','fields':{}}
+            calls.append((method,payload));return {'saved':True}
+        binding=RemoteAccountBinding(42,'GB',request)
+        binding.mark_existing_account('run','step')
+        self.assertEqual(calls,[('existing-account',{'runId':'run','stepId':'step'})])
 
     def test_old_saved_timestamp_is_not_a_fresh_request(self):
         events=[]

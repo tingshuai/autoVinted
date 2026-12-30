@@ -1,9 +1,11 @@
 import type { Pool, PoolClient } from 'pg';
 import { SharedXinlanMailbox } from './shared-mailbox.js';
 import type { SharedXinlanService } from './shared-xinlan-types.js';
-import { registrationEligibility } from './registration-eligibility.js';
+import { canAutomaticallyStartRegistration, classifyRegistrationRetry } from './registration-retry.js';
+import { requireSchemaForRegistrationRetry } from './registration-attempt.js';
 import { formatRemarkEntry } from './registration-result.js';
 import { createHash } from 'node:crypto';
+import { generateRegistrationPassword } from './registration-credentials.js';
 import type { RecorderService } from './recorder-service.js';
 import type { IosJob } from './ios-jobs.js';
 
@@ -14,7 +16,7 @@ function fieldsOf(row: AccountRow) {
   return Object.fromEntries(Object.entries(row.fields ?? {}).map(([key,value]) => [key,value?.value ?? '']));
 }
 
-export async function prepareIosMailbox(db: Pool, country: string, accountId: number) {
+export async function prepareIosMailbox(db: Pool, country: string, accountId: number, allowRetry=false) {
   const {rows:[row]} = await db.query<AccountRow>(`SELECT email,fields,registration_route,ios_device_udid
     FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled`,[country,accountId]);
   if (!row) throw new Error('所选邮箱账号不存在或已停用。');
@@ -22,10 +24,12 @@ export async function prepareIosMailbox(db: Pool, country: string, accountId: nu
   if (fields.shop_email?.trim().toLowerCase() !== row.email.trim().toLowerCase()) {
     throw new Error('所选账号的邮箱字段与账号地址不一致。');
   }
-  if (row.registration_route === 'bit' || row.registration_route === 'review' ||
-      registrationEligibility(row.fields) === 'registered') {
+  if ((!allowRetry && ['review','bit'].includes(row.registration_route)) ||
+      classifyRegistrationRetry(row.fields) !== 'eligible' ||
+      (!allowRetry && !canAutomaticallyStartRegistration(row.fields))) {
     throw new Error('所选账号已绑定其他路线或已完成注册。');
   }
+  await requireSchemaForRegistrationRetry(db, row, 'ios');
   // This is an account-eligibility check only. The running task prepares its
   // shared mailbox immediately before the actual registration/code request.
 }
@@ -36,6 +40,37 @@ export class IosAccountBridge {
   private preparedTaskId?: string;
   private requestRecorded = false;
   private replacingRequest = false;
+  private signupPasswordCandidate?: string;
+
+  /** Only the current native email-signup form can establish that its
+   * candidate was entered and submitted; never infer this for an existing
+   * account or a Google sign-in. Recorder outages leave the account fact
+   * writable, but cannot authorize a password write. */
+  private async nativeSignupPasswordProven(stage:'pre-submit'|'accepted'): Promise<boolean> {
+    if (!this.recorder || this.job.kind === 'email-verification') return false;
+    try {
+      const {rows:[saved]} = await this.db.query(`SELECT recorder_runs,evidence FROM desktop_ios_jobs WHERE id=$1 AND status='running'`,[this.job.id]);
+      const runId = saved?.recorder_runs?.['task-three'];
+      if (!runId || saved?.evidence?.existing_account) return false;
+      const run=await this.recorder.request<any>('GET','/runs/'+runId);
+      const labels=typeof run.labels_json==='string'?JSON.parse(run.labels_json):run.labels_json;
+      if (run.id!==runId || run.status!=='running' ||
+          run.device_id!==createHash('sha256').update(this.job.udid.toLowerCase()).digest('hex').slice(0,24) ||
+          !Array.isArray(labels) || !labels.includes('cycle:'+this.job.id)) return false;
+      const steps=await this.recorder.request<any[]>('GET','/steps?run_id='+runId);
+      const evidence=(step:any)=>typeof step?.evidence_json==='string'?JSON.parse(step.evidence_json):step?.evidence_json;
+      const entered=steps.find(step=>step.run_id===runId && step.status==='passed' &&
+        step.action==='Fill Vinted email registration credentials and random username' &&
+        evidence(step)?.email_verified_in_field===true && evidence(step)?.password_entered_and_verified===true);
+      return Boolean(entered && steps.some(step=>step.run_id===runId &&
+        step.status===(stage==='pre-submit'?'running':'passed') &&
+        step.action==='Submit Vinted email registration' && step.seq>entered.seq));
+    } catch { return false; }
+  }
+  private acceptedSignupPassword(fields:Record<string,string>, proven:boolean) {
+    return proven && fields.registration_password_attempt && !fields.shop_password && !fields.registration_rejected &&
+      fields.registration_password_attempt===this.signupPasswordCandidate ? fields.registration_password_attempt : undefined;
+  }
   constructor(private db: Pool, private job: IosJob, private service: SharedXinlanService | null,
     private recorder?: Pick<RecorderService,'request'>) {
     if (job.accountId === undefined) throw new Error('任务三缺少所选账号。');
@@ -228,7 +263,106 @@ export class IosAccountBridge {
         registration_ui_submitted_at: fields.registration_submitted_at ? Date.parse(fields.registration_submitted_at) / 1000 : null,
         email_code_requested_at: fields.email_code_requested_at ? Date.parse(fields.email_code_requested_at) / 1000 : null};
     }
+    if (method === 'new-registration-password') {
+      await this.checkJob();
+      if (this.job.kind==='email-verification') throw new Error('继续邮箱验证不能生成注册密码。');
+      const row=await this.account(), fields=fieldsOf(row);
+      if (classifyRegistrationRetry(row.fields)!=='eligible' || fields.registration_attempt || fields.registration_submitted_at) {
+        throw new Error('当前账号不能生成新的注册密码。');
+      }
+      if (!this.signupPasswordCandidate) {
+        for(let attempt=0;attempt<8;attempt++) {
+          const value=generateRegistrationPassword();
+          if(value!==fields.shop_email_password && value!==fields.shop_password) {this.signupPasswordCandidate=value;break;}
+        }
+      }
+      if(!this.signupPasswordCandidate)throw new Error('无法生成独立的注册密码。');
+      return {password:this.signupPasswordCandidate};
+    }
     if (method === 'prepare-code') return this.prepareCode();
+    if (method==='existing-account' || method==='existing-login-verified') {
+      await this.checkJob();
+      const runId=String(payload.runId),stepId=String(payload.stepId);
+      if(this.job.kind==='email-verification' || !this.recorder ||
+        ![runId,stepId].every(id=>/^[a-f\d-]{36}$/i.test(id))) throw new Error('缺少本次注册的 Recorder 证据。');
+      const {rows:[saved]}=await this.db.query(`SELECT recorder_runs,evidence FROM desktop_ios_jobs WHERE id=$1 AND status='running'`,[this.job.id]);
+      if(saved?.recorder_runs?.['task-three']!==runId)throw new Error('已有账号证据不属于当前注册任务。');
+      const run=await this.recorder.request<any>('GET','/runs/'+runId);
+      const labels=typeof run.labels_json==='string'?JSON.parse(run.labels_json):run.labels_json;
+      if(run.id!==runId||run.status!=='running'||run.device_id!==createHash('sha256').update(this.job.udid.toLowerCase()).digest('hex').slice(0,24)
+        ||!Array.isArray(labels)||!labels.includes('cycle:'+this.job.id))throw new Error('已有账号证据的设备或任务不匹配。');
+      const steps=await this.recorder.request<any[]>('GET','/steps?run_id='+runId);
+      const decode=(s:any)=>typeof s?.evidence_json==='string'?JSON.parse(s.evidence_json):s?.evidence_json;
+      const action=method==='existing-account'?'Record existing Vinted email on registration form':'Confirm existing account in protected settings';
+      const step=steps.find(s=>s.id===stepId&&s.run_id===runId&&s.status==='passed'&&s.action===action);
+      const proof=decode(step);
+      if(!step)throw new Error('已有账号核查步骤未通过。');
+      if(method==='existing-account') {
+        const entered=steps.find(s=>s.status==='passed'&&s.seq<step.seq&&
+          s.action==='Fill Vinted email registration credentials and random username'&&decode(s)?.email_verified_in_field===true);
+        const submitted=steps.find(s=>s.status==='passed'&&s.seq<step.seq&&
+          s.action==='Submit Vinted email registration'&&s.seq>entered?.seq);
+        if(!entered||!submitted||proof?.existing_email_visible!==true||proof?.matched_entered_email!==true)
+          throw new Error('缺少本账号注册表单提示已注册的关联证据。');
+        return this.write(async(client,row)=>{
+          const fields=fieldsOf(row);
+          if(!fields.registration_submitted_at||!fields.registration_attempt)throw new Error('缺少本次注册提交记录。');
+          if(saved.evidence?.existing_account?.stepId===stepId)return {saved:true,already_saved:true};
+          const remark=formatRemarkEntry(`iOS 注册页明确提示邮箱已注册，已停止注册并尝试使用已有凭据登录；Recorder ${runId}/${stepId}`)!;
+          await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb WHERE country_code=$1 AND id=$2 AND registration_route='ios'`,
+            [this.job.country,this.job.accountId,JSON.stringify({registration_confirmed:{value:'true'},
+              registration_rejected:{value:'email-already-registered'},shop_status:{label:'店铺状态',value:'未知'},
+              registration_remark:{label:'备注',value:[fields.registration_remark,remark].filter(Boolean).join('\n')}})]);
+          await client.query(`UPDATE desktop_ios_jobs SET evidence=evidence || jsonb_build_object('existing_account',$2::jsonb) WHERE id=$1 AND status='running'`,
+            [this.job.id,JSON.stringify({runId,stepId})]);
+          return {saved:true};
+        });
+      }
+      const prior=steps.find(s=>s.id===saved.evidence?.existing_account?.stepId&&s.run_id===runId&&s.status==='passed');
+      const input=steps.find(s=>s.run_id===runId&&s.status==='passed'&&s.seq>prior?.seq&&s.seq<step.seq&&
+        s.action==='Enter and verify existing Vinted login credentials'&&decode(s)?.email_readback_verified===true&&decode(s)?.password_readback_verified===true);
+      const loginSubmit=steps.find(s=>s.run_id===runId&&s.status==='passed'&&s.seq>input?.seq&&s.seq<step.seq&&
+        s.action==='Submit existing Vinted login once'&&decode(s)?.explicit_submit_clicks===1);
+      if(saved.evidence?.existing_account?.runId!==runId || !prior || !input || !loginSubmit || proof?.bound_email_matches!==true ||
+        proof?.account_settings_reached!==true || !['未知','正常','待验证邮箱','待验证手机号','待验证身份ID'].includes(proof?.status)) {
+        throw new Error('缺少当前登录账号与受保护设置的邮箱归属证据。');
+      }
+      if ((proof.status==='待验证邮箱' && proof.email_pending!==true) ||
+          (proof.status==='待验证手机号' && (proof.email_verified!==true || proof.phone_pending!==true)) ||
+          (proof.status==='待验证身份ID' && (proof.email_verified!==true || proof.phone_verified!==true || proof.identity_pending!==true)) ||
+          (proof.status==='正常' && (proof.email_verified!==true || proof.phone_verified!==true || proof.identity_pending!==false))) {
+        throw new Error('账号验证状态与受保护设置证据不一致。');
+      }
+      const username=typeof payload.username==='string'?payload.username.trim():'';
+      if(username.length>100 || (username && proof?.username_sha256!==createHash('sha256').update(username).digest('hex')) ||
+        (!username && proof?.username_sha256))throw new Error('店铺名与已核实的页面证据不匹配。');
+      return this.write(async(client,row)=>{
+        const fields=fieldsOf(row);
+        if(fields.registration_confirmed!=='true'||fields.registration_rejected!=='email-already-registered')throw new Error('已有账号事实已变化。');
+        if(['已封禁','已申诉'].includes(fields.shop_status))throw new Error('账号已记录封禁或申诉，不能覆盖该状态。');
+        if(saved.evidence?.existing_login?.stepId===stepId)return {saved:true,already_saved:true,shop_status:fields.shop_status};
+        if(username&&fields.shop_name&&fields.shop_name!==username)throw new Error('已保存的店铺名与登录账号不一致。');
+        if(username) {
+          const duplicate=await client.query(`SELECT 1 FROM email_accounts WHERE country_code=$1 AND id<>$2
+            AND lower(fields->'shop_name'->>'value')=lower($3)`,[this.job.country,this.job.accountId,username]);
+          if(duplicate.rowCount)throw new Error('店铺名已关联其他账号。');
+        }
+        const remark=formatRemarkEntry(`iOS 已登录并通过受保护设置核对本账号邮箱；结果 ${proof.status}；Recorder ${runId}/${stepId}`)!;
+        const patch:Record<string,{label?:string;value:string}>={shop_status:{label:'店铺状态',value:proof.status},
+          registration_confirmed:{value:'true'},registration_remark:{label:'备注',value:[fields.registration_remark,remark].filter(Boolean).join('\n')}};
+        if(username)patch.shop_name={label:'店铺名',value:username};
+        if(proof.email_verified===true)patch.verification_email_completed={value:'true'};
+        if(proof.phone_verified===true)patch.verification_phone_completed={value:'true'};
+        const updated=await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb,ios_device_udid=$4
+          WHERE country_code=$1 AND id=$2 AND registration_route='ios'
+            AND (ios_device_udid IS NULL OR lower(ios_device_udid)=lower($4)) RETURNING id`,
+          [this.job.country,this.job.accountId,JSON.stringify(patch),this.job.udid]);
+        if(!updated.rowCount)throw new Error('已有账号登录结果写回失败。');
+        await client.query(`UPDATE desktop_ios_jobs SET evidence=evidence || jsonb_build_object('existing_login',$2::jsonb)
+          WHERE id=$1 AND status='running'`,[this.job.id,JSON.stringify({runId,stepId,status:proof.status})]);
+        return {saved:true,shop_status:proof.status};
+      });
+    }
     if (method === 'account-banned') {
       await this.checkJob();
       const runId=String(payload.runId),stepId=String(payload.stepId);
@@ -299,17 +433,21 @@ export class IosAccountBridge {
       });
     }
     if (method === 'attempt') {
+      if(this.signupPasswordCandidate && !await this.nativeSignupPasswordProven('pre-submit')) {
+        throw new Error('缺少本次账号注册密码填写回读证据，未提交注册。');
+      }
       await this.prepareCode();
       return this.write(async (client,row) => {
         const fields = fieldsOf(row);
-        if (fields.registration_attempt || fields.registration_submitted_at) {
-          throw new Error('该账号已有注册提交尝试，不允许再次提交。');
+        if (classifyRegistrationRetry(row.fields)!=='eligible' || fields.registration_attempt || fields.registration_submitted_at) {
+          throw new Error('账号注册资格已变化或已有提交尝试，不允许再次提交。');
         }
         const requestedAt = new Date();
         await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb
           WHERE country_code=$1 AND id=$2 AND registration_route='ios'`,
         [this.job.country,this.job.accountId,JSON.stringify({
           registration_attempt:{label:'注册尝试',value:requestedAt.toISOString()},
+          ...(this.signupPasswordCandidate ? {registration_password_attempt:{value:this.signupPasswordCandidate}} : {}),
           email_code_requested_at:{label:'邮箱验证码请求时间',value:requestedAt.toISOString()},
           shop_status:{label:'店铺状态',value:'待复核'},
         })]);
@@ -372,7 +510,9 @@ export class IosAccountBridge {
       });
       return {code};
     }
-    if (method === 'accepted') return this.write(async (client,row) => {
+    if (method === 'accepted') {
+      const candidateProven=await this.nativeSignupPasswordProven('accepted');
+      return this.write(async (client,row) => {
       const fields = fieldsOf(row);
       const username = typeof payload.username === 'string' ? payload.username.trim() : '';
       if (!username || username.length > 100 || !fields.registration_submitted_at ||
@@ -383,16 +523,20 @@ export class IosAccountBridge {
         WHERE country_code=$1 AND id<>$2 AND lower(fields->'shop_name'->>'value')=lower($3)`,
       [this.job.country,this.job.accountId,username]);
       if (duplicate.rowCount) throw new Error('店铺名已关联其他账号。');
-      const patch = {
+      const patch:Record<string,{label?:string;value:string}> = {
         shop_name:{label:'店铺名',value:username},
         shop_status:{label:'店铺状态',value:['验证邮箱失败','待验证手机号','待验证身份ID','已封禁','已申诉'].includes(fields.shop_status)?fields.shop_status:'待验证邮箱'},
         registration_confirmed:{label:'注册已确认',value:'true'},
       };
+      const confirmedPassword=this.acceptedSignupPassword(fields,candidateProven);
+      const savedPassword=Boolean(confirmedPassword);
+      if(confirmedPassword)patch.shop_password={label:'店铺密码',value:confirmedPassword};
       await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb
         WHERE country_code=$1 AND id=$2 AND registration_route='ios'`,
       [this.job.country,this.job.accountId,JSON.stringify(patch)]);
-      return {saved:true,shop_status:patch.shop_status.value};
-    });
+      return {saved:true,shop_status:patch.shop_status.value,store_password_saved:savedPassword};
+      });
+    }
     if (method==='email-blocked') return this.write(async(client,row)=>{
       const fields=fieldsOf(row);
       if (fields.registration_confirmed!=='true') throw new Error('缺少已确认注册事实，不能猜测邮箱验证结果。');
@@ -426,14 +570,17 @@ export class IosAccountBridge {
     }
     if (method==='complete' && payload.proof) {
       await this.checkJob();const completion=await this.phoneCompletion(payload);
+      const candidateProven=await this.nativeSignupPasswordProven('accepted');
       return this.write(async(client,row)=>{
         const fields=fieldsOf(row),username=typeof payload.username==='string'?payload.username.trim():'';
         if (!username || username!==fields.shop_name || fields.registration_confirmed!=='true') throw new Error('手机号页与已确认注册店铺的用户名不一致。');
         if (['已封禁','已申诉'].includes(fields.shop_status)) throw new Error('已有明确封禁或申诉证据，不能用手机号页覆盖。');
         const remark=formatRemarkEntry('本账号本次有效验证码已逐字填写回读并单次提交，同一设备原会话已明确到达手机号验证页；邮箱验证完成，待验证手机号，未实际绑定手机号。')!;
+        const confirmedPassword=this.acceptedSignupPassword(fields,candidateProven);
         const patch={shop_status:{label:'店铺状态',value:'待验证手机号'},registration_confirmed:{label:'注册已确认',value:'true'},
           verification_email_completed:{label:'邮箱已验证',value:'true'},email_verified_at:{label:'邮箱验证时间',value:new Date().toISOString()},
-          registration_remark:{label:'备注',value:[fields.registration_remark,remark].filter(Boolean).join('\n')}};
+          registration_remark:{label:'备注',value:[fields.registration_remark,remark].filter(Boolean).join('\n')},
+          ...(confirmedPassword?{shop_password:{label:'店铺密码',value:confirmedPassword}}:{})};
         const changed=await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb,ios_device_udid=$4
           WHERE country_code=$1 AND id=$2 AND registration_route='ios' AND (ios_device_udid IS NULL OR lower(ios_device_udid)=lower($4)) RETURNING id`,
           [this.job.country,this.job.accountId,JSON.stringify(patch),this.job.udid]);
@@ -443,7 +590,9 @@ export class IosAccountBridge {
         return {verified:true,shop_status:'待验证手机号',email_verified:true,phone_number_bound:false};
       });
     }
-    if (method === 'complete' || method === 'complete_home') return this.write(async (client,row) => {
+    if (method === 'complete' || method === 'complete_home') {
+      const candidateProven=await this.nativeSignupPasswordProven('accepted');
+      return this.write(async (client,row) => {
       const fields = fieldsOf(row);
       const username = typeof payload.username === 'string' ? payload.username.trim() : '';
       if (!username || username.length > 100 || !fields.registration_submitted_at ||
@@ -455,11 +604,13 @@ export class IosAccountBridge {
       [this.job.country,this.job.accountId,username]);
       if (duplicate.rowCount) throw new Error('店铺名已关联其他账号。');
       const reviewRemark=formatRemarkEntry('已到注册后页面；缺少本账号本次有效取码、填写回读、单次提交与明确手机号页的关联证据，保留注册事实，不认定邮箱验证通过。')!;
+      const confirmedPassword=this.acceptedSignupPassword(fields,candidateProven);
       const patch = {
         shop_name:{label:'店铺名',value:username},
         shop_status:{label:'店铺状态',value:!fields.shop_status||['未注册','待复核','未知','注册失败','已注册'].includes(fields.shop_status)?'待验证邮箱':fields.shop_status},
         registration_confirmed:{label:'注册已确认',value:'true'},
         registration_remark:{label:'备注',value:[fields.registration_remark,reviewRemark].filter(Boolean).join('\n')},
+        ...(confirmedPassword?{shop_password:{label:'店铺密码',value:confirmedPassword}}:{}),
       };
       const updated = await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb
         WHERE country_code=$1 AND id=$2 AND registration_route='ios'
@@ -468,7 +619,8 @@ export class IosAccountBridge {
       if (!updated.rowCount) throw new Error('iOS 账号写回未完成。');
       return {verified:false,registration_confirmed:true,verification_review_required:true,store_name_cell:`账号 ${this.job.accountId} 店铺名`,
         shop_status:patch.shop_status.value};
-    });
+      });
+    }
     throw new Error('不支持的 iOS 桌面请求。');
   }
 }

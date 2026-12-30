@@ -21,6 +21,9 @@ import { resolveImportGroup } from './import-groups.js';
 import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
+import { canAutomaticallyStartRegistration, classifyRegistrationRetry } from './registration-retry.js';
+import { retireFailedBitAttempt, RetryResourceUnavailable } from './failed-bit-retry.js';
+import { requireSchemaForRegistrationRetry } from './registration-attempt.js';
 import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, setNetworkPairEnabled, LEGACY_DEVICE_ID } from './network-config.js';
@@ -31,6 +34,7 @@ import { claimIosJob, claimIosEmailVerificationJob, resolveIosEmailVerification,
 import { IosResourceUnavailable, runIosQueue, waitForIosAllocation } from './ios-scheduler.js';
 import { IosNetwork } from './ios-network.js';
 import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
+import { saveUncertainIosOutcome } from './ios-registration-outcome.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy } from './network-window-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -156,7 +160,7 @@ function reconcileNetworkWindows() {
     }).finally(() => { reconcilingNetwork = undefined; });
     return reconcilingNetwork;
 }
-async function assignNetwork(run, resource, keepOpen, wait = false) {
+async function assignNetwork(run, resource, keepOpen, wait = false, registration) {
     if (run.network)
         return;
     if (resource.windowId)
@@ -192,7 +196,7 @@ async function assignNetwork(run, resource, keepOpen, wait = false) {
             }
             if (updateDrain.paused && run.action === 'queued')
                 throw new QueuedForLater('等待更新后继续');
-            run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined, run.token, keepOpen, existingPairKey, historicalPairKey, deviceId);
+            run.network = await reserveNetworkPair(database, run.country, resource.row, resource.windowId ?? undefined, run.token, keepOpen, existingPairKey, historicalPairKey, deviceId, registration);
             return;
         }
         catch (error) {
@@ -229,7 +233,7 @@ async function networkAvailability(country) {
             return [];
         const row = index + 1;
         if (!isCompletePair(pair))
-            return [{ id: pair.id, key: `incomplete-${row}`, row, complete: false, enabled: isEnabledPair(pair) }];
+            return [{ id: pair.id, key: `incomplete-${row}`, row, note: pair.note, complete: false, enabled: isEnabledPair(pair) }];
         const key = networkPairKey(pair);
         const occupied = occupancy.get(key);
         const usage = occupied ? windowOccupancy(occupied, Number(occupied.server_time)) :
@@ -238,7 +242,7 @@ async function networkAvailability(country) {
         const live = latestRefreshes.get(country)?.get(key);
         const current = live && (live.finishedAt ? live.startedAt >= (history?.event.startedAt ?? 0) :
             occupied?.run_token === live.runId || iosOccupancy.get(key)?.id === live.runId);
-        return [{ id: pair.id ?? key, key, row, complete: true, enabled: isEnabledPair(pair), refresh: current ? live : history?.event,
+        return [{ id: pair.id ?? key, key, row, note: pair.note, complete: true, enabled: isEnabledPair(pair), refresh: current ? live : history?.event,
                 occupancy: occupied?.country_code === country || iosOccupancy.has(key) ? usage : usage && { state: usage.state },
                 readyAt: occupied?.retain_until ? +new Date(occupied.retain_until) :
                     iosOccupancy.get(key)?.retain_until ? +new Date(iosOccupancy.get(key).retain_until) : history?.ready_at?.getTime(),
@@ -698,6 +702,75 @@ async function removeUnregisteredWindow(country, row, windowId, taskToken) {
         throw error;
     }
 }
+async function retireOldFailedBitWindow(country, row, route, task) {
+    const { rows: [account] } = await database.query(`SELECT fields,bitbrowser_window_id,bitbrowser_device_id
+    FROM email_accounts WHERE country_code=$1 AND id=$2`, [country, row]);
+    if (!account?.bitbrowser_window_id || account.fields?.shop_status?.value !== '注册失败' ||
+        classifyRegistrationRetry(account.fields) !== 'eligible')
+        return;
+    if (locks.busy(country, row, account.bitbrowser_window_id, task?.token)) {
+        if (route === 'ios')
+            throw new IosResourceUnavailable('账号的比特窗口任务仍在运行，等待结束。');
+        throw new Error('账号的比特窗口任务仍在运行，等待结束');
+    }
+    assertDeviceOwner(account.bitbrowser_device_id, account.bitbrowser_window_id);
+    await requireRecorder();
+    await requireBitBrowserLogin(openingApi);
+    await reconcileNetworkWindows();
+    const runId = randomUUID();
+    let seq = 0;
+    await recorder.request('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop',
+        flow_name: '明确注册失败后的旧窗口收尾', flow_version: 'registration-retry-v1', status: 'running',
+        app_name: 'AutoVinted', app_version: app.getVersion(), metadata_json: { country, account_row: row,
+            window_id: account.bitbrowser_window_id, next_route: route } });
+    const step = async (action, operation) => {
+        const id = randomUUID(), started = Date.now();
+        await recorder.request('POST', '/steps', { id, run_id: runId, seq: ++seq, action, status: 'running', started_at: new Date(started).toISOString() });
+        try {
+            const result = await operation();
+            await recorder.request('PATCH', '/steps/' + id, { status: 'passed',
+                ended_at: new Date().toISOString(), duration_ms: Date.now() - started });
+            return result;
+        }
+        catch (error) {
+            await recorder.request('PATCH', '/steps/' + id, { status: 'failed', ended_at: new Date().toISOString(),
+                error_message: error instanceof Error ? error.message : String(error) });
+            throw error;
+        }
+    };
+    try {
+        let result;
+        for (;;) {
+            try {
+                result = await retireFailedBitAttempt(database, openingApi, country, row, deviceId, route, token => activeRuns.has(token), pid => { try {
+                    process.kill(pid, 0);
+                    return true;
+                }
+                catch (error) {
+                    return error.code !== 'ESRCH';
+                } }, step, runId);
+                break;
+            }
+            catch (error) {
+                const waiting = route === 'ios' || task?.action === 'queued';
+                const stopped = shuttingDown || task?.stopped || (route === 'ios' && iosQueueStopping.has(country) && !iosManualWaiting.has(country + ':' + row));
+                if (!(error instanceof RetryResourceUnavailable) || !waiting || stopped)
+                    throw error;
+                if (updateDrain.paused)
+                    await updateDrain.waitForDispatch();
+                await delay(1000);
+            }
+        }
+        await recorder.request('PATCH', '/runs/' + runId, { status: 'passed', ended_at: new Date().toISOString(),
+            result_code: 'failed_attempt_archived', summary: `旧窗口已关并保留配置；尝试归档 ${result?.archiveId ?? ''}` });
+        publish(country, { type: 'registration-saved', status: '未注册', row });
+    }
+    catch (error) {
+        await recorder.request('PATCH', '/runs/' + runId, { status: 'failed', ended_at: new Date().toISOString(),
+            result_code: 'failed_attempt_cleanup_failed', summary: error instanceof Error ? error.message : String(error) });
+        throw error;
+    }
+}
 async function withTask(country, resources, action, operation) {
     const run = reserveTask(country, resources, action);
     try {
@@ -718,7 +791,11 @@ async function dispatch(country, stage, payload, autoAppealId, reserved) {
     run.autoAppealId = autoAppealId;
     try {
         await requireRecorder();
-        await assignNetwork(run, resources[0], !!payload.keepWindowOpen || payload.type === 'login', !!payload.waitForNetwork);
+        await assignNetwork(run, resources[0], !!payload.keepWindowOpen || payload.type === 'login', !!payload.waitForNetwork, payload.type === 'start' && payload.launchAccount ? { allowRetry: payload.allowRetry === true } : undefined);
+        if (run.network?.registrationFields && payload.accounts?.[0]) {
+            payload.accounts[0].fields = Object.fromEntries(Object.entries(run.network.registrationFields)
+                .map(([key, field]) => [key, field?.value ?? null]));
+        }
         const browserProfile = await getBrowserProfilePolicy(country);
         const result = await database.query('SELECT version, stages FROM country_workflows WHERE country_code=$1 ORDER BY version DESC LIMIT 1', [country]);
         const definition = result.rows[0];
@@ -1260,9 +1337,15 @@ function networkForIos(job) {
 }
 async function finishIosExecution(job, status, detail) {
     await finishIosJob(database, job, status, detail);
-    const { rows: [saved] } = await database.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1', [job.id]);
-    await releaseIosNetwork(database, job, saved?.evidence?.network_cleanup?.disconnected === true, saved?.evidence?.network_cleanup?.disconnected === true ? '手机代理已通过 Recorder 核实断开。' :
-        iosTaskOne.outcome(job.udid)?.cleanupDetail ?? '未能核实手机代理断开，继续保留配置占用。');
+    const { rows: [saved] } = await database.query('SELECT evidence,recorder_runs FROM desktop_ios_jobs WHERE id=$1', [job.id]);
+    try {
+        const phase = iosTaskOne.outcome(job.udid)?.phase;
+        await saveUncertainIosOutcome(database, job, status, phase, saved?.recorder_runs?.[phase ?? 'task-three'], recorder);
+    }
+    finally {
+        await releaseIosNetwork(database, job, saved?.evidence?.network_cleanup?.disconnected === true, saved?.evidence?.network_cleanup?.disconnected === true ? '手机代理已通过 Recorder 核实断开。' :
+            iosTaskOne.outcome(job.udid)?.cleanupDetail ?? '未能核实手机代理断开，继续保留配置占用。');
+    }
     publish(job.country, { type: 'ios-account-updated' });
 }
 let reconcilingIos = false;
@@ -1393,7 +1476,7 @@ ipcMain.handle('ios-task-two:read', (event, udid) => {
     requireDeviceAccess(event);
     return iosTaskOne.readTwo(udid);
 });
-async function startIosAccount(udid, accountId, country) {
+async function startIosAccount(udid, accountId, country, allowRetry = true) {
     updateDrain.assertOpen();
     if (!Number.isSafeInteger(accountId) || accountId < 1)
         throw new Error('请选择有效的邮箱账号。');
@@ -1406,8 +1489,10 @@ async function startIosAccount(udid, accountId, country) {
     }
     await ensureDatabase();
     await requireRecorder();
-    await prepareIosMailbox(database, country, accountId);
-    const job = await claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId);
+    await prepareIosMailbox(database, country, accountId, allowRetry);
+    if (allowRetry)
+        await retireOldFailedBitWindow(country, accountId, 'ios');
+    const job = await claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId, allowRetry);
     publish(country, { type: 'ios-account-updated' });
     const account = new IosAccountBridge(database, job, remoteDatabase, recorder);
     const network = networkForIos(job);
@@ -1429,7 +1514,8 @@ async function startIosAccount(udid, accountId, country) {
                 return network.request(method, payload);
             const result = await account.request(method, payload);
             if (method === 'attempt' || method === 'submission' || method === 'accepted' ||
-                method === 'complete' || method === 'complete_home' || method === 'verified-email' || method === 'email-blocked') {
+                method === 'complete' || method === 'complete_home' || method === 'verified-email' || method === 'email-blocked' ||
+                method === 'existing-account' || method === 'existing-login-verified') {
                 publish(country, { type: 'ios-account-updated' });
             }
             return result;
@@ -1476,7 +1562,7 @@ ipcMain.handle('ios-account:start', async (event, accountId, country = 'GB') => 
         throw new Error('请选择英国站有效的 iOS 账号。');
     await ensureDatabase();
     await requireRecorder();
-    await prepareIosMailbox(database, country, accountId);
+    await prepareIosMailbox(database, country, accountId, true);
     const key = country + ':' + accountId;
     if (iosManualWaiting.has(key))
         throw new Error('该账号已在等待 iOS 资源。');
@@ -1549,7 +1635,7 @@ async function continueIosEmailVerification(accountId, country) {
             if (method.startsWith('network-'))
                 return network.request(method, payload);
             const result = await account.request(method, payload);
-            if (['accepted', 'verified-email', 'email-blocked', 'complete', 'complete_home'].includes(method))
+            if (['accepted', 'verified-email', 'email-blocked', 'complete', 'complete_home', 'existing-account', 'existing-login-verified'].includes(method))
                 publish(country, { type: 'ios-account-updated' });
             return result;
         }, onEvent);
@@ -1587,11 +1673,14 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
         throw new Error('当前国家已有队列正在执行。');
     await ensureDatabase();
     await requireRecorder();
-    const eligibleIds = (await readWorkbenchAccounts(country, 'ios')).filter(account => account.enabled &&
-        (account.registration_route === null || account.registration_route === 'ios') &&
-        registrationEligibility(account.fields) === 'eligible' && !account.bitbrowser_window_id)
+    const previous = workbenchPending.get(country) ?? [];
+    const eligibleIds = (await readWorkbenchAccounts(country, previous.length ? 'all' : 'ios')).filter(account => account.enabled &&
+        classifyRegistrationRetry(account.fields) === 'eligible' &&
+        (!account.bitbrowser_window_id || previous.length > 0 && account.registration_route === 'bit' &&
+            account.fields?.shop_status?.value === '注册失败' && account.bitbrowser_device_id === deviceId) &&
+        (previous.length > 0 || canAutomaticallyStartRegistration(account.fields)))
         .map(account => String(account.id));
-    const eligible = new Set(eligibleIds), previous = workbenchPending.get(country) ?? [];
+    const eligible = new Set(eligibleIds);
     const ids = previous.length ? previous.filter(id => eligible.has(id)) : eligibleIds;
     if (!ids.length)
         throw new Error('当前国家没有可启动的 iOS 邮箱账号。');
@@ -1620,7 +1709,7 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
                 wait: () => delay(1000),
                 start: async (id) => {
                     const udid = await availableIosDevice();
-                    const { jobId } = await startIosAccount(udid, Number(id), country);
+                    const { jobId } = await startIosAccount(udid, Number(id), country, previous.length > 0);
                     const completion = (iosJobCompletions.get(jobId) ?? Promise.resolve()).then(async () => {
                         const { rows: [job] } = await database.query('SELECT status,detail,network_state FROM desktop_ios_jobs WHERE id=$1', [jobId]);
                         if (job?.status !== 'passed' || job.network_state !== 'released')
@@ -1739,7 +1828,6 @@ async function loginOnline(username, password, remember) {
     if (!remoteDatabase)
         return { required: false, authenticated: true };
     await remoteDatabase.login(username, password);
-    await ensureDatabase();
     let warning;
     if (remember) {
         try {
@@ -1950,27 +2038,43 @@ async function readWorkbenchAccounts(country, route = 'bit') {
     const { rows } = await database.query(`SELECT e.id,e.enabled,e.fields,e.registration_route,e.bitbrowser_window_id,e.bitbrowser_device_id,i.filename
     FROM email_accounts e JOIN email_imports i ON (i.country_code,i.id)=(e.country_code,e.import_id)
     WHERE e.country_code=$1 AND (e.registration_route IS NULL OR e.registration_route=$2 OR
-      ($2='all' AND e.registration_route IN ('bit','ios')))
+      ($2='all' AND e.registration_route IN ('bit','ios','review')))
     ORDER BY i.imported_at DESC,e.id`, [country, route]);
     return rows;
 }
-async function launchAccountTask(country, id, task, manual) {
-    const { rows: [account] } = await database.query(`SELECT id,fields,registration_route,bitbrowser_window_id,bitbrowser_device_id
+async function launchAccountTask(country, id, task, manual, allowRetry = manual) {
+    let { rows: [account] } = await database.query(`SELECT id,fields,registration_route,bitbrowser_window_id,bitbrowser_device_id
     FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled`, [country, id]);
     if (!account)
         throw new Error('邮箱账号不存在或已停用');
-    if (account.registration_route === 'ios')
-        throw new Error('该账号已绑定 iOS 路线');
-    if (account.registration_route === 'review')
+    if (account.registration_route === 'review' && !allowRetry)
         throw new Error('账号注册路线待核实');
     assertDeviceOwner(account.bitbrowser_device_id, account.bitbrowser_window_id);
-    assertRegistrationEligible(account.fields ?? {});
+    if (allowRetry) {
+        if (classifyRegistrationRetry(account.fields ?? {}) !== 'eligible')
+            throw new Error('该账号注册结果需要核实，不能重新注册');
+    }
+    else {
+        assertRegistrationEligible(account.fields ?? {});
+        if (!canAutomaticallyStartRegistration(account.fields ?? {}))
+            throw new Error('该账号须由用户手动选择后重试');
+        if (account.registration_route === 'ios')
+            throw new Error('该账号已绑定 iOS 路线');
+    }
+    await requireSchemaForRegistrationRetry(database, account, 'bit');
+    await requireBitBrowserLogin(openingApi);
+    if (allowRetry && account.bitbrowser_window_id && account.fields?.shop_status?.value === '注册失败') {
+        await retireOldFailedBitWindow(country, id, 'bit', task);
+        ({ rows: [account] } = await database.query(`SELECT id,fields,registration_route,bitbrowser_window_id,bitbrowser_device_id
+      FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled`, [country, id]));
+        if (!account)
+            throw new Error('邮箱账号不存在或已停用');
+    }
     if (account.bitbrowser_window_id)
         locks.bind(task.token, id, account.bitbrowser_window_id);
     if (task.stopped)
         throw new Error('窗口任务已停止');
-    await requireBitBrowserLogin(openingApi);
-    return dispatch(country, 'launch', { type: 'start', launchAccount: true, keepWindowOpen: manual, waitForNetwork: !manual, concurrency: 1,
+    return dispatch(country, 'launch', { type: 'start', launchAccount: true, allowRetry, keepWindowOpen: manual, waitForNetwork: !manual, concurrency: 1,
         accounts: [{ row: id, windowId: account.bitbrowser_window_id,
                 fields: Object.fromEntries(Object.entries(account.fields).map(([key, field]) => [key, field.value])) }] }, undefined, task);
 }
@@ -1987,7 +2091,7 @@ countryHandler('workbench:add', async (country, ids) => {
         throw new Error('请选择要加入队列的账号');
     const requested = new Set(ids.map(String));
     const accounts = await readWorkbenchAccounts(country, 'all');
-    const accepted = accounts.filter(a => requested.has(String(a.id)) && a.enabled && registrationEligibility(a.fields) === 'eligible'
+    const accepted = accounts.filter(a => requested.has(String(a.id)) && a.enabled && classifyRegistrationRetry(a.fields) === 'eligible'
         && (!a.bitbrowser_window_id || a.bitbrowser_device_id === deviceId)
         && !locks.busy(country, a.id, a.bitbrowser_window_id));
     const pending = new Set(workbenchPending.get(country));
@@ -2009,7 +2113,7 @@ countryHandler('workbench:clear', country => {
     publishWorkbench(country);
     return { cleared: true };
 });
-async function runWorkbenchBatch(country, batch, ids, limit) {
+async function runWorkbenchBatch(country, batch, ids, limit, allowRetry) {
     const inFlight = new Set();
     const removePending = (id) => {
         workbenchPending.set(country, (workbenchPending.get(country) ?? []).filter(row => row !== id));
@@ -2030,7 +2134,7 @@ async function runWorkbenchBatch(country, batch, ids, limit) {
             try {
                 await withTask(country, [{ row: id }], 'queued', async (task) => {
                     batch.waiting = task;
-                    await launchAccountTask(country, id, task, false);
+                    await launchAccountTask(country, id, task, false, allowRetry);
                     if (batch.waiting === task)
                         batch.waiting = undefined;
                     removePending(id);
@@ -2085,13 +2189,13 @@ countryHandler('workbench:start', async (country, concurrency) => {
         const limit = Math.min((await getNetworkPairs(database, country)).filter(pair => isCompletePair(pair) && isEnabledPair(pair)).length, concurrency);
         if (!limit)
             throw new Error('请先勾选至少一对完整的刷新链接和 SOCKS5 配置');
-        const bitIds = new Set((await readWorkbenchAccounts(country)).map(a => String(a.id)));
+        const bitIds = new Set((await readWorkbenchAccounts(country, 'all')).map(a => String(a.id)));
         const previous = workbenchPending.get(country) ?? [];
         let ids = previous.filter(id => bitIds.has(id));
         if (previous.length && !ids.length)
             throw new Error('待执行项不属于比特路线，请使用对应的 iOS 启动。');
         if (!ids.length) {
-            ids = (await readWorkbenchAccounts(country)).filter(a => a.enabled && registrationEligibility(a.fields) === 'eligible'
+            ids = (await readWorkbenchAccounts(country)).filter(a => a.enabled && canAutomaticallyStartRegistration(a.fields)
                 && (!a.bitbrowser_window_id || a.bitbrowser_device_id === deviceId)
                 && !locks.busy(country, a.id, a.bitbrowser_window_id)).map(a => String(a.id));
             // An explicit selection made while the inventory was being read takes precedence.
@@ -2101,7 +2205,7 @@ countryHandler('workbench:start', async (country, concurrency) => {
             throw new Error('当前国家没有可启动的邮箱账号');
         workbenchPending.set(country, previous.length ? previous : ids);
         publishWorkbench(country);
-        void runWorkbenchBatch(country, batch, ids, limit).catch(error => console.error('工作台队列收尾失败', error));
+        void runWorkbenchBatch(country, batch, ids, limit, previous.length > 0).catch(error => console.error('工作台队列收尾失败', error));
         return { accepted: true };
     }
     catch (error) {
@@ -2129,12 +2233,13 @@ countryHandler('registration:start', async (country, requested) => {
     if (!Number.isSafeInteger(rowId) || rowId < 1)
         throw new Error('邮箱账号行无效');
     return withTask(country, [{ row: rowId }], 'registration', async (task) => {
-        const result = await database.query(`SELECT id, fields, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq, bitbrowser_device_id
+        const result = await database.query(`SELECT id, fields, registration_route, ip_refresh_url, bitbrowser_window_id, bitbrowser_window_seq, bitbrowser_device_id
     FROM email_accounts WHERE id=$1 AND country_code=$2 AND enabled`, [rowId, country]);
         if (!result.rowCount)
             throw new Error('邮箱账号不存在');
         assertDeviceOwner(result.rows[0].bitbrowser_device_id, result.rows[0].bitbrowser_window_id);
         const account = accountForRegistration(requested, result.rows[0]);
+        await requireSchemaForRegistrationRetry(database, result.rows[0], 'bit');
         if (account.windowId)
             locks.bind(task.token, rowId, account.windowId);
         return dispatch(country, 'registration', { type: 'registration', account }, undefined, task);
@@ -2174,14 +2279,14 @@ countryHandler('email-accounts:open-window', async (country, id) => {
             throw new Error('该邮箱账号尚未绑定比特浏览器窗口');
         assertDeviceOwner(result.rows[0].bitbrowser_device_id, windowId);
         locks.bind(task.token, rowId, windowId);
+        const api = new BitBrowserApi();
+        await requireBitBrowserLogin(api);
         if (fieldValue(result.rows[0].fields, 'registration_unregistered_confirmed') === 'true'
             && ['pending', 'failed'].includes(fieldValue(result.rows[0].fields, 'registration_cleanup_state'))) {
             await removeUnregisteredWindow(country, rowId, windowId, task.token);
             publish(country, { type: 'registration-saved', status: '未注册', row: rowId });
             return { outcome: 'unregistered-cleanup' };
         }
-        const api = new BitBrowserApi();
-        await ensureBitBrowser(api);
         await assignNetwork(task, { row: rowId, windowId }, true);
         await configureWindowNetwork(api, windowId, task.network.pair.socks5);
         const groupId = await resolveImportGroup(database, api, country, result.rows[0].filename);

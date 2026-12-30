@@ -84,7 +84,7 @@ test('phone/home transitions retain registration and username while refusing ema
     assert.equal(f.row.fields.registration_confirmed.value,'true');assert.equal(f.row.fields.shop_name.value,'fixture-shop');
     assert.equal(f.row.fields.shop_status.value,'待验证邮箱');assert.equal(f.row.fields.verification_email_completed,undefined);
     assert.equal(f.row.fields.email_verified_at,undefined);assert.equal(f.row.ios_device_udid,null);
-    assert.match(f.row.fields.registration_remark.value,/^original history\n\[\d{4}-\d{2}-\d{2} .+ UTC\]/);
+    assert.match(f.row.fields.registration_remark.value,/^original history\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]/);
   }
 });
 
@@ -166,11 +166,11 @@ test('wrong device/cycle, unfinished steps, missing bound mailbox or missing Ver
     await assert.rejects(bridge.request('verified-email',{username:'fixture-shop',proof:f.proof}));assert.equal(f.writes.length,0);assert.equal(f.row.ios_device_udid,null);}
 });
 
-test('blocked verification appends UTC reason and preserves registration; resume refuses registration RPCs',async()=>{
+test('blocked verification appends Beijing-time reason and preserves registration; resume refuses registration RPCs',async()=>{
   const f=fixture(),bridge=new IosAccountBridge(f.db,f.job,f.service,f.recorder);
   await assert.rejects(bridge.request('attempt',{}),/不得重新注册/);await assert.rejects(bridge.request('submission',{}),/不得重新注册/);
   await bridge.request('email-blocked',{});assert.equal(f.row.fields.shop_status.value,'验证邮箱失败');assert.equal(f.row.fields.registration_confirmed.value,'true');
-  assert.match(f.row.fields.registration_remark.value,/original history\n\[.+ UTC\].+Your session has been blocked/);
+  assert.match(f.row.fields.registration_remark.value,/original history\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\].+Your session has been blocked/);
 });
 
 test('expired server context alone permits fresh prepare and never rewrites expiry or sends a speculative code request',async()=>{

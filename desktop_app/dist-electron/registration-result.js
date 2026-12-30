@@ -29,18 +29,18 @@ export function preserveAppealUntilReinstated(result, previousStatus, confirmedA
         return result;
     return { ...result, status: '已申诉', remark: [result.remark, '复核未确认解封，保留已核对的申诉回执状态'].filter(Boolean).join('；') };
 }
-export function registrationFormRejection(text) {
+export function registrationFormRejection(text, visibleError = '') {
     if (/this email is already registered on Vinted|(?:email|e-mail).{0,30}(?:already registered|already in use)|email.{0,30}già registrat/i.test(text)) {
-        return { status: '未知', remark: '平台明确提示该邮箱已注册；须通过打开核实已有账号，不重复注册，不把本次候选密码当作店铺密码', registrationConfirmed: true, registrationRejected: 'email-already-registered' };
+        return { status: '未知', remark: '平台明确提示该邮箱已注册；使用已有店铺凭据登录并核实账号，不使用本次注册候选密码', registrationConfirmed: true, registrationRejected: 'email-already-registered' };
     }
-    return { status: '注册失败', remark: '注册表单报告错误', registrationRejected: 'form-error' };
+    return { status: '注册失败', remark: visibleError ? `注册表单报告错误：${visibleError}` : '注册表单报告错误，页面未提供可识别的原因', registrationRejected: 'form-error' };
 }
-/** Every new account remark is a timestamped append-only entry. */
+/** Account remarks show Beijing wall time, regardless of the computer's timezone. */
 export function formatRemarkEntry(remark, at = new Date()) {
     const text = remark.trim();
     if (!text)
         return null;
-    const timestamp = at.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+    const timestamp = new Date(at.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
     return `[${timestamp}] ${text}`;
 }
 export function registrationFieldPatch(result) {
@@ -68,6 +68,8 @@ export function registrationFieldPatch(result) {
     }
     if (result.registrationRejected)
         fields.registration_rejected = { value: result.registrationRejected };
+    if (result.registrationFailureKind)
+        fields.registration_failure_kind = { value: result.registrationFailureKind };
     if (result.registrationResponseStatus !== undefined)
         fields.registration_response_status = { value: String(result.registrationResponseStatus) };
     if (result.registrationResponsePath)

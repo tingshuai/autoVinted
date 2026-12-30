@@ -53,7 +53,7 @@ export async function finishAutoAppeal(db, id, status, error) {
         await db.query(`UPDATE email_accounts a SET fields=fields ||
     jsonb_build_object('registration_remark',jsonb_build_object('label','备注','value',
       concat_ws(E'\\n',NULLIF(a.fields->'registration_remark'->>'value',''),
-        '['||to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS "UTC"')||'] 自动申诉未完成：' || j.last_error)))
+        '['||to_char(now() AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS')||'] 自动申诉未完成：' || j.last_error)))
     FROM desktop_auto_appeals j WHERE j.id=$1 AND (a.country_code,a.id)=(j.country_code,j.account_id)
     AND a.bitbrowser_window_id=j.window_id AND a.fields->'shop_status'->>'value'='已封禁'`, [id]);
 }

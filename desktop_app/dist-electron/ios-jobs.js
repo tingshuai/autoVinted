@@ -1,7 +1,9 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { fieldValue, registrationEligibility } from './registration-eligibility.js';
+import { fieldValue } from './registration-eligibility.js';
 import { getNetworkPairs, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys } from './network-config.js';
 import { canContinueIosEmailVerification } from './ios-verification-eligibility.js';
+import { canAutomaticallyStartRegistration, classifyRegistrationRetry } from './registration-retry.js';
+import { prepareRegistrationAttempt } from './registration-attempt.js';
 import { IosResourceUnavailable } from './ios-scheduler.js';
 export async function resolveIosEmailVerification(db, country, accountId, lockAccount = false) {
     if (country !== 'GB' || !Number.isSafeInteger(accountId) || accountId < 1)
@@ -67,7 +69,7 @@ export async function claimIosEmailVerificationJob(db, country, accountId, owner
         client.release();
     }
 }
-export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanceId, accountId) {
+export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanceId, accountId, allowRetry = false) {
     if (country !== 'GB')
         throw new Error('当前真机流程仅验收英国站。');
     if (!/^(?:[a-f\d]{40}|[a-f\d]{8}-[a-f\d]{16})$/i.test(udid))
@@ -90,15 +92,17 @@ export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanc
         FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled FOR UPDATE`, [country, accountId]);
             if (!account)
                 throw new Error('所选邮箱账号不存在或已停用。');
-            if (account.bitbrowser_window_id || account.registration_route === 'bit') {
+            if (account.bitbrowser_window_id || (!allowRetry && account.registration_route === 'bit')) {
                 throw new Error('该账号已绑定比特路线。');
             }
-            if (account.registration_route === 'review')
+            if (account.registration_route === 'review' && !allowRetry)
                 throw new Error('账号注册路线待核实。');
             if (account.ios_device_udid && account.ios_device_udid.toLowerCase() !== udid.toLowerCase()) {
                 throw new Error('该账号已绑定另一台 iOS 设备。');
             }
-            const eligibility = registrationEligibility(account.fields ?? {});
+            const explicitEligibility = classifyRegistrationRetry(account.fields ?? {});
+            const eligibility = allowRetry ? explicitEligibility :
+                (canAutomaticallyStartRegistration(account.fields ?? {}) ? 'eligible' : explicitEligibility === 'registered' ? 'registered' : 'review');
             if (eligibility === 'registered')
                 throw new Error('该账号已注册，不得再次提交。');
             const { rows: activeAccount } = await client.query(`SELECT id FROM desktop_ios_jobs
@@ -107,14 +111,6 @@ export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanc
                 throw new IosResourceUnavailable('该账号已有 iOS 任务，等待该任务结束。');
             if (eligibility !== 'eligible')
                 throw new Error('该账号提交记录待核实，禁止重新注册。');
-            if (account.registration_route === null) {
-                if (eligibility !== 'eligible')
-                    throw new Error('该账号没有明确的未注册证据。');
-                const changed = await client.query(`UPDATE email_accounts SET registration_route='ios'
-          WHERE country_code=$1 AND id=$2 AND registration_route IS NULL`, [country, accountId]);
-                if (!changed.rowCount)
-                    throw new Error('账号注册路线被其他任务占用。');
-            }
             requiredKey = account.registration_network_pair_key ?? undefined;
         }
         if (!configured.some(isCompletePair))
@@ -132,6 +128,8 @@ export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanc
         });
         if (!pair)
             throw new IosResourceUnavailable(requiredKey ? '原网络配置仍在使用，等待释放。' : '暂无空闲刷新链接和 SOCKS5，等待释放。');
+        if (accountId !== undefined)
+            await prepareRegistrationAttempt(client, country, accountId, 'ios', allowRetry);
         const pairKey = networkPairKey(pair);
         const id = randomUUID();
         await client.query(`INSERT INTO desktop_ios_jobs

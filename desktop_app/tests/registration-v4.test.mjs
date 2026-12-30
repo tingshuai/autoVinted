@@ -34,17 +34,18 @@ test('candidate persistence is separate from accepted store-password persistence
   assert.ok(!('shop_password' in registrationFieldPatch({ status: '待验证手机号', remark: '' })), 'Do not invent historical passwords');
 });
 
-test('new remarks have a UTC timestamp prefix and empty remarks create no entry', () => {
-  assert.equal(formatRemarkEntry('复查未完成', new Date('2026-12-24T13:51:19.291Z')), '[2026-12-24 13:51:19 UTC] 复查未完成');
+test('new remarks use Beijing time without a timezone suffix and empty remarks create no entry', () => {
+  assert.equal(formatRemarkEntry('复查未完成', new Date('2026-12-24T13:51:19.291Z')), '[2026-12-24 21:51:19] 复查未完成');
+  assert.equal(formatRemarkEntry('跨年', new Date('2026-12-31T17:51:19Z')), '[2027-01-01 01:51:19] 跨年');
   assert.equal(registrationFieldPatch({ status: '未知', remark: '' }).registration_remark, undefined);
-  assert.match(registrationFieldPatch({ status: '未知', remark: '复核中' }).registration_remark.value, /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\] 复核中$/);
+  assert.match(registrationFieldPatch({ status: '未知', remark: '复核中' }).registration_remark.value, /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] 复核中$/);
 });
 
 test('session blocked records an explicit terminal result without inferring registration or replacing prior facts', () => {
   const result = { status: 'session blocked', remark: 'Your session has been blocked', attemptedUsername: 'uncertain' };
   const patch = registrationFieldPatch(result);
   assert.equal(patch.shop_status.value, 'session blocked');
-  assert.match(patch.registration_remark.value, /^\[.* UTC\] Your session has been blocked$/);
+  assert.match(patch.registration_remark.value, /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] Your session has been blocked$/);
   assert.equal(patch.registration_confirmed, undefined);
   assert.equal(patch.shop_name, undefined);
   assert.equal(patch.shop_password, undefined);

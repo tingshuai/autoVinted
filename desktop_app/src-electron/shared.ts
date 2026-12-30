@@ -1,4 +1,5 @@
 import { assertRegistrationEligible } from './registration-eligibility.js';
+import { canAutomaticallyStartRegistration } from './registration-retry.js';
 
 export type Account = {
   row: number; fields: Record<string, string | null>; refreshUrl: string;
@@ -61,6 +62,7 @@ export function accountForRegistration(requested: unknown, saved?: {
   if (!saved.bitbrowser_window_id || String(input.windowId ?? '') !== String(saved.bitbrowser_window_id)) throw new Error('请求窗口与该邮箱账号已保存的阶段一绑定不一致');
   const fields = Object.fromEntries(Object.entries(saved.fields ?? {}).map(([key, value]) => [key, value?.value ?? null]));
   assertRegistrationEligible(fields);
+  if (!canAutomaticallyStartRegistration(fields)) throw new Error('历史失败须通过“启动”选择路线后重试');
   const windowSeq = Number(saved.bitbrowser_window_seq ?? 0) || undefined;
   return { row, fields, refreshUrl: saved.ip_refresh_url ?? '', status: '注册处理中', windowId: String(saved.bitbrowser_window_id), windowSeq };
 }

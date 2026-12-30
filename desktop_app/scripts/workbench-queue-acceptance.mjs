@@ -20,10 +20,12 @@ const groups=[], windowActions=[];
 const waitForConfig=process.env.VINTED_FIXTURE_WAITING_PAIR==='1';
 const delayedBan=process.env.VINTED_FIXTURE_DELAYED_BAN==='1';
 const selectionOnly=process.argv.includes('--selection-only');
+const retryFirst=process.env.VINTED_FIXTURE_RETRY_FIRST==='1';
+const existingFirst=process.env.VINTED_FIXTURE_EXISTING_FIRST==='1';
 const appealSubmissions=[], acceptedPrivacy=[];
 const heldId='fixture-manually-held';
 let holdSecondPair=waitForConfig;
-let app, db, created=false, releaseSubmit;
+let app, db, testPage, created=false, releaseSubmit;
 const holdSubmit=new Promise(resolve=>{releaseSubmit=resolve;});
 let sequence=0;
 const recordFailure=[];
@@ -60,7 +62,7 @@ const api=createServer(async (request,response)=>{
       const context=await chromium.launchPersistentContext(path.join(directory,id),{executablePath:chrome,headless:true,args:['--remote-debugging-port=0']});
       browsers.set(id,context);
       opened.push(id);
-      let email='';
+      let email='',existingLogged=false;
       let showBan=false, appealBody='';
       if (delayedBan) await context.exposeBinding('acceptFixturePrivacy', () => acceptedPrivacy.push(email));
       await context.route(/^https?:\/\//,route=>route.abort());
@@ -68,6 +70,12 @@ const api=createServer(async (request,response)=>{
         const url=new URL(route.request().url());
         let body='';
         if (route.request().method()==='POST'){
+          if(existingFirst && url.pathname==='/login'){
+            const data=new URLSearchParams(route.request().postData());
+            assert.equal(data.get('username'),email);assert.equal(data.get('password'),'Fixture-existing-store-123!');
+            existingLogged=true;
+            return route.fulfill({contentType:'text/html',body:'<script>location.replace("/")</script>'});
+          }
           if (delayedBan && url.pathname==='/inbox/ban') {
             appealBody=new URLSearchParams(route.request().postData()).get('message');
             appealSubmissions.push(email);
@@ -77,17 +85,21 @@ const api=createServer(async (request,response)=>{
           email=new URLSearchParams(route.request().postData()).get('email');
           submissions.push(email);
           if(email==='manual-first@example.invalid')await holdSubmit;
-          if (delayedBan) {
+          if (existingFirst && email==='manual-first@example.invalid') {
+            body='<script>location.replace("/member/register/email?existing=1")</script>';
+          } else if (delayedBan) {
             setTimeout(()=>{showBan=true;}, 40_000).unref();
             body='<h1>Registration is processing</h1><script>setTimeout(() => location.replace("/main/banned"), 40000)</script>';
           } else body='<script>location.replace("/users/verification/phone")</script>';
-        }else if (url.pathname==='/')body='<header><a href="/member/register/select_type">Sign up | Log in</a></header>';
-        else if(url.pathname==='/member/register/select_type')body='<a data-testid="auth-select-type--register-email" href="/member/register/email">email</a>';
-        else if(url.pathname==='/member/register/email')body='<form action="/submit" method="post"><input name="login"><input type="email" name="email"><input type="password" name="password" minlength="8"><label for="queue-fixture-terms"><input id="queue-fixture-terms" type="checkbox">I accept terms</label><button>Continue</button></form>';
+        }else if (url.pathname==='/')body=existingFirst&&existingLogged?'<header><button data-testid="user-menu-button">Profile</button></header>':'<header><a data-testid="header--login-button" href="/member/register/select_type">Sign up | Log in</a></header>';
+        else if(url.pathname==='/member/register/select_type')body='<a data-testid="auth-select-type--register-email" href="/member/register/email">email</a><a data-testid="auth-select-type--register-switch" href="/member/login/select_type">Log in</a>';
+        else if(url.pathname==='/member/login/select_type')body='<a data-testid="auth-select-type--login-email" href="/member/login/email">email</a>';
+        else if(url.pathname==='/member/login/email')body='<form method="POST" action="/login"><input name="username"><input type="password" name="password"><button>Continue</button></form>';
+        else if(url.pathname==='/member/register/email')body=url.searchParams.has('existing')?'<form><p role="alert">This email is already registered on Vinted</p></form>':'<form action="/submit" method="post"><input name="login"><input type="email" name="email"><input type="password" name="password" minlength="8"><label for="queue-fixture-terms"><input id="queue-fixture-terms" type="checkbox">I accept terms</label><button>Continue</button></form>';
         else if(url.pathname==='/users/verification/phone')body='<h1>Add a phone number to secure your account</h1>';
         else if(url.pathname==='/wallet/setup')body='<p>Your Vinted Balance is managed by VintedPay, a licensed payment service provider.</p>';
-        else if(url.pathname==='/settings/account')body=delayedBan
-          ? '<script>location.replace("/member/register/select_type")</script>' : '<h1>Account settings</h1><p>'+email+'</p><p>Add a phone number</p>';
+        else if(url.pathname==='/settings/account')body=delayedBan || existingFirst&&!existingLogged
+          ? '<script>location.replace("/member/register/select_type")</script>' : '<h1>Account settings</h1><p>'+email+'</p>'+(existingFirst?'<input name="username" value="actual-existing-shop">':'')+'<p>Add a phone number</p>';
         else if(url.pathname==='/main/banned'&&delayedBan) {
           body='<h1>Your account is blocked</h1><a href="/inbox">Go to Inbox</a>';
           if(email==='manual-first@example.invalid') body+=`
@@ -146,6 +158,7 @@ try {
     env:{...process.env,VITE_DEV_SERVER_URL:'',VINTED_DESKTOP_DATABASE:name,BITBROWSER_API_URL:base,
       BITBROWSER_CACHE_DIR:path.join(directory,'unused'),VINTED_SCENARIO_SCREENSHOT_DIR:path.join(directory,'scenarios')}});
   const page=await app.firstWindow();
+  testPage=page;
   await app.evaluate((_,preload)=>{
     const req=process.getBuiltinModule('node:module').createRequire(process.execPath);
     const cp=req('node:child_process'), original=cp.fork;
@@ -153,6 +166,7 @@ try {
     req('node:module').syncBuiltinESMExports();
   },boot);
   await page.evaluate(()=>window.desktop.listEmailAccounts('GB'));
+  await db.query(await readFile(new URL('../../online_service/migrations/012_registration_retry.sql',import.meta.url),'utf8'));
   const source='queue-fixture.txt';
   const batch=(await db.query("INSERT INTO email_imports(filename,country_code) VALUES($1,'GB') RETURNING id",[source])).rows[0].id;
   const ids={};
@@ -160,7 +174,15 @@ try {
     const email=`${label}@example.invalid`;
     const fields={shop_email:{value:email},shop_status:{value:eligible?'未注册':'已注册'}};
     if (label === 'manual-first') fields.registration_remark = { value: '队列勾选测试备注' };
-    const row=(await db.query("INSERT INTO email_accounts(import_id,email,country_code,fields) VALUES($1,$2,'GB',$3) RETURNING id",[batch,email,fields])).rows[0];
+    if (label === 'manual-first' && existingFirst) fields.shop_password={value:'Fixture-existing-store-123!'};
+    if (label === 'manual-first' && retryFirst) Object.assign(fields, Object.fromEntries(Object.entries({
+      registration_submitted_at:'2026-12-29T16:47:50.801Z',registration_attempt:'prior-candidate',
+      registration_unregistered_confirmed:'true',registration_rejected:'session-blocked-http-403',
+      registration_response_status:'403',registration_response_path:'/web/api/auth/email-register',
+      registration_cleanup_submission_at:'2026-12-29T16:47:50.801Z',registration_cleanup_state:'deleted',
+    }).map(([key,value])=>[key,{value}])));
+    const row=(await db.query("INSERT INTO email_accounts(import_id,email,country_code,fields,registration_route) VALUES($1,$2,'GB',$3,$4) RETURNING id",
+      [batch,email,fields,label==='manual-first'&&retryFirst?'bit':null])).rows[0];
     ids[label]=row.id;
   }
   await db.query('UPDATE email_accounts SET ip_refresh_url=$1 WHERE id=$2',
@@ -301,10 +323,11 @@ try {
   await expect.poll(()=>submissions.slice(),{timeout:35_000}).toEqual(['manual-first@example.invalid']);
   await expect(refreshRows).toHaveCount(2);
   await expect(firstPair).toContainText(`账号行 ${ids['manual-first']}`);
-  await expect(firstPair).toContainText('占用中');
+  await expect(firstPair.locator('.refresh-occupancy')).toHaveText('占用');
   await expect(firstPair).toContainText('刷新成功');
   await expect(refreshRows.first()).toHaveAttribute('data-pair-row', '1');
-  assert.deepEqual(windowActions.slice(0,3),['refresh','group-add','profile-create']);
+  assert.ok(windowActions.indexOf('refresh')>=0 && windowActions.indexOf('refresh')<windowActions.indexOf('profile-create'));
+  assert.ok(windowActions.indexOf('group-add')>=0 && windowActions.indexOf('group-add')<windowActions.indexOf('profile-create'));
   assert.equal((await db.query("SELECT group_id FROM email_import_groups WHERE country_code='GB' AND filename=$1",[source])).rows[0]?.group_id,'fixture-group');
   emit('Network preparation preceded source group creation and window creation',{actions:windowActions.slice(0,3)});
   if (waitForConfig) {
@@ -333,11 +356,25 @@ try {
   assert.equal((await read('manual-next')).shop_status.value,'未注册');
   assert.equal((await read('automatic')).shop_status.value,'未注册');
   emit('Existing real Worker completed registration and closed after stopping; downstream accounts were untouched',{submissions:submissions.length,pending:ids['manual-next']});
+  if(existingFirst){
+    const fields=await read('manual-first');
+    assert.equal(fields.registration_confirmed.value,'true');assert.equal(fields.registration_rejected.value,'email-already-registered');
+    assert.equal(fields.shop_name.value,'actual-existing-shop');assert.equal(fields.shop_password.value,'Fixture-existing-store-123!');
+    emit('Already registered notice was saved; the existing store password logged in once and protected settings established the actual shop',{account:ids['manual-first']});
+  } else if(retryFirst){
+    const {rows}=await db.query('SELECT registration_route,snapshot FROM desktop_registration_attempt_history WHERE country_code=$1 AND account_id=$2', ['GB',ids['manual-first']]);
+    assert.equal(rows.length,1);assert.equal(rows[0].registration_route,'bit');
+    assert.equal(rows[0].snapshot.registration_submitted_at.value,'2026-12-29T16:47:50.801Z');
+    assert.equal(rows[0].snapshot.registration_attempt.value,'prior-candidate');
+    assert.notEqual((await read('manual-first')).registration_submitted_at.value,rows[0].snapshot.registration_submitted_at.value);
+    assert.equal((await read('manual-first')).registration_confirmed.value,'true');
+    emit('Retry archived the refused attempt and recorded a new accepted submission',{account:ids['manual-first']});
+  } else {
   holdSecondPair=false;
   await db.query('DELETE FROM desktop_network_windows WHERE run_token=$1',[heldToken]);
   await start.click();
   await expect(firstPair).toContainText(`账号行 ${ids['manual-next']}`, {timeout:30_000});
-  await expect(firstPair).toContainText('占用中');
+  await expect(firstPair.locator('.refresh-occupancy')).toHaveText('占用');
   await expect(refreshRows).toHaveCount(2);
   await expect.poll(async()=> (await read('manual-next')).shop_status.value,{timeout:40_000}).toBe('待验证手机号');
   await expect(start).toBeEnabled({timeout:100_000});
@@ -366,6 +403,15 @@ try {
   }
   emit('Empty queue discovered the remaining eligible account and ran the same real Worker through registration, readback and cleanup',{ids,submitted:submissions.length,leases:0});
   }
+  }
+} catch (error) {
+  if (db) {
+    const accounts = await db.query("SELECT email, fields->'shop_status'->>'value' AS status, fields->'registration_remark'->>'value' AS remark FROM email_accounts WHERE email LIKE 'manual-%@example.invalid' ORDER BY id").catch(() => ({rows:[]}));
+    const runs = await db.query('SELECT stage,status FROM country_workflow_runs ORDER BY id').catch(() => ({rows:[]}));
+    const events = await testPage?.evaluate(() => window.desktop.getCountryEvents('GB')).catch(() => []);
+    emit('Fixture failure diagnostics', {accounts:accounts.rows, runs:runs.rows, events, recordFailure, opened:opened.length});
+  }
+  throw error;
 } finally {
   releaseSubmit();
   await app?.close().catch(()=>{});

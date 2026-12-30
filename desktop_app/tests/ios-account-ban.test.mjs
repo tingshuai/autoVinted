@@ -23,14 +23,14 @@ function fixture(){
   },async connect(){return {...this,release(){}};}};
   return {bridge:new IosAccountBridge(db,job,null,recorder),payload:{runId,stepId},row,evidence,run,steps,writes:()=>writes,stop:()=>{active=false;}};
 }
-test('post-code explicit ban persists UTC reason and keeps registration and submission; retry is idempotent',async()=>{
+test('post-code explicit ban persists Beijing-time reason and keeps registration and submission; retry is idempotent',async()=>{
   const f=fixture();await f.bridge.request('account-banned',f.payload);
   assert.equal(f.row.fields.shop_status.value,'已封禁');
   assert.equal(f.row.fields.registration_confirmed.value,'true');
   assert.equal(f.row.fields.registration_submitted_at.value,'2026-12-29T10:00:00Z');
   assert.match(f.row.fields.registration_remark.value,/original history\n/);
   assert.match(f.row.fields.registration_remark.value,/Your account is blocked/);
-  assert.match(f.row.fields.registration_remark.value,/UTC/);
+  assert.match(f.row.fields.registration_remark.value,/\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]/);
   await f.bridge.request('account-banned',f.payload);assert.equal(f.writes(),1);
 });
 test('wrong device, ended job, missing verified mail or unproven single submit cannot mark an account banned',async()=>{

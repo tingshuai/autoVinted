@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from '
 import './App.css';
 import type { NetworkAvailability, NetworkPair } from '../src-electron/network-pair-types';
 import type { WindowsClient } from '../src-electron/windows-clients';
-import { registrationEligibility } from '../src-electron/registration-eligibility';
+import { canAutomaticallyStartRegistration, classifyRegistrationRetry } from '../src-electron/registration-retry';
 import { canContinueIosEmailVerification } from '../src-electron/ios-verification-eligibility';
 import { FIELD_DEFINITIONS } from '../src-electron/shared';
 import { emailImportExtensions, emailImportFileType, EmailImportFormatError, validateEmailImport } from '../src-electron/email-import-format';
@@ -13,9 +13,10 @@ import { MessageBar, type Dock, type MessageTab, type SystemMessage } from './Me
 import type { IosDeviceInventory, IosInspectionReceipt } from '../src-electron/ios-devices';
 import { useIosDevices } from './IosDevices';
 import { VersionBar } from './VersionBar';
+import { NetworkConfigModal } from './NetworkConfigModal';
 import type { UpdateBridge } from '../src-electron/update-types';
 import { sortRemarkEntriesNewestFirst } from './remark-order';
-import { Activity, CalendarDays, ChevronDown, CircleCheck, CircleX, FileUp, Link, Mail, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import { Activity, CalendarDays, ChevronDown, CircleCheck, CircleX, FileUp, Link, Mail, RefreshCw, Settings } from 'lucide-react';
 import {
   AppShell, Badge, Button, Checkbox, CloseButton, FileButton, Group, NavLink, Notification, Paper, Switch,
   Menu, Modal, PasswordInput, Portal, ScrollArea, Select, SimpleGrid, Stack, Table, Text, TextInput, Title, Tooltip,
@@ -71,7 +72,7 @@ const emptyNetwork: NetworkAvailability = { total: 0, free: 0, occupiedAccounts:
 const rowSelectionExclusions = 'button, a, input, label, select, textarea, summary, [contenteditable], [role="button"], [role="link"], [role="checkbox"], [role="switch"], [data-row-selection-ignore]';
 function formatRemarkLines(value: string) {
   return value.split('\n').map((line, index) => {
-    const match = line.match(/^(\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\])(.*)$/);
+    const match = line.match(/^(\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\])(.*)$/);
     return <span className="remark-line" key={index}>{match ? <><strong className="remark-timestamp">{match[1]}</strong>{match[2]}</> : line}</span>;
   });
 }
@@ -628,11 +629,6 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
     void checkServices();
     return () => { active = false; window.clearTimeout(timer); };
   }, [page]);
-  const [configOpen, setConfigOpen] = useState(false);
-  const [systemConfig, setSystemConfig] = useState<NetworkPair[]>([]);
-  const [configLoadState, setConfigLoadState] = useState<'loading'|'ready'|'error'>('loading');
-  const [configSaveError, setConfigSaveError] = useState('');
-  const [savingConfig, setSavingConfig] = useState(false);
   const [mail, setMail] = useState<Awaited<ReturnType<typeof window.desktop.listEmailAccounts>>>({imports:[],emails:[]});
   const [mailFilters, setMailFilters] = useState(emptyMailFilters);
   const [mailDateDraft, setMailDateDraft] = useState<string | null>(null);
@@ -688,18 +684,6 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
     }).catch(() => { if (current) setDbStatus('连接失败'); });
     return () => { current = false; };
   }, [country, importRevision]);
-  useEffect(() => {
-    if (!configOpen || configLoadState !== 'loading') return;
-    let active = true;
-    void window.desktop.getNetworkPairs(country).then(config => {
-      if (!active) return;
-      setSystemConfig(config);
-      setConfigLoadState('ready');
-    }).catch(() => {
-      if (active) setConfigLoadState('error');
-    });
-    return () => { active = false; };
-  }, [configOpen, configLoadState, country]);
   useEffect(() => {
     let active = true;
     let latestAccountReload = 0;
@@ -811,7 +795,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   const historicalRows = historicalNetwork?.country === country && historicalNetwork.emails === visibleEmails
     ? historicalNetwork.rows : undefined;
   const eligibleForQueue = (item: (typeof mail.emails)[number]) =>
-    allowsBit(item) && item.enabled && !rowActions[item.id] && registrationEligibility(item.fields)==='eligible';
+    item.enabled && !rowActions[item.id] && classifyRegistrationRetry(item.fields)==='eligible';
   const retryableIds = new Set(mail.emails.filter(eligibleForQueue).map(item => String(item.id)));
   const pendingVerification = networkAvailability.refreshPairs.filter(pair => pair.enabled && pair.occupancy?.state === 'pending-verification').length;
   let queueStartReason = '';
@@ -826,7 +810,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   } else if (workbench.status === 'running') queueStartReason = '队列正在调度';
   else if (workbench.status === 'stopping') queueStartReason = '已开始的任务正在收尾';
   else if (queueCommand) queueStartReason = '正在处理调度请求';
-  else if (!workbench.pending.length && !mail.emails.some(eligibleForQueue)) {
+  else if (!workbench.pending.length && !mail.emails.some(item=>allowsBit(item) && item.enabled && !rowActions[item.id] && canAutomaticallyStartRegistration(item.fields))) {
     if (dbStatus === '连接中') queueStartReason = '正在读取邮箱账号';
     else if (dbStatus === '连接失败') queueStartReason = '无法读取邮箱账号';
     else queueStartReason = '暂无可启动账号';
@@ -923,29 +907,12 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
       setRefreshingMail(false);
     }
   }
-  function updateSystemPair(index: number, changes: Partial<NetworkPair>) {
-    setSystemConfig(current => current.map((pair, row) => row === index ? { ...pair, ...changes } : pair));
-  }
-  async function saveSystemConfig() {
-    setSavingConfig(true);
-    setConfigSaveError('');
-    try {
-      await window.desktop.setNetworkPairs(systemConfig, country);
-      setConcurrency(null);
-      setConfigOpen(false);
-      setNotice('系统配置已保存到数据库。');
-    } catch (error) {
-      setConfigSaveError(error instanceof Error ? error.message : '系统配置保存失败');
-    } finally {
-      setSavingConfig(false);
-    }
-  }
   async function openAccountWindow(item: (typeof mail.emails)[number]) {
     try {
       const result = await window.desktop.openBoundWindow(item.id,country);
       setToast({ message: result?.outcome === 'unregistered-cleanup' ? '已删除本次未注册窗口并解除绑定' : '已打开绑定的比特浏览器窗口', success: true, duration: 4500 });
     } catch (error) {
-      setToast({ message: error instanceof Error ? error.message : '打开绑定窗口失败', success: false, duration: 4500 });
+      setToast({ message: error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : '打开绑定窗口失败', success: false, duration: 4500 });
     }
   }
   async function startAccount(item: (typeof mail.emails)[number]) {
@@ -998,30 +965,6 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
             --dragDepth.current === 0) resetFileDrag();
         }}
         onDrop={dropEmailFile}>
-        <Modal opened={configOpen} onClose={() => { if (!savingConfig) setConfigOpen(false); }} title="系统配置" centered size="min(880px, 95vw)">
-          <Stack>
-            {configLoadState === 'loading' && <Text role="status">正在读取系统配置…</Text>}
-            {configLoadState === 'error' && <>
-              <Text role="alert" c="red">系统配置读取失败，请重试。</Text>
-              <Group justify="flex-end"><Button onClick={() => setConfigLoadState('loading')}>重试</Button></Group>
-            </>}
-            {configLoadState === 'ready' && <>
-              {systemConfig.map((pair, index) => <div className="system-config-pair" key={index}>
-                <span className="system-config-row">第 {index + 1} 行</span>
-                <label className="system-config-field">刷新链接<input className="url-input" value={pair.refreshUrl} onChange={event => updateSystemPair(index, { refreshUrl: event.target.value })} placeholder="https://…" /></label>
-                <label className="system-config-field">SOCKS5 配置<input className="url-input" value={pair.socks5} onChange={event => updateSystemPair(index, { socks5: event.target.value })} placeholder="host:port:user:password" /></label>
-                <label className="system-config-field">刷新间隔（分钟）<input className="url-input" type="number" min={1} max={1440} value={pair.intervalMinutes || ''} onChange={event => updateSystemPair(index, { intervalMinutes: Number(event.target.value) })} /></label>
-                <Button aria-label={`在第 ${index + 1} 行后添加配置`} variant="default" className="system-config-icon"
-                  onClick={() => setSystemConfig(current => [...current.slice(0, index + 1), { refreshUrl: '', socks5: '', intervalMinutes: 5 }, ...current.slice(index + 1)])}><Plus size={17} /></Button>
-                <Button aria-label={`删除第 ${index + 1} 行配置`} variant="default" className="system-config-icon" disabled={systemConfig.length === 1}
-                  onClick={() => setSystemConfig(current => current.length > 1 ? current.filter((_, row) => row !== index) : current)}><Trash2 size={17} /></Button>
-              </div>)}
-              {configSaveError && <Text role="alert" c="red">{configSaveError}</Text>}
-              <Group justify="flex-end"><Button loading={savingConfig} onClick={()=>void saveSystemConfig()}>保存</Button></Group>
-            </>}
-          </Stack>
-        </Modal>
-
         {notice && <Notification className="notice-notification" color="green" withCloseButton onClose={() => setNotice('')} aria-live="polite">{notice}</Notification>}
         <div className="copy-toast-region" role="status">
           {toast && <div className="copy-toast" data-success={toast.success}>
@@ -1123,14 +1066,18 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
             const id = String(item.id);
             const selectable = canSelect(item);
             const status = shopStatusFor(item);
+            const selectionReason = !item.enabled ? '账号已停用' : rowActions[item.id] ? '该账号正在执行任务' :
+              queuedIds.has(id) ? '该账号已在待执行队列中' : item.registration_route==='review' && classifyRegistrationRetry(item.fields)!=='eligible' ? '注册路线待人工核实' :
+              classifyRegistrationRetry(item.fields)==='registered' ? '已确认注册，不能重新注册' :
+              classifyRegistrationRetry(item.fields)==='review' ? '注册结果或失败原因未确认，查看备注并人工核实' : '';
             return <Table.Tr key={id} className={selectable ? 'mail-selectable-row' : undefined} onClick={selectable ? event => {
               const target = event.target;
               // A portaled tooltip can bubble through React without being inside this row.
               if (target instanceof Element && event.currentTarget.contains(target) && !target.closest(rowSelectionExclusions)) {
                 toggleQueueAccount(id);
               }
-            } : undefined}><Table.Td className="mail-index"><Checkbox aria-label={`选择账号 ${id}`} disabled={!selectable}
-              checked={selectable && checkedAccounts.includes(id)} onChange={() => toggleQueueAccount(id)} /></Table.Td><Table.Td className="mail-id">{item.id}</Table.Td>
+            } : undefined}><Table.Td className="mail-index"><span title={selectionReason}><Checkbox aria-label={`选择账号 ${id}`} disabled={!selectable}
+              checked={selectable && checkedAccounts.includes(id)} onChange={() => toggleQueueAccount(id)} /></span></Table.Td><Table.Td className="mail-id">{item.id}</Table.Td>
             <Table.Td className="shop-status-column"><Badge aria-label={`${item.email} 店铺状态`} className="shop-status-badge" color={shopStatusColors[status] ?? 'violet'} variant="light">{status}</Badge></Table.Td>
             <Table.Td><RemarkCell value={item.fields?.registration_remark?.value} /></Table.Td>
             <Table.Td>{routeLabel(item)}</Table.Td>
@@ -1162,17 +1109,17 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
           })}<Table.Td>{item.ip_refresh_url ? <button type="button" className="refresh-link" title="点击复制 IP 刷新链接" aria-label={`${item.email} IP 刷新链接，点击复制`} onClick={() => void copyMailValue(item.ip_refresh_url!, 'IP 刷新链接已复制')}><Link size={18} aria-hidden="true" /></button> : <input className="url-input" aria-label={`${item.email} IP 刷新链接`} defaultValue="" placeholder="HTTPS 刷新链接" onBlur={event => {
             const value = event.currentTarget.value.trim();
             if (value) void updateRefreshUrl(item.id, value);
-          }} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls">{allowsBit(item) ? <>
-            {item.registration_route === null ? <Menu position="bottom-start" withinPortal>
+          }} />}</Table.Td><Table.Td>{item.filename}</Table.Td><Table.Td>{new Date(item.imported_at).toLocaleString()}</Table.Td><Table.Td className="mail-actions"><div className="mail-action-controls">{allowsBit(item) || classifyRegistrationRetry(item.fields) === 'eligible' ? <>
+            {item.registration_route === null || classifyRegistrationRetry(item.fields) === 'eligible' ? <Menu position="bottom-start" withinPortal>
               <Menu.Target><Button variant="default" size="sm" rightSection={<ChevronDown size={14} />}>启动</Button></Menu.Target>
               <Menu.Dropdown>
-                <Menu.Item disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || registrationEligibility(item.fields) !== 'eligible'}
+                <Menu.Item disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || classifyRegistrationRetry(item.fields) !== 'eligible'}
                   onClick={() => void runRowAction(item.id, 'launch', () => startAccount(item), true)}>比特启动</Menu.Item>
-                <Menu.Item disabled={!!rowActions[item.id] || country !== 'GB'}
+                <Menu.Item disabled={!!rowActions[item.id] || country !== 'GB' || classifyRegistrationRetry(item.fields) !== 'eligible'}
                   onClick={() => void runRowAction(item.id, 'ios-launch', () => window.desktop.startIosAccount(Number(item.id), country), true)}>iOS 启动</Menu.Item>
               </Menu.Dropdown>
-            </Menu> : <Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || registrationEligibility(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'launch'} onClick={()=>void runRowAction(item.id, 'launch', () => startAccount(item), true)}>启动</Button>}
-            <Button variant="default" size="sm" disabled={!!rowActions[item.id] || (!canUseNetwork(item.id) && !mustFinishUnregisteredCleanup(item)) || !item.bitbrowser_window_id?.trim()} loading={rowActions[item.id] === 'open'} onClick={()=>void runRowAction(item.id, 'open', () => openAccountWindow(item))}>打开</Button><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || !item.bitbrowser_window_id || registrationEligibility(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'registration'} onClick={()=>void runRowAction(item.id, 'registration', () => startRegistration(item), true)}>邮箱注册</Button><Button variant="default" size="sm" title={rowActions[item.id] ? '本账号正在执行任务，结束后恢复操作；其他账号可正常操作' : country !== 'GB' ? '该国家尚未配置申诉流程' : !item.bitbrowser_window_id ? '尚未绑定窗口' : item.fields?.shop_status?.value !== '已封禁' ? '仅已封禁账号可申诉' : '提交申诉或恢复核对已有回执'} disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || country !== 'GB' || !item.bitbrowser_window_id?.trim() || item.fields?.shop_status?.value !== '已封禁'} loading={rowActions[item.id] === 'appeal'} onClick={() => void runRowAction(item.id, 'appeal', () => window.desktop.startAppeal(item.id,country), true)}>申诉</Button></> : item.registration_route === 'ios' ? canContinueIosEmailVerification(item) ? <Button size="sm" variant="default" disabled={!!rowActions[item.id] || country !== 'GB'} loading={rowActions[item.id] === 'ios-email-verification'} onClick={() => void runRowAction(item.id, 'ios-email-verification', () => window.desktop.continueIosEmailVerification(Number(item.id),country), true)}>继续邮箱验证</Button> : <Button size="sm" variant="default" disabled={!!rowActions[item.id] || country !== 'GB' || registrationEligibility(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'ios-launch'} onClick={() => void runRowAction(item.id, 'ios-launch', () => window.desktop.startIosAccount(Number(item.id), country), true)}>启动</Button> : <span>路线待核实</span>}<Switch className="mail-enabled-switch" aria-label={`${item.email} 启用`} onLabel="启用" offLabel="停用" checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled,country);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id,country);const fresh=await window.desktop.listEmailAccounts(country);setMail(fresh);setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>;
+            </Menu> : <Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || classifyRegistrationRetry(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'launch'} onClick={()=>void runRowAction(item.id, 'launch', () => startAccount(item), true)}>启动</Button>}
+            {allowsBit(item) && <><Button variant="default" size="sm" disabled={!!rowActions[item.id] || (!canUseNetwork(item.id) && !mustFinishUnregisteredCleanup(item)) || !item.bitbrowser_window_id?.trim()} loading={rowActions[item.id] === 'open'} onClick={()=>void runRowAction(item.id, 'open', () => openAccountWindow(item))}>打开</Button><Button variant="default" size="sm" disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || !item.bitbrowser_window_id || !canAutomaticallyStartRegistration(item.fields)} loading={rowActions[item.id] === 'registration'} onClick={()=>void runRowAction(item.id, 'registration', () => startRegistration(item), true)}>邮箱注册</Button><Button variant="default" size="sm" title={rowActions[item.id] ? '本账号正在执行任务，结束后恢复操作；其他账号可正常操作' : country !== 'GB' ? '该国家尚未配置申诉流程' : !item.bitbrowser_window_id ? '尚未绑定窗口' : item.fields?.shop_status?.value !== '已封禁' ? '仅已封禁账号可申诉' : '提交申诉或恢复核对已有回执'} disabled={!!rowActions[item.id] || !canUseNetwork(item.id) || country !== 'GB' || !item.bitbrowser_window_id?.trim() || item.fields?.shop_status?.value !== '已封禁'} loading={rowActions[item.id] === 'appeal'} onClick={() => void runRowAction(item.id, 'appeal', () => window.desktop.startAppeal(item.id,country), true)}>申诉</Button></>}</> : item.registration_route === 'ios' ? canContinueIosEmailVerification(item) ? <Button size="sm" variant="default" disabled={!!rowActions[item.id] || country !== 'GB'} loading={rowActions[item.id] === 'ios-email-verification'} onClick={() => void runRowAction(item.id, 'ios-email-verification', () => window.desktop.continueIosEmailVerification(Number(item.id),country), true)}>继续邮箱验证</Button> : <Button size="sm" variant="default" disabled={!!rowActions[item.id] || country !== 'GB' || classifyRegistrationRetry(item.fields) !== 'eligible'} loading={rowActions[item.id] === 'ios-launch'} onClick={() => void runRowAction(item.id, 'ios-launch', () => window.desktop.startIosAccount(Number(item.id), country), true)}>启动</Button> : <span>路线待核实</span>}<Switch className="mail-enabled-switch" aria-label={`${item.email} 启用`} onLabel="启用" offLabel="停用" checked={item.enabled} onChange={async event=>{const enabled=event.currentTarget.checked;try {await window.desktop.setEmailEnabled(item.id,enabled,country);setMail(current=>({...current,emails:current.emails.map(email=>email.id===item.id?{...email,enabled}:email)}));}catch(error){setNotice(error instanceof Error?error.message:'状态更新失败');}}} /><Button color="red" variant="light" size="xs" aria-label={`删除 ${item.email}`} onClick={async()=>{try{await window.desktop.deleteEmailAccount(item.id,country);const fresh=await window.desktop.listEmailAccounts(country);setMail(fresh);setNotice(`已删除邮箱账号 ${item.email}。`);}catch(error){setNotice(error instanceof Error?error.message:'删除失败');}}}>删除</Button></div></Table.Td></Table.Tr>;
           })}{!visibleEmails.length&&<Table.Tr><Table.Td colSpan={fields.length+9} className="empty">{dbStatus === '连接中' ? '正在读取邮箱账号…' : dbStatus === '连接失败' ? '无法读取邮箱账号。' : hasMailFilters ? '没有符合筛选条件的邮箱账号。' : '导入邮箱文件后，邮箱账号会显示在这里并存入数据库。'}</Table.Td></Table.Tr>}</Table.Tbody></Table></ScrollArea><Group className="pagination" justify="space-between"><Text c="dimmed">{hasMailFilters ? '匹配账号' : '邮箱总数'} {selectedEmails.length} · 第 {mailPage} / {mailPageCount} 页 · 每页 20 条</Text><Group gap="xs"><Button variant="default" size="sm" disabled={mailPage<=1} onClick={()=>setMailPage(p=>p-1)}>上一页</Button><Button variant="default" size="sm" disabled={mailPage>=mailPageCount} onClick={()=>setMailPage(p=>p+1)}>下一页</Button></Group></Group></Paper>
         </> : <>
 
@@ -1187,7 +1134,8 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
           <div className="workbench-controls">
             <div className="workbench-actions" role="group" aria-label="系统操作">
               <Button variant="default" disabled={running} onClick={async () => { await window.desktop.restartWorker(country); setNotice('独立 Worker 已重启。'); }}>重启 Worker</Button>
-              <Button variant="default" leftSection={<Settings size={16} />} onClick={() => { setConfigSaveError(''); setConfigLoadState('loading'); setConfigOpen(true); }}>系统配置</Button>
+              <NetworkConfigModal country={country} countryName={countries.find(item => item.code === country)?.name ?? country}
+                onSaved={() => { setConcurrency(null); setNotice('系统配置已保存到数据库。'); }} />
             </div>
             <div className="workbench-actions" role="group" aria-label="队列调度">
               <Select className="concurrency-control" label="并发上限" value={String(effectiveConcurrency)} onChange={setConcurrency} data={pairCount ? Array.from({ length: pairCount }, (_, index) => String(index + 1)) : ['0']} disabled={!pairCount} allowDeselect={false} />

@@ -127,13 +127,18 @@ export async function inspectAccountSession(page: Page, platformUrl: string, ema
       const emails = text.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
       if (path === '/settings/account' && emails.length && /account settings|impostazioni account|账号设置/i.test(text)) {
         if (!emails.some(value => value.toLowerCase() === email.trim().toLowerCase())) throw new Error('当前窗口登录邮箱与绑定账号不一致，停止操作');
+        const usernames = await probe.locator('input[name="username"], input[name="login"], [data-testid="account-username"]').evaluateAll(elements =>
+          [...new Set(elements.filter(element => element.getClientRects().length>0).map(element =>
+            (element instanceof HTMLInputElement ? element.value : element.textContent ?? '').trim())
+            .filter(value=>value.length>0 && value.length<=100 && !value.includes('@')))]);
+        const username=usernames.length===1 ? usernames[0] : undefined;
         if (/haven.t confirmed your email|confirm email\.|email.*non.*confermat/i.test(text)
             || await probe.getByRole('link', {name:/^(Confirm email|Conferma email)$/i}).filter({visible:true}).count())
-          return await remember({ status: '待验证邮箱', remark: '已注册且已登录，账号邮箱已核对；等待完成邮箱验证' },probe);
+          return await remember({ status: '待验证邮箱', username, remark: '已注册且已登录，账号邮箱已核对；等待完成邮箱验证' },probe);
         if (!/phone number|numero di telefono|手机号/i.test(text)) return;
         const pending = pendingVerificationFromSettings(text);
-        if (pending) return await remember(pending,probe);
-        return await remember({ status: '正常', remark: '已通过账号设置核对登录邮箱及验证提示' },probe);
+        if (pending) return await remember({...pending,username},probe);
+        return await remember({ status: '正常', username, remark: '已通过账号设置核对登录邮箱及验证提示' },probe);
       }
     }, { navigate: new URL('/settings/account', platformUrl).href, step, phase: 'login', guard: async () => {
       if (await sessionBlocked(page)) throw new SessionBlockedError(page);

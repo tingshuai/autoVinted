@@ -187,7 +187,8 @@ try {
     assert.equal(writes[0].registration_password_attempt.value, submittedPassword);
     assert.ok(!writes[0].shop_password, 'Pre-submit recovery candidate is not a confirmed shop password');
     if (scenario === 'reject') {
-      assert.equal(result.status, '注册失败');
+      assert.equal(result.status, '未知');
+      assert.match(result.remark, /结果未能明确确认/);
       assert.equal(result.paymentMethod, undefined);
       assert.equal(walletStarted, true, 'A response triggers wallet access regardless of the resulting page');
       assert.ok(!writes.some(write => write.shop_password));
@@ -214,7 +215,7 @@ try {
       if (scenario === 'block-direct') {
         assert.match(result.remark, /Your session has been blocked/);
         assert.match(result.remark, /现场 .+\.png/);
-        assert.match(writes.at(-1).registration_remark.value, /^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\]/);
+        assert.match(writes.at(-1).registration_remark.value, /^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]/);
       }
     }
     if (scenario === 'email-pending') {

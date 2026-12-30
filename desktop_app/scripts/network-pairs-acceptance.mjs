@@ -53,32 +53,54 @@ try {
   const page = await app.firstWindow();
   const reserve = (id, windowId, token, keepOpen) =>
     reserveNetworkPair(db, 'GB', id, windowId, token, keepOpen);
-  const settings = page.getByRole('button', { name: '系统配置' });
+  const settings = page.getByRole('button', { name: '系统配置', exact: true });
   await settings.click();
   await expect(page.getByRole('button', { name: '删除第 1 行配置' })).toBeDisabled();
   await expect(page.getByLabel('刷新间隔（分钟）')).toHaveValue('5');
+  const notes = page.getByRole('textbox', { name: '配置对备注', exact: true });
+  await expect(notes).toHaveValue('');
   await page.getByLabel('刷新链接').fill(first.refreshUrl);
   await page.getByLabel('SOCKS5 配置').fill(first.socks5);
+  await notes.fill('伦敦主线路');
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await expect(page.getByRole('combobox', {name:'并发上限'})).toHaveValue('1');
   await settings.click();
+  await expect(notes).toHaveValue('伦敦主线路');
   await page.getByRole('button', { name: '在第 1 行后添加配置' }).click();
   await expect(page.getByLabel('刷新间隔（分钟）').nth(1)).toHaveValue('5');
   await page.getByLabel('刷新链接').nth(1).fill('http://second.example.invalid:18080/r/fixture');
   await page.getByLabel('SOCKS5 配置').nth(1).fill('second.example.invalid:1080:fixture:fixture');
   await page.getByLabel('刷新间隔（分钟）').nth(1).fill('7');
+  await notes.nth(1).fill('备用线路');
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await expect(page.getByRole('combobox', {name:'并发上限'})).toHaveValue('2');
   await settings.click();
   await expect(page.getByLabel('刷新间隔（分钟）').nth(1)).toHaveValue('7');
+  await expect(notes.nth(1)).toHaveValue('备用线路');
+  await page.getByRole('button', { name: '在第 1 行后添加配置' }).click();
+  await expect(page.getByLabel('刷新链接').nth(1)).toBeFocused();
+  await expect(notes.nth(2)).toHaveValue('备用线路');
+  await page.getByRole('button', { name: '删除第 2 行配置' }).click();
+  await expect(notes.nth(1)).toHaveValue('备用线路');
   const screenshot = path.join(profile, 'settings-two-pairs.png');
   await page.screenshot({ path: screenshot });
-  await page.keyboard.press('Escape');
+  await notes.first().fill('未保存的备注');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await settings.click();
+  await expect(notes.first()).toHaveValue('伦敦主线路');
+  await notes.nth(1).fill('');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByRole('dialog')).not.toBeVisible();
   const pairs = await getNetworkPairs(db, 'GB');
+  assert.deepEqual(pairs.map(pair => pair.note), ['伦敦主线路', '']);
+  const {note: _note, ...legacyInput} = pairs[0];
+  const [preserved] = await saveNetworkPairs(db, 'GB', [legacyInput, pairs[1]]);
+  assert.equal(preserved.note, '伦敦主线路');
+  assert.equal(networkPairKey(preserved), networkPairKey(first));
   await saveNetworkPairs(db, 'GB', [pairs[0], { ...pairs[1], intervalMinutes: 9 }]);
   await settings.click();
   await expect(page.getByLabel('刷新间隔（分钟）').nth(1)).toHaveValue('9');
-  evidence('Electron settings add, save, reload and derive concurrency', { screenshot });
+  evidence('Electron settings save, reload, clear and cancel notes, preserve row identity and derive concurrency', { screenshot });
 
   const { rows: [source] } = await db.query("INSERT INTO email_imports(filename,country_code) VALUES('fixture.txt','GB') RETURNING id");
   await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,fields)
@@ -97,9 +119,11 @@ try {
   assert.equal((await db.query('SELECT count(DISTINCT pair_key)::int n FROM desktop_network_windows')).rows[0].n, 2);
   evidence('Atomic PostgreSQL reservations cap one and two simultaneous windows and protect occupied pairs');
 
+  const accountRemark = '[2026-12-01 09:00:00 UTC] 账号记录';
   await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields,bitbrowser_device_id)
     VALUES (50,$1,'spare@example.invalid','GB','spare-window',$2,$3)`, [source.id, {
       shop_email:{value:'spare@example.invalid'}, shop_status:{value:'未注册'},
+      registration_remark:{value:accountRemark},
     }, LEGACY_DEVICE_ID]);
   await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields,bitbrowser_device_id)
     VALUES (51,$1,'banned@example.invalid','GB','banned-window',$2,$3)`, [source.id, {
@@ -109,15 +133,23 @@ try {
   await page.getByLabel('邮箱账号', {exact:true}).click();
   await page.getByRole('button',{name:'刷新',exact:true}).click();
   const spare = page.locator('tr').filter({hasText:'spare@example.invalid'});
+  async function expectSpareActions(enabled) {
+    await spare.getByRole('button', {name:'启动', exact:true}).click();
+    await expect(page.getByRole('menuitem', {name:'比特启动', exact:true})).toBeEnabled({enabled});
+    await page.keyboard.press('Escape');
+    for (const name of ['打开','邮箱注册']) {
+      await expect(spare.getByRole('button', {name, exact:true})).toBeEnabled({enabled});
+    }
+  }
   await expect(page.getByRole('columnheader', { name: '网络配置', exact: true })).toBeVisible();
   await expect(spare.getByRole('cell', { name: '未绑定', exact: true })).toBeVisible();
   const banned = page.locator('tr').filter({hasText:'banned@example.invalid'});
   const appeal = banned.getByRole('button',{name:'申诉',exact:true});
   await expect(banned.getByRole('cell', { name: '第 2 行（历史匹配）', exact: true })).toBeVisible();
-  for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeDisabled();
+  await expectSpareActions(false);
   await expect(appeal).toBeDisabled();
   await db.query('DELETE FROM desktop_network_windows WHERE pair_key=(SELECT pair_key FROM desktop_network_windows LIMIT 1)');
-  for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeEnabled();
+  await expectSpareActions(true);
   await expect(appeal).toBeEnabled();
   evidence('All four eligible row actions reflect occupied pairs and recover when a pair is released');
 
@@ -126,7 +158,10 @@ try {
     [pairs[0], pairs[1], { ...pairs[1], id: undefined, refreshUrl: 'https://different.example.invalid/' }]);
   await expect(banned.getByRole('cell', { name: '未绑定', exact: true })).toBeVisible();
   assert.deepEqual(await page.evaluate(() => window.desktop.getHistoricalNetworkRows(['51'], 'GB')), {});
-  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[0]]);
+  await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [{...pairs[0], note:'配置对独立备注'}]);
+  assert.equal((await getNetworkPairs(db, 'GB'))[0].note, '配置对独立备注');
+  const accountList = await page.evaluate(() => window.desktop.listEmailAccounts('GB'));
+  assert.equal(accountList.emails.find(account => account.email === 'spare@example.invalid').fields.registration_remark.value, accountRemark);
   assert.deepEqual(await page.evaluate(() => window.desktop.getHistoricalNetworkRows(['51'], 'GB')), {});
   await expect(banned.getByRole('cell', { name: '未绑定', exact: true })).toBeVisible();
   await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), pairs);
@@ -161,7 +196,7 @@ try {
   await reserve(51, 'banned-window', randomUUID(), false);
   await assert.rejects(reserve(50, 'spare-window', randomUUID(), false),
     error => error instanceof NoNetworkPair && /原有/.test(error.message));
-  for (const name of ['启动','打开','邮箱注册']) await expect(spare.getByRole('button',{name,exact:true})).toBeDisabled();
+  await expectSpareActions(false);
   const blockedScreenshot = path.join(profile, 'bound-pair-busy.png');
   await page.screenshot({ path: blockedScreenshot, fullPage: true });
   await db.query('DELETE FROM desktop_network_windows');
@@ -223,7 +258,7 @@ try {
   await expect(restored.getByRole('checkbox',{name:'配置对 1 允许分配给账号'})).toBeChecked();
   await expect(restored.getByRole('checkbox',{name:'配置对 2 允许分配给账号'})).toBeChecked();
   await expect(refreshRows.first()).toContainText('账号行 100');
-  await expect(refreshRows.first()).toContainText('占用中');
+  await expect(refreshRows.first().locator('.refresh-occupancy')).toHaveText('占用');
   assert.ok(openWindows.has('retained-window'));
   const expiredOrphan = randomUUID();
   openWindows.add('expired-orphan');

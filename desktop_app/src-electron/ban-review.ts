@@ -129,7 +129,7 @@ export async function finishBanReview(db: Database, job: BanReviewJob, error?: s
     WHERE id=$1 AND state='running'`, [job.id, error ? 'pending' : 'done', error?.slice(0,400) ?? null]);
   if (error) await db.query(`UPDATE email_accounts a SET fields=a.fields || jsonb_build_object('registration_remark',jsonb_build_object('label','备注','value',
       concat_ws(E'\\n',NULLIF(a.fields->'registration_remark'->>'value',''),
-        '['||to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS "UTC"')||'] 定时复查失败：'||$2)))
+        '['||to_char(now() AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS')||'] 定时复查失败：'||$2)))
     FROM desktop_ban_reviews j WHERE j.id=$1 AND (a.country_code,a.id)=(j.country_code,j.account_id)
       AND a.bitbrowser_window_id=j.window_id AND a.fields->'registration_submitted_at'->>'value'=to_char(j.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
     [job.id, error.slice(0,400)]);

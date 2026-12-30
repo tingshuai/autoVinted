@@ -205,12 +205,25 @@ class RemoteAccountBinding:
     def read(self):
         return self.request('account', {})
 
+    def mark_existing_account(self, run_id, step_id):
+        return self.request('existing-account', {'runId': run_id, 'stepId': step_id})
+
+    def save_existing_login(self, run_id, step_id, username=None):
+        return self.request('existing-login-verified', {'runId': run_id, 'stepId': step_id, 'username': username or ''})
+
     def registration_credential(self):
         row = self.read()
         fields = row['fields']
         return TestAccount(row['email'], fields.get('shop_email_password', ''), 'Desktop account',
                            datetime.max.replace(tzinfo=timezone.utc), fields.get('recovery_email', ''),
                            fields.get('two_factor_auth', ''), self.slot)
+
+    def registration_password(self):
+        result = self.request('new-registration-password', {})
+        password = result.get('password') if isinstance(result, dict) else None
+        if not isinstance(password, str) or not password:
+            raise DesktopReviewRequired('无法为本次注册生成独立密码')
+        return password
 
     def checkpoint_path(self, slot):
         self.require_slot(slot)

@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { parseSocks5Config } from './adapters.js';
+import { prepareRegistrationAttempt } from './registration-attempt.js';
 export const LEGACY_DEVICE_ID = 'legacy-local';
 export const emptyPair = { refreshUrl: '', socks5: '', intervalMinutes: 5 };
 export const isCompletePair = (pair) => Boolean(pair.refreshUrl && pair.socks5);
@@ -16,7 +18,7 @@ export function normalizeNetworkPairs(input) {
         }
         ids.add(id);
         const pair = { id, refreshUrl: entry.refreshUrl.trim(), socks5: entry.socks5.trim(),
-            intervalMinutes: entry.intervalMinutes, enabled: entry.enabled !== false };
+            intervalMinutes: entry.intervalMinutes, note: entry.note?.trim(), enabled: entry.enabled !== false };
         if (!Number.isSafeInteger(pair.intervalMinutes) || pair.intervalMinutes < 1 || pair.intervalMinutes > 1440) {
             throw new Error('刷新间隔须为 1 到 1440 分钟的整数');
         }
@@ -100,7 +102,7 @@ export async function getNetworkPairs(db, country) {
     const pairs = result.rows[0]?.network_pairs ?? [{ ...emptyPair }];
     const byId = result.rows[0]?.selection_by_id ?? {};
     const byKey = result.rows[0]?.selection_by_key ?? {};
-    return pairs.map(pair => ({ ...pair, enabled: byId[pair.id ?? ''] ??
+    return pairs.map(pair => ({ ...pair, note: pair.note ?? '', enabled: byId[pair.id ?? ''] ??
             (isCompletePair(pair) ? byKey[networkPairKey(pair)] : undefined) ?? true }));
 }
 export async function saveNetworkPairs(db, country, input) {
@@ -111,8 +113,10 @@ export async function saveNetworkPairs(db, country, input) {
         const previous = await getNetworkPairs(client, country);
         const priorById = new Map(previous.filter(pair => pair.id).map(pair => [pair.id, pair]));
         const priorByKey = new Map(previous.filter(isCompletePair).map(pair => [networkPairKey(pair), pair]));
-        const pairs = normalizeNetworkPairs(input).map(pair => ({ ...pair,
-            enabled: priorById.get(pair.id)?.enabled ?? (isCompletePair(pair) ? priorByKey.get(networkPairKey(pair))?.enabled : undefined) ?? true }));
+        const pairs = normalizeNetworkPairs(input).map(pair => {
+            const prior = priorById.get(pair.id) ?? (isCompletePair(pair) ? priorByKey.get(networkPairKey(pair)) : undefined);
+            return { ...pair, note: pair.note ?? prior?.note ?? '', enabled: prior?.enabled ?? true };
+        });
         const [first] = pairs;
         const { rows } = await client.query('SELECT pair_key FROM desktop_network_windows WHERE country_code=$1', [country]);
         const { rows: iosRows } = await client.query("SELECT pair_key FROM desktop_ios_jobs WHERE country_code=$1 AND (status='running' OR network_state<>'released')", [country]);
@@ -128,8 +132,11 @@ export async function saveNetworkPairs(db, country, input) {
             await client.query(`INSERT INTO desktop_network_pair_selection(country_code,pair_id,pair_key,enabled)
       VALUES($1,$2,$3,$4) ON CONFLICT(country_code,pair_id) DO UPDATE SET
       pair_key=excluded.pair_key,enabled=excluded.enabled,updated_at=now()`, [country, pair.id, isCompletePair(pair) ? networkPairKey(pair) : null, pair.enabled]);
+        const saved = await getNetworkPairs(client, country);
+        if (!isDeepStrictEqual(saved, pairs))
+            throw new Error('网络配置保存后读回不一致，请重试');
         await client.query('COMMIT');
-        return pairs;
+        return saved;
     }
     catch (error) {
         await client.query('ROLLBACK');
@@ -198,7 +205,7 @@ export async function bindRegistrationNetwork(db, country, accountId, windowId, 
     if (!result.rowCount)
         throw new Error('无法确认注册窗口使用的网络配置对，已停止提交');
 }
-export async function reserveNetworkPair(db, country, accountId, windowId, token, keepOpen, existingPairKey, historicalPairKey, deviceId = LEGACY_DEVICE_ID) {
+export async function reserveNetworkPair(db, country, accountId, windowId, token, keepOpen, existingPairKey, historicalPairKey, deviceId = LEGACY_DEVICE_ID, registration) {
     const client = await db.connect();
     try {
         await client.query('BEGIN');
@@ -244,13 +251,15 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
             });
         if (!pair || (own && (own.window_id !== windowId || own.owner_pid !== 0)))
             throw new NoNetworkPair(!!(boundKey ?? historicalPairKey));
+        const prepared = registration ? await prepareRegistrationAttempt(client, country, accountId, 'bit', registration.allowRetry) : undefined;
         const key = networkPairKey(pair);
         await client.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open,device_id,resource_keys)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
       ON CONFLICT(pair_key) DO UPDATE SET run_token=excluded.run_token,owner_pid=excluded.owner_pid,keep_open=excluded.keep_open,
         resource_keys=excluded.resource_keys`, [key, country, accountId, windowId ?? null, token, process.pid, keepOpen || !!own?.keep_open || !!existingPairKey, deviceId, networkResourceKeys(pair)]);
         await client.query('COMMIT');
-        return { pair, key, pairRow: configuredPairs.indexOf(pair) + 1, reusedOpenWindow: !!own || !!existingPairKey };
+        return { pair, key, pairRow: configuredPairs.indexOf(pair) + 1, reusedOpenWindow: !!own || !!existingPairKey,
+            registrationFields: prepared?.fields };
     }
     catch (error) {
         await client.query('ROLLBACK');

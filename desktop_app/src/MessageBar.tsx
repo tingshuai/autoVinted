@@ -234,15 +234,11 @@ function RefreshEntry({ pair, showDetails, selectionBusy, selectionDisabled, sel
   const { occupancy, refresh } = pair;
   const status = refresh?.status;
   const inProgress = refresh && !refresh.finishedAt;
-  const changed = status?.phase === 'changed';
-  const verifiedChange = changed && status.before && status.after && status.before !== status.after;
+  const phase = status?.phase ?? 'waiting';
+  const verifiedChange = status?.phase === 'changed' && status.before && status.after && status.before !== status.after;
   const pendingVerification = occupancy?.state === 'pending-verification';
-  const occupancyLabel = !pair.complete ? '待补全配置' : pendingVerification ? '待核实' : occupancy ? '占用中' :
-    pair.enabled ? '空闲' : '已停用';
   const accountRow = occupancy?.row ?? (inProgress ? refresh.row : undefined);
-  const label = status ? verifiedChange ? 'IP 已更换' : refreshLabels[status.phase] : occupancyLabel;
-  const tone = !status ? pendingVerification ? 'partial' : 'waiting' :
-    status.phase === 'changed' ? 'done' : status.phase === 'cooldown' ? 'waiting' : status.phase;
+  const tone = phase === 'changed' ? 'done' : phase === 'cooldown' ? 'waiting' : phase;
   const Icon = stepVisuals[tone].icon;
   const time = refresh ? new Date(refresh.finishedAt ?? refresh.startedAt) : undefined;
   const lastChecked = occupancy?.lastCheckedAt ? new Date(occupancy.lastCheckedAt) : undefined;
@@ -255,19 +251,24 @@ function RefreshEntry({ pair, showDetails, selectionBusy, selectionDisabled, sel
     </label>
     <button className="message-choice" type="button" aria-expanded={open} aria-controls={detailsId} onClick={() => setOpen(value => !value)}>
       <span className="refresh-entry-line">
-        <span className="message-step-icon" data-status={tone}><Icon size={13} aria-hidden="true" /></span>
-        <span className="refresh-subject">配置对 {pair.row}{accountRow !== undefined && ` · 账号行 ${accountRow}`}</span>
-        <span className="message-status" data-status={tone}>{label}</span>
+        {open ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+        <span className="refresh-subject">配置对 {pair.row}{pair.note && <span className="refresh-pair-note" title={pair.note}>{pair.note}</span>}</span>
+        <span className="refresh-occupancy" data-busy={Boolean(occupancy)}>{occupancy ? '占用' : '空闲'}</span>
       </span>
+      {status && time && <span className="refresh-entry-meta">
+        <span className="message-status refresh-result" data-status={tone}>
+          <Icon size={13} aria-hidden="true" />{verifiedChange ? 'IP 已更换' : refreshLabels[status.phase]}
+        </span>
+        <time dateTime={time.toISOString()}>{time.toLocaleTimeString('zh-CN', { hour12: false })} {status.phase === 'failed' ? '失败' : inProgress ? '开始' : '完成'}</time>
+      </span>}
       <span className="refresh-entry-meta">
-        {status && <span className={pendingVerification ? 'message-status' : undefined}
-          data-status={pendingVerification ? 'partial' : undefined}>{occupancyLabel}</span>}
-        {!pair.enabled && occupancy && <span>已停用新分配</span>}
+        {pendingVerification && <span className="message-status" data-status="partial">占用待核实</span>}
+        {!pair.complete && <span>待补全配置</span>}
+        {!pair.enabled && <span>已停用新分配</span>}
+        {accountRow !== undefined && <span>账号行 {accountRow}</span>}
         {occupancy?.windowSeq && <span>窗口 #{occupancy.windowSeq}</span>}
         {occupancy?.windowId && !occupancy.windowSeq && <span className="refresh-window" title={occupancy.windowId}>窗口 {occupancy.windowId}</span>}
-        {time && <time dateTime={time.toISOString()}>{time.toLocaleTimeString('zh-CN', { hour12: false })} {status?.phase === 'failed' ? '失败' : inProgress ? '开始' : '完成'}</time>}
         {readyAt > 0 && <RefreshCountdown key={readyAt} readyAt={readyAt} />}
-        {open ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
       </span>
     </button>
     <div id={detailsId} hidden={!open}>

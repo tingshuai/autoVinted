@@ -6,6 +6,7 @@ import time
 import re
 import string
 import secrets
+import random
 import unicodedata
 import base64
 import csv
@@ -31,6 +32,7 @@ from ..desktop_store import DesktopReviewRequired
 from ..clipboard import copy_text, paste_text
 from .reinstall import _detect_install_sheet, _dismiss_pending_vinted_notifications
 from .errors import HumanRequired, AccountBannedCompletion
+from .existing_account import existing_email_notice, handle_if_existing
 from .mailbox_verification import (email_verification_visible, phone_registration_gate_visible,
                                    verify_with_mailbox_code, confirm_phone_gate_after_code)
 from .tencent_docs import (TencentDocsReviewRequired, increment_trailing_number,
@@ -1408,6 +1410,24 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
         raise HumanRequired("Vinted email registration form did not appear",
                             page="Vinted email registration",
                             options=["review_current_registration_page"])
+    binding = active_account.get()
+    # Never substitute the mailbox password for a store password. A route
+    # without an account-bound secure candidate store must stop before input.
+    if binding is None or not hasattr(binding, 'registration_password'):
+        raise HumanRequired('This registration entry cannot safely save an independent store password',
+                            page='Vinted email registration', options=['use_bound_desktop_account'])
+    registration_password = binding.registration_password()
+    def enter_text(field, value):
+        time.sleep(random.uniform(.45, 1.1))
+        client.click(field)
+        time.sleep(random.uniform(.35, .85))
+        try:
+            client.request('POST', client._session_path(f'/element/{field}/clear'), {})
+        except WDAError:
+            pass
+        for character in value:
+            client.send_keys(field, character)
+            time.sleep(random.uniform(.10, .26))
     username = _load_task3_username_checkpoint(
         account_row=account.sheet_row, account_email=account.email)
     if username:
@@ -1442,6 +1462,7 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
                 continue
             label = (node.get("label") or node.get("name") or "").strip()
             name = node.get("name", "").strip()
+            time.sleep(random.uniform(.45, 1.1))
             if getattr(getattr(client,'device_route',None),'vinted_checkbox_touch',None) == 'screenshot-square':
                 from .vinted_controls import check_registration_box
                 checkbox_proofs.append(check_registration_box(client,name))
@@ -1470,20 +1491,10 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
         # reacquire each control immediately before typing and verification.
         username_field = _find_vinted_form_control(client, "username_input_text_field",
                                                     "XCUIElementTypeTextField")
-        client.click(username_field)
-        try:
-            client.request("POST", client._session_path(f"/element/{username_field}/clear"), {})
-        except WDAError:
-            pass
-        client.send_keys(username_field, username)
+        enter_text(username_field, username)
         email_field = _find_vinted_form_control(client, "email_input_text_field",
                                                  "XCUIElementTypeTextField")
-        client.click(email_field)
-        try:
-            client.request("POST", client._session_path(f"/element/{email_field}/clear"), {})
-        except WDAError:
-            pass
-        client.send_keys(email_field, account.email)
+        enter_text(email_field, account.email)
         password_field, password_type = _find_vinted_form_control(
             client, "password_input_password_field",
             ("XCUIElementTypeSecureTextField", "XCUIElementTypeTextField"),
@@ -1492,17 +1503,13 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
         # Hide it first so clearing and retyping always use the current secure
         # control, regardless of the form's retained visibility state.
         if password_type == "XCUIElementTypeTextField":
+            time.sleep(random.uniform(.45, 1.1))
             client.click(_password_visibility_control(client))
             password_field = _find_vinted_form_control(
                 client, "password_input_password_field", "XCUIElementTypeSecureTextField")
         password_field = _find_vinted_form_control(client, "password_input_password_field",
                                                    "XCUIElementTypeSecureTextField")
-        client.click(password_field)
-        try:
-            client.request("POST", client._session_path(f"/element/{password_field}/clear"), {})
-        except WDAError:
-            pass
-        client.send_keys(password_field, account.password)
+        enter_text(password_field, registration_password)
         username_field = _find_vinted_form_control(client, "username_input_text_field",
                                                    "XCUIElementTypeTextField")
         email_field = _find_vinted_form_control(client, "email_input_text_field",
@@ -1518,18 +1525,20 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
         password_field = _find_vinted_form_control(client, "password_input_password_field",
                                                    "XCUIElementTypeSecureTextField")
         password_value = client.attribute(password_field, "value")
-        revealed_for_verification = password_value != account.password
+        revealed_for_verification = password_value != registration_password
         if revealed_for_verification:
+            time.sleep(random.uniform(.45, 1.1))
             client.click(_password_visibility_control(client))
             # iOS changes the revealed secure field's element class to TextField.
             password_field = _find_vinted_form_control(
                 client, "password_input_password_field",
                 ("XCUIElementTypeSecureTextField", "XCUIElementTypeTextField"))
             password_value = client.attribute(password_field, "value")
-        if password_value != account.password:
-            raise WDAError("Vinted registration password did not match the selected workbook credential")
+        if password_value != registration_password:
+            raise WDAError("Vinted registration password read-back did not match this attempt")
         if revealed_for_verification:
             try:
+                time.sleep(random.uniform(.45, 1.1))
                 client.click(_password_visibility_control(client))
             except WDAError:
                 pass
@@ -1547,11 +1556,46 @@ def _submit_vinted_email_registration(run, client: WDAClient, account: TestAccou
                   metadata={"action_id": action_id, "account_row": account.sheet_row}):
         _save_task3_username_checkpoint(account_row=account.sheet_row,
                                         account_email=account.email, username=username)
+    if hasattr(binding, 'prepare_code'):
+        with run.step('Prepare shared mailbox before registration submission',
+                      target='shared Xinlan', metadata={'action_id':action_id}) as step_id:
+            prepared=binding.prepare_code()
+            run.record_evidence(step_id, {'mailbox_ready':bool(prepared and prepared.get('taskId'))})
     with run.step("Submit Vinted email registration", target="Vinted Continue button",
                   metadata={"action_id": action_id, "route": "email_password",
                             "google_oauth_selected": False, "username_value_recorded": False}):
         continue_button = client.find("xpath",
             "//XCUIElementTypeButton[@label='Continue' or @name='Continue']", timeout=5)
+        time.sleep(random.uniform(.45, 1.1))
+        # Mailbox preparation and persistence can take time. Re-read this
+        # same form after that round trip, before the one actual submission.
+        username_field = _find_vinted_form_control(client, "username_input_text_field", "XCUIElementTypeTextField")
+        email_field = _find_vinted_form_control(client, "email_input_text_field", "XCUIElementTypeTextField")
+        password_field = _find_vinted_form_control(client, "password_input_password_field", "XCUIElementTypeSecureTextField")
+        if client.attribute(username_field, "value").strip() != username or \
+                client.attribute(email_field, "value").strip().casefold() != account.email.casefold():
+            raise WDAError("Vinted registration identity changed before submission")
+        password_value = client.attribute(password_field, "value")
+        if password_value != registration_password:
+            time.sleep(random.uniform(.45, 1.1))
+            client.click(_password_visibility_control(client))
+            try:
+                revealed = _find_vinted_form_control(client, "password_input_password_field",
+                    ("XCUIElementTypeSecureTextField", "XCUIElementTypeTextField"))
+                if client.attribute(revealed, "value") != registration_password:
+                    raise WDAError("Vinted registration password changed before submission")
+            finally:
+                time.sleep(random.uniform(.45, 1.1))
+                client.click(_password_visibility_control(client))
+        current = ET.fromstring(client.source())
+        boxes = [node for node in current.iter() if node.get("visible") not in ("false", "0")
+                 and (node.tag == "XCUIElementTypeCheckBox" or node.get("name", "").casefold().endswith("_checkbox"))]
+        if any("unchecked" in (node.get("value") or "").casefold()
+               or (node.get("value") or "").strip().casefold() in {"0", "false"} for node in boxes):
+            raise WDAError("A Vinted registration checkbox changed before submission")
+        continue_button = client.find("xpath",
+            "//XCUIElementTypeButton[@label='Continue' or @name='Continue']", timeout=5)
+        time.sleep(random.uniform(.45, 1.1))
         mark_registration_attempt()
         client.click(continue_button)
         record_registration_submission()
@@ -1821,12 +1865,14 @@ def set_vinted_password_for_task4(run, client: WDAClient, *, account_index: int,
             "backup_renamed": True}
 
 
-def _wait_for_slider_or_registration_progress(run, client: WDAClient, *, action_id: str) -> bool:
+def _wait_for_slider_or_registration_progress(run, client: WDAClient, *, action_id: str, account_email: str | None = None) -> bool:
     """The slider and the signed-in home can appear after the submit animation."""
     deadline = time.monotonic() + 18
     while time.monotonic() < deadline:
         time.sleep(1.0)
         source = client.source()
+        if account_email and existing_email_notice(source, account_email):
+            return True
         _stop_at_human_verification(run, client, source, action_id=action_id)
         lower = source.lower()
         if any(term in lower for term in ("home_tab", "profile_tab", "terms of service",
@@ -1888,6 +1934,10 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     """Finish only recognizable Vinted registration pages; unknown screens stop safely."""
     suggested_username = registered_username
     source = client.source()
+    if account_email:
+        existing = handle_if_existing(run, client, source, account_email, active_account.get(), action_id=action_id)
+        if existing:
+            return existing
     phone_result = _complete_at_phone_registration_gate(
         run, source, action_id, account_row=account_row, account_email=account_email,
         registered_username=registered_username)
@@ -1956,6 +2006,10 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
     # Handle only non-committal welcome steps and notification permission.
     for _ in range(6):
         source = client.source()
+        if account_email:
+            existing = handle_if_existing(run, client, source, account_email, active_account.get(), action_id=action_id)
+            if existing:
+                return existing
         phone_result = _complete_at_phone_registration_gate(
             run, source, action_id, account_row=account_row, account_email=account_email,
             registered_username=suggested_username)
@@ -2061,7 +2115,7 @@ def _complete_vinted_registration(run, client: WDAClient, *, store_password: str
                           metadata={"action_id": action_id, "choice": "continue_onboarding"}):
                 client.click(next_step)
             continue
-        if _wait_for_slider_or_registration_progress(run, client, action_id=action_id):
+        if _wait_for_slider_or_registration_progress(run, client, action_id=action_id, account_email=account_email):
             continue
         break
     raise HumanRequired("Vinted registration did not reach a verified account home",

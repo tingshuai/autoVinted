@@ -86,6 +86,7 @@ export type RegistrationResult = {
   submitted?: boolean;
   registrationConfirmed?: boolean;
   registrationRejected?: string;
+  registrationFailureKind?: 'pre-submission' | 'form-rejected';
   passwordCandidate?: string;
   shopPassword?: string;
   paymentMethod?: string;
@@ -135,8 +136,21 @@ export function registerEmail(page: Page, options: RegistrationOptions, step: Re
     // A failed main-document request can leave Chromium on chrome-error://.
     // Keep the recorded network failure; an error document cannot establish
     // the registration-page evidence required for rejected-submit cleanup.
-    .then(result => classifyRegistrationRejection(result, response,
-      page.url().startsWith('chrome-error:') ? '' : verifyVintedPage(page.url(), options.platformUrl).pathname))
+    .then(result => {
+      const currentPath=page.url().startsWith('chrome-error:') ? '' : verifyVintedPage(page.url(), options.platformUrl).pathname;
+      const classified=classifyRegistrationRejection(result,response,currentPath);
+      if (classified.status==='注册失败' && classified.registrationRejected==='form-error'
+          && !classified.submitted && !classified.registrationConfirmed
+          && /^\/member\/register\/email\/?$/.test(currentPath)
+          && response?.path==='/web/api/auth/email-register' && [400,422].includes(response.status)) {
+        return {...classified,registrationFailureKind:'form-rejected' as const};
+      }
+      if (classified.status==='注册失败' && classified.attemptedUsername && !classified.registrationFailureKind) {
+        return {...classified,status:'未知' as const,
+          remark:[classified.remark,'本次提交结果未能明确确认，需人工核实'].filter(Boolean).join('；')};
+      }
+      return classified;
+    })
     .finally(() => load.dispose());
 }
 
@@ -241,7 +255,11 @@ async function runRegistration(
         return { status: '注册失败', remark: '提交后需要完成安全验证', attemptedUsername };
       }
       if (paths.form.test(current) && await page.locator('form [aria-invalid="true"]:visible, form [role="alert"]:visible').count()) {
-        return {...registrationFormRejection(await page.locator('body').innerText()), attemptedUsername};
+        const alerts=await page.locator('form [role="alert"]:visible').allTextContents();
+        let detail=alerts.length===1 ? alerts[0].replace(/\s+/g,' ').trim().slice(0,180) : '';
+        for (const secret of [options.email,registrationPassword]) if (secret) detail=detail.split(secret).join('[已隐藏]');
+        detail=detail.replace(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,'[邮箱]');
+        return {...registrationFormRejection(await page.locator('body').innerText(),detail), attemptedUsername};
       }
       const profile = await uniqueVisible(page.locator('header [data-testid="user-menu-button"]'));
       // The public homepage can keep its skeleton while the account is already
@@ -366,7 +384,7 @@ async function runRegistration(
   });
 
   if (attemptedUsername) return step('核查上一次提交结果', inspect);
-  if (!options.email.trim()) return { status: '注册失败', remark: '缺少店铺邮箱' };
+  if (!options.email.trim()) return { status: '注册失败', remark: '缺少店铺邮箱', registrationFailureKind: 'pre-submission' };
   let stage = '识别注册页面';
   try {
     if (await sessionBlocked(page)) return sessionBlockedResult(page, step);
@@ -540,6 +558,7 @@ async function runRegistration(
     if (attemptedUsername) return step('核查提交结果', inspect).catch(() => ({
       status: '未知', remark: `${stage}后无法核查结果`, attemptedUsername,
     }));
-    return { status: '注册失败', remark: `${stage}失败：${error instanceof Error ? error.message : String(error)}` };
+    return { status: '注册失败', remark: `${stage}失败：${error instanceof Error ? error.message : String(error)}`,
+      registrationFailureKind: 'pre-submission' };
   }
 }

@@ -103,7 +103,9 @@ export class IosTaskOne {
                     }
                     if (event.type === 'stage' && ['task-one', 'task-two', 'task-three', 'email-verification'].includes(event.phase ?? ''))
                         currentPhase = event.phase;
-                    options?.onEvent(event);
+                    // RPC payloads can contain account credentials; event observers only
+                    // need lifecycle metadata and must never receive the payload.
+                    options?.onEvent({ type: event.type, phase: event.phase, runId: event.runId, status: event.status });
                     if (event.type === 'rpc' && options?.rpc && event.requestId && event.method) {
                         const requestId = event.requestId;
                         void options.rpc(event.method, event.payload ?? {}).then(result => {
