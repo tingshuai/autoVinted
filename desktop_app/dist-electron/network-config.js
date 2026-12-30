@@ -1,14 +1,22 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { parseSocks5Config } from './adapters.js';
 export const LEGACY_DEVICE_ID = 'legacy-local';
 export const emptyPair = { refreshUrl: '', socks5: '', intervalMinutes: 5 };
 export const isCompletePair = (pair) => Boolean(pair.refreshUrl && pair.socks5);
+export const isEnabledPair = (pair) => pair.enabled !== false;
 export function normalizeNetworkPairs(input) {
     if (!Array.isArray(input) || !input.length)
         throw new Error('至少保留一对网络配置');
     const keys = new Set();
+    const ids = new Set();
     return input.map(entry => {
-        const pair = { refreshUrl: entry.refreshUrl.trim(), socks5: entry.socks5.trim(), intervalMinutes: entry.intervalMinutes };
+        const id = entry.id ?? randomUUID();
+        if (!/^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(id) || ids.has(id)) {
+            throw new Error('网络配置标识无效或重复');
+        }
+        ids.add(id);
+        const pair = { id, refreshUrl: entry.refreshUrl.trim(), socks5: entry.socks5.trim(),
+            intervalMinutes: entry.intervalMinutes, enabled: entry.enabled !== false };
         if (!Number.isSafeInteger(pair.intervalMinutes) || pair.intervalMinutes < 1 || pair.intervalMinutes > 1440) {
             throw new Error('刷新间隔须为 1 到 1440 分钟的整数');
         }
@@ -81,16 +89,31 @@ export async function initializeNetworkConfig(db) {
     )`);
 }
 export async function getNetworkPairs(db, country) {
-    const result = await db.query('SELECT network_pairs FROM country_config WHERE country_code=$1', [country]);
-    return result.rows[0]?.network_pairs ?? [{ ...emptyPair }];
+    const result = await db.query(`SELECT network_pairs,
+    (SELECT jsonb_object_agg(pair_id::text,enabled) FROM desktop_network_pair_selection
+      WHERE country_code=$1) AS selection_by_id,
+    (SELECT jsonb_object_agg(pair_key,enabled) FROM (
+      SELECT pair_key,bool_and(enabled) AS enabled FROM desktop_network_pair_selection
+      WHERE country_code=$1 AND pair_key IS NOT NULL GROUP BY pair_key
+    ) selected_keys) AS selection_by_key
+    FROM country_config WHERE country_code=$1`, [country]);
+    const pairs = result.rows[0]?.network_pairs ?? [{ ...emptyPair }];
+    const byId = result.rows[0]?.selection_by_id ?? {};
+    const byKey = result.rows[0]?.selection_by_key ?? {};
+    return pairs.map(pair => ({ ...pair, enabled: byId[pair.id ?? ''] ??
+            (isCompletePair(pair) ? byKey[networkPairKey(pair)] : undefined) ?? true }));
 }
 export async function saveNetworkPairs(db, country, input) {
-    const pairs = normalizeNetworkPairs(input);
-    const [first] = pairs;
     const client = await db.connect();
     try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(631292702)');
+        const previous = await getNetworkPairs(client, country);
+        const priorById = new Map(previous.filter(pair => pair.id).map(pair => [pair.id, pair]));
+        const priorByKey = new Map(previous.filter(isCompletePair).map(pair => [networkPairKey(pair), pair]));
+        const pairs = normalizeNetworkPairs(input).map(pair => ({ ...pair,
+            enabled: priorById.get(pair.id)?.enabled ?? (isCompletePair(pair) ? priorByKey.get(networkPairKey(pair))?.enabled : undefined) ?? true }));
+        const [first] = pairs;
         const { rows } = await client.query('SELECT pair_key FROM desktop_network_windows WHERE country_code=$1', [country]);
         const { rows: iosRows } = await client.query("SELECT pair_key FROM desktop_ios_jobs WHERE country_code=$1 AND (status='running' OR network_state<>'released')", [country]);
         const keys = new Set(pairs.filter(isCompletePair).map(networkPairKey));
@@ -98,8 +121,15 @@ export async function saveNetworkPairs(db, country, input) {
             throw new Error('请先结束正在使用该配置的窗口或 iOS 任务，再删除或修改该配置');
         await client.query(`INSERT INTO country_config(country_code,refresh_url,socks5,network_pairs) VALUES ($1,$2,$3,$4)
       ON CONFLICT(country_code) DO UPDATE SET refresh_url=excluded.refresh_url,socks5=excluded.socks5,
-        network_pairs=excluded.network_pairs`, [country, first.refreshUrl, first.socks5, JSON.stringify(pairs)]);
+        network_pairs=excluded.network_pairs`, [country, first.refreshUrl, first.socks5,
+            JSON.stringify(pairs.map(({ enabled: _enabled, ...pair }) => pair))]);
+        await client.query('DELETE FROM desktop_network_pair_selection WHERE country_code=$1 AND pair_id<>ALL($2::uuid[])', [country, pairs.map(pair => pair.id)]);
+        for (const pair of pairs)
+            await client.query(`INSERT INTO desktop_network_pair_selection(country_code,pair_id,pair_key,enabled)
+      VALUES($1,$2,$3,$4) ON CONFLICT(country_code,pair_id) DO UPDATE SET
+      pair_key=excluded.pair_key,enabled=excluded.enabled,updated_at=now()`, [country, pair.id, isCompletePair(pair) ? networkPairKey(pair) : null, pair.enabled]);
         await client.query('COMMIT');
+        return pairs;
     }
     catch (error) {
         await client.query('ROLLBACK');
@@ -108,11 +138,53 @@ export async function saveNetworkPairs(db, country, input) {
     finally {
         client.release();
     }
-    return pairs;
+}
+export async function setNetworkPairEnabled(db, country, pairId, enabled) {
+    const isUuid = /^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(pairId);
+    const isKey = /^[a-f\d]{64}$/i.test(pairId);
+    if (typeof enabled !== 'boolean' || !isUuid && !isKey) {
+        throw new Error('请选择有效的网络配置对');
+    }
+    const client = await db.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(631292702)');
+        const pairs = await getNetworkPairs(client, country);
+        const index = pairs.findIndex(candidate => candidate.id === pairId ||
+            isKey && isCompletePair(candidate) && networkPairKey(candidate) === pairId);
+        const pair = pairs[index];
+        if (!pair)
+            throw new Error('网络配置已变化，请重新读取列表');
+        const id = pair.id ?? randomUUID();
+        if (!pair.id)
+            await client.query(`UPDATE country_config SET network_pairs=jsonb_set(
+      network_pairs,ARRAY[$2::text,'id'],to_jsonb($3::text),true) WHERE country_code=$1`, [country, index, id]);
+        const key = isCompletePair(pair) ? networkPairKey(pair) : null;
+        if (key)
+            await client.query(`DELETE FROM desktop_network_pair_selection
+      WHERE country_code=$1 AND pair_key=$2 AND pair_id<>$3`, [country, key, id]);
+        await client.query(`INSERT INTO desktop_network_pair_selection(country_code,pair_id,pair_key,enabled)
+      VALUES($1,$2,$3,$4) ON CONFLICT(country_code,pair_id) DO UPDATE SET
+      pair_key=excluded.pair_key,enabled=excluded.enabled,updated_at=now()`, [country, id, key, enabled]);
+        const { rows: [saved] } = await client.query(`SELECT enabled FROM desktop_network_pair_selection
+      WHERE country_code=$1 AND pair_id=$2`, [country, id]);
+        if (saved?.enabled !== enabled)
+            throw new Error('网络配置选择状态保存后读回不一致');
+        await client.query('COMMIT');
+        return { id, enabled };
+    }
+    catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    }
+    finally {
+        client.release();
+    }
 }
 export class NoNetworkPair extends Error {
-    constructor(fixed = false) {
-        super(fixed ? '该账号原有的网络配置对正在使用，请等待释放后重试' : '没有空闲的刷新链接和 SOCKS5 配置');
+    constructor(fixed = false, disabled = false) {
+        super(disabled ? fixed ? '该账号原有网络配置未勾选，勾选后才能继续' : '没有已勾选的完整网络配置对' :
+            fixed ? '该账号原有的网络配置对正在使用，请等待释放后重试' : '没有空闲的刷新链接和 SOCKS5 配置');
     }
 }
 export async function bindRegistrationNetwork(db, country, accountId, windowId, token, deviceId = LEGACY_DEVICE_ID) {
@@ -132,7 +204,7 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(631292702)');
         const configuredPairs = await getNetworkPairs(client, country);
-        const pairs = configuredPairs.filter(isCompletePair);
+        const pairs = configuredPairs.filter(pair => isCompletePair(pair) && isEnabledPair(pair));
         const { rows: [account] } = await client.query('SELECT registration_network_pair_key,bitbrowser_window_id,bitbrowser_device_id FROM email_accounts WHERE country_code=$1 AND id=$2', [country, accountId]);
         if (account?.bitbrowser_device_id && account.bitbrowser_device_id !== deviceId) {
             throw new Error('该账号绑定在另一台设备的比特浏览器窗口，不能在本机打开');
@@ -144,9 +216,14 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
             throw new Error('账号绑定的比特浏览器窗口与本次请求不一致');
         }
         const boundKey = account?.registration_network_pair_key;
-        if (boundKey && !pairs.some(pair => networkPairKey(pair) === boundKey)) {
+        if (boundKey && !configuredPairs.some(pair => isCompletePair(pair) && networkPairKey(pair) === boundKey)) {
             throw new Error('该账号注册时绑定的网络配置对已不在系统配置中，请恢复原配置对');
         }
+        if (boundKey && !pairs.some(pair => networkPairKey(pair) === boundKey)) {
+            throw new NoNetworkPair(true, true);
+        }
+        if (!pairs.length)
+            throw new NoNetworkPair(false, true);
         const requiredKey = boundKey ?? historicalPairKey ?? existingPairKey;
         const { rows } = await client.query('SELECT * FROM desktop_network_windows');
         const { rows: iosRows } = await client.query("SELECT pair_key,resource_keys FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'");

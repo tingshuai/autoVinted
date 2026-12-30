@@ -1,11 +1,13 @@
 import type { RefreshEvent } from './ip-refresh.js';
 
-export type NetworkPair = { refreshUrl: string; socks5: string; intervalMinutes: number };
+export type NetworkPair = { id?: string; refreshUrl: string; socks5: string; intervalMinutes: number; enabled?: boolean };
 
 export type RefreshPair = {
+  id?: string;
   key: string;
   row: number;
   complete: boolean;
+  enabled: boolean;
   occupancy?: {
     row?: string;
     windowId?: string;

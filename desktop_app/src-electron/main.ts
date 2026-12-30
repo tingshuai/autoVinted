@@ -24,7 +24,7 @@ import { registrationFieldPatch } from './registration-result.js';
 import { assertRegistrationEligible, fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
 import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
-import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, LEGACY_DEVICE_ID } from './network-config.js';
+import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, setNetworkPairEnabled, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
 import { getIosDevices, supportedIosDevice } from './ios-devices.js';
 import { IosTaskOne } from './ios-task-one.js';
@@ -226,7 +226,7 @@ async function networkAvailability(country: string): Promise<NetworkAvailability
   const refreshPairs = configured.flatMap((pair, index): RefreshPair[] => {
     if (!pair.refreshUrl) return [];
     const row = index + 1;
-    if (!isCompletePair(pair)) return [{ key: `incomplete-${row}`, row, complete: false }];
+    if (!isCompletePair(pair)) return [{ id:pair.id,key: `incomplete-${row}`, row, complete: false,enabled:isEnabledPair(pair) }];
     const key = networkPairKey(pair);
     const occupied = occupancy.get(key);
     const usage = occupied ? windowOccupancy(occupied, Number(occupied.server_time)) :
@@ -235,18 +235,19 @@ async function networkAvailability(country: string): Promise<NetworkAvailability
     const live = latestRefreshes.get(country)?.get(key);
     const current = live && (live.finishedAt ? live.startedAt >= (history?.event.startedAt ?? 0) :
       occupied?.run_token === live.runId || iosOccupancy.get(key)?.id===live.runId);
-    return [{ key, row, complete: true, refresh: current ? live : history?.event,
+    return [{ id:pair.id??key,key, row, complete: true,enabled:isEnabledPair(pair),refresh: current ? live : history?.event,
       occupancy: occupied?.country_code === country || iosOccupancy.has(key) ? usage : usage && { state: usage.state },
       readyAt: occupied?.retain_until ? +new Date(occupied.retain_until) :
         iosOccupancy.get(key)?.retain_until ? +new Date(iosOccupancy.get(key)!.retain_until!) : history?.ready_at?.getTime(),
     }];
   });
-  const keys = new Set(pairs.map(networkPairKey));
+  const keys = new Set(pairs.filter(isEnabledPair).map(networkPairKey));
   return {
-    total: pairs.length,
+    total: keys.size,
     free: [...keys].filter(key => !occupancy.has(key) && !iosOccupancy.has(key)).length,
     occupiedAccounts: rows.filter(row => row.country_code === country && row.device_id === deviceId && keys.has(row.pair_key)).map(row => Number(row.account_id)),
     blockedAccounts: bound.filter(account => (account.bitbrowser_window_id && account.bitbrowser_device_id !== deviceId) ||
+      (account.registration_network_pair_key && !keys.has(account.registration_network_pair_key)) ||
       rows.some(row => row.pair_key === account.registration_network_pair_key &&
       (row.country_code !== country || String(row.account_id) !== String(account.id) || row.device_id !== deviceId)) ||
       iosOccupancy.has(account.registration_network_pair_key)).map(account => Number(account.id)),
@@ -398,6 +399,9 @@ function ensureDatabase() {
     const networkSchema=await database.query(`SELECT EXISTS(SELECT 1 FROM information_schema.columns
       WHERE table_name='desktop_ios_jobs' AND column_name='network_state') AS ready`);
     if(!networkSchema.rows[0]?.ready)throw new Error('线上多手机网络保护尚未就绪，请安装数据库迁移 009。');
+    const selectionSchema=await database.query(`SELECT to_regclass('desktop_network_pair_selection') IS NOT NULL
+      AND POSITION('取消勾选' IN pg_get_functiondef('desktop_guard_ios_job()'::regprocedure))>0 AS ready`);
+    if(!selectionSchema.rows[0]?.ready)throw new Error('线上刷新链接选择保护尚未就绪，请安装数据库迁移 011。');
     if (process.env.AUTOVINTED_ACCEPTANCE_MODE !== '1') await recoverAutoAppeals(database, deviceId);
   })() : initializeDatabase()).then(async () => {
     await recoverOwnIosJobs(database, deviceId, iosInstanceId);
@@ -450,6 +454,9 @@ async function initializeDatabase() {
       if (!fixtureDatabase) throw new Error('线上业务库尚未安装未注册窗口清理约束，请先执行迁移 010');
       await client.query(await fs.promises.readFile(path.join(app.getAppPath(),'..','online_service','migrations','010_unregistered_window_cleanup.sql'),'utf8'));
     }
+    const {rows:[selectionSchema]}=await client.query("SELECT to_regclass('desktop_network_pair_selection') IS NOT NULL AS ready");
+    if (!selectionSchema.ready) await client.query(await fs.promises.readFile(
+      path.join(app.getAppPath(),'..','online_service','migrations','011_network_pair_selection.sql'),'utf8'));
     await client.query(`CREATE TABLE IF NOT EXISTS desktop_update_queues (
       device_id TEXT NOT NULL, country_code TEXT NOT NULL REFERENCES countries(code), checkpoint UUID NOT NULL,
       account_ids JSONB NOT NULL CHECK (jsonb_typeof(account_ids)='array'), PRIMARY KEY(device_id,country_code))`);
@@ -1353,8 +1360,8 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
   await ensureDatabase();
   const inventory=await getIosDevices();
   if(inventory.status!=='ok'||!inventory.devices.some(supportedIosDevice))throw new Error('没有已连接且在当前完整流程支持范围内的 iOS 设备。');
-  const pairCount=(await getNetworkPairs(database,country)).filter(isCompletePair).length;
-  if(!pairCount)throw new Error('请先保存完整的刷新链接和 SOCKS5 配置。');
+  const pairCount=(await getNetworkPairs(database,country)).filter(pair=>isCompletePair(pair)&&isEnabledPair(pair)).length;
+  if(!pairCount)throw new Error('请先勾选至少一对完整的刷新链接和 SOCKS5 配置。');
   const concurrency=requestedConcurrency??pairCount;
   if(!Number.isSafeInteger(concurrency)||concurrency<1)throw new Error('iOS 并发上限须为正整数。');
   workbenchPending.set(country, previous.length?previous:ids);
@@ -1498,6 +1505,11 @@ countryHandler('network-pairs:get', country => getNetworkPairs(database, country
 countryHandler('network-pairs:set', async (country, pairs: NetworkPair[]) => {
   const saved = await saveNetworkPairs(database, country, pairs);
   publish(country, { type: 'network-pairs-saved' });
+  return saved;
+});
+countryHandler('network-pairs:set-enabled', async (country, pairId: string, enabled: boolean) => {
+  const saved = await setNetworkPairEnabled(database,country,pairId,enabled);
+  publish(country,{type:'network-pairs-saved'});
   return saved;
 });
 countryHandler('network-availability:get', networkAvailability);
@@ -1760,8 +1772,8 @@ countryHandler('workbench:start', async (country, concurrency:number) => {
   try {
     await requireBitBrowserLogin(openingApi);
     await requireRecorder();
-    const limit=Math.min((await getNetworkPairs(database,country)).filter(isCompletePair).length,concurrency);
-    if (!limit) throw new Error('请先保存一对完整的刷新链接和 SOCKS5 配置');
+    const limit=Math.min((await getNetworkPairs(database,country)).filter(pair=>isCompletePair(pair)&&isEnabledPair(pair)).length,concurrency);
+    if (!limit) throw new Error('请先勾选至少一对完整的刷新链接和 SOCKS5 配置');
     const bitIds=new Set((await readWorkbenchAccounts(country)).map(a=>String(a.id)));
     const previous=workbenchPending.get(country)??[];
     let ids=previous.filter(id=>bitIds.has(id));

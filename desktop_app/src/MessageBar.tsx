@@ -36,10 +36,16 @@ const stepVisuals = {
   skipped: { label: '已跳过', icon: Minus },
 };
 
-export function MessageBar({ messages, refreshPairs, refreshError, iosInventory, country, tab, onTab, dock, expanded, onDock, onToggle }: {
+export function MessageBar({ messages, refreshPairs, refreshError, selectionError, selectionBusy, selectionOverride, selectionDisabled,
+  onPairSelection, iosInventory, country, tab, onTab, dock, expanded, onDock, onToggle }: {
   messages: SystemMessage[];
   refreshPairs?: RefreshPair[];
   refreshError?: string;
+  selectionError?: string;
+  selectionBusy: string[];
+  selectionOverride: Record<string,boolean>;
+  selectionDisabled: boolean;
+  onPairSelection: (pairId:string,enabled:boolean)=>void;
   iosInventory?: IosDeviceInventory;
   country: string;
   tab: MessageTab;
@@ -129,8 +135,13 @@ export function MessageBar({ messages, refreshPairs, refreshError, iosInventory,
         </Tabs.List>
         <Tabs.Panel value="ip-refresh" className="message-tab-panel">
           <div className="refresh-list" aria-label="刷新 IP 配置列表">
+            {orderedPairs.length > 0 && <p className="refresh-selection-hint">勾选的配置对可分配给账号</p>}
             {refreshError && <p className="message-empty" role="status">{refreshError}</p>}
-            {orderedPairs.map(pair => <RefreshEntry key={pair.key} pair={pair} showDetails={expanded && tab === 'ip-refresh'} />)}
+            {selectionError && <p className="message-empty" role="alert">{selectionError}</p>}
+            {orderedPairs.map(pair => <RefreshEntry key={pair.id??pair.key} pair={pair}
+              selectionBusy={selectionBusy.includes(country+':'+pair.id)} selectionDisabled={selectionDisabled}
+              selected={selectionOverride[country+':'+pair.id]??pair.enabled}
+              onPairSelection={onPairSelection} showDetails={expanded && tab === 'ip-refresh'} />)}
             {!refreshError && !orderedPairs.length && <p className="message-empty">{refreshPairs ? '暂无已配置的刷新链接' : '正在读取刷新链接'}</p>}
           </div>
         </Tabs.Panel>
@@ -214,7 +225,10 @@ function refreshPriority(pair: RefreshPair) {
   return pair.occupancy ? 1 : 0;
 }
 
-function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: boolean }) {
+function RefreshEntry({ pair, showDetails, selectionBusy, selectionDisabled, selected, onPairSelection }: {
+  pair: RefreshPair; showDetails: boolean; selectionBusy: boolean; selectionDisabled: boolean; selected:boolean;
+  onPairSelection:(pairId:string,enabled:boolean)=>void;
+}) {
   const [open, setOpen] = useState(false);
   const detailsId = useId();
   const { occupancy, refresh } = pair;
@@ -223,7 +237,8 @@ function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: b
   const changed = status?.phase === 'changed';
   const verifiedChange = changed && status.before && status.after && status.before !== status.after;
   const pendingVerification = occupancy?.state === 'pending-verification';
-  const occupancyLabel = !pair.complete ? '待补全配置' : pendingVerification ? '待核实' : occupancy ? '占用中' : '空闲';
+  const occupancyLabel = !pair.complete ? '待补全配置' : pendingVerification ? '待核实' : occupancy ? '占用中' :
+    pair.enabled ? '空闲' : '已停用';
   const accountRow = occupancy?.row ?? (inProgress ? refresh.row : undefined);
   const label = status ? verifiedChange ? 'IP 已更换' : refreshLabels[status.phase] : occupancyLabel;
   const tone = !status ? pendingVerification ? 'partial' : 'waiting' :
@@ -232,7 +247,12 @@ function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: b
   const time = refresh ? new Date(refresh.finishedAt ?? refresh.startedAt) : undefined;
   const lastChecked = occupancy?.lastCheckedAt ? new Date(occupancy.lastCheckedAt) : undefined;
   const readyAt = Math.max(pair.readyAt ?? 0, status && 'readyAt' in status ? status.readyAt ?? 0 : 0);
-  return <article className="refresh-entry" data-pair-row={pair.row}>
+  return <article className="refresh-entry" data-pair-row={pair.row} data-enabled={pair.enabled}>
+    <label className="refresh-selection" title={pair.enabled?'取消勾选后停止新分配':'勾选后允许分配给账号'}>
+      <input type="checkbox" aria-label={`配置对 ${pair.row} 允许分配给账号`} checked={selected}
+        disabled={!pair.id||selectionBusy||selectionDisabled}
+        onChange={event=>{if(pair.id)onPairSelection(pair.id,event.currentTarget.checked);}} />
+    </label>
     <button className="message-choice" type="button" aria-expanded={open} aria-controls={detailsId} onClick={() => setOpen(value => !value)}>
       <span className="refresh-entry-line">
         <span className="message-step-icon" data-status={tone}><Icon size={13} aria-hidden="true" /></span>
@@ -242,6 +262,7 @@ function RefreshEntry({ pair, showDetails }: { pair: RefreshPair; showDetails: b
       <span className="refresh-entry-meta">
         {status && <span className={pendingVerification ? 'message-status' : undefined}
           data-status={pendingVerification ? 'partial' : undefined}>{occupancyLabel}</span>}
+        {!pair.enabled && occupancy && <span>已停用新分配</span>}
         {occupancy?.windowSeq && <span>窗口 #{occupancy.windowSeq}</span>}
         {occupancy?.windowId && !occupancy.windowSeq && <span className="refresh-window" title={occupancy.windowId}>窗口 {occupancy.windowId}</span>}
         {time && <time dateTime={time.toISOString()}>{time.toLocaleTimeString('zh-CN', { hour12: false })} {status?.phase === 'failed' ? '失败' : inProgress ? '开始' : '完成'}</time>}

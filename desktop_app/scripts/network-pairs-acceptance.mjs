@@ -80,18 +80,23 @@ try {
   await expect(page.getByLabel('刷新间隔（分钟）').nth(1)).toHaveValue('9');
   evidence('Electron settings add, save, reload and derive concurrency', { screenshot });
 
+  const { rows: [source] } = await db.query("INSERT INTO email_imports(filename,country_code) VALUES('fixture.txt','GB') RETURNING id");
+  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,fields)
+    SELECT n,$1,'fixture-'||n||'@example.invalid','GB',
+      '{"shop_status":{"label":"店铺状态","value":"未注册"}}'::jsonb FROM generate_series(1,4) n`,[source.id]);
+  await db.query("SELECT setval(pg_get_serial_sequence('email_accounts','id'),(SELECT max(id) FROM email_accounts))");
   await saveNetworkPairs(db, 'GB', [first]);
   const one = await Promise.allSettled([1, 2].map(row => reserve(row, `window-${row}`, randomUUID(), false)));
-  assert.equal(one.filter(entry => entry.status === 'fulfilled').length, 1);
+  assert.equal(one.filter(entry => entry.status === 'fulfilled').length, 1,
+    one.map(entry=>entry.status==='rejected'?String(entry.reason):'allocated').join(' | '));
   assert.ok(one.find(entry => entry.status === 'rejected').reason instanceof NoNetworkPair);
   await saveNetworkPairs(db, 'GB', pairs);
   const two = await Promise.allSettled([3, 4].map(row => reserve(row, `window-${row}`, randomUUID(), false)));
   assert.equal(two.filter(entry => entry.status === 'fulfilled').length, 1);
-  await assert.rejects(saveNetworkPairs(db, 'GB', [first]), /关闭正在使用/);
+  await assert.rejects(saveNetworkPairs(db, 'GB', [first]), /结束正在使用/);
   assert.equal((await db.query('SELECT count(DISTINCT pair_key)::int n FROM desktop_network_windows')).rows[0].n, 2);
   evidence('Atomic PostgreSQL reservations cap one and two simultaneous windows and protect occupied pairs');
 
-  const { rows: [source] } = await db.query("INSERT INTO email_imports(filename,country_code) VALUES('fixture.txt','GB') RETURNING id");
   await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,fields,bitbrowser_device_id)
     VALUES (50,$1,'spare@example.invalid','GB','spare-window',$2,$3)`, [source.id, {
       shop_email:{value:'spare@example.invalid'}, shop_status:{value:'未注册'},
@@ -118,7 +123,7 @@ try {
 
   await db.query('DELETE FROM desktop_network_windows');
   await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'),
-    [pairs[0], pairs[1], { ...pairs[1], refreshUrl: 'https://different.example.invalid/' }]);
+    [pairs[0], pairs[1], { ...pairs[1], id: undefined, refreshUrl: 'https://different.example.invalid/' }]);
   await expect(banned.getByRole('cell', { name: '未绑定', exact: true })).toBeVisible();
   assert.deepEqual(await page.evaluate(() => window.desktop.getHistoricalNetworkRows(['51'], 'GB')), {});
   await page.evaluate(config => window.desktop.setNetworkPairs(config, 'GB'), [pairs[0]]);
@@ -196,6 +201,10 @@ try {
   evidence('Both providers schedule day three and MangoPay adds the UTC calendar month review');
 
   await db.query('DELETE FROM desktop_network_windows');
+  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,fields)
+    SELECT n,$1,'retained-'||n||'@example.invalid','GB',
+      '{"shop_status":{"label":"店铺状态","value":"未注册"}}'::jsonb
+    FROM unnest(ARRAY[100,101,102]) AS n`,[source.id]);
   const retained = randomUUID();
   const closed = randomUUID();
   await reserve(100,'retained-window',retained,false);
@@ -211,6 +220,8 @@ try {
   await restored.getByRole('tab', { name: /^刷新 IP/ }).click();
   const refreshRows = restored.getByRole('tabpanel', { name: /^刷新 IP/ }).locator('article');
   await expect(refreshRows).toHaveCount(2);
+  await expect(restored.getByRole('checkbox',{name:'配置对 1 允许分配给账号'})).toBeChecked();
+  await expect(restored.getByRole('checkbox',{name:'配置对 2 允许分配给账号'})).toBeChecked();
   await expect(refreshRows.first()).toContainText('账号行 100');
   await expect(refreshRows.first()).toContainText('占用中');
   assert.ok(openWindows.has('retained-window'));
@@ -236,6 +247,61 @@ try {
   assert.equal(openWindows.size,0);
   assert.equal((await reserve(50, 'spare-window', randomUUID(), false)).key, originalKey);
   evidence('Application restart reconciles closed windows and preserves a live lease until retention expires');
+
+  await db.query('DELETE FROM desktop_network_windows');
+  const secondSelection=restored.getByRole('checkbox',{name:'配置对 2 允许分配给账号'});
+  await expect(secondSelection).toBeChecked();
+  await secondSelection.uncheck();
+  await expect(secondSelection).not.toBeChecked();
+  await expect.poll(async()=>(await getNetworkPairs(db,'GB'))[1].enabled).toBe(false);
+  await expect.poll(availability).toMatchObject({total:1,free:1,blockedAccounts:[50]});
+  await assert.rejects(reserve(50,'spare-window',randomUUID(),false),
+    error=>error instanceof NoNetworkPair&&/未勾选/.test(error.message));
+  await db.query(`INSERT INTO email_accounts(id,import_id,email,country_code,bitbrowser_window_id,
+    bitbrowser_device_id,registration_network_pair_key,fields)
+    VALUES(60,$1,'cleanup@example.invalid','GB','cleanup-window',$2,$3,$4::jsonb)`,
+    [source.id,LEGACY_DEVICE_ID,originalKey,JSON.stringify({
+      shop_email:{value:'cleanup@example.invalid'},shop_status:{value:'未注册'},
+      registration_unregistered_confirmed:{value:'true'},
+      registration_cleanup_state:{value:'failed'},registration_rejected:{value:'session-blocked-http-403'},
+      registration_response_status:{value:'403'},registration_response_path:{value:'/web/api/auth/email-register'},
+      registration_submitted_at:{value:'2026-12-29T01:00:00Z'},
+      registration_cleanup_submission_at:{value:'2026-12-29T01:00:00Z'},
+    })]);
+  await expect.poll(async()=>(await availability()).blockedAccounts.includes(60)).toBe(true);
+  await restored.getByLabel('邮箱账号',{exact:true}).click();
+  await restored.getByRole('button',{name:'刷新',exact:true}).click();
+  const cleanupRow=restored.locator('tr').filter({hasText:'cleanup@example.invalid'});
+  await expect(cleanupRow.getByRole('button',{name:'打开',exact:true})).toBeEnabled();
+  await restored.getByLabel('工作台',{exact:true}).click();
+  evidence('Explicit unregistered window cleanup remains accessible when its original pair is unchecked');
+  const reordered=await getNetworkPairs(db,'GB');
+  await saveNetworkPairs(db,'GB',[reordered[1],reordered[0]]);
+  await expect(restored.getByRole('checkbox',{name:'配置对 1 允许分配给账号'})).not.toBeChecked();
+  const selectionScreenshot=path.join(profile,'pair-selection.png');
+  await restored.screenshot({path:selectionScreenshot});
+  await app.close();app=await launch();
+  const selectionRestored=await app.firstWindow();
+  await selectionRestored.getByRole('button',{name:'展开消息栏'}).click();
+  await selectionRestored.getByRole('tab',{name:/^刷新 IP/}).click();
+  const firstSelection=selectionRestored.getByRole('checkbox',{name:'配置对 1 允许分配给账号'});
+  await expect(firstSelection).not.toBeChecked();
+  await firstSelection.check();
+  await expect(firstSelection).toBeChecked();
+  await expect.poll(async()=>(await getNetworkPairs(db,'GB'))[0].enabled).toBe(true);
+  assert.equal((await reserve(50,'spare-window',randomUUID(),false)).key,originalKey);
+  evidence('Checkbox persists across reorder and restart, blocks a bound account, and re-enables its original pair',
+    {screenshot:selectionScreenshot});
+  await db.query('ALTER TABLE desktop_network_pair_selection ADD CONSTRAINT fixture_selection_enabled CHECK (enabled)');
+  try {
+    await firstSelection.click();
+    await expect(selectionRestored.getByRole('alert')).toContainText(/check constraint|约束/);
+    await expect(firstSelection).toBeChecked();
+    assert.equal((await getNetworkPairs(db,'GB'))[0].enabled,true);
+    evidence('A rejected selection write restores the checkbox and leaves the online choice unchanged');
+  } finally {
+    await db.query('ALTER TABLE desktop_network_pair_selection DROP CONSTRAINT fixture_selection_enabled');
+  }
 } finally {
   await app?.close();
   api.close();

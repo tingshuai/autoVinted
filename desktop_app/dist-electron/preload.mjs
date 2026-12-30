@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld('desktop', {
     getNetworkPairs: (country = 'GB') => ipcRenderer.invoke('network-pairs:get', country),
     getNetworkAvailability: (country = 'GB') => ipcRenderer.invoke('network-availability:get', country),
     setNetworkPairs: (pairs, country = 'GB') => ipcRenderer.invoke('network-pairs:set', country, pairs),
+    setNetworkPairEnabled: (pairId, enabled, country = 'GB') => ipcRenderer.invoke('network-pairs:set-enabled', country, pairId, enabled),
     importTxt: (text) => ipcRenderer.invoke('accounts:parse', text),
     listEmailAccounts: (country = 'GB') => ipcRenderer.invoke('email-accounts:list', country),
     getHistoricalNetworkRows: (ids, country = 'GB') => ipcRenderer.invoke('email-accounts:historical-network-rows', country, ids),

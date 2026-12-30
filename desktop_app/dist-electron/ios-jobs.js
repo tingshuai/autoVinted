@@ -1,6 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { fieldValue, registrationEligibility } from './registration-eligibility.js';
-import { getNetworkPairs, isCompletePair, networkPairKey, networkResourceKeys } from './network-config.js';
+import { getNetworkPairs, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys } from './network-config.js';
 import { canContinueIosEmailVerification } from './ios-verification-eligibility.js';
 import { IosResourceUnavailable } from './ios-scheduler.js';
 export async function resolveIosEmailVerification(db, country, accountId, lockAccount = false) {
@@ -46,6 +46,8 @@ export async function claimIosEmailVerificationJob(db, country, accountId, owner
             createHash('sha256').update('ios-fixed:' + candidate.refreshUrl).digest('hex')) === context.pairKey);
         if (!pair)
             throw new Error('原注册网络配置已移除，须恢复原配置才能继续邮箱验证。');
+        if (!isEnabledPair(pair))
+            throw new IosResourceUnavailable('原注册网络配置未勾选，勾选后才能继续邮箱验证。');
         const id = randomUUID();
         await client.query(`INSERT INTO desktop_ios_jobs
       (id,country_code,account_id,udid,pair_key,action,status,phase,owner_device_id,owner_instance_id,evidence,network_state,network_snapshot,resource_keys)
@@ -75,7 +77,7 @@ export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanc
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(631292702)');
         const configured = await getNetworkPairs(client, country);
-        const pairs = configured.filter(isCompletePair);
+        const pairs = configured.filter(pair => isCompletePair(pair) && isEnabledPair(pair));
         const { rows: used } = await client.query(`SELECT pair_key,resource_keys FROM desktop_network_windows
       UNION ALL SELECT pair_key,resource_keys FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'`);
         const { rows: devices } = await client.query(`SELECT id FROM desktop_ios_jobs WHERE lower(udid)=lower($1)
@@ -115,10 +117,13 @@ export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanc
             }
             requiredKey = account.registration_network_pair_key ?? undefined;
         }
-        if (!pairs.length)
+        if (!configured.some(isCompletePair))
             throw new Error('请先保存完整的刷新链接和 SOCKS5 配置。');
-        if (requiredKey && !pairs.some(pair => networkPairKey(pair) === requiredKey)) {
+        if (requiredKey && !configured.some(pair => isCompletePair(pair) && networkPairKey(pair) === requiredKey)) {
             throw new Error('账号原注册网络配置已移除，须恢复原配置。');
+        }
+        if (!pairs.length || requiredKey && !pairs.some(pair => networkPairKey(pair) === requiredKey)) {
+            throw new IosResourceUnavailable('所需网络配置未勾选，勾选后才能分配。');
         }
         const pair = pairs.find(candidate => {
             const key = networkPairKey(candidate), resources = networkResourceKeys(candidate);

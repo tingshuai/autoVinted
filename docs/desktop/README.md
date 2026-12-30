@@ -40,3 +40,5 @@
 - [检测封禁后自动申诉](first-ban-appeal.md)：统一检测入口、持久化排队、防重复提交与按钮忙碌提示。
 
 - [账号任务隔离](account-task-isolation.md)：不同账号并行、同账号/窗口互斥、独立 Worker、每次检测的自动申诉及验收。
+
+- [刷新链接对的分配选择](network-pair-selection.md)：右侧勾选状态、线上持久化、比特与 iOS 分配限制及验收。
