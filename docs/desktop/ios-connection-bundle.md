@@ -27,6 +27,24 @@
 
 本机已安装 Apple 服务。缺服务安装后的恢复通过隔离界面场景验证。当前只接入 iPhone 12 / 16.6，iPhone 11 / 18.5 的首次管理员启用、真实新通道建立和全新 Windows 安装环境尚未实测。首次启用仍需允许 Windows 管理员确认，并在手机出现提示时确认信任。
 
+### 2026-12-30 当晚连接故障修复
+
+本节补充上面的发布时边界：已在本机实际接入 iPhone12,1 / 18.5，完成连接任务启用、通道建立及 RSD TCP 连通核验。全新 Windows 安装环境仍未实测。此次修复只在当前电脑的客户端和工作区生效，未重新发布官网安装包。
+
+- 闪窗来自已登记的连接任务：入口加载 ESM 依赖时错误使用 `require.resolve`，任务退出码为 1。检测将所有非运行任务都当成正常停止，每约 8 秒再次启动；计划任务启动 PowerShell 时，隐藏参数仍留下约 70–100 毫秒的前台命令行窗口。修复前 25 秒内记录 4 次。
+- 同时发现旧 `AutoVinted-RemoteXPC` 服务占用 43000，但通道清单为空；原日志记录 USB TLS 转发退出。核实后停止该旧服务，保留原任务和配置。新安装目录的任务独立运行。
+- 修正 ESM 导入，并在打包和包体验收中实际运行 `start-remotexpc.mjs --check-tools`。新连接任务由随包 `pythonw.exe` 启动，Node 使用无控制台模式；Windows Job Object 保证任务停止时关闭所属子孙进程，并仅核对、清理同安装目录且父进程已消失的旧连接进程。
+- 检测区分正常停止、启动失败和端口冲突。失败不再走自动重启分支，页面显示真实失败及重新启用入口。
+- 实机还确认新包遗漏了旧工具中的 Windows 临时 TUN 适配，地址停在 `Tentative`。打包流程现使用版本化补丁保留该适配，严格限制为当前 Node 进程的 `appium-tun<PID>-<序号>` 临时接口，其他网卡不接受该操作。
+
+最终运行实例为 `D:/CodexData/CodexDownloads/av14qa/extracted/AutoVinted.exe`，PID 19632，0.1.14；源码基于 `0e25a12` 的本次工作区修改。90 个 Electron 模块与构建逐字节匹配，连接脚本与工作区一致。当前界面显示「电脑连接通道已就绪」，Worker、Recorder、线上 API 均就绪；新连接任务为运行中，使用随包 pythonw。iPhone 11 的真实 RSD TCP 可连接，服务目录已发布 71 项。
+
+验证通过：TypeScript/Vite 构建、6 项 Node 连接及 USB 回执测试、1 项真实 Windows 子孙进程收尾测试、iOS 设备页 UI 场景（含失败、冲突及手动重试恢复）。当前最终实例连续观察 30 秒，未发现可见命令行窗口。账号 #314 的历史网络收尾仍受阻，设备及网络占用保留；本次没有重新执行注册或强行释放占用。
+
+证据位于 `D:/CodexData/CodexDownloads/ios-connection-diagnostic/`：`before.json`、`final.json`、`final-result.json`、`live-ready.png`、测试日志及 `diagnostic.sqlite3`。最终验收 Recorder 为 `89606991-d9d7-4cab-a502-b0e78a0e233c`；最终闪窗观察为 `384300be-8002-4ee0-bb95-55bf916684ea`；Windows 子孙进程测试为 `dbdfd65b-43a8-4a9e-bdba-b2a224989db1`。排查期间的依赖加载、临时网卡及启动器错误均保留在日志和失败运行中。
+
+本次复用经验：安装包检查必须实际加载两条设备路线的入口，不能以另一型号的 WDA 成功代替。依赖补丁用受检查、可重复执行的脚本固化；JavaScript 替换包含 `$` 的代码片段时使用函数替换，避免替换字符串语义破坏代码。Windows 5.1 子进程清除继承的 PowerShell 7 `PSModulePath`，诊断输出统一 UTF-8；工具发现按精确命名空间过滤，减少无关输出和重复检查。
+
 ## 后续复用
 
 `desktop_app/scripts/verify-ios-package.mjs` 接受 `AUTOVINTED_PACKAGED_EXE` 和 `AUTOVINTED_EVIDENCE_DIR`，复用包内文件摘要核对、实际启动、授权线上登录、USB 核验及 Recorder 写读。优先在压缩安装包前收齐二进制、许可证和配置文件，避免重复打包。

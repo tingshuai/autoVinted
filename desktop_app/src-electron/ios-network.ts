@@ -153,7 +153,7 @@ export class IosNetwork {
       if(!steps.some(step=>step.status==='passed'&&step.action==='Disconnect assigned phone proxy before releasing network'&&
         JSON.parse(step.evidence_json||'{}').disconnected===true))throw new Error('手机代理断开证据不完整。');
       await this.db.query(`UPDATE desktop_ios_jobs SET evidence=evidence || jsonb_build_object('network_cleanup',
-        jsonb_build_object('disconnected',true,'runId',$2::text,'checkedAt',$3::text)) WHERE id=$1`,[this.job.id,runId,new Date().toISOString()]);
+        jsonb_build_object('disconnected',true,'runId',$2::text,'checkedAt',$3::text,'cleanupToken',$4::text)) WHERE id=$1`,[this.job.id,runId,new Date().toISOString(),this.job.cleanupToken??null]);
       return {saved:true};
     }
     throw new Error('未知手机网络请求。');
@@ -164,6 +164,6 @@ export class IosNetwork {
     const labels=typeof run.labels_json==='string'?JSON.parse(run.labels_json):run.labels_json;
     if(run.flow_name!==flow||!(finished?['passed']:['running','passed']).includes(run.status)||
       run.device_id!==createHash('sha256').update(this.job.udid.toLowerCase()).digest('hex').slice(0,24)||
-      !labels?.includes('cycle:'+this.job.id))throw new Error('手机网络证据与本次设备或任务不匹配。');
+      !labels?.includes('cycle:'+(this.job.cleanupToken??this.job.id)))throw new Error('手机网络证据与本次设备或任务不匹配。');
   }
 }

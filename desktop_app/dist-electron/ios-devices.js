@@ -44,7 +44,9 @@ async function probe() {
             const state = ready ? 'ready' : legacy || host.tunnelTask !== 'running' ? 'setup' : 'waiting';
             const detail = ready ? '电脑连接通道已就绪' : legacy ? '缺少随包 USB 连接工具，请重新安装新版 AutoVinted。'
                 : host.tunnelTask === 'running' ? '正在连接手机。请保持解锁，并在手机上确认信任此电脑。'
-                    : '首次使用需要启用 iOS 连接，Windows 将请求管理员确认。';
+                    : host.tunnelTask === 'conflict' ? '手机连接服务冲突，当前手机通道未就绪。已停止自动重试，请检查原连接服务后重新启用。'
+                        : host.tunnelTask === 'failed' ? '手机连接服务启动失败，已停止自动重试。请重新启用连接。'
+                            : '首次使用需要启用 iOS 连接，Windows 将请求管理员确认。';
             return { ...device, connection: { state, detail } };
         }));
         return { status: 'ok', devices: connected, host, checkedAt: new Date().toISOString() };

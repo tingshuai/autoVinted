@@ -11,6 +11,9 @@ $taskName = 'AutoVinted-RemoteXPC-Desktop-' + $identity.User.Value + '-' + $inst
 $tools = Join-Path $PSScriptRoot 'ios-tools'
 $node = Join-Path $tools 'node.exe'
 $hostScript = Join-Path $tools 'start-remotexpc.mjs'
+$hostRunner = Join-Path $PSScriptRoot 'ios-connection-host.py'
+$pythonw = Join-Path $PSScriptRoot 'python\pythonw.exe'
+if (!(Test-Path -LiteralPath $pythonw)) { $pythonw = Join-Path $PSScriptRoot '..\runtime\python\pythonw.exe' }
 
 if ($Action -eq 'Host') {
   Remove-Item Env:NODE_OPTIONS,Env:NODE_PATH -ErrorAction SilentlyContinue
@@ -21,9 +24,19 @@ if ($Action -eq 'Host') {
 if ($Action -eq 'Check') {
   $service = Get-Service | Where-Object { $_.Name -eq 'Apple Mobile Device Service' } | Select-Object -First 1
   $task = Get-ScheduledTask | Where-Object { $_.TaskName -eq $taskName } | Select-Object -First 1
+  $taskState = 'missing'
+  if ($task) {
+    $taskState = 'stopped'
+    if ($task.State -eq 'Running') { $taskState = 'running' }
+    else {
+      $result = (Get-ScheduledTaskInfo -InputObject $task).LastTaskResult
+      if ($result -eq 98) { $taskState = 'conflict' }
+      elseif ($result -notin @(0, 267009, 267011, 267014)) { $taskState = 'failed' }
+    }
+  }
   [PSCustomObject]@{
     appleService = $(if (!$service) { 'missing' } elseif ($service.Status -eq 'Running') { 'running' } else { 'stopped' })
-    tunnelTask = $(if (!$task) { 'missing' } elseif ($task.State -eq 'Running') { 'running' } else { 'stopped' })
+    tunnelTask = $taskState
   } | ConvertTo-Json -Compress
   exit 0
 }
@@ -51,7 +64,8 @@ if ($Action -eq 'Enable') {
 
 # A per-user, on-demand task owns elevation. Starting it later requires no new prompt.
 # Leave existing tunnel servers and other installations running.
-if (!(Test-Path -LiteralPath $node) -or !(Test-Path -LiteralPath $hostScript)) {
+if (!(Test-Path -LiteralPath $node) -or !(Test-Path -LiteralPath $hostScript) -or
+    !(Test-Path -LiteralPath $pythonw) -or !(Test-Path -LiteralPath $hostRunner)) {
   throw 'Bundled iOS connection tools are missing. Reinstall AutoVinted.'
 }
 $service = Get-Service -Name 'Apple Mobile Device Service'
@@ -60,7 +74,9 @@ $task = Get-ScheduledTask | Where-Object { $_.TaskName -eq $taskName } | Select-
 if ($task -and $task.State -eq 'Running') {
   throw 'The existing iOS connection task is running. Retry after it finishes.'
 }
-$taskAction = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Action Host') -WorkingDirectory $tools
+# pythonw is a GUI executable: unlike PowerShell -WindowStyle Hidden, Task Scheduler
+# cannot briefly allocate and foreground a console before the script starts.
+$taskAction = New-ScheduledTaskAction -Execute $pythonw -Argument ('-I -B "' + $hostRunner + '"') -WorkingDirectory $tools
 $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $taskName -Action $taskAction -Principal $principal -Settings $settings -Description 'AutoVinted iOS USB connection' -Force | Out-Null

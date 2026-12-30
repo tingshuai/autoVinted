@@ -4,7 +4,7 @@ import { nativeScripts, packagedResources, runNativePowerShell } from './windows
 
 export type IosHostStatus = {
   appleService: 'running' | 'missing' | 'stopped' | 'unknown';
-  tunnelTask: 'running' | 'missing' | 'stopped' | 'unknown';
+  tunnelTask: 'running' | 'missing' | 'stopped' | 'failed' | 'conflict' | 'unknown';
 };
 
 export const appleDownloadUrl = 'https://support.apple.com/zh-cn/118290';
@@ -17,7 +17,7 @@ export async function checkIosHost(): Promise<IosHostStatus> {
     const { stdout } = await runNativePowerShell('ios-connection.ps1', { Action: 'Check' }, 10000);
     const status = JSON.parse(stdout);
     if (!['running', 'missing', 'stopped'].includes(status.appleService) ||
-        !['running', 'missing', 'stopped'].includes(status.tunnelTask)) throw new Error('Invalid host response');
+        !['running', 'missing', 'stopped', 'failed', 'conflict'].includes(status.tunnelTask)) throw new Error('Invalid host response');
     return status;
   } catch {
     return { appleService: 'unknown', tunnelTask: 'unknown' };

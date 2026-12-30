@@ -2,18 +2,31 @@
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createRequire } from 'node:module';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const driver = path.join(root, 'appium-home', 'node_modules', 'appium-xcuitest-driver');
 const { TunnelCreator } = await import(pathToFileURL(path.join(driver, 'scripts', 'autovinted-tunnel-api.mjs')));
-const require = createRequire(path.join(driver, 'package.json'));
-const { createUsbmux } = await import(pathToFileURL(require.resolve('appium-ios-remotexpc')));
+// The pinned RemoteXPC package exports an ESM import entry only. require.resolve
+// selects CommonJS conditions and fails before the connection host can start.
+const { createUsbmux } = await import(pathToFileURL(path.join(driver, 'node_modules', 'appium-ios-remotexpc', 'build', 'src', 'index.js')));
 const { getOSVersion, getDeviceInfo } = await import(pathToFileURL(path.join(driver, 'node_modules', 'appium-ios-device', 'build', 'lib', 'utilities.js')));
+
+if (process.argv.includes('--check-tools')) {
+  if (![TunnelCreator, createUsbmux, getOSVersion, getDeviceInfo].every(value => typeof value === 'function')) {
+    throw new Error('Bundled iOS connection exports are incomplete');
+  }
+  console.log('PASS bundled RemoteXPC connection imports');
+  process.exit(0);
+}
 
 const creator = new TunnelCreator();
 creator.tunnelRegistryPort = 43000;
-await creator.startRegistryServer();
+try {
+  await creator.startRegistryServer();
+} catch (error) {
+  console.error('iOS connection registry failed:', error.message);
+  process.exit(error.code === 'EADDRINUSE' ? 98 : 1);
+}
 let stopping = false;
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { stopping = true; });
 

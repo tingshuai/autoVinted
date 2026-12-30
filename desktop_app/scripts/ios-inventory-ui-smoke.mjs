@@ -48,6 +48,13 @@ try {
           device.connection = { state: 'ready', detail: '电脑连接通道已就绪' };
         }
       },
+      retryIosCleanup: async udid => {
+        window.cleanupRetried=udid;
+        window.taskFixture.job.network_state='released';
+        window.taskFixture.job.cleanup_state='released';
+        window.inventoryFixture.devices[0].occupied=false;
+        return {accepted:true};
+      },
       startIosQueue: async country => { window.queuedCountry = country; return { accepted: true }; },
       startIosAccount: async (id, country) => {
         window.startedAccount = { id, country };
@@ -183,11 +190,32 @@ try {
   await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).click();
   await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).waitFor({ state: 'hidden' });
   await active.getByText('电脑连接通道已就绪').waitFor();
+  for (const state of ['failed', 'conflict']) {
+    await page.evaluate(state => {
+      window.inventoryFixture.host.tunnelTask = state;
+      window.inventoryFixture.devices[0].connection = { state: 'setup', detail: '连接服务启动失败，已停止自动重试。' };
+      window.connectionEnabled = false;
+    }, state);
+    await devices.getByRole('button', { name: '重新检测', exact: true }).click();
+    await devices.getByText('手机连接异常', { exact: true }).waitFor();
+    assert.equal(await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).count(), 0);
+    assert.equal(await page.evaluate(() => window.connectionEnabled), false);
+    await devices.getByRole('button', { name: '重新启用连接', exact: true }).click();
+    await active.getByText('电脑连接通道已就绪').waitFor();
+    await devices.getByText('手机连接异常', { exact: true }).waitFor({ state: 'hidden' });
+  }
   await page.locator('.rail-link[aria-label="邮箱账号"]').click();
   await page.getByRole('row').filter({ hasText: 'fixture@example.test' }).getByRole('button', { name: '启动', exact: true }).click();
   await page.getByRole('menuitem', { name:'iOS 启动', exact:true }).click();
   await page.waitForFunction(() => window.startedAccount?.id === 7);
   assert.deepEqual(await page.evaluate(() => window.startedAccount), { id: 7, country: 'GB' });
+  await page.evaluate(()=>Object.assign(window.taskFixture.job,{udid:'00008030-00192D4402D9802E',status:'failed',
+    network_state:'blocked',cleanup_state:'needs_attention',cleanup_attempts:5}));
+  await active.getByText('多次收尾未通过，需要检查手机',{exact:false}).waitFor();
+  await active.getByRole('button',{name:'重新核实并收尾',exact:true}).click();
+  await active.getByText('手机和网络已释放',{exact:true}).waitFor();
+  await active.getByText('空闲',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.cleanupRetried),'00008030-00192D4402D9802E');
   assert.deepEqual(errors, []);
   console.log('PASS: iOS workbench queued, running and terminal rows, interleaved accounts, navigation, reload and requeue; device cards and account entry points');
 } finally {

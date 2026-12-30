@@ -10,7 +10,7 @@ export async function checkIosHost() {
         const { stdout } = await runNativePowerShell('ios-connection.ps1', { Action: 'Check' }, 10000);
         const status = JSON.parse(stdout);
         if (!['running', 'missing', 'stopped'].includes(status.appleService) ||
-            !['running', 'missing', 'stopped'].includes(status.tunnelTask))
+            !['running', 'missing', 'stopped', 'failed', 'conflict'].includes(status.tunnelTask))
             throw new Error('Invalid host response');
         return status;
     }

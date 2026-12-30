@@ -23,6 +23,10 @@ export class IosTaskOne {
   constructor(private recorder: RecorderService) {}
   get busy() { return this.active.size > 0||this.starting.size>0; }
   isDeviceBusy(udid: string) { return this.active.has(udid.toLowerCase())||this.starting.has(udid.toLowerCase()); }
+  abortCleanup(udid:string,token:string) {
+    const child=this.active.get(udid.toLowerCase());
+    if(child?.spawnargs.some(arg=>arg.endsWith('run_network_cleanup.py'))&&child.spawnargs.includes(token))child.kill();
+  }
 
   async start(udid: string) {
     return this.startAction(udid, 'run_task_one.py');

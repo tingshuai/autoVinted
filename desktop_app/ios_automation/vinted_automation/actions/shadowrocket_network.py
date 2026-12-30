@@ -567,6 +567,7 @@ def disconnect(run, client):
         root = root_of(client)
         if not any(n.get('name') in {'Not Connected', '未连接'} and visible(n) for n in root.iter()):
             raise WDAError('Shadowrocket did not confirm Not Connected')
+        capture_scene(run, client, 'phone-proxy-disconnected')
         result = {'disconnected': True, 'switch_enabled': False, 'checked_at': datetime.now(timezone.utc).isoformat()}
         run.record_evidence(sid, result)
         return result

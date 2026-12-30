@@ -111,6 +111,7 @@ declare global {
       getIosDevices: () => Promise<IosDeviceInventory>;
       openAppleDownload: () => Promise<void>;
       enableIosConnection: () => Promise<void>;
+      retryIosCleanup: (udid:string) => Promise<{accepted:boolean}>;
       startIosTaskOne: (udid: string) => Promise<{runId:string}>;
       readIosTaskOne: (udid: string) => Promise<{run:{id:string;status:string;summary?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]} | null>;
       startIosTaskTwo: (udid: string, country?: string) => Promise<{runId:string}>;
@@ -119,7 +120,7 @@ declare global {
       startIosAccount: (accountId: number, country?: string) => Promise<{jobId:string}>;
       continueIosEmailVerification: (accountId:number,country?:string)=>Promise<{jobId:string}>;
       startIosQueue: (country?: string,concurrency?:number) => Promise<{accepted:boolean}>;
-      readIosTaskThree: (jobId: string) => Promise<{job:{id:string;account_id:number;phase:string;status:string;kind?:'registration'|'email-verification';detail?:string;network_pair_row?:number|null;network_state?:'held'|'releasing'|'blocked'|'released';evidence?:{network_pair_row?:number;mailbox_quota?:{message:string;registrationConfirmed:boolean;emailPending?:boolean;handled?:boolean}}};runs:Record<string,{run:{id:string;status:string;summary?:string;result_code?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]}>} | null>;
+      readIosTaskThree: (jobId: string) => Promise<{job:{id:string;udid:string;account_id:number;phase:string;status:string;kind?:'registration'|'email-verification';detail?:string;network_pair_row?:number|null;network_state?:'held'|'releasing'|'blocked'|'released';cleanup_state?:string;cleanup_attempts?:number;cleanup_next_retry_at?:string;cleanup_device_id?:string;evidence?:{network_cleanup?:{detail?:string};network_pair_row?:number;mailbox_quota?:{message:string;registrationConfirmed:boolean;emailPending?:boolean;handled?:boolean}}};runs:Record<string,{run:{id:string;status:string;summary?:string;result_code?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]}>} | null>;
       lastIosTaskThree: (udid: string, country?: string) => Promise<string | null>;
       inspectIosDevice: (udid: string) => Promise<IosInspectionReceipt>;
       readLastIosInspection: () => Promise<IosInspectionReceipt | null>;

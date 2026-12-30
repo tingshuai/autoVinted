@@ -56,6 +56,8 @@ const modelNames: Record<string, string> = {
 };
 
 function DeviceTask({ task }: { task: Task }) {
+  const [retrying,setRetrying]=useState(false);
+  const [cleanupError,setCleanupError]=useState('');
   const { job, runs } = task;
   const running = job.status === 'running';
   const quota=job.evidence?.mailbox_quota;
@@ -77,6 +79,18 @@ function DeviceTask({ task }: { task: Task }) {
     {job.network_pair_row===null && <div>原网络配置已移除</div>}
     {quota&&<div className="ios-quota-notice" role="status">{quota.message}{quota.registrationConfirmed?' 账号保留原验证状态。':' 本次未确认注册，原状态保留。'}</div>}
     {job.network_state && job.network_state!=='released' && <div>{job.network_state==='blocked'?'网络收尾受阻，配置继续占用':job.network_state==='releasing'?'等待保留期及手机代理断开':'网络配置占用中'}</div>}
+    {job.network_state==='released'&&<div>手机和网络已释放</div>}
+    {!running&&job.network_state&&job.network_state!=='released'&&<>
+      <div>{job.cleanup_state==='running'?'正在核实并收尾':job.cleanup_state==='needs_attention'?'多次收尾未通过，需要检查手机':job.cleanup_next_retry_at?'等待自动重试':'等待手机接入并恢复控制通道'}
+        {job.cleanup_attempts?` · 已尝试 ${job.cleanup_attempts} 次`:''}</div>
+      {job.evidence?.network_cleanup?.detail&&<div>{job.evidence.network_cleanup.detail}</div>}
+      {job.cleanup_next_retry_at&&<div>下次检查：{new Date(job.cleanup_next_retry_at).toLocaleString('zh-CN',{hour12:false})}</div>}
+      <Button variant="default" size="xs" loading={retrying} onClick={()=>{
+        setRetrying(true);setCleanupError('');
+        void window.desktop.retryIosCleanup(job.udid).catch(error=>setCleanupError(error instanceof Error?error.message:String(error))).finally(()=>setRetrying(false));
+      }}>重新核实并收尾</Button>
+      {cleanupError&&<p role="alert">{cleanupError}</p>}
+    </>}
     <ol className="ios-task-phases">{visiblePhases.map(([id, name]) => {
       const receipt = runs[id];
       const status = receipt?.run?.result_code==='mailbox_quota_exhausted'?'quota-exhausted':
@@ -114,6 +128,7 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
   }
   const needsApple = inventory?.host?.appleService === 'missing';
   const stoppedApple = inventory?.host?.appleService === 'stopped';
+  const connectionFailed = inventory?.host?.tunnelTask === 'failed' || inventory?.host?.tunnelTask === 'conflict';
   const needsTunnel = inventory?.devices.some(device => device.osVersion === '18.5' && device.connection?.state === 'setup');
   const [tasks, setTasks] = useState<Record<string, { task?: Task | null; error?: string }>>({});
   const deviceIds = inventory?.devices.map(device => device.udid).join(',') ?? '';
@@ -153,9 +168,9 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
         <p>从 Apple 官方页面下载「Apple 设备」。安装完成后，连接并解锁 iPhone，确认「信任此电脑」，再点击「重新检测」。</p>
         <Button size="xs" onClick={() => { void window.desktop.openAppleDownload().catch(() => setActionError('无法打开浏览器，请访问 support.apple.com/zh-cn/118290。')); }}>前往 Apple 官方下载</Button>
       </> : <>
-        <strong>{stoppedApple ? '启动 Apple 设备服务' : '启用 iOS 连接'}</strong>
-        <p>{stoppedApple ? '应用将启动本机服务并配置连接。' : '首次配置后，应用会自动连接已适配的手机。'}请允许 Windows 的管理员确认，并保持手机解锁。</p>
-        <Button size="xs" loading={enabling} onClick={() => void enable()}>{stoppedApple ? '启动服务并启用连接' : '启用 iOS 连接'}</Button>
+        <strong>{stoppedApple ? '启动 Apple 设备服务' : connectionFailed ? '手机连接异常' : '启用 iOS 连接'}</strong>
+        <p>{stoppedApple ? '应用将启动本机服务并配置连接。' : connectionFailed ? '连接服务上次启动失败，已停止自动重试。' : '首次配置后，应用会自动连接已适配的手机。'}请允许 Windows 的管理员确认，并保持手机解锁。</p>
+        <Button size="xs" loading={enabling} onClick={() => void enable()}>{stoppedApple ? '启动服务并启用连接' : connectionFailed ? '重新启用连接' : '启用 iOS 连接'}</Button>
       </>}
     </div>}
     {actionError && <p className="ios-inspection-error" role="alert">{actionError}</p>}

@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('desktop', {
     getIosDevices: () => ipcRenderer.invoke('ios-devices:list'),
     openAppleDownload: () => ipcRenderer.invoke('ios-devices:apple-download'),
     enableIosConnection: () => ipcRenderer.invoke('ios-devices:enable-connection'),
+    retryIosCleanup: (udid) => ipcRenderer.invoke('ios-devices:retry-cleanup', udid),
     startIosTaskOne: (udid) => ipcRenderer.invoke('ios-task-one:start', udid),
     readIosTaskOne: (udid) => ipcRenderer.invoke('ios-task-one:read', udid),
     startIosTaskTwo: (udid, country = 'GB') => ipcRenderer.invoke('ios-task-two:start', udid, country),

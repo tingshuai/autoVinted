@@ -16,6 +16,7 @@ const base = path.dirname(executable);
 const resources = path.join(base, 'resources');
 await fs.mkdir(output, { recursive: true });
 const asar = createRequire(import.meta.url)('@electron/asar');
+const { patchWindowsTunnel } = createRequire(import.meta.url)('./ios-windows-tunnel.cjs');
 const archive = path.join(resources, 'app.asar');
 const expected = JSON.parse(await fs.readFile('package.json', 'utf8')).version;
 assert.equal(JSON.parse(asar.extractFile(archive, 'package.json')).version, expected);
@@ -31,9 +32,15 @@ assert.equal(await hash(path.join(resources, 'ios-tools', 'ios.exe')),
   await hash(process.env.AUTOVINTED_GO_IOS || 'D:/CodexData/CodexDownloads/go-ios-1.3.2/bin/ios.exe'));
 for (const [source, target] of [
   ['scripts/ios-connection.ps1', 'ios-connection.ps1'],
+  ['scripts/ios-connection-host.py', 'ios-connection-host.py'],
   ['scripts/start-remotexpc.mjs', 'ios-tools/start-remotexpc.mjs'],
   ['scripts/go-ios.LICENSE', 'ios-tools/go-ios.LICENSE'],
 ]) assert.equal(await hash(source), await hash(path.join(resources, target)));
+execFileSync(path.join(resources, 'ios-tools', 'node.exe'), [path.join(resources, 'ios-tools', 'start-remotexpc.mjs'), '--check-tools'], { windowsHide: true });
+const windowsBackend = await fs.readFile(path.join(resources, 'ios-tools', 'appium-home', 'node_modules', 'appium-xcuitest-driver',
+  'node_modules', 'appium-ios-tuntap', 'lib', 'src', 'platform', 'windows.js'), 'utf8');
+assert.equal(patchWindowsTunnel(windowsBackend), windowsBackend);
+assert.ok(windowsBackend.includes('// AutoVinted: process-owned point-to-point TUN only'));
 
 const recorder = new RecorderService({ python: path.join(resources, 'python', 'python.exe'),
   database: path.join(output, 'acceptance.sqlite3'), script: path.join(resources, 'recorder', 'local_service.py') });

@@ -9,7 +9,7 @@ import { IosResourceUnavailable } from './ios-scheduler.js';
 
 export type IosJob = { id: string; country: string; accountId?: number; udid: string;
   pair: NetworkPair; pairKey: string; phase: string; kind?: 'registration' | 'email-verification';
-  originalJobId?: string; previousMailboxTaskId?: string; completionSourceJobId?: string; pairRow?: number };
+  originalJobId?: string; previousMailboxTaskId?: string; completionSourceJobId?: string; pairRow?: number; cleanupToken?:string };
 
 export async function resolveIosEmailVerification(db: Pick<Pool,'query'>,country: string,accountId: number,lockAccount=false) {
   if (country !== 'GB' || !Number.isSafeInteger(accountId) || accountId<1) throw new Error('请选择英国站有效的 iOS 邮箱账号。');
