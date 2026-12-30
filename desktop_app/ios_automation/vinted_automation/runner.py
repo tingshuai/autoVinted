@@ -10,7 +10,11 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .actions import account_review, appeal_receipt, email_verification_resume, environment_refresh, google_signup, reinstall, safari_register, shadowrocket_network, wlan
+from .actions import native_appeal
+from .actions import ios_ban_branch
 from .actions.errors import HumanRequired, AccountBannedCompletion
+from .desktop_account import active_account
+from .desktop_mail import MailboxQuotaExhausted
 from .ios_version_guard import assert_ios_version_unchanged
 from .ios_flow import IOS_FLOW_ACTIONS, IOS_FLOW_NAME
 from .paths import blocked_evidence_path
@@ -20,6 +24,8 @@ from .workflow_config import WorkflowResources
 from .versioning import action_version
 
 ACTION_CONFIG = {
+    "vinted.native_appeal": ("Vinted iOS post-email-ban official appeal", google_signup.VINTED_BUNDLE_ID,
+                              native_appeal.run, "vinted-ios-native-appeal-v1", "vinted.native_appeal"),
     "network.prepare": ("iOS assigned proxy preparation", shadowrocket_network.SHADOWROCKET,
                          shadowrocket_network.configure, "shadowrocket-socks5-v1", "network.prepare"),
     "network.disconnect": ("iOS proxy disconnect", shadowrocket_network.SHADOWROCKET,
@@ -181,6 +187,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     if action_id in {"vinted.appeal_open", "vinted.appeal_receipt"} and (
             not desktop_device or not appeal_subject or on_appeal_result is None):
         raise ValueError("The official appeal task requires a selected case and iPhone")
+    if action_id == 'vinted.native_appeal' and (not desktop_device or not udid or active_account.get() is None):
+        raise ValueError('The iOS appeal requires the current selected account and original device')
     title, bundle_id, action_fn, default_strategy, label = ACTION_CONFIG[action_id]
     if browser_mode is None:
         browser_mode = "windows-uia" if os.name == "nt" else "apple-script"
@@ -272,6 +280,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                             "vinted.email_verify",
                                                             "vinted.appeal_receipt",
                                                             "vinted.appeal_open",
+                                                            "vinted.native_appeal",
                                                         }))
                 client.udid = lease.udid
             with action_run.step("Record device region locale for localization diagnostics",
@@ -300,6 +309,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                    store_name=review_shop_name, email=review_email,
                                    require_verified_email=review_requires_verified_email)
             elif action_id == "vinted.email_verify":
+                result = action_fn(action_run, client)
+            elif action_id == "vinted.native_appeal":
                 result = action_fn(action_run, client)
             elif action_id == "vinted.appeal_receipt":
                 result = action_fn(action_run, client, conversation=appeal_subject["conversation"],
@@ -361,8 +372,25 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
         except AccountBannedCompletion as exc:
             preserve = True
             return _finish_saved_account_ban(action_run,client,lease,exc)
+        except MailboxQuotaExhausted as exc:
+            preserve=True
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            if saved_ban is not None:return _finish_saved_account_ban(action_run,client,lease,saved_ban)
+            binding=active_account.get()
+            if binding is None:raise
+            with action_run.step('End iOS email processing for exhausted Xinlan quota',target='current selected account') as sid:
+                action_run.record_evidence(sid,{'quota_exhausted':True,'quota_scope':exc.scope,
+                    'new_code_requested':False,'email_completion_confirmed':False})
+            saved=binding.request('mailbox-quota-complete',{'runId':action_run.run_id,'stepId':sid})
+            if saved.get('saved') is not True:raise WDAError('Quota waiting outcome was not saved')
+            action_run.finish('passed',result_code='mailbox_quota_exhausted',
+                summary='Confirmed Xinlan quota exhaustion; original registration/state preserved, no resend; normal cleanup follows.')
+            return {'status':'passed','run_id':action_run.run_id,'result':'mailbox_quota_exhausted',
+                'email_verification_confirmed':False,'shop_status':saved.get('shop_status')}
         except HumanRequired as exc:
             preserve = True
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            if saved_ban is not None:return _finish_saved_account_ban(action_run,client,lease,saved_ban)
             if lease:
                 _verify_ios_version(action_run, lease)
             screenshot_path = None
@@ -378,6 +406,10 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     "page": exc.page, "options": exc.options,
                     "screenshot_path": screenshot_path}
         except WDAError as exc:
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            if saved_ban is not None:
+                preserve=True
+                return _finish_saved_account_ban(action_run,client,lease,saved_ban)
             if lease:
                 _verify_ios_version(action_run, lease)
             try:
@@ -410,6 +442,10 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                     'screen_content_recorded': False})
                 raise exc
         except Exception as exc:
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            if saved_ban is not None:
+                preserve=True
+                return _finish_saved_account_ban(action_run,client,lease,saved_ban)
             if lease:
                 _verify_ios_version(action_run, lease)
             try:

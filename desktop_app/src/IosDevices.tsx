@@ -50,11 +50,14 @@ const modelNames: Record<string, string> = {
 function DeviceTask({ task }: { task: Task }) {
   const { job, runs } = task;
   const running = job.status === 'running';
-  const visiblePhases:readonly (readonly [string,string])[]=job.kind==='email-verification'
-    ? [['email-verification','邮箱验证']] : phases;
-  const passed = visiblePhases.filter(([id]) => runs[id]?.run?.status === 'passed').length;
+  const quota=job.evidence?.mailbox_quota;
+  const basePhases:readonly (readonly [string,string])[]=job.kind==='email-verification'
+    ? [['email-verification',runs.appeal||job.phase==='appeal'?'邮箱状态复核':'邮箱验证']] : phases;
+  const visiblePhases:readonly (readonly [string,string])[]=runs.appeal||job.phase==='appeal'
+    ? [...basePhases,['appeal','封禁申诉']] : basePhases;
+  const passed = visiblePhases.filter(([id]) => runs[id]?.run?.status === 'passed'&&runs[id]?.run?.result_code!=='mailbox_quota_exhausted').length;
   const hasReceipt = visiblePhases.some(([id]) => runs[id]?.run?.status);
-  const heading = running ? '当前任务' : `上次任务${statusNames[job.status] ?? job.status}`;
+  const heading = running ? '当前任务' : quota?.handled?'上次任务已结束':`上次任务${statusNames[job.status] ?? job.status}`;
   return <section className="ios-device-task" data-history={!running} aria-label={heading}>
     <div className="ios-task-heading">
       <strong>{!running && <History size={14} aria-hidden="true" />}{heading} · 账号 #{job.account_id}{job.kind==='email-verification'?' · 邮箱验证恢复':''}</strong>
@@ -64,12 +67,15 @@ function DeviceTask({ task }: { task: Task }) {
     </div>
     {job.network_pair_row && <div>网络配置 · 第 {job.network_pair_row} 行</div>}
     {job.network_pair_row===null && <div>原网络配置已移除</div>}
+    {quota&&<div className="ios-quota-notice" role="status">{quota.message}{quota.registrationConfirmed?' 账号保留原验证状态。':' 本次未确认注册，原状态保留。'}</div>}
     {job.network_state && job.network_state!=='released' && <div>{job.network_state==='blocked'?'网络收尾受阻，配置继续占用':job.network_state==='releasing'?'等待保留期及手机代理断开':'网络配置占用中'}</div>}
     <ol className="ios-task-phases">{visiblePhases.map(([id, name]) => {
       const receipt = runs[id];
-      const status = receipt?.run?.status ?? (running && job.phase === id ? 'running' : 'pending');
+      const status = receipt?.run?.result_code==='mailbox_quota_exhausted'?'quota-exhausted':
+        receipt?.run?.status ?? (running && job.phase === id ? 'running' : 'pending');
       const failed = ['failed', 'blocked', 'interrupted'].includes(status);
-      const label = statusNames[status] ?? (status === 'pending' ? (running ? '待执行' : '无回执') : status);
+      const label = status==='quota-exhausted'?(quota?.emailPending?'额度不足，待验证邮箱':quota?.registrationConfirmed?'额度不足，原状态保留':'额度不足，未确认注册'):
+        statusNames[status] ?? (status === 'pending' ? (running ? '待执行' : '无回执') : status);
       return <li key={id} data-status={status}>
         <span className="ios-phase-icon" aria-label={label} role="img">
           {status === 'passed' ? <Check size={12} /> : failed ? <X size={12} /> : null}

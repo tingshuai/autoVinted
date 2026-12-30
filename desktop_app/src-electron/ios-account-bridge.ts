@@ -8,6 +8,8 @@ import { createHash } from 'node:crypto';
 import { generateRegistrationPassword } from './registration-credentials.js';
 import type { RecorderService } from './recorder-service.js';
 import type { IosJob } from './ios-jobs.js';
+import {IosAppealBridge} from './ios-appeal-bridge.js';
+import {isXinlanQuotaError,saveIosMailboxQuota,completeIosMailboxQuota} from './ios-mailbox-quota.js';
 
 type AccountRow = { email: string; fields: Record<string, {value?: string | null}>;
   registration_route: string; ios_device_udid: string | null };
@@ -253,6 +255,13 @@ export class IosAccountBridge {
   }
 
   async request(method: string, payload: Record<string, unknown>) {
+    try{return await this.performRequest(method,payload);}
+    catch(error){if(isXinlanQuotaError(error))await saveIosMailboxQuota(this.db,this.job,error,method);throw error;}
+  }
+
+  private async performRequest(method: string, payload: Record<string, unknown>) {
+    if(method==='mailbox-quota-complete')return completeIosMailboxQuota(this.db,this.job,this.recorder,payload);
+    if(method.startsWith('appeal-'))return new IosAppealBridge(this.db,this.job,this.recorder).request(method,payload);
     if (this.job.kind==='email-verification'&&['attempt','submission'].includes(method)) throw new Error('继续邮箱验证不得重新注册或提交注册表单。');
     if (method === 'account') {
       const row = await this.account();

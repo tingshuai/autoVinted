@@ -48,7 +48,7 @@ process.on('message', (message) => {
         return;
     mailboxWaiters.delete(message.requestId);
     if (message.error)
-        waiter.reject(new Error(message.error));
+        waiter.reject(Object.assign(new Error(message.error), message.errorCode === 'XINLAN_QUOTA_EXHAUSTED' ? { code: message.errorCode, quotaScope: message.quotaScope } : {}));
     else
         waiter.resolve(message.result);
 });

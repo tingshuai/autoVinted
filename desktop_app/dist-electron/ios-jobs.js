@@ -29,7 +29,16 @@ export async function resolveIosEmailVerification(db, country, accountId, lockAc
     if (account.ios_device_udid && account.ios_device_udid.toLowerCase() !== original.udid.toLowerCase()) {
         throw new Error('已绑定设备与可信原注册任务不一致，停止恢复。');
     }
-    const previous = original.evidence?.mailbox_prepared?.taskId;
+    let previous = original.evidence?.mailbox_prepared?.taskId;
+    const { rows: [mailRecovery] } = await db.query(`SELECT j.evidence,
+    EXISTS(SELECT 1 FROM desktop_ios_jobs q WHERE q.country_code=$1 AND q.account_id=$2 AND lower(q.udid)=lower($3)
+      AND q.pair_key=$4 AND q.evidence->'mailbox_quota'->>'code'='XINLAN_QUOTA_EXHAUSTED') AS had_quota
+    FROM desktop_ios_jobs j WHERE j.country_code=$1 AND j.account_id=$2 AND lower(j.udid)=lower($3) AND j.pair_key=$4
+      AND j.status<>'running' AND (j.evidence ? 'mailbox_prepared' OR j.evidence ? 'mailbox_quota')
+    ORDER BY j.created_at DESC LIMIT 1`, [country, accountId, original.udid, original.pair_key]);
+    if (mailRecovery?.had_quota)
+        previous = mailRecovery.evidence?.mailbox_quota?.code === 'XINLAN_QUOTA_EXHAUSTED'
+            ? undefined : mailRecovery.evidence?.mailbox_prepared?.taskId;
     const { rows: [completion] } = await db.query(`SELECT id FROM desktop_ios_jobs
     WHERE country_code=$1 AND account_id=$2 AND lower(udid)=lower($3) AND pair_key=$4
     AND status<>'running' AND evidence ? 'mail' ORDER BY created_at DESC LIMIT 1`, [country, accountId, original.udid, original.pair_key]);

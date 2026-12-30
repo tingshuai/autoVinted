@@ -29,6 +29,9 @@ def request(method, payload):
     if response.get('requestId') != request_id:
         raise RuntimeError('桌面进程回执与本次 iOS 操作不匹配')
     if response.get('error'):
+        if response.get('errorCode') == 'XINLAN_QUOTA_EXHAUSTED':
+            from vinted_automation.desktop_mail import MailboxQuotaExhausted
+            raise MailboxQuotaExhausted(str(response['error'])[:200],response.get('quotaScope','unknown'))
         if response.get('errorCode') == 'no_fresh_code':
             from vinted_automation.desktop_mail import NoFreshMailboxCode
             raise NoFreshMailboxCode(str(response['error'])[:200],
@@ -75,9 +78,13 @@ if __name__ == '__main__':
             third = execute('task-three', 'vinted.google_register', udid, cycle_id,
                             account=account, google_account_source='desktop',
                             account_row=binding.slot, resume_registration=resume)
+            final_phase = 'task-three'
+            if third.get('result') == 'account_ban_handled':
+                final_phase = 'appeal'
+                third = execute('appeal', 'vinted.native_appeal', udid, cycle_id)
         finally:
             active_account.reset(scope)
-        emit({'type': 'result', 'status': third['status'], 'phase': 'task-three'})
+        emit({'type': 'result', 'status': third['status'], 'phase': final_phase})
     except Exception as error:
         emit({'type': 'error', 'detail': str(error)[:400]})
         sys.exit(1)

@@ -161,6 +161,8 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
         const path=route.slice('/api/v1/xinlan'.length);
         if (request.method === 'GET' && path === '/profiles') return send(response,200,await xinlan.listProfiles());
         if (request.method === 'POST' && path === '/profiles') return send(response,200,await xinlan.saveProfile(await readJson(request)));
+        const localIdentity=path.match(/^\/profiles\/([0-9a-f-]{36})\/match-local-client$/i);
+        if(localIdentity&&request.method==='POST')return send(response,200,await xinlan.matchLocalClient(localIdentity[1],await readJson(request)));
         const profilePath=path.match(/^\/profiles\/([0-9a-f-]{36})(\/check)?$/i);
         if (profilePath && request.method === 'PATCH' && !profilePath[2]) return send(response,200,await xinlan.saveProfile(await readJson(request),profilePath[1]));
         if (profilePath && request.method === 'POST' && profilePath[2]) return send(response,200,await xinlan.checkProfile(profilePath[1]));
@@ -241,7 +243,8 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       const known = error instanceof HttpError || error instanceof XinlanError;
       const status = known ? error.status : 503;
       send(response, status, { error: known ? error.message : 'Service unavailable',
-        ...(known && error.code ? { code: error.code } : {}) });
+        ...(known && error.code ? { code: error.code } : {}),
+        ...(error instanceof XinlanError&&error.code==='XINLAN_QUOTA_EXHAUSTED'&&error.quotaScope?{quotaScope:error.quotaScope}:{}) });
     }
   }
 
