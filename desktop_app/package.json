@@ -1,7 +1,7 @@
 {
   "name": "autovinted",
   "private": true,
-  "version": "0.1.12",
+  "version": "0.1.13",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"npm:dev:compile\" \"npm:dev:electron\"",
@@ -69,7 +69,11 @@
       {
         "from": "ios_automation",
         "to": "ios-automation",
-        "filter": ["**/*", "!**/__pycache__/**", "!**/*.swift"]
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.swift"
+        ]
       },
       {
         "from": "scripts/ios-usb-inventory.py",
