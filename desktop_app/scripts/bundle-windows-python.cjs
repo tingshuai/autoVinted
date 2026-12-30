@@ -34,6 +34,7 @@ exports.default = async ({ electronPlatformName, arch, appOutDir }) => {
   if (await hash(legacy) !== await hash(path.join(tools, 'ios.exe'))) throw new Error('Packaged go-ios differs from the source.');
   execFileSync(path.join(tools, 'ios.exe'), ['version'], { windowsHide: true, stdio: 'inherit' });
   await fs.copyFile(path.join(__dirname, 'ios-connection.ps1'), path.join(appOutDir, 'resources', 'ios-connection.ps1'));
+  await fs.copyFile(path.join(__dirname, 'ios-apple-usb.ps1'), path.join(appOutDir, 'resources', 'ios-apple-usb.ps1'));
   await fs.copyFile(path.join(__dirname, 'ios-connection-host.py'), path.join(appOutDir, 'resources', 'ios-connection-host.py'));
   await fs.copyFile(path.join(__dirname, 'start-remotexpc.mjs'), path.join(tools, 'start-remotexpc.mjs'));
   // Reuse the pinned driver's tunnel management, with its CLI entry point removed.

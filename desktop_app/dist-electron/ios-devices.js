@@ -19,12 +19,7 @@ async function probe() {
     if (process.platform !== 'win32')
         return unavailable('设备列表仅支持 Windows。');
     const host = await checkIosHost();
-    if (host.appleService !== 'running') {
-        const detail = host.appleService === 'missing' ? '缺少 Apple 设备服务。请安装 Apple 官方的「Apple 设备」，装完后点击「重新检测」。'
-            : host.appleService === 'stopped' ? 'Apple 设备服务已安装，当前未运行。请启动服务后重新检测。'
-                : 'Apple 服务检测失败，请点击「重新检测」。';
-        return { ...unavailable(detail), host };
-    }
+    // Always ask usbmux. Service names and host diagnostics cannot hide a real phone.
     const python = nativeUiPython();
     try {
         const { stdout } = await execute(python, ['-I', '-B', path.join(nativeScripts, 'ios-usb-inventory.py')], {
@@ -49,7 +44,8 @@ async function probe() {
                             : '首次使用需要启用 iOS 连接，Windows 将请求管理员确认。';
             return { ...device, connection: { state, detail } };
         }));
-        return { status: 'ok', devices: connected, host, checkedAt: new Date().toISOString() };
+        return { status: 'ok', devices: connected,
+            host: { ...host, appleService: 'running', appleUsb: 'ready' }, checkedAt: new Date().toISOString() };
     }
     catch (error) {
         const failure = error;
@@ -68,7 +64,11 @@ async function probe() {
             return unavailable('无法打开 iOS 设备检测脚本。');
         if (failure.code !== 1 || failure.stderr?.trim())
             return unavailable('内置 Python 未能正常运行设备检测脚本。');
-        return unavailable('未能读取 USB 设备，请核实 Apple Mobile Device Service 正在运行后重试。');
+        const detail = host.appleService === 'missing'
+            ? '未能读取 Apple USB 接口。请安装 Apple 官方的「Apple 设备」，装完后点击「重新检测」。'
+            : host.appleService === 'stopped' ? 'Apple 设备服务当前未运行。请启动服务后重新检测。'
+                : '未能读取 Apple USB 接口。请打开「Apple 设备」，连接并解锁 iPhone，确认信任此电脑后重新检测。';
+        return { ...unavailable(detail), host };
     }
 }
 export function getIosDevices() {

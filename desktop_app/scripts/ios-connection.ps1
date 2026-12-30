@@ -22,7 +22,8 @@ if ($Action -eq 'Host') {
 }
 
 if ($Action -eq 'Check') {
-  $service = Get-Service | Where-Object { $_.Name -eq 'Apple Mobile Device Service' } | Select-Object -First 1
+  . (Join-Path $PSScriptRoot 'ios-apple-usb.ps1')
+  $apple = Get-AppleHostStatus
   $task = Get-ScheduledTask | Where-Object { $_.TaskName -eq $taskName } | Select-Object -First 1
   $taskState = 'missing'
   if ($task) {
@@ -35,7 +36,8 @@ if ($Action -eq 'Check') {
     }
   }
   [PSCustomObject]@{
-    appleService = $(if (!$service) { 'missing' } elseif ($service.Status -eq 'Running') { 'running' } else { 'stopped' })
+    appleService = $apple.appleService
+    appleUsb = $apple.appleUsb
     tunnelTask = $taskState
   } | ConvertTo-Json -Compress
   exit 0
@@ -68,8 +70,14 @@ if (!(Test-Path -LiteralPath $node) -or !(Test-Path -LiteralPath $hostScript) -o
     !(Test-Path -LiteralPath $pythonw) -or !(Test-Path -LiteralPath $hostRunner)) {
   throw 'Bundled iOS connection tools are missing. Reinstall AutoVinted.'
 }
-$service = Get-Service -Name 'Apple Mobile Device Service'
-if ($service.Status -ne 'Running') { Start-Service -InputObject $service }
+. (Join-Path $PSScriptRoot 'ios-apple-usb.ps1')
+if ((Get-AppleUsbState) -ne 'ready') {
+  $service = Get-Service | Where-Object { $_.Name -eq 'Apple Mobile Device Service' } | Select-Object -First 1
+  if ($service -and $service.Status -ne 'Running') { Start-Service -InputObject $service }
+  if ((Get-AppleUsbState) -ne 'ready') {
+    throw 'Apple USB is unavailable. Open Apple Devices, unlock the iPhone and confirm trust, then retry.'
+  }
+}
 $task = Get-ScheduledTask | Where-Object { $_.TaskName -eq $taskName } | Select-Object -First 1
 if ($task -and $task.State -eq 'Running') {
   throw 'The existing iOS connection task is running. Retry after it finishes.'

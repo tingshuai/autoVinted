@@ -174,7 +174,7 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
       </>}
     </div>}
     {actionError && <p className="ios-inspection-error" role="alert">{actionError}</p>}
-    {inventory?.status === 'ok' && !inventory.devices.length && <p className="ios-inventory-note">Apple 服务已运行。请用数据线连接并解锁 iPhone，在手机上确认「信任此电脑」。</p>}
+    {inventory?.status === 'ok' && !inventory.devices.length && <p className="ios-inventory-note">Apple USB 接口已就绪。请用数据线连接并解锁 iPhone，在手机上确认「信任此电脑」。</p>}
     {inventory?.occupancyError && <p role="alert" className="ios-inspection-error">{inventory.occupancyError}</p>}
     {inventory?.status === 'ok' && <ul className="ios-device-list">
       {inventory.devices.map(device => {

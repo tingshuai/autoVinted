@@ -9,7 +9,8 @@ export async function checkIosHost() {
     try {
         const { stdout } = await runNativePowerShell('ios-connection.ps1', { Action: 'Check' }, 10000);
         const status = JSON.parse(stdout);
-        if (!['running', 'missing', 'stopped'].includes(status.appleService) ||
+        if (!['running', 'missing', 'stopped', 'unknown'].includes(status.appleService) ||
+            (status.appleUsb !== undefined && !['ready', 'unavailable', 'unknown'].includes(status.appleUsb)) ||
             !['running', 'missing', 'stopped', 'failed', 'conflict'].includes(status.tunnelTask))
             throw new Error('Invalid host response');
         return status;
@@ -39,7 +40,7 @@ export function enableIosConnection() {
         if (host.appleService === 'missing')
             throw new Error('请先安装 Apple 官方的「Apple 设备」，装完后点击「重新检测」。');
         if (host.appleService === 'unknown')
-            throw new Error('无法核实 Apple 服务，请重新检测后再试。');
+            throw new Error('Apple USB 接口未就绪。请打开「Apple 设备」，解锁手机并确认信任后重新检测。');
         if (!existsSync(path.join(nativeScripts, 'ios-tools', 'start-remotexpc.mjs'))) {
             throw new Error('请使用新版安装包启用 iOS 连接。');
         }

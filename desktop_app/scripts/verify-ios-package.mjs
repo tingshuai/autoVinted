@@ -32,6 +32,7 @@ assert.equal(await hash(path.join(resources, 'ios-tools', 'ios.exe')),
   await hash(process.env.AUTOVINTED_GO_IOS || 'D:/CodexData/CodexDownloads/go-ios-1.3.2/bin/ios.exe'));
 for (const [source, target] of [
   ['scripts/ios-connection.ps1', 'ios-connection.ps1'],
+  ['scripts/ios-apple-usb.ps1', 'ios-apple-usb.ps1'],
   ['scripts/ios-connection-host.py', 'ios-connection-host.py'],
   ['scripts/start-remotexpc.mjs', 'ios-tools/start-remotexpc.mjs'],
   ['scripts/go-ios.LICENSE', 'ios-tools/go-ios.LICENSE'],
