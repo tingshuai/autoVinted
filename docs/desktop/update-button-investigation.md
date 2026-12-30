@@ -22,4 +22,6 @@
 
 发布使用此前已完成的 332,507,229 字节候选、清单及官网静态文件。发布脚本保留上一版本并原子切换，按授权省略摘要、下载、页面及健康检查。代码仅提交并推送 `origin/feature/unified-registration-start`，不合并主分支。
 
+发布操作结果：UTC 2026-12-30 15:38:15，发布脚本正常退出并返回 `published`；官网目录从 `/var/www/autovinted/releases/20261230-v0.1.15-5907ffc8cdaa` 切换到 `/var/www/autovinted/releases/20261230-v0.1.16-update-location`，Nginx 重载命令完成。固定安装包入口和更新清单随发布替换。此为发布命令结果，不是线上可用性验收；按最新规则没有进行任何发布校验，也未继续完整自动重启实测。
+
 流程经验：QMP 键盘使用明确的按下和释放事件；经 guestfwd/netcat 的 HTTP 回执必须给出 Content-Length；光盘文件重复复制需显式处理只读属性。避免宽范围列举运行环境依赖文件。
