@@ -10,6 +10,10 @@
 
 上线前须先应用业务迁移 `014_registration_tasks.sql` 并更新执行客户端；源码正式运行仍只使用官方 HTTPS 业务库。隔离验收启动时自动初始化该迁移。
 
+## 最新直接发布
+
+Windows v0.1.17 已执行发布操作，见 [发布记录](../docs/desktop/release-0.1.17.md)。遵循用户最新规则，发布不运行任何检查或验收。生成产物时使用 `tsc -p tsconfig.electron.json --noCheck`、`vite build` 及 electron-builder 的 `--config.afterPack=scripts/bundle-windows-resources.cjs`；不用下方历史验收流程作为发布条件。
+
 ## Windows 源码桌面端交付
 
 在本目录运行 `npm run deliver:desktop`，构建完成后正常关闭本工作区旧窗口，启动 AutoVinted Local，核对主进程、Worker 和新窗口实际执行的 JS、解析的 CSS。成功回执保存在 `D:\CodexData\CodexDownloads\vinted-test-evidence\production-restart.json`。继续从实际功能入口核对本次业务变更。热更新开发模式仍按运行中的页面核实。
