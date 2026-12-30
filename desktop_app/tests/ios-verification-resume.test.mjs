@@ -24,6 +24,10 @@ function fixture(){
   const pairs=[{refreshUrl:'https://example.invalid/refresh',socks5:'',intervalMinutes:5}];
   history[0].pair_key=createHash('sha256').update('ios-fixed:'+pairs[0].refreshUrl).digest('hex');
   const db={async query(sql,values=[]){
+    if(sql.includes('SELECT registration_task_id FROM email_accounts'))return {rows:[{registration_task_id:job.id}],rowCount:1};
+    if(sql.includes('SELECT 1 FROM desktop_registration_tasks'))return {rows:[{}],rowCount:1};
+    if(sql.includes('SELECT * FROM email_accounts'))return {rows:[{enabled:true,...structuredClone(row)}],rowCount:1};
+
     queries.push({sql,values});
     if(sql.includes('SELECT 1 FROM desktop_ios_jobs'))return {rows:active?[{}]:[],rowCount:active?1:0};
     if(sql.includes('SELECT recorder_runs FROM desktop_ios_jobs'))return {rows:[{recorder_runs:{'email-verification':proof.runId}}],rowCount:1};
@@ -65,7 +69,7 @@ test('resume derives one original device and pair from persisted registration ev
   const insert=f.queries.find(q=>q.sql.includes('INSERT INTO desktop_ios_jobs'));
   assert.match(insert.sql,/'email-verification'/);assert.equal(JSON.parse(insert.values[7]).kind,'email-verification');
   assert.ok(f.queries.some(q=>q.sql.includes('FOR UPDATE')));assert.ok(f.queries.some(q=>q.sql.includes('pg_advisory_xact_lock')));
-  await assert.rejects(claimIosJob(f.db,'GB',f.job.udid,'desktop',randomUUID(),286),/已注册/);
+  await assert.rejects(claimIosJob(f.db,'GB',f.job.udid,'desktop',randomUUID(),286),/已确认注册/);
 });
 
 test('missing or ambiguous original history, another bound device, country and removed network pair stop resume',async()=>{

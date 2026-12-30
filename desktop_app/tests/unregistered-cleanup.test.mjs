@@ -33,7 +33,7 @@ test('only this registration endpoint refusal plus the terminal registration pag
   const patch = registrationFieldPatch(proven());
   assert.equal(patch.registration_confirmed, undefined);
   assert.equal(patch.shop_password, undefined);
-  assert.equal(registrationEligibility(patch), 'review', 'A rejected attempt cannot silently register again');
+  assert.equal(registrationEligibility(patch), 'eligible', 'A proven rejection allows explicit retry independently of cleanup');
 });
 
 test('accepted, existing, foreign, stale and incomplete account evidence blocks every destructive operation', () => {

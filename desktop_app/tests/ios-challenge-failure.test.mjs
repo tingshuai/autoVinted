@@ -16,6 +16,10 @@ function fixture(){
   const recorder={request:async(method,url)=>url.startsWith('/runs/')?run:[{id:stepId,run_id:runId,status:'passed',
     action:'Resolve Vinted human verification',evidence_json:JSON.stringify(proof)}]};
   const db={query:async(sql,values=[])=>{
+    if(sql.includes('SELECT registration_task_id FROM email_accounts'))return {rows:[{registration_task_id:job.id}],rowCount:1};
+    if(sql.includes('SELECT 1 FROM desktop_registration_tasks'))return {rows:[{}],rowCount:1};
+    if(sql.includes('SELECT * FROM email_accounts'))return {rows:[{enabled:true,...structuredClone(row)}],rowCount:1};
+
     if(sql.includes('SELECT 1 FROM desktop_ios_jobs'))return {rowCount:active?1:0,rows:active?[{}]:[]};
     if(sql.includes('SELECT recorder_runs,evidence'))return {rows:[{recorder_runs:{'task-three':runId},evidence:structuredClone(evidence)}]};
     if(sql.includes('SELECT email,fields'))return {rows:[structuredClone(row)]};

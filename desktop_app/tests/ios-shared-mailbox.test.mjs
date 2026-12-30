@@ -25,6 +25,8 @@ function fixture() {
   let index = 0;
   const db = {
     async query(sql, values = []) {
+      if(sql.includes('SELECT registration_task_id FROM email_accounts'))return {rows:[{registration_task_id:job.id}],rowCount:1};
+      if(sql.includes('SELECT 1 FROM desktop_registration_tasks'))return {rows:[{}],rowCount:1};
       if (sql.includes('SELECT 1 FROM desktop_ios_jobs')) return {rowCount:active ? 1 : 0,rows:active ? [{}] : []};
       if (sql.includes('SELECT email,fields')) return {rowCount:1,rows:[structuredClone(row)]};
       if (sql.includes('UPDATE email_accounts SET fields=')) {
@@ -51,7 +53,8 @@ function fixture() {
 test('iOS eligibility preflight does not access Xinlan or perform a speculative mail read', async () => {
   const f=fixture(); await prepareIosMailbox(f.db,'GB',42);
   assert.equal(f.events.length,0);
-  f.row.registration_route='bit'; await assert.rejects(prepareIosMailbox(f.db,'GB',42),/其他路线/);
+  f.row.registration_route='bit'; await prepareIosMailbox(f.db,'GB',42);
+  assert.equal(f.events.length,0,'A previous route does not block preflight');
 });
 
 test('registration request prepares the shared mailbox before persisting the click timestamp', async () => {

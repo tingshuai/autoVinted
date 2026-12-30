@@ -37,6 +37,10 @@ The business PostgreSQL role must have DML and sequence privileges only on the e
 
 This transport is for one authorized operator sharing a single business database. It does not provide separate tenants. The desktop records a persistent device ID, limits bound BitBrowser windows and automatic appeals to their owning device, and keeps network-pair occupancy global. A second device can read the shared data and work on unbound accounts; bound windows remain on their original device.
 
+## Unified registration tasks
+
+Apply [014_registration_tasks.sql](migrations/014_registration_tasks.sql) with the migration role in a transaction after a verified database backup and migrations 001–013. Update all participating desktops before using the new start flow. This migration replaces the route guard, adds independent attempt snapshots/current task fencing, and separates retired Bit windows from current account leases. It does not clear existing accounts or delete history. Old clients cannot modify an account once a new task has claimed it. Network reservations remain until the owning device verifies cleanup. Keep the runtime service roles restricted; the migration grants only the required DML privileges on the new tables.
+
 ## Server setup
 
 Apply [migration 013](migrations/013_email_import_device.sql) to the business database before deploying the desktop import-scope filter. New clients record the importing desktop UUID on each new batch. Old clients can still insert batches with unknown provenance. Backfill a historical batch only from a verified import record for the originating desktop.

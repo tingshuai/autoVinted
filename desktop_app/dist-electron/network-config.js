@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { parseSocks5Config } from './adapters.js';
-import { prepareRegistrationAttempt } from './registration-attempt.js';
 export const LEGACY_DEVICE_ID = 'legacy-local';
 export const emptyPair = { refreshUrl: '', socks5: '', intervalMinutes: 5 };
 export const isCompletePair = (pair) => Boolean(pair.refreshUrl && pair.socks5);
@@ -205,7 +204,7 @@ export async function bindRegistrationNetwork(db, country, accountId, windowId, 
     if (!result.rowCount)
         throw new Error('无法确认注册窗口使用的网络配置对，已停止提交');
 }
-export async function reserveNetworkPair(db, country, accountId, windowId, token, keepOpen, existingPairKey, historicalPairKey, deviceId = LEGACY_DEVICE_ID, registration) {
+export async function reserveNetworkPair(db, country, accountId, windowId, token, keepOpen, existingPairKey, historicalPairKey, deviceId = LEGACY_DEVICE_ID) {
     const client = await db.connect();
     try {
         await client.query('BEGIN');
@@ -235,7 +234,7 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
         const { rows } = await client.query('SELECT * FROM desktop_network_windows');
         const { rows: iosRows } = await client.query("SELECT pair_key,resource_keys FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'");
         const iosKeys = new Set(iosRows.map(row => row.pair_key));
-        const occupiedByAccount = rows.find(row => row.country_code === country && String(row.account_id) === String(accountId));
+        const occupiedByAccount = rows.find(row => !row.retired && row.country_code === country && String(row.account_id) === String(accountId));
         if (occupiedByAccount && occupiedByAccount.device_id !== deviceId) {
             throw new Error('该账号的网络配置由另一台设备占用');
         }
@@ -251,15 +250,13 @@ export async function reserveNetworkPair(db, country, accountId, windowId, token
             });
         if (!pair || (own && (own.window_id !== windowId || own.owner_pid !== 0)))
             throw new NoNetworkPair(!!(boundKey ?? historicalPairKey));
-        const prepared = registration ? await prepareRegistrationAttempt(client, country, accountId, 'bit', registration.allowRetry) : undefined;
         const key = networkPairKey(pair);
         await client.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open,device_id,resource_keys)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
       ON CONFLICT(pair_key) DO UPDATE SET run_token=excluded.run_token,owner_pid=excluded.owner_pid,keep_open=excluded.keep_open,
         resource_keys=excluded.resource_keys`, [key, country, accountId, windowId ?? null, token, process.pid, keepOpen || !!own?.keep_open || !!existingPairKey, deviceId, networkResourceKeys(pair)]);
         await client.query('COMMIT');
-        return { pair, key, pairRow: configuredPairs.indexOf(pair) + 1, reusedOpenWindow: !!own || !!existingPairKey,
-            registrationFields: prepared?.fields };
+        return { pair, key, pairRow: configuredPairs.indexOf(pair) + 1, reusedOpenWindow: !!own || !!existingPairKey };
     }
     catch (error) {
         await client.query('ROLLBACK');

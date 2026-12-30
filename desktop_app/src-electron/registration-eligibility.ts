@@ -5,16 +5,10 @@ export function fieldValue(fields: Fields, key: string): string {
   return (typeof field === 'string' ? field : field?.value ?? '').trim();
 }
 
-// Legacy evidence is interpreted here once; action buttons must not own status lists.
-const registeredLegacyStatuses = new Set(['已注册', '已封禁', '正常', '复查正常', '已申诉', '未核实', '待验证邮箱', '验证邮箱失败', '待验证手机号', '待验证身份ID', '待验手机']);
-export function registrationEligibility(fields: Fields = {}): 'registered' | 'review' | 'eligible' {
-  if (fieldValue(fields, 'registration_confirmed') === 'true'
-    || registeredLegacyStatuses.has(fieldValue(fields, 'shop_status'))) return 'registered';
-  if (['registration_submitted_at', 'registration_attempt', 'registration_password_attempt', 'shop_name', 'shop_password', 'registration_date']
-    .some(key => Boolean(fieldValue(fields, key)))) return 'review';
-  // Unknown and future states fail closed until their meaning is established.
-  return ['未注册', '注册失败'].includes(fieldValue(fields, 'shop_status')) ? 'eligible' : 'review';
-}
+import { classifyRegistrationRetry } from './registration-retry.js';
+
+// All entry points use the same evidence classification.
+export const registrationEligibility = classifyRegistrationRetry;
 
 export function assertRegistrationEligible(fields: Fields) {
   const eligibility = registrationEligibility(fields);

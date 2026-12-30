@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolClient } from 'pg';
 import { parseSocks5Config } from './adapters.js';
-import { prepareRegistrationAttempt } from './registration-attempt.js';
+
 
 import type { NetworkPair } from './network-pair-types.js';
 type Database = Pick<Pool | PoolClient, 'query'>;
@@ -206,7 +206,7 @@ export async function bindRegistrationNetwork(db: Database, country: string, acc
 
 export async function reserveNetworkPair(db: Pool, country: string, accountId: string | number,
   windowId: string | undefined, token: string, keepOpen: boolean, existingPairKey?: string, historicalPairKey?: string,
-  deviceId = LEGACY_DEVICE_ID, registration?: {allowRetry:boolean}) {
+  deviceId = LEGACY_DEVICE_ID) {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -236,7 +236,7 @@ export async function reserveNetworkPair(db: Pool, country: string, accountId: s
     const { rows } = await client.query('SELECT * FROM desktop_network_windows');
     const {rows: iosRows} = await client.query("SELECT pair_key,resource_keys FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'");
     const iosKeys = new Set(iosRows.map(row => row.pair_key));
-    const occupiedByAccount = rows.find(row => row.country_code === country && String(row.account_id) === String(accountId));
+    const occupiedByAccount = rows.find(row => !row.retired && row.country_code === country && String(row.account_id) === String(accountId));
     if (occupiedByAccount && occupiedByAccount.device_id !== deviceId) {
       throw new Error('该账号的网络配置由另一台设备占用');
     }
@@ -251,7 +251,7 @@ export async function reserveNetworkPair(db: Pool, country: string, accountId: s
           !iosRows.some(row => row.resource_keys?.some((resource:string) => resources.includes(resource)));
       });
     if (!pair || (own && (own.window_id !== windowId || own.owner_pid !== 0))) throw new NoNetworkPair(!!(boundKey ?? historicalPairKey));
-    const prepared = registration ? await prepareRegistrationAttempt(client,country,accountId,'bit',registration.allowRetry) : undefined;
+
     const key = networkPairKey(pair);
     await client.query(`INSERT INTO desktop_network_windows(pair_key,country_code,account_id,window_id,run_token,owner_pid,keep_open,device_id,resource_keys)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -259,8 +259,7 @@ export async function reserveNetworkPair(db: Pool, country: string, accountId: s
         resource_keys=excluded.resource_keys`,
     [key, country, accountId, windowId ?? null, token, process.pid, keepOpen || !!own?.keep_open || !!existingPairKey, deviceId,networkResourceKeys(pair)]);
     await client.query('COMMIT');
-    return { pair, key, pairRow: configuredPairs.indexOf(pair) + 1, reusedOpenWindow: !!own || !!existingPairKey,
-      registrationFields: prepared?.fields };
+    return { pair, key, pairRow: configuredPairs.indexOf(pair) + 1, reusedOpenWindow: !!own || !!existingPairKey };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

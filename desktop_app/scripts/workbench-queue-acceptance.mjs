@@ -166,7 +166,7 @@ try {
     req('node:module').syncBuiltinESMExports();
   },boot);
   await page.evaluate(()=>window.desktop.listEmailAccounts('GB'));
-  await db.query(await readFile(new URL('../../online_service/migrations/012_registration_retry.sql',import.meta.url),'utf8'));
+
   const source='queue-fixture.txt';
   const batch=(await db.query("INSERT INTO email_imports(filename,country_code) VALUES($1,'GB') RETURNING id",[source])).rows[0].id;
   const ids={};
@@ -185,6 +185,7 @@ try {
       [batch,email,fields,label==='manual-first'&&retryFirst?'bit':null])).rows[0];
     ids[label]=row.id;
   }
+  if(retryFirst)await db.query("UPDATE email_accounts SET bitbrowser_window_id='old-foreign-window',bitbrowser_device_id='fixture-other-desktop' WHERE id=$1",[ids['manual-first']]);
   await db.query('UPDATE email_accounts SET ip_refresh_url=$1 WHERE id=$2',
     ['https://example.invalid/refresh', ids['manual-next']]);
   if (delayedBan) {
@@ -362,10 +363,11 @@ try {
     assert.equal(fields.shop_name.value,'actual-existing-shop');assert.equal(fields.shop_password.value,'Fixture-existing-store-123!');
     emit('Already registered notice was saved; the existing store password logged in once and protected settings established the actual shop',{account:ids['manual-first']});
   } else if(retryFirst){
-    const {rows}=await db.query('SELECT registration_route,snapshot FROM desktop_registration_attempt_history WHERE country_code=$1 AND account_id=$2', ['GB',ids['manual-first']]);
+    const {rows}=await db.query("SELECT route AS registration_route,snapshot->'fields' AS snapshot FROM desktop_registration_tasks WHERE country_code=$1 AND account_id=$2", ['GB',ids['manual-first']]);
     assert.equal(rows.length,1);assert.equal(rows[0].registration_route,'bit');
     assert.equal(rows[0].snapshot.registration_submitted_at.value,'2026-12-29T16:47:50.801Z');
     assert.equal(rows[0].snapshot.registration_attempt.value,'prior-candidate');
+    assert.equal((await db.query("SELECT status FROM desktop_retired_windows WHERE window_id='old-foreign-window'")).rows[0].status,'pending');
     assert.notEqual((await read('manual-first')).registration_submitted_at.value,rows[0].snapshot.registration_submitted_at.value);
     assert.equal((await read('manual-first')).registration_confirmed.value,'true');
     emit('Retry archived the refused attempt and recorded a new accepted submission',{account:ids['manual-first']});
@@ -377,8 +379,13 @@ try {
   await expect(firstPair.locator('.refresh-occupancy')).toHaveText('占用');
   await expect(refreshRows).toHaveCount(2);
   await expect.poll(async()=> (await read('manual-next')).shop_status.value,{timeout:40_000}).toBe('待验证手机号');
-  await expect(start).toBeEnabled({timeout:100_000});
+  await expect.poll(async()=> (await db.query("SELECT count(*)::int n FROM desktop_registration_tasks WHERE status='running'")).rows[0].n,{timeout:100_000}).toBe(0);
+  await expect(start).toBeDisabled();
   assert.deepEqual(submissions,['manual-first@example.invalid','manual-next@example.invalid']);
+  await assert.rejects(page.evaluate(()=>window.desktop.startWorkbenchQueue(1,'GB')),/请先选择/);
+  assert.equal((await read('automatic')).shop_status.value,'未注册');
+  await page.evaluate(id=>window.desktop.addToWorkbenchQueue([id],'GB'),ids['automatic']);
+  await expect(start).toBeEnabled();
   await start.click();
   await expect.poll(async()=> (await read('automatic')).shop_status.value,{timeout:40_000}).toBe('待验证手机号');
   await expect.poll(()=>browsers.size,{timeout:100_000}).toBe(0);
@@ -401,7 +408,7 @@ try {
     assert.ok(fields.shop_name.value && fields.shop_password.value);
     assert.equal(fields.payment_method.value,'VintedPay');
   }
-  emit('Empty queue discovered the remaining eligible account and ran the same real Worker through registration, readback and cleanup',{ids,submitted:submissions.length,leases:0});
+  emit('Empty queue stays idle; explicitly selected remaining account uses the same Worker through registration, readback and cleanup',{ids,submitted:submissions.length,leases:0});
   }
   }
 } catch (error) {

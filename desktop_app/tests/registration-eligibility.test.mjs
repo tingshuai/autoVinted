@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registrationEligibility, assertRegistrationEligible, migrateRegistrationFacts } from '../dist-electron/registration-eligibility.js';
 import { registrationFieldPatch } from '../dist-electron/registration-result.js';
-import { accountForRegistration } from '../dist-electron/shared.js';
 
 test('confirmed registration survives subsequent and future status changes', () => {
   const accepted = registrationFieldPatch({ status: '待验证邮箱', submitted: true, remark: '' });
@@ -15,10 +14,10 @@ test('confirmed registration survives subsequent and future status changes', () 
 });
 
 test('ambiguous submissions and historical evidence require review without inferring success', () => {
-  for (const key of ['registration_submitted_at', 'registration_attempt', 'registration_password_attempt', 'shop_name', 'shop_password', 'registration_date']) {
+  for (const key of ['registration_submitted_at', 'registration_attempt', 'registration_password_attempt', 'registration_date']) {
     const fields = { shop_status: { value: '未注册' }, [key]: { value: 'historical-evidence' } };
     assert.equal(registrationEligibility(fields), 'review');
-    assert.throws(() => accountForRegistration({ row: 1, windowId: 'bound' }, { id: 1, bitbrowser_window_id: 'bound', fields }), /先使用.*打开.*复核/);
+    assert.throws(() => assertRegistrationEligible(fields), /先使用.*打开.*复核/);
   }
   assert.equal(registrationEligibility({ shop_status: '未知' }), 'review');
   assert.equal(registrationEligibility({ shop_status: 'session blocked' }), 'review');
@@ -31,7 +30,7 @@ test('ambiguous submissions and historical evidence require review without infer
 });
 
 test('only clearly unregistered accounts without submission evidence are eligible', () => {
-  for (const status of ['未注册', '注册失败']) {
+  for (const status of ['未注册']) {
     assert.equal(registrationEligibility({ shop_status: status }), 'eligible');
     assertRegistrationEligible({ shop_status: { value: status } });
   }

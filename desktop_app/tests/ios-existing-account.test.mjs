@@ -22,6 +22,10 @@ function fixture(){
       username_sha256:createHash('sha256').update('actual-shop').digest('hex')},verifiedId)];
   const recorder={request:async(_method,url)=>url.startsWith('/runs/')?run:steps};
   const db={async query(sql,values=[]){
+    if(sql.includes('SELECT registration_task_id FROM email_accounts'))return {rows:[{registration_task_id:job.id}],rowCount:1};
+    if(sql.includes('SELECT 1 FROM desktop_registration_tasks'))return {rows:[{}],rowCount:1};
+    if(sql.includes('SELECT * FROM email_accounts'))return {rows:[{enabled:true,...structuredClone(row)}],rowCount:1};
+
     if(sql.includes('SELECT 1 FROM desktop_ios_jobs'))return {rowCount:1,rows:[{}]};
     if(sql.includes('SELECT recorder_runs,evidence'))return {rowCount:1,rows:[{recorder_runs:{'task-three':runId},evidence:structuredClone(evidence)}]};
     if(sql.includes('SELECT email,fields'))return {rowCount:1,rows:[structuredClone(row)]};

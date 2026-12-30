@@ -1,5 +1,3 @@
-import { assertRegistrationEligible } from './registration-eligibility.js';
-import { canAutomaticallyStartRegistration } from './registration-retry.js';
 
 export type Account = {
   row: number; fields: Record<string, string | null>; refreshUrl: string;
@@ -46,25 +44,6 @@ export function browserBinding(account: Pick<Account, 'row' | 'fields'>, country
   const emailKey = email ? (emailHash >>> 0).toString(16).padStart(8, '0') : `row${account.row}`;
   const key = country === 'GB' ? emailKey : `${country}-${emailKey}`;
   return { name: `Vinted-${key}`, remark: `vinted-account:${key}` };
-}
-
-export function accountForRegistration(requested: unknown, saved?: {
-  id: number | string;
-  fields?: Record<string, { value?: string | null } | null> | null;
-  ip_refresh_url?: string | null;
-  bitbrowser_window_id?: string | null;
-  bitbrowser_window_seq?: string | null;
-}): Account {
-  const input = requested && typeof requested === 'object' ? requested as Record<string, unknown> : {};
-  const row = Number(input.row);
-  if (!Number.isSafeInteger(row) || row < 1) throw new Error('邮箱账号行无效');
-  if (!saved || Number(saved.id) !== row) throw new Error('邮箱账号不存在');
-  if (!saved.bitbrowser_window_id || String(input.windowId ?? '') !== String(saved.bitbrowser_window_id)) throw new Error('请求窗口与该邮箱账号已保存的阶段一绑定不一致');
-  const fields = Object.fromEntries(Object.entries(saved.fields ?? {}).map(([key, value]) => [key, value?.value ?? null]));
-  assertRegistrationEligible(fields);
-  if (!canAutomaticallyStartRegistration(fields)) throw new Error('历史失败须通过“启动”选择路线后重试');
-  const windowSeq = Number(saved.bitbrowser_window_seq ?? 0) || undefined;
-  return { row, fields, refreshUrl: saved.ip_refresh_url ?? '', status: '注册处理中', windowId: String(saved.bitbrowser_window_id), windowSeq };
 }
 
 export async function runQueue<T>(items: T[], concurrency: number, execute: (item: T, index: number) => Promise<void>, isStopped: () => boolean = () => false) {

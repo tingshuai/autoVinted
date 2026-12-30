@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accountForRegistration, browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
+import { browserBinding, parseTxt, runQueue, toStructuredAccount } from '../dist-electron/shared.js';
 import { validateEmailImport } from '../dist-electron/email-import-format.js';
 import { BitBrowserApi, createBitBrowserWindow, fillBoundVerificationCode, parseRefreshCountdown, parseSocks5Config, reconcileWindowOsVersion, refreshIp, resolveBitBrowserBase, XinlanMailbox } from '../dist-electron/adapters.js';
 import { BitBrowserLoginRequired, requireBitBrowserLogin } from '../dist-electron/bitbrowser-service.js';
@@ -177,15 +177,6 @@ test('email account produces a unique deterministic BitBrowser profile binding b
   assert.match(binding.name, /^Vinted-[a-f0-9]{8}$/);
   assert.match(binding.remark, /vinted-account:[a-f0-9]{8}/);
   assert.equal(browserBinding({ row: 8, fields: { shop_email: 'test@example.test', ad_phone_number: null } }).name, binding.name);
-});
-test('stage 2: registration request must use the database-bound window and an unregistered account', () => {
-  const saved = { id: 39, fields: { shop_email: { value: 'first@example.test' }, shop_status: { value: '未注册' } }, ip_refresh_url: '', bitbrowser_window_id: 'window-39', bitbrowser_window_seq: '1894' };
-  const account = accountForRegistration({ row: 39, windowId: 'window-39', fields: { shop_email: 'wrong@example.test' } }, saved);
-  assert.equal(account.fields.shop_email, 'first@example.test');
-  assert.equal(account.windowId, 'window-39');
-  assert.equal(account.windowSeq, 1894);
-  assert.throws(() => accountForRegistration({ row: 39, windowId: 'window-other' }, saved), /绑定不一致/);
-  assert.throws(() => accountForRegistration({ row: 39, windowId: 'window-39' }, { ...saved, fields: { shop_status: { value: '已注册' } } }), /已注册/);
 });
 test('stage 2: refresh links are independent per account and do not change TXT field mapping', () => {
   const rows = parseTxt('one@example.test ---- p1 ---- t1\ntwo@example.test ---- p2 ---- t2').rows;

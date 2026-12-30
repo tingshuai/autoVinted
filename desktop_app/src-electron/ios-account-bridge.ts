@@ -1,8 +1,8 @@
 import type { Pool, PoolClient } from 'pg';
 import { SharedXinlanMailbox } from './shared-mailbox.js';
 import type { SharedXinlanService } from './shared-xinlan-types.js';
-import { canAutomaticallyStartRegistration, classifyRegistrationRetry } from './registration-retry.js';
-import { requireSchemaForRegistrationRetry } from './registration-attempt.js';
+import { classifyRegistrationRetry } from './registration-retry.js';
+import { registrationTaskContext } from './registration-tasks.js';
 import { formatRemarkEntry } from './registration-result.js';
 import { createHash } from 'node:crypto';
 import { generateRegistrationPassword } from './registration-credentials.js';
@@ -16,7 +16,7 @@ function fieldsOf(row: AccountRow) {
   return Object.fromEntries(Object.entries(row.fields ?? {}).map(([key,value]) => [key,value?.value ?? '']));
 }
 
-export async function prepareIosMailbox(db: Pool, country: string, accountId: number, allowRetry=false) {
+export async function prepareIosMailbox(db: Pool, country: string, accountId: number) {
   const {rows:[row]} = await db.query<AccountRow>(`SELECT email,fields,registration_route,ios_device_udid
     FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled`,[country,accountId]);
   if (!row) throw new Error('所选邮箱账号不存在或已停用。');
@@ -24,12 +24,7 @@ export async function prepareIosMailbox(db: Pool, country: string, accountId: nu
   if (fields.shop_email?.trim().toLowerCase() !== row.email.trim().toLowerCase()) {
     throw new Error('所选账号的邮箱字段与账号地址不一致。');
   }
-  if ((!allowRetry && ['review','bit'].includes(row.registration_route)) ||
-      classifyRegistrationRetry(row.fields) !== 'eligible' ||
-      (!allowRetry && !canAutomaticallyStartRegistration(row.fields))) {
-    throw new Error('所选账号已绑定其他路线或已完成注册。');
-  }
-  await requireSchemaForRegistrationRetry(db, row, 'ios');
+  if(classifyRegistrationRetry(row.fields)!=='eligible')throw new Error('账号已注册或注册结果待复核');
   // This is an account-eligibility check only. The running task prepares its
   // shared mailbox immediately before the actual registration/code request.
 }
@@ -237,6 +232,7 @@ export class IosAccountBridge {
     try {
       await client.query('BEGIN');
       await this.checkJob(client);
+      await registrationTaskContext(client,this.job.country,this.job.accountId!,this.job.kind==='email-verification'?undefined:this.job.id);
       const {rows:[row]} = await client.query<AccountRow>(`SELECT email,fields,registration_route,ios_device_udid
         FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled FOR UPDATE`,
         [this.job.country,this.job.accountId]);

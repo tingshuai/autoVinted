@@ -2,8 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { fieldValue } from './registration-eligibility.js';
 import { getNetworkPairs, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys } from './network-config.js';
 import { canContinueIosEmailVerification } from './ios-verification-eligibility.js';
-import { canAutomaticallyStartRegistration, classifyRegistrationRetry } from './registration-retry.js';
-import { prepareRegistrationAttempt } from './registration-attempt.js';
+import { beginRegistrationTask } from './registration-tasks.js';
 import { IosResourceUnavailable } from './ios-scheduler.js';
 export async function resolveIosEmailVerification(db, country, accountId, lockAccount = false) {
     if (country !== 'GB' || !Number.isSafeInteger(accountId) || accountId < 1)
@@ -69,7 +68,7 @@ export async function claimIosEmailVerificationJob(db, country, accountId, owner
         client.release();
     }
 }
-export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanceId, accountId, allowRetry = false) {
+export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanceId, accountId) {
     if (country !== 'GB')
         throw new Error('当前真机流程仅验收英国站。');
     if (!/^(?:[a-f\d]{40}|[a-f\d]{8}-[a-f\d]{16})$/i.test(udid))
@@ -86,52 +85,21 @@ export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanc
       AND (status='running' OR network_state<>'released')`, [udid]);
         if (devices.length)
             throw new IosResourceUnavailable('该手机仍被任务或未完成的网络收尾占用。');
-        let requiredKey;
-        if (accountId !== undefined) {
-            const { rows: [account] } = await client.query(`SELECT fields,registration_route,bitbrowser_window_id,ios_device_udid,registration_network_pair_key
-        FROM email_accounts WHERE country_code=$1 AND id=$2 AND enabled FOR UPDATE`, [country, accountId]);
-            if (!account)
-                throw new Error('所选邮箱账号不存在或已停用。');
-            if (account.bitbrowser_window_id || (!allowRetry && account.registration_route === 'bit')) {
-                throw new Error('该账号已绑定比特路线。');
-            }
-            if (account.registration_route === 'review' && !allowRetry)
-                throw new Error('账号注册路线待核实。');
-            if (account.ios_device_udid && account.ios_device_udid.toLowerCase() !== udid.toLowerCase()) {
-                throw new Error('该账号已绑定另一台 iOS 设备。');
-            }
-            const explicitEligibility = classifyRegistrationRetry(account.fields ?? {});
-            const eligibility = allowRetry ? explicitEligibility :
-                (canAutomaticallyStartRegistration(account.fields ?? {}) ? 'eligible' : explicitEligibility === 'registered' ? 'registered' : 'review');
-            if (eligibility === 'registered')
-                throw new Error('该账号已注册，不得再次提交。');
-            const { rows: activeAccount } = await client.query(`SELECT id FROM desktop_ios_jobs
-        WHERE country_code=$1 AND account_id=$2 AND status='running'`, [country, accountId]);
-            if (activeAccount.length)
-                throw new IosResourceUnavailable('该账号已有 iOS 任务，等待该任务结束。');
-            if (eligibility !== 'eligible')
-                throw new Error('该账号提交记录待核实，禁止重新注册。');
-            requiredKey = account.registration_network_pair_key ?? undefined;
-        }
+        const id = randomUUID();
+        if (accountId !== undefined)
+            await beginRegistrationTask(client, country, accountId, 'ios', ownerDeviceId, id);
         if (!configured.some(isCompletePair))
             throw new Error('请先保存完整的刷新链接和 SOCKS5 配置。');
-        if (requiredKey && !configured.some(pair => isCompletePair(pair) && networkPairKey(pair) === requiredKey)) {
-            throw new Error('账号原注册网络配置已移除，须恢复原配置。');
-        }
-        if (!pairs.length || requiredKey && !pairs.some(pair => networkPairKey(pair) === requiredKey)) {
-            throw new IosResourceUnavailable('所需网络配置未勾选，勾选后才能分配。');
-        }
+        if (!pairs.length)
+            throw new IosResourceUnavailable('请先勾选完整网络配置。');
         const pair = pairs.find(candidate => {
             const key = networkPairKey(candidate), resources = networkResourceKeys(candidate);
-            return (!requiredKey || key === requiredKey) && !used.some(row => row.pair_key === key ||
+            return !used.some(row => row.pair_key === key ||
                 row.resource_keys?.some((resource) => resources.includes(resource)));
         });
         if (!pair)
-            throw new IosResourceUnavailable(requiredKey ? '原网络配置仍在使用，等待释放。' : '暂无空闲刷新链接和 SOCKS5，等待释放。');
-        if (accountId !== undefined)
-            await prepareRegistrationAttempt(client, country, accountId, 'ios', allowRetry);
+            throw new IosResourceUnavailable('暂无空闲刷新链接和 SOCKS5，等待释放。');
         const pairKey = networkPairKey(pair);
-        const id = randomUUID();
         await client.query(`INSERT INTO desktop_ios_jobs
       (id,country_code,account_id,udid,pair_key,action,status,phase,owner_device_id,owner_instance_id,network_state,network_snapshot,resource_keys,evidence)
       VALUES($1,$2,$3,$4,$5,$6,'running',$9,$7,$8,'held',$10::jsonb,$11,$12::jsonb)`, [id, country, accountId ?? null, udid, pairKey, accountId === undefined ? 'environment.refresh' : 'vinted.google_register',

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canAutomaticallyStartRegistration, classifyRegistrationRetry } from '../src-electron/registration-retry.ts';
+import { classifyRegistrationRetry } from '../src-electron/registration-retry.ts';
 
 const submission = '2026-12-29T16:47:50.801Z';
 const refused = {
@@ -11,21 +11,19 @@ const refused = {
   registration_cleanup_submission_at: submission, registration_cleanup_state: 'deleted',
 };
 
-test('explicit refusal after cleanup can be retried; fresh accounts remain eligible', () => {
+test('explicit refusal can be retried independently of cleanup; fresh accounts remain eligible', () => {
   assert.equal(classifyRegistrationRetry(refused), 'eligible');
   assert.equal(classifyRegistrationRetry({shop_status: '未注册'}), 'eligible');
   assert.equal(classifyRegistrationRetry({shop_status: '注册失败',registration_failure_kind:'pre-submission'}), 'eligible');
   assert.equal(classifyRegistrationRetry({shop_status:'未注册',shop_password:'saved-store-password'}),'eligible');
-  assert.equal(canAutomaticallyStartRegistration({shop_status:'未注册',shop_password:'saved-store-password'}),false);
 });
 
 test('incomplete, stale or conflicting evidence does not permit another submission', () => {
   for (const change of [
-    {registration_confirmed:'true'}, {shop_status:'待验证邮箱'}, {shop_name:'existing'},
+    {registration_confirmed:'true'}, {shop_status:'待验证邮箱'},
     {registration_unregistered_confirmed:''}, {registration_rejected:''},
     {registration_response_status:'500'}, {registration_response_path:'/other'},
-    {registration_cleanup_submission_at:'2026-12-29T16:48:00Z'},
-    {registration_cleanup_state:'failed'}, {registration_submitted_at:'invalid'},
+ {registration_submitted_at:'invalid'},
     {shop_status:'未知'},
   ]) assert.notEqual(classifyRegistrationRetry({...refused,...change}), 'eligible', JSON.stringify(change));
   assert.equal(classifyRegistrationRetry({shop_status:'未注册',registration_submitted_at:submission}), 'review');
@@ -45,11 +43,6 @@ test('a proven registration form rejection is retryable, but a challenge or gene
   assert.equal(classifyRegistrationRetry({shop_status:'注册失败',registration_submitted_at:submission}),'review');
 });
 
-test('automatic discovery collects only untouched accounts, never a previously failed attempt',()=>{
-  assert.equal(canAutomaticallyStartRegistration({shop_status:'未注册'}),true);
-  assert.equal(canAutomaticallyStartRegistration(refused),false);
-  assert.equal(canAutomaticallyStartRegistration({shop_status:'注册失败',registration_failure_kind:'pre-submission'}),false);
-  assert.equal(canAutomaticallyStartRegistration({shop_status:'注册失败'}),false);
-  assert.equal(canAutomaticallyStartRegistration({shop_status:'未注册',registration_retry_manual_only:'true'}),false);
-  assert.equal(classifyRegistrationRetry({shop_status:'未注册',registration_retry_manual_only:'true'}),'eligible');
+test('confirmed refusal stays retryable while its old resource is awaiting cleanup',()=>{
+ for(const state of ['pending','failed','deleted'])assert.equal(classifyRegistrationRetry({...refused,shop_name:'saved-name',registration_cleanup_state:state}),'eligible');
 });

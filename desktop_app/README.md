@@ -4,6 +4,12 @@
 
 `AutoVinted-bit-ios` 分支的 iOS 启动自动为多手机分配当前国家空闲的刷新链接/SOCKS5，配置 Shadowrocket 并核实实际手机出口。账号、手机、代理和刷新入口与 bit 共用占用保护；代理实际断开且保留期结束才释放。详见 [iOS 网络实现和实测记录](../docs/desktop/ios-network-implementation.md)，其中未通过或尚未覆盖的真机项仍需验收；本分支不合并主分支。
 
+## 统一注册启动
+
+本分支以 [统一注册启动](../docs/desktop/unified-registration-start.md) 为准：先选择账号，再用「比特启动」或「iOS 启动」指定本次路线。空队列不自动收集；单行和队列共用任务入口，取消独立邮箱注册按钮。明确失败可以跨设备重试，旧窗口独立清理，旧网络占用不直接释放。已注册和提交结果不明的账号不能重新注册。旧版入口说明仅作为历史记录。
+
+上线前须先应用业务迁移 `014_registration_tasks.sql` 并更新执行客户端；源码正式运行仍只使用官方 HTTPS 业务库。隔离验收启动时自动初始化该迁移。
+
 ## Windows 源码桌面端交付
 
 在本目录运行 `npm run deliver:desktop`，构建完成后正常关闭本工作区旧窗口，启动 AutoVinted Local，核对主进程、Worker 和新窗口实际执行的 JS、解析的 CSS。成功回执保存在 `D:\CodexData\CodexDownloads\vinted-test-evidence\production-restart.json`。继续从实际功能入口核对本次业务变更。热更新开发模式仍按运行中的页面核实。
