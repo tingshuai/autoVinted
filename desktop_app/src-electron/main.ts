@@ -1165,7 +1165,8 @@ function cleanupRetired() {
 }
 let reconcilingIos=false;
 let iosRecovery:Promise<void>|undefined;
-const cleanupRetries=new Set<string>();
+const retryCleanupJobs=new Map<string,number>();
+const reconnectedCleanupDevices=new Set<string>();
 let connectedCleanupDevices=new Set<string>();
 function scheduleIosRecovery() {
   if(remoteDatabase&&!remoteDatabase.authenticated)return;
@@ -1179,15 +1180,21 @@ async function reconcileIosNetworkLeases() {
     const inventory=await getIosDevices();if(inventory.status!=='ok')return;
     const {rows}=await database.query(`SELECT id,country_code,account_id,udid,pair_key,network_snapshot,evidence
       FROM desktop_ios_jobs WHERE status<>'running' AND network_state<>'released'`);
+    const reconnected=new Set(reconnectedCleanupDevices);
+    reconnectedCleanupDevices.clear();
+    for(const id of retryCleanupJobs.keys())if(!rows.some(row=>row.id===id))retryCleanupJobs.delete(id);
     for(const row of rows) {
       if(iosJobCompletions.has(row.id))continue;
       if(!inventory.devices.some(device=>device.udid.toLowerCase()===row.udid.toLowerCase()&&device.connection?.state==='ready')||iosTaskOne.isDeviceBusy(row.udid))continue;
       const pair:NetworkPair|undefined=row.network_snapshot??(await getNetworkPairs(database,row.country_code))
         .find(candidate=>isCompletePair(candidate)&&networkPairKey(candidate)===row.pair_key);
       if(!pair)continue;
-      const claim=await claimCleanup(database,row.id,row.udid,deviceId,iosInstanceId,cleanupRetries.has(row.udid.toLowerCase()));
+      const attempt=retryCleanupJobs.get(row.id);
+      retryCleanupJobs.delete(row.id);
+      const reconnect=reconnected.has(row.udid.toLowerCase());
+      const claim=await claimCleanup(database,row.id,row.udid,deviceId,iosInstanceId,reconnect||attempt!==undefined,reconnect?undefined:attempt);
       if(!claim)continue;
-      cleanupRetries.delete(row.udid.toLowerCase());
+      retryCleanupJobs.delete(row.id);
       const scoped=cleanupDatabase(database,claim);
       const job:IosJob={id:row.id,country:row.country_code,accountId:row.account_id??undefined,udid:row.udid,
         pair,pairKey:row.pair_key,phase:'network-cleanup',cleanupToken:claim.token};
@@ -1232,7 +1239,7 @@ ipcMain.handle('ios-devices:list', async event => {
   const inventory = await getIosDevices();
   const ready=new Set(inventory.devices.filter(device=>device.connection?.state==='ready').map(device=>device.udid.toLowerCase()));
   let newlyConnected=false;
-  for(const id of ready)if(!connectedCleanupDevices.has(id)){cleanupRetries.add(id);newlyConnected=true;}
+  for(const id of ready)if(!connectedCleanupDevices.has(id)){reconnectedCleanupDevices.add(id);newlyConnected=true;}
   connectedCleanupDevices=ready;
   if(newlyConnected)scheduleIosRecovery();
   if (!shuttingDown && !updateDrain.paused && inventory.host?.tunnelTask === 'stopped' &&
@@ -1249,12 +1256,23 @@ ipcMain.handle('ios-devices:list', async event => {
     return { ...inventory, occupancyError: '设备占用情况读取失败，稍后自动重试。' };
   }
 });
-ipcMain.handle('ios-devices:retry-cleanup',async(event,udid:string)=>{
+ipcMain.handle('ios-devices:retry-cleanup',async(event,udid:string,jobId:string,attempt:number)=>{
   requireDeviceAccess(event);updateDrain.assertOpen();
+  await ensureDatabase();
+  const {rows:[job]}=await database.query(`SELECT status,network_state,cleanup_attempts,retain_until>now() AS retaining,
+    cleanup_state='running' AND cleanup_lease_until>now() AS cleanup_active
+    FROM desktop_ios_jobs WHERE id=$1 AND lower(udid)=lower($2)`,[jobId,udid]);
+  if(!job)throw new Error('找不到这台手机对应的收尾记录。');
+  if(job.status==='running')throw new Error('该账号任务仍在执行，请等待任务结束。');
+  if(job.network_state==='released')return {state:'released'};
+  if(job.cleanup_active)return {state:'running'};
+  if(job.cleanup_attempts!==attempt)return {state:'updated'};
+  if(job.retaining)throw new Error('原网络配置仍在保留期内，到期后会自动核实。');
   const inventory=await getIosDevices();
-  if(!inventory.devices.some(device=>device.udid===udid&&device.connection?.state==='ready'))throw new Error('请先接入手机并恢复控制通道。');
-  if(iosTaskOne.isDeviceBusy(udid))throw new Error('该手机正在执行任务，请稍后重试。');
-  cleanupRetries.add(udid.toLowerCase());scheduleIosRecovery();return {accepted:true};
+  if(!inventory.devices.some(device=>device.udid.toLowerCase()===udid.toLowerCase()&&device.connection?.state==='ready'))throw new Error('请先接入手机并恢复控制通道。');
+  // A cleanup worker also holds the device lock. The job-scoped claim below
+  // decides ownership if an automatic retry starts while the inventory loads.
+  retryCleanupJobs.set(jobId,attempt);scheduleIosRecovery();return {state:'queued'};
 });
 ipcMain.handle('ios-devices:apple-download', event => {
   requireDeviceAccess(event);
@@ -1556,7 +1574,8 @@ ipcMain.handle('ios-task-three:read', async (event, jobId: string) => {
   if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(jobId)) throw new Error('iOS 任务编号无效。');
   await ensureDatabase();
   const {rows:[job]} = await database.query(`SELECT id,country_code,account_id,udid,pair_key,phase,status,network_state,retain_until,
-    recorder_runs,evidence,detail,created_at,updated_at,cleanup_state,cleanup_attempts,cleanup_next_retry_at,cleanup_device_id FROM desktop_ios_jobs WHERE id=$1`,[jobId]);
+    recorder_runs,evidence,detail,created_at,updated_at,cleanup_state,cleanup_attempts,cleanup_next_retry_at,cleanup_device_id,
+    cleanup_state='running' AND cleanup_lease_until>now() AS cleanup_active FROM desktop_ios_jobs WHERE id=$1`,[jobId]);
   if (!job) return null;
   const runs: Record<string, unknown> = {};
   for (const [phase,runId] of Object.entries(job.recorder_runs ?? {})) {

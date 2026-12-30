@@ -14,6 +14,9 @@ const output = process.env.AUTOVINTED_EVIDENCE_DIR;
 assert.ok(executable && output, 'Set AUTOVINTED_PACKAGED_EXE and AUTOVINTED_EVIDENCE_DIR');
 const base = path.dirname(executable);
 const resources = path.join(base, 'resources');
+const iosTools = path.join(resources, 'ios-tools');
+execFileSync(path.join(iosTools, 'node.exe'), [path.resolve('scripts/packaged-xcuitest.cjs'), iosTools],
+  { windowsHide: true, env: { ...process.env, APPIUM_HOME: path.join(iosTools, 'appium-home') } });
 await fs.mkdir(output, { recursive: true });
 const asar = createRequire(import.meta.url)('@electron/asar');
 const { patchWindowsTunnel } = createRequire(import.meta.url)('./ios-windows-tunnel.cjs');

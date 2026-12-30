@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('desktop', {
   getIosDevices: () => ipcRenderer.invoke('ios-devices:list'),
   openAppleDownload: () => ipcRenderer.invoke('ios-devices:apple-download'),
   enableIosConnection: () => ipcRenderer.invoke('ios-devices:enable-connection'),
-  retryIosCleanup: (udid:string) => ipcRenderer.invoke('ios-devices:retry-cleanup',udid),
+  retryIosCleanup: (udid:string,jobId:string,attempt:number) => ipcRenderer.invoke('ios-devices:retry-cleanup',udid,jobId,attempt),
   startIosTaskOne: (udid: string) => ipcRenderer.invoke('ios-task-one:start', udid),
   readIosTaskOne: (udid: string) => ipcRenderer.invoke('ios-task-one:read', udid),
   startIosTaskTwo: (udid: string, country = 'GB') => ipcRenderer.invoke('ios-task-two:start', udid, country),

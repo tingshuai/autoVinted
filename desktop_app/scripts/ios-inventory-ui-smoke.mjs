@@ -48,12 +48,13 @@ try {
           device.connection = { state: 'ready', detail: '电脑连接通道已就绪' };
         }
       },
-      retryIosCleanup: async udid => {
-        window.cleanupRetried=udid;
+      retryIosCleanup: async (udid,id,attempt) => {
+        window.cleanupRetried={udid,id,attempt};
+        if(window.retryRace)return {state:'running'};
         window.taskFixture.job.network_state='released';
         window.taskFixture.job.cleanup_state='released';
         window.inventoryFixture.devices[0].occupied=false;
-        return {accepted:true};
+        return {state:'released'};
       },
       startIosQueue: async country => { window.queuedCountry = country; return { accepted: true }; },
       startIosAccount: async (id, country) => {
@@ -209,13 +210,22 @@ try {
   await page.getByRole('menuitem', { name:'iOS 启动', exact:true }).click();
   await page.waitForFunction(() => window.startedAccount?.id === 7);
   assert.deepEqual(await page.evaluate(() => window.startedAccount), { id: 7, country: 'GB' });
-  await page.evaluate(()=>Object.assign(window.taskFixture.job,{udid:'00008030-00192D4402D9802E',status:'failed',
+  await page.evaluate(()=>Object.assign(window.taskFixture.job,{id:'fixture-job',udid:'00008030-00192D4402D9802E',status:'failed',
     network_state:'blocked',cleanup_state:'needs_attention',cleanup_attempts:5}));
   await active.getByText('多次收尾未通过，需要检查手机',{exact:false}).waitFor();
-  await active.getByRole('button',{name:'重新核实并收尾',exact:true}).click();
+  const retry=active.getByRole('button',{name:'重新核实并收尾',exact:true});
+  await page.evaluate(()=>{window.retryRace=true;});
+  await retry.click();
+  await active.getByText('已在收尾，等待核实结果。',{exact:true}).waitFor();
+  await page.evaluate(()=>Object.assign(window.taskFixture.job,{cleanup_state:'running',cleanup_active:true,cleanup_attempts:6}));
+  await active.getByText(/正在核实手机代理是否断开/).waitFor();
+  assert.equal(await retry.isDisabled(),true);
+  await page.evaluate(()=>{window.taskFixture.job.cleanup_active=false;window.retryRace=false;});
+  await active.getByText(/上次收尾已中断/).waitFor();
+  await retry.click();
   await active.getByText('手机和网络已释放',{exact:true}).waitFor();
   await active.getByText('空闲',{exact:true}).waitFor();
-  assert.equal(await page.evaluate(()=>window.cleanupRetried),'00008030-00192D4402D9802E');
+  assert.deepEqual(await page.evaluate(()=>window.cleanupRetried),{udid:'00008030-00192D4402D9802E',id:'fixture-job',attempt:6});
   assert.deepEqual(errors, []);
   console.log('PASS: iOS workbench queued, running and terminal rows, interleaved accounts, navigation, reload and requeue; device cards and account entry points');
 } finally {

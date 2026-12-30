@@ -145,7 +145,7 @@ export class IosTaskOne {
                         resolve(event.runId);
                     }
                     if (event.type === 'result' && event.status)
-                        this.outcomes.set(key, { status: event.status, phase: event.phase });
+                        this.outcomes.set(key, { ...this.outcomes.get(key), status: event.status, phase: event.phase });
                     if (event.type === 'error') {
                         this.outcomes.set(key, { status: 'failed', phase: event.phase ?? currentPhase, detail: event.detail });
                         clearTimeout(timer);
@@ -153,6 +153,8 @@ export class IosTaskOne {
                     }
                     if (event.type === 'cleanup-error') {
                         this.outcomes.set(key, { ...(this.outcomes.get(key) ?? { status: 'unknown', phase: currentPhase }), cleanupDetail: event.detail });
+                        if (!acknowledged && scriptName === 'run_network_cleanup.py')
+                            reject(new Error(event.detail || '网络收尾未能启动。'));
                     }
                 });
                 child.once('error', reject);

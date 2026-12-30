@@ -58,7 +58,17 @@ const modelNames: Record<string, string> = {
 function DeviceTask({ task }: { task: Task }) {
   const [retrying,setRetrying]=useState(false);
   const [cleanupError,setCleanupError]=useState('');
+  const [retryNotice,setRetryNotice]=useState('');
   const { job, runs } = task;
+  useEffect(()=>{
+    setCleanupError('');
+    setRetryNotice('');
+  },[job.network_state,job.cleanup_active,job.cleanup_state,job.cleanup_attempts]);
+  useEffect(()=>{
+    if(!retryNotice)return;
+    const timer=window.setTimeout(()=>setRetryNotice(''),5000);
+    return ()=>window.clearTimeout(timer);
+  },[retryNotice]);
   const running = job.status === 'running';
   const quota=job.evidence?.mailbox_quota;
   const basePhases:readonly (readonly [string,string])[]=job.kind==='email-verification'
@@ -81,14 +91,19 @@ function DeviceTask({ task }: { task: Task }) {
     {job.network_state && job.network_state!=='released' && <div>{job.network_state==='blocked'?'网络收尾受阻，配置继续占用':job.network_state==='releasing'?'等待保留期及手机代理断开':'网络配置占用中'}</div>}
     {job.network_state==='released'&&<div>手机和网络已释放</div>}
     {!running&&job.network_state&&job.network_state!=='released'&&<>
-      <div>{job.cleanup_state==='running'?'正在核实并收尾':job.cleanup_state==='needs_attention'?'多次收尾未通过，需要检查手机':job.cleanup_next_retry_at?'等待自动重试':'等待手机接入并恢复控制通道'}
+      <div>{job.cleanup_active?'正在核实手机代理是否断开':job.cleanup_state==='running'?'上次收尾已中断，等待重新核实':job.cleanup_state==='needs_attention'?'多次收尾未通过，需要检查手机':job.cleanup_next_retry_at?'等待自动重试':'等待手机接入并恢复控制通道'}
         {job.cleanup_attempts?` · 已尝试 ${job.cleanup_attempts} 次`:''}</div>
-      {job.evidence?.network_cleanup?.detail&&<div>{job.evidence.network_cleanup.detail}</div>}
+      {!job.cleanup_active&&job.evidence?.network_cleanup?.detail&&<div>{job.evidence.network_cleanup.detail}</div>}
       {job.cleanup_next_retry_at&&<div>下次检查：{new Date(job.cleanup_next_retry_at).toLocaleString('zh-CN',{hour12:false})}</div>}
-      <Button variant="default" size="xs" loading={retrying} onClick={()=>{
+      <Button variant="default" size="xs" loading={retrying} disabled={job.cleanup_active||Boolean(retryNotice)} onClick={()=>{
         setRetrying(true);setCleanupError('');
-        void window.desktop.retryIosCleanup(job.udid).catch(error=>setCleanupError(error instanceof Error?error.message:String(error))).finally(()=>setRetrying(false));
+        void window.desktop.retryIosCleanup(job.udid,job.id,job.cleanup_attempts??0).then(({state})=>{
+          setRetryNotice({running:'已在收尾，等待核实结果。',released:'手机和网络已释放。',
+            updated:'收尾状态已更新，正在读取最新结果。',queued:'已请求重新核实。'}[state]);
+        }).catch(error=>setCleanupError((error instanceof Error?error.message:String(error))
+          .replace(/^Error invoking remote method 'ios-devices:retry-cleanup': (?:Error: )?/,''))).finally(()=>setRetrying(false));
       }}>重新核实并收尾</Button>
+      {retryNotice&&!job.cleanup_active&&<div role="status">{retryNotice}</div>}
       {cleanupError&&<p role="alert">{cleanupError}</p>}
     </>}
     <ol className="ios-task-phases">{visiblePhases.map(([id, name]) => {
@@ -191,7 +206,7 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
           <div className="ios-device-connection"><span>USB 已连接</span> · {device.osVersion ? `iOS ${device.osVersion}` : '系统版本未读出'}</div>
           {device.connection && <p className="ios-transport-status" data-ready={device.connection.state === 'ready'} role="status">{device.connection.detail}</p>}
           <div className="ios-device-id"><span>UDID</span> <code>{device.udid}</code></div>
-          {result?.task && <DeviceTask task={result.task} />}
+          {result?.task && <DeviceTask key={result.task.job.id} task={result.task} />}
           {result?.error && <p role="alert" className="ios-inspection-error">任务读取失败 · {result.error}</p>}
         </li>;
       })}

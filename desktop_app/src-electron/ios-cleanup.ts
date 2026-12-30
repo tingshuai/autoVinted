@@ -19,7 +19,7 @@ export function cleanupDatabase(db:Pool,claim:CleanupClaim):Pool {
   }} as unknown as Pool;
 }
 
-export async function claimCleanup(db:Pool,id:string,udid:string,device:string,instance:string,force=false):Promise<CleanupClaim|null> {
+export async function claimCleanup(db:Pool,id:string,udid:string,device:string,instance:string,force=false,expectedAttempt?:number):Promise<CleanupClaim|null> {
   const token=randomUUID(),client=await db.connect();
   try {
     await client.query('BEGIN');await client.query('SELECT pg_advisory_xact_lock(631292702)');
@@ -33,10 +33,10 @@ export async function claimCleanup(db:Pool,id:string,udid:string,device:string,i
       WHERE j.id=$1 AND lower(j.udid)=lower($3) AND j.status<>'running' AND j.network_state<>'released'
       AND (j.retain_until IS NULL OR j.retain_until<=now())
       AND (j.cleanup_token IS NULL OR j.cleanup_lease_until<=now())
-      AND ($6 OR (COALESCE(j.cleanup_state,'')<>'needs_attention' AND (j.cleanup_next_retry_at IS NULL OR j.cleanup_next_retry_at<=now())))
+      AND (($6 AND ($7::int IS NULL OR j.cleanup_attempts=$7)) OR (COALESCE(j.cleanup_state,'')<>'needs_attention' AND (j.cleanup_next_retry_at IS NULL OR j.cleanup_next_retry_at<=now())))
       AND NOT EXISTS(SELECT 1 FROM desktop_ios_jobs active WHERE active.id<>j.id AND lower(active.udid)=lower(j.udid)
         AND (active.status='running' OR active.network_state<>'released')) RETURNING j.id,j.udid,j.pair_key`,
-      [id,token,udid,device,instance,force]);
+      [id,token,udid,device,instance,force,expectedAttempt??null]);
     await client.query('COMMIT');return row?{id:row.id,udid:row.udid,pairKey:row.pair_key,token}:null;
   }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
 }

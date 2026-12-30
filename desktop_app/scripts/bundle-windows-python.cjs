@@ -26,6 +26,9 @@ exports.default = async ({ electronPlatformName, arch, appOutDir }) => {
   await fs.cp(path.join(source, 'appium-home'), path.join(tools, 'appium-home'), { recursive: true, dereference: true });
   await fs.cp(path.join(source, 'node_modules'), path.join(tools, 'node_modules'), { recursive: true, dereference: true });
   await fs.copyFile(node, path.join(tools, 'node.exe'));
+  await require('./packaged-xcuitest.cjs').makeDriverPortable(tools);
+  execFileSync(path.join(tools, 'node.exe'), [path.join(__dirname, 'packaged-xcuitest.cjs'), tools],
+    { windowsHide: true, env: { ...process.env, APPIUM_HOME: path.join(tools, 'appium-home') } });
   const legacy = process.env.AUTOVINTED_GO_IOS || 'D:\\CodexData\\CodexDownloads\\go-ios-1.3.2\\bin\\ios.exe';
   await fs.copyFile(legacy, path.join(tools, 'ios.exe'));
   await fs.copyFile(path.join(__dirname, 'go-ios.LICENSE'), path.join(tools, 'go-ios.LICENSE'));

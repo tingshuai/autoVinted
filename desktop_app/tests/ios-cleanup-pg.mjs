@@ -18,7 +18,9 @@ try{
   await assert.rejects(finishCleanup(scoped,old.id,true,'missing evidence'),/清理证据/);
   await finishCleanup(scoped,old.id,false,'fixture failure');
   assert.equal(await claimCleanup(db,old.id,old.udid,'test-d','test-instance-d'),null,'Backoff persists');
-  const second=await claimCleanup(db,old.id,old.udid,'test-d','test-instance-d',true);
+  assert.equal(await claimCleanup(db,old.id,old.udid,'test-d','test-instance-d',true,old.cleanup_attempts),null,
+    'A click on the previous attempt cannot bypass the new backoff');
+  const second=await claimCleanup(db,old.id,old.udid,'test-d','test-instance-d',true,old.cleanup_attempts+1);
   assert.ok(second&&second.token!==first.token);
   await assert.rejects(renewCleanup(scoped),/清理权限/);
   const current=cleanupDatabase(db,second);
