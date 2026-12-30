@@ -11,7 +11,7 @@ function fixture(){
   const source={...job,country_code:'GB',account_id:42,pair_key:job.pairKey,status:'running',network_state:'held',
     recorder_runs:{'task-three':banRun,appeal:runId},evidence:{mail_strictly_verified:true,mail_digit_length:6,
       account_ban:{runId:banRun,stepId:banStep,inputStepId:randomUUID(),accountId:42,udid:job.udid}}};
-  const row={email:'fixture@example.invalid',registration_route:'ios',ios_device_udid:null,fields:{
+  const row={email:'fixture@example.invalid',registration_route:'ios',ios_device_udid:null,registration_task_id:job.id,fields:{
     registration_confirmed:{value:'true'},registration_submitted_at:{value:'2026-12-30T00:00:00Z'},
     shop_name:{value:'fixture-shop'},shop_status:{value:'已封禁'},registration_remark:{value:'original history'}}};
   const base={decision_key:decisionKey,notice_digest:noticeDigest,body_digest:hash(body),current_account_continuity:true};
@@ -24,6 +24,8 @@ function fixture(){
   const recorder={request:async(_method,path)=>path.startsWith('/runs/')?run:steps};
   let writes=0;
   const db={query:async(sql,values=[])=>{
+    if(sql.startsWith('SELECT registration_task_id'))return {rows:[{registration_task_id:row.registration_task_id}]};
+    if(sql.startsWith('SELECT 1 FROM desktop_registration_tasks'))return {rows:[{}],rowCount:1};
     if(sql.includes('SELECT id,country_code'))return {rows:source.status==='running'?[structuredClone(source)]:[]};
     if(sql.includes('SELECT email,fields'))return {rows:[structuredClone(row)]};
     if(sql.includes('UPDATE email_accounts')){writes++;Object.assign(row.fields,JSON.parse(values[2]));if(values[3])row.ios_device_udid=values[3];}
@@ -91,7 +93,8 @@ function preEmailFixture(resume){
     evidence_json:{account_ban_visible:true,notice:'Your account is blocked',email_completion_confirmed:false}};
   const current={id:job.id,country_code:'GB',account_id:42,udid:job.udid,pair_key:job.pairKey,status:'running',network_state:'held',
     recorder_runs:{[resume?'email-verification':'task-three']:runId},evidence:resume?{original_job_id:job.originalJobId}:{}};
-  const row={registration_route:'ios',registration_network_pair_key:job.pairKey,ios_device_udid:null,email:'fixture@example.invalid',fields:{
+  const row={registration_route:'ios',registration_network_pair_key:job.pairKey,ios_device_udid:null,email:'fixture@example.invalid',
+    registration_task_id:resume?job.originalJobId:job.id,fields:{
     registration_confirmed:{value:'true'},registration_submitted_at:{value:'2026-12-30T00:00:00Z'},shop_name:{value:'selected-shop'},
     shop_status:{value:'待验证邮箱'},registration_remark:{value:'original history'}}};
   const original={...current,id:job.originalJobId,recorder_runs:{'task-three':acceptedRun}};
@@ -102,6 +105,8 @@ function preEmailFixture(resume){
   if(resume)runs.set(acceptedRun,{id:acceptedRun,status:'blocked',device_id:hash(job.udid).slice(0,24),labels_json:['cycle:'+job.originalJobId]});
   const control={intervening:false,writes:0};
   const db={query:async(sql,values=[])=>{
+    if(sql.startsWith('SELECT registration_task_id'))return {rows:[{registration_task_id:row.registration_task_id}]};
+    if(sql.startsWith('SELECT 1 FROM desktop_registration_tasks'))return {rows:[{}],rowCount:1};
     if(sql.includes("AND status<>'running'"))return {rows:[structuredClone(original)]};
     if(sql.startsWith('SELECT 1 FROM desktop_ios_jobs'))return {rows:control.intervening?[{}]:[],rowCount:control.intervening?1:0};
     if(sql.startsWith('SELECT id,country_code'))return {rows:[structuredClone(current)]};

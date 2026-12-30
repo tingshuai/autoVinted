@@ -10,7 +10,7 @@ function fixture(){
   const job={id:randomUUID(),country:'GB',accountId:42,udid:'a'.repeat(40),pairKey:'original-pair'};
   const owner=structuredClone(job),runId=randomUUID(),stepId=randomUUID();
   const live={status:'running',network_state:'held',evidence:{},recorder_runs:{'task-three':runId}};
-  const account={enabled:true,registration_route:'ios',ios_device_udid:null,fields:{
+  const account={enabled:true,registration_route:'ios',ios_device_udid:null,registration_task_id:job.id,fields:{
     shop_status:{value:'待验证邮箱'},registration_confirmed:{value:'true'},
     registration_submitted_at:{value:'2026-12-30T10:00:00Z'},shop_name:{value:'synthetic-shop'},
     shop_password:{value:'synthetic-store-password'},registration_remark:{value:'original history'}}};
@@ -22,6 +22,7 @@ function fixture(){
   const matches=values=>String(values[0])===owner.id&&values[1]===owner.country&&Number(values[2])===owner.accountId
     &&String(values[3]).toLowerCase()===owner.udid.toLowerCase()&&values[4]===owner.pairKey;
   const db={async query(sql,values=[]){
+    if(sql.startsWith('SELECT 1 FROM desktop_registration_tasks'))return {rows:[{}],rowCount:1};
     if(sql.startsWith('SELECT ')&&sql.includes('FROM desktop_ios_jobs'))return {rows:matches(values)?[structuredClone(live)]:[],rowCount:matches(values)?1:0};
     if(sql.startsWith('SELECT ')&&sql.includes('FROM email_accounts')){
       const exists=values[0]===owner.country&&Number(values[1])===owner.accountId
