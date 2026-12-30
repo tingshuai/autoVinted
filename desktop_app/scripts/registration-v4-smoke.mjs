@@ -26,6 +26,23 @@ try {
     return next;
   };
   let scenario = 'ban', submittedPassword, posts = 0, consentPosts = 0, activations = 0, midInputVerified = false;
+  let currentStep, contextReplacements = 0;
+  const evaluate = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    if (scenario === 'post-submit-document-replaced' && currentStep === '识别提交后的页面状态'
+        && !contextReplacements && /document\.documentElement/.test(String(fn))) {
+      const pending = evaluate(() => new Promise(() => {})).then(() => null, error => error);
+      await evaluate(() => document.readyState);
+      // Navigate by GET to the verification document; never reload a POST URL.
+      await page.goto('https://www.vinted.co.uk/users/verification/email', { waitUntil: 'commit' });
+      const error = await pending;
+      assert.match(error?.message ?? '', /Execution context was destroyed|Cannot find context with specified id/);
+      contextReplacements++;
+      console.log('EVIDENCE ' + JSON.stringify({ scenario, actualPostSubmitDocumentReplacement: true, error: error.message, registrationSubmissions: posts }));
+      throw error;
+    }
+    return evaluate(fn, arg);
+  };
   let settingsEmailVerified = false;
   let externalRequests = 0;
   await page.context().route(/^https?:\/\//, route => {
@@ -95,7 +112,7 @@ try {
     await route.fulfill({ contentType: 'text/html', body: `<html lang="en"><head><title>Vinted</title></head><body>${style}${html}</body></html>` });
   });
   let settingsVerificationCalls=0;
-  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'block-direct', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent','styled-checkbox','checkbox-consent','navigation-pending-load'];
+  const scenarios=process.env.VINTED_REGISTRATION_SCENARIO?.split(',') ?? ['ban','ban-challenge', 'phone', 'email-pending', 'block-direct', 'home', 'reject', 'home-email', 'challenge-home','skeleton-home-email','late-consent','mid-input-consent','styled-checkbox','checkbox-consent','navigation-pending-load','post-submit-document-replaced'];
   for (scenario of scenarios) {
     submittedPassword = undefined;
     settingsEmailVerified=false;
@@ -129,6 +146,7 @@ try {
         })();
       } : undefined,
     }, async (name, operation) => {
+      currentStep = name;
       if (process.env.VINTED_FIXTURE_TRACE) console.log('STEP', scenario, name);
       if (['styled-checkbox','checkbox-consent'].includes(scenario) && name === '提交注册表单') {
         assert.equal(await page.locator('#newsletter').isChecked(), true);
@@ -219,7 +237,10 @@ try {
   assert.equal(unverified.status, '待验证邮箱', 'An avatar must not mark an unverified account normal');
   assert.match(unverified.remark, /邮箱验证/);
   assert.equal(posts, scenarios.length, 'Recovery must not resubmit registration');
+  assert.equal(contextReplacements, scenarios.includes('post-submit-document-replaced') ? 1 : 0);
   assert.equal(activations, 0, 'Provider collection never activates balance');
   assert.equal(externalRequests, 0, 'No external mailbox or other service was contacted');
+  console.log('EVIDENCE ' + JSON.stringify({ scenarios, registrationSubmissions: posts, postSubmitDocumentReplacements: contextReplacements,
+    recoveryAdditionalSubmissions: 0, balanceActivations: activations, externalRequests }));
   console.log('PASS random-password acceptance persistence, pending email without Outlook, phone state and wallet collection');
 } finally { await app.close(); }

@@ -14,9 +14,9 @@ AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windo
 
 | 文件名 | 平台 | 字节数 |
 | --- | --- | ---: |
-| `AutoVinted-bit-Setup.exe` | Windows x64 | 154905530 |
+| `AutoVinted-bit-Setup.exe` | Windows x64 | 326006399 |
 
-当前正式发布的 AutoVinted-bit v0.1.5 使用 `D:/CodexData/CodexDownloads/autovinted-release-0.1.5-unsigned/staged2/downloads/AutoVinted-bit-Setup.exe`。该文件的 SHA-256 为 `BF8BBF1091C2C3B6B6D7E11D649E22008AC2D89E05D7202EEE64EAEC9B279589`。
+当前正式发布的 AutoVinted-bit v0.1.10 使用 `D:/CodexData/CodexDownloads/autovinted-release-0.1.10-20261230/stage/downloads/AutoVinted-bit-Setup.exe`。该文件的 SHA-256 为 `4ab065f53312b32246823222625f000c1190c4d2341cd3a99fff94af128bb84c`。完整发布及实装证据见 [v0.1.10 发布记录](../docs/desktop/release-0.1.10.md)。
 
 更换安装包时，保持上述下载地址不变。在新发布目录中放入新版安装包，命名为 `downloads/AutoVinted-bit-Setup.exe`，核对 SHA-256 后切换 `current`。同时更新 `index.html` 中两处版本和大小，安装指南中的文件名保持固定。切换后从公开地址实测文件大小、哈希及分段下载。下载响应配置 `Cache-Control: no-store`，避免固定地址被浏览器或中间缓存留存旧版。若改用独立下载服务，也应保持一个稳定的 HTTPS 下载地址并设置相同的缓存策略。
 
@@ -34,5 +34,5 @@ AutoVinted 是产品系列名。当前下载的 `AutoVinted-bit` 适用于 Windo
 - 免费 Let's Encrypt IP 证书存放在 `/etc/letsencrypt/live/43.139.54.101/`。`autovinted-certbot-renew.timer` 每日两次调用 `/opt/certbot/bin/certbot renew`，证书更新后的 deploy hook 重载 Nginx。可用同一路径的 `certbot renew --dry-run` 验证续期。
 - TLS `/api/v1/` 反向代理到本机 `127.0.0.1:17875`，传递真实客户端 IP、`X-Forwarded-Proto: https`，限制请求体 16 MiB，响应禁用缓存。
 - 2026-12-26 部署前已备份 Nginx 配置为同目录的 `.autovinted-pre-stream-20261226`、`.pre-proxy-20261226` 和 `.pre-api-20261226` 文件；当前站点配置变更也在服务器上另存备份。
-- 2026-12-28 已切换到发布目录 `/var/www/autovinted/releases/20261228-v0.1.5-bf8bbf1091c2`。公网固定地址和版本化更新文件均为 154905530 字节，SHA-256 均为 `BF8BBF1091C2C3B6B6D7E11D649E22008AC2D89E05D7202EEE64EAEC9B279589`。旧安装包在原发布目录保留。
+- 2026-12-30（北京时间）已切换到发布目录 `/var/www/autovinted/releases/20261230-v0.1.10-4ab065f53312`。公网固定地址和版本化更新文件均为 326006399 字节，SHA-256 均为 `4ab065f53312b32246823222625f000c1190c4d2341cd3a99fff94af128bb84c`。原 v0.1.6 发布目录和 v0.1.5、v0.1.6 版本化更新文件保留。
 - 后续更新时新建独立发布目录，先传输并核对全部文件，再切换 `current` 链接，执行 `nginx -t` 和重载，最后从公开地址验收。

@@ -42,6 +42,8 @@ stages = [
     ('build', ['npm.cmd', 'run', 'build'], 120),
     ('unit', ['node.exe', '--test', 'tests/*.test.mjs'], 120),
     ('entry', ['node.exe', 'scripts/registration-entry-smoke.mjs'], 90),
+    ('navigation', ['node.exe', 'scripts/registration-navigation-smoke.mjs'], 120),
+    ('navigation-live', ['node.exe', 'scripts/registration-navigation-live.mjs', '--row=190'], 300),
     ('entry-live', ['node.exe', 'scripts/registration-entry-smoke.mjs', '--live'], 90),
     ('long-load', ['node.exe', 'scripts/page-wait-remediation-smoke.mjs'], 120),
     ('long-load-receipt', ['node.exe', 'scripts/page-wait-remediation-smoke.mjs', '--case=7'], 60),
@@ -53,7 +55,7 @@ stages = [
     ('runtime', ['node.exe', 'scripts/page-wait-production-check.mjs'], 30),
 ]
 selected = set(args.only.split(',')) if args.only else None
-fixture_only = not (selected and 'entry-live' in selected)
+fixture_only = not (selected and selected.intersection({'entry-live', 'navigation-live'}))
 results = []
 try:
     with LocalRecorder('Desktop page wait remediation acceptance', project='Vinted BitBrowser Desktop',
@@ -61,7 +63,7 @@ try:
         labels=['isolated-fixtures' if fixture_only else 'live-entry-only', 'no-production-registration']) as run:
         run.update_context(metadata={'root': str(ROOT), 'evidence_directory': str(out), 'fixture_only': fixture_only})
         for name, command, timeout in stages:
-            if selected is None and name in {'entry-live', 'long-load-receipt', 'deliver', 'runtime'}:
+            if selected is None and name in {'entry-live', 'navigation-live', 'long-load-receipt', 'deliver', 'runtime'}:
                 continue
             if selected is not None and name not in selected:
                 continue

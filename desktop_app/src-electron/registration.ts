@@ -132,7 +132,11 @@ export function registerEmail(page: Page, options: RegistrationOptions, step: Re
     await options.onSubmissionResponse?.(value);
   } };
   return withVintedPrivacy(page, options.platformUrl, step, 'registration', () => runRegistration(page, observedOptions, step, save, load))
-    .then(result => classifyRegistrationRejection(result, response, verifyVintedPage(page.url(), options.platformUrl).pathname))
+    // A failed main-document request can leave Chromium on chrome-error://.
+    // Keep the recorded network failure; an error document cannot establish
+    // the registration-page evidence required for rejected-submit cleanup.
+    .then(result => classifyRegistrationRejection(result, response,
+      page.url().startsWith('chrome-error:') ? '' : verifyVintedPage(page.url(), options.platformUrl).pathname))
     .finally(() => load.dispose());
 }
 
@@ -327,22 +331,29 @@ async function runRegistration(
     });
   }
   async function navigate(target: Locator, reached: () => boolean) {
-    for (;;) {
-      await load.check();
-      if (reached()) return;
+    // Only entry/email-choice navigation belongs in this retry loop. A page
+    // replacement can invalidate any pre-click observation, not just the
+    // click itself. Recheck the destination before every navigation attempt;
+    // never replay the form-fill or single-submit stages here.
+    return waitForVintedContent(load, async () => {
+      const path = location();
+      if (reached()) return true;
+      if (!/^\/(?:catalog(?:\/.*)?)?$/.test(path) && !paths.choice.test(path) && !paths.form.test(path)) {
+        throw new Error(`注册页面跳转到非预期路径：${path}`);
+      }
       await consent();
       if (await securityChallenge()) throw new Error('注册前页面要求安全验证，停止导航');
+      if (reached()) return true;
       try {
         await clickRegistrationControl(target, { timeout: 2000 });
-        return;
+        return true;
       } catch (error) {
         if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
         // Consent can appear between the actionability trial and real click.
         // Retry navigation only; registration submission is never repeated here.
-        if (reached()) return;
-        await pause();
+        if (reached()) return true;
       }
-    }
+    });
   }
   const waitForRoute = (reached: () => boolean) => waitForVintedContent(load, async () => {
     const path = location();
