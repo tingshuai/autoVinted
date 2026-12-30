@@ -4,7 +4,7 @@ import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 import { inspectAccountSession } from './login.js';
 import { scenarioScreenshot } from './registration-evidence.js';
 import { clickRegistrationControl, enterRegistrationText, pauseBeforeRegistrationClick } from './human-input.js';
-import { EmailVerificationBlockedError, emailVerificationSessionBlocked, resolveVisibleSlider, throwIfSessionBlocked } from './slider-challenge.js';
+import { EmailVerificationBlockedError, emailVerificationBlockError, resolveVisibleSlider, throwIfSessionBlocked } from './slider-challenge.js';
 import { pollVintedCodeMail } from './vinted-mail.js';
 import { vintedPageLoad, waitForVintedPage } from './vinted-page-wait.js';
 export function authenticatorCode(secret, now = Date.now()) {
@@ -328,10 +328,11 @@ export async function continueBoundEmailVerification(page, previous, options, st
     catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         let result;
-        if (error instanceof EmailVerificationBlockedError || await emailVerificationSessionBlocked(page)) {
+        const blocked = error instanceof EmailVerificationBlockedError ? error : await emailVerificationBlockError(page);
+        if (blocked) {
             const capture = await scenarioScreenshot(page, { email: options.email, action: 'email-verification-session-blocked' }, 'email-verification-session-blocked');
             result = { status: '验证邮箱失败', registrationConfirmed: true,
-                remark: `${new EmailVerificationBlockedError().message}${capture.screenshot ? `；现场 ${capture.screenshot}` : ''}` };
+                remark: `${blocked.message}${capture.screenshot ? `；现场 ${capture.screenshot}` : ''}` };
         }
         else if (current.origin === new URL(options.platformUrl).origin
             && (new URL(page.url()).pathname.startsWith('/main/banned')

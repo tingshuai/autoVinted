@@ -12,11 +12,12 @@ const directory = process.env.VINTED_BLOCKED_EVIDENCE_DIR ?? 'D:/CodexData/Codex
 await mkdir(directory, { recursive: true });
 process.env.VINTED_SCENARIO_SCREENSHOT_DIR = path.join(directory, 'simulated-scenarios');
 const site = 'https://www.vinted.co.uk/';
-const blocked = '<h1>Your session has been blocked</h1><p>We have temporarily blocked your access.</p>';
 const document = body => `<html lang="en"><title>Vinted</title><body style="font:16px sans-serif">${body}</body></html>`;
 const form = '<form method="POST" action="/submit"><input name="login"><input name="email" type="email"><input name="password" type="password"><label for="terms"><input id="terms" type="checkbox">Terms</label><button type="submit">Continue</button></form>';
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 async function exercise(name, kind) {
+  const detail = `We have temporarily blocked your access (fixture ${kind}).`;
+  const blocked = `<h1>Your session has been blocked</h1><p>${detail}</p><p>You can try:</p><p>ID: fixture-reference</p>`;
   const context = await browser.newContext({ serviceWorkers: 'block' });
   const page = await context.newPage();
   const steps = [], saves = [];
@@ -91,6 +92,10 @@ async function exercise(name, kind) {
       assert.equal(posts, kind === 'pre-submit' ? 0 : 1);
       assert.equal(saves.length, kind === 'pre-submit' ? 0 : 1);
       assert.equal(settings, 0, 'Stop at the block without navigating to protected settings');
+    }
+    if (result.remark) {
+      assert.ok(registrationFieldPatch(result).registration_remark.value.includes(`平台说明：${detail}`));
+      assert.doesNotMatch(result.remark, /You can try|fixture-reference/);
     }
     assert.equal(externalRequests, 0);
     const evidence = { name, fixtureOnly: true, status: 'passed', durationMs: Date.now() - started,

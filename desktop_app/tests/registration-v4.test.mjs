@@ -4,6 +4,15 @@ import { generateRegistrationPassword } from '../dist-electron/registration-cred
 import { boundLoginPassword, registrationFieldPatch, recoverAcceptedRegistration, preserveAppealUntilReinstated, registrationFormRejection, formatRemarkEntry } from '../dist-electron/registration-result.js';
 import { paymentProviderFromDisclosure } from '../dist-electron/wallet-provider.js';
 import { sendRendererEvent, sendWorkerReply } from '../dist-electron/runtime-safety.js';
+import { withSessionBlockedDetail } from '../dist-electron/session-blocked.js';
+
+test('a blocked page without an explanation keeps the original remark', () => {
+  const summary = '站点已阻断当前会话';
+  const title = 'Your session has been blocked';
+  for (const message of [undefined, title, `${title}.\n\nYou can try:\nContact support`, `${title}\nID: fixture-reference`]) {
+    assert.equal(withSessionBlockedDetail(summary, message), summary);
+  }
+});
 
 test('independent store passwords meet current form length and pattern rules', () => {
   const passwords = Array.from({ length: 50 }, () => generateRegistrationPassword({ minLength: 12, maxLength: 20, pattern: '(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{12,20}' }));

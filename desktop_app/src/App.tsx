@@ -25,6 +25,8 @@ import { DatePickerInput } from '@mantine/dates';
 
 type Row = {
   row: number | string;
+  route?: 'bit' | 'ios';
+  runId?: string;
   fields: Record<string, string | null>;
   refreshUrl: string;
   status: string;
@@ -216,6 +218,7 @@ const paymentMethodFor = (item: MailAccount) => item.fields?.payment_method?.val
 const shopStatusFor = (item: MailAccount) => item.fields?.shop_status?.value?.trim() || '未注册';
 const taskActionLabels: Record<string, string> = {
   launch: '启动账号', prepare: '准备窗口', open: '打开窗口', registration: '邮箱注册', appeal: '申诉',
+  'ios-launch':'iOS 启动',
   'ios-email-verification':'继续邮箱验证',
 };
 const copyableMailFields = new Set([
@@ -575,7 +578,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   networkAvailability: NetworkAvailability;
   networkReadState: 'loading' | 'ready' | 'error';
 }) {
-  const [rows, setRows] = useState<Row[]>([]);
+  const [taskRows, setRows] = useState<Row[]>([]);
   const [queue, setQueue] = useState('idle');
   const [workbench, setWorkbench] = useState<{status:'idle'|'running'|'stopping';pending:string[]}>({status:'idle',pending:[]});
   const [checkedAccounts, setCheckedAccounts] = useState<string[]>([]);
@@ -585,7 +588,19 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
   const [clearingQueue,setClearingQueue] = useState(false);
   const [pendingActions, setPendingActions] = useState<Record<number,string>>({});
   const [accountTasks,setAccountTasks] = useState<Record<string,{runId:string;action:string}>>({});
-  const rowActions:Record<string,string>={...pendingActions,...Object.fromEntries(Object.entries(accountTasks).map(([row,task])=>[row,task.action]))};
+  const rowActions:Record<string,string>={...pendingActions,
+    ...Object.fromEntries(taskRows.filter(row=>row.route==='ios' && row.status==='执行中').map(row=>[row.row,'ios-launch'])),
+    ...Object.fromEntries(Object.entries(accountTasks).map(([row,task])=>[row,task.action]))};
+  const rows = useMemo(() => {
+    const pending = new Set(workbench.pending);
+    const byId = new Map(taskRows.map(row => [String(row.row), row]));
+    const waiting = workbench.pending.map((id): Row => {
+      const task = byId.get(id);
+      if (task && (task.route==='ios' && task.status==='执行中' || accountTasks[id]?.action==='launch')) return task;
+      return {row:id,fields:task?.fields??{},refreshUrl:task?.refreshUrl??'',status:'待执行',launchAccount:true};
+    });
+    return [...taskRows.filter(row => !pending.has(String(row.row))), ...waiting];
+  }, [taskRows, workbench.pending, accountTasks]);
   async function runRowAction(id: number, action: string, operation: () => Promise<unknown>, _background = false) {
     setPendingActions(current => ({...current,[id]:action}));
     try { await operation(); }
@@ -698,18 +713,23 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
           else if(next[String(event.row)]?.runId===event.runId)delete next[String(event.row)];
           return next;
         });
-        if (event.active && event.action === 'launch') setRows(current=>current.map(row=>
-          String(row.row) === String(event.row) && row.status === '待执行'
-            ? {...row,status:'执行中'} : row));
+        if (event.active && event.action === 'launch') setRows(current=>{
+          const prior=current.find(row=>String(row.row)===String(event.row));
+          if(prior && prior.runId===event.runId)return current;
+          const row:Row={row:event.row,runId:event.runId,route:'bit',status:'执行中',fields:prior?.fields??{},refreshUrl:prior?.refreshUrl??''};
+          return prior?current.map(item=>item===prior?row:item):[...current,row];
+        });
       }
       if (event.type === 'account') setRows(current => {
         const update: Partial<Row> & Pick<Row, 'row'> = event.account;
-        const row = current.find(item => String(item.row) === String(update.row));
-        const merged: Row = { ...row, ...update,
+        const previous = current.find(item => String(item.row) === String(update.row));
+        const route = update.route ?? 'bit';
+        const row = previous && (previous.route ?? 'bit')===route ? previous : undefined;
+        const merged: Row = { ...row, ...update, route, runId:event.runId??row?.runId,
           fields: update.fields ?? row?.fields ?? {}, refreshUrl: update.refreshUrl ?? row?.refreshUrl ?? '',
           status: update.status ?? row?.status ?? '待处理',
           detail: update.status === undefined ? row?.detail : update.detail };
-        return row ? current.map(item => item === row ? merged : item) : [...current, merged];
+        return previous ? current.map(item => item === previous ? merged : item) : [...current, merged];
       });
       if (['window-binding-complete', 'registration-saved', 'appeal-saved', 'network-pairs-saved', 'ios-account-updated'].includes(event.type)) {
         const reload = ++latestAccountReload;
@@ -726,13 +746,6 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
       if (event.type === 'queue') setQueue(event.status);
       if (event.type === 'workbench-queue') {
         setWorkbench({status:event.status,pending:event.pending});
-        setRows(current=>{
-          const pending=new Set<string>(event.pending);
-          const ordered:Row[]=event.pending.map((id:string)=>({...(current.find(row=>String(row.row)===id) ?? {row:id,fields:{},refreshUrl:''}),
-            status:'待执行',detail:undefined,launchAccount:true,
-            recordingStatus:undefined,recordingDetail:undefined,cleanupStatus:undefined,cleanupDetail:undefined}));
-          return [...current.filter(row=>row.status!=='待执行' && !pending.has(String(row.row))),...ordered];
-        });
       }
       if (event.type === 'window-closed') setNotice(`窗口 ${event.windowId} 已关闭；PID 状态已复核。`);
       if (event.type === 'code-ready') setNotice(`第 ${event.row} 行收到当前邮箱匹配验证码；已关联窗口 ${event.windowId}。`);
@@ -1169,7 +1182,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
           <Metric label="账号总数" value={rows.length} tone="green" />
           <Metric label="等待处理" value={(totals['待处理'] ?? 0)+(totals['待执行'] ?? 0)} />
           <Metric label="执行中" value={rows.filter(x => rowActions[x.row] && x.status!=='待执行').length} />
-          <Metric label="成功 / 暂停" value={rows.filter(row=>!rowActions[row.row] && ['注册成功，未封禁','待验证邮箱','待验证手机号','待验证身份ID','已申诉','已封禁','待复核'].includes(row.status)).length} />
+          <Metric label="成功 / 暂停" value={rows.filter(row=>!rowActions[row.row] && ['已完成','注册成功，未封禁','待验证邮箱','待验证手机号','待验证身份ID','已申诉','已封禁','待复核'].includes(row.status)).length} />
           <Metric label="失败" value={(totals['失败'] ?? 0) + (totals['session blocked'] ?? 0)} tone="red" />
         </SimpleGrid>
 
@@ -1185,16 +1198,16 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
                 <Table.Td className="row-num">{row.row}</Table.Td>
                 <Table.Td><button type="button" className="task-account-id" aria-label={`查看邮箱账号 ID ${row.row}`}
                   onClick={() => showEmailAccount(row.row)}>{row.row}</button></Table.Td>
-                <Table.Td>比特浏览器</Table.Td>
+                <Table.Td>{row.route==='ios'?'iOS':row.status==='待执行'?'—':'比特浏览器'}</Table.Td>
                 <Table.Td>{rowActions[row.row] ? taskActionLabels[rowActions[row.row]] ?? '执行中' : '—'}</Table.Td>
                 <Table.Td><Badge className="task-status-badge" variant="light" color={['失败', 'session blocked'].includes(row.status) ? 'red' : ['等待人工指示', '待复核'].includes(row.status) ? 'yellow' : row.status.includes('已') ? 'green' : 'gray'}>{row.status}</Badge></Table.Td>
                 <Table.Td>{row.windowId ? <><Text fw={600}>#{row.windowSeq || '—'}</Text><Text size="sm" c="dimmed">{row.windowId}</Text></> : '—'}</Table.Td>
                 <Table.Td className="detail"><TaskDetails row={row} /></Table.Td>
                 <Table.Td>
-                  {row.status === '失败' && retryableIds.has(String(row.row)) && <Button variant="subtle" size="sm" onClick={() => void retryTask(row)}>重试</Button>}
+                  {row.route !== 'ios' && row.status === '失败' && retryableIds.has(String(row.row)) && <Button variant="subtle" size="sm" onClick={() => void retryTask(row)}>重试</Button>}
                   {row.windowId && row.cleanupStatus !== 'closed' && <Button variant="subtle" size="sm" onClick={() => void window.desktop.closeWindow(row.windowId!,country)}>关闭</Button>}
                 </Table.Td>
-              </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={8} className="empty">从「比特启动」或邮箱账号启动任务。</Table.Td></Table.Tr>}</Table.Tbody>
+              </Table.Tr>)}{!rows.length && <Table.Tr><Table.Td colSpan={8} className="empty">从「比特启动」「iOS 启动」或邮箱账号启动任务。</Table.Td></Table.Tr>}</Table.Tbody>
             </Table>
           </ScrollArea>
         </Paper>

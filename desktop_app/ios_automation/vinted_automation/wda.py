@@ -28,16 +28,20 @@ class WDAClient:
             self.device_route=resolve_device_route(product_type,platform_version)
         self.appium_wda_url = appium_wda_url or "http://127.0.0.1:8100"
 
-    def request(self, method: str, path: str, payload: dict | None = None):
+    def request(self, method: str, path: str, payload: dict | None = None, *, timeout: float | None = None):
         if self.appium_mode:
             method, path, payload = self._translate_appium_request(method, path, payload)
         body = None if payload is None else json.dumps(payload).encode()
         req = Request(self.base_url + path, data=body,
                       headers={"Content-Type": "application/json"}, method=method)
         try:
-            with urlopen(req, timeout=self.timeout) as response:
+            with urlopen(req, timeout=self.timeout if timeout is None else timeout) as response:
                 result = json.loads(response.read())
         except (HTTPError, URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+            if timeout is not None and isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise WDAError(f"WDA {method} {path}: 客户端等待驱动响应超过 {timeout:g} 秒") from exc
+            if timeout is not None and isinstance(exc, HTTPError):
+                raise WDAError(f"WDA {method} {path}: 驱动返回 HTTP {exc.code}") from exc
             raise WDAError(f"WDA {method} {path} failed: {type(exc).__name__}") from exc
         value = result.get("value") if isinstance(result, dict) else None
         if isinstance(value, dict) and value.get("error"):
@@ -103,6 +107,27 @@ class WDAClient:
             raise WDAError("WebDriverAgent is not ready")
         return value
 
+    def _foreground_app_store(self, bundle_id: str):
+        # Use the WDA endpoint forwarded by this phone's lease. On iOS 18.5
+        # a forced XCTest launch can leave App Store stuck in scene creation.
+        device = WDAClient(self.appium_wda_url, timeout=self.timeout)
+        if device.request("GET", "/wda/locked").get("value") is not False:
+            raise WDAError("无法确认手机已解锁，无法打开 App Store")
+
+        def foreground(timeout):
+            info = device.request("GET", "/wda/activeAppInfo", timeout=timeout).get("value") or {}
+            return info.get("bundleId")
+
+        if foreground(self.timeout) == bundle_id:
+            return
+        device.request("POST", "/wda/apps/launchUnattached", {"bundleId": bundle_id})
+        deadline = time.monotonic() + 30
+        while (remaining := deadline - time.monotonic()) > 0:
+            if foreground(min(self.timeout, remaining)) == bundle_id:
+                return
+            time.sleep(0.3)
+        raise WDAError("已请求打开 App Store，30 秒内未确认它在前台")
+
     def create_session(self, *, bundle_id: str, device_name: str = "iPhone 11",
                        udid: str | None = None, preserve_app: bool = False):
         caps = {
@@ -118,10 +143,17 @@ class WDAClient:
         }
         if udid:
             caps["udid"] = udid
+        timeout = None
+        if self.appium_mode and bundle_id == "com.apple.AppStore" and self.device_route:
+            attach_timeout = self.device_route.app_store_attach_timeout_seconds
+            if attach_timeout is not None:
+                self._foreground_app_store(bundle_id)
+                caps["forceAppLaunch"] = False
+                timeout = max(self.timeout, attach_timeout)
         result = self.request("POST", "/session", {
             "capabilities": {"alwaysMatch": caps, "firstMatch": [{}]},
             "desiredCapabilities": caps,
-        })
+        }, timeout=timeout)
         value = result.get("value", {})
         self.session_id = result.get("sessionId") or value.get("sessionId")
         if not self.session_id:

@@ -144,7 +144,10 @@ export async function inspectAccountSession(page: Page, platformUrl: string, ema
       if (await sessionBlocked(page)) throw new SessionBlockedError(page);
     } });
   } catch (error) {
-    if (error instanceof SessionBlockedError || await sessionBlocked(probe)) return sessionBlockedResult(error instanceof SessionBlockedError ? error.sourcePage ?? probe : probe, step);
+    if (error instanceof SessionBlockedError || await sessionBlocked(probe)) {
+      // Read the block notice before the settings tab closes in finally.
+      return await sessionBlockedResult(error instanceof SessionBlockedError ? error.sourcePage ?? probe : probe, step);
+    }
     if (step) await step('记录未能核实账号的设置页面', async () => {}, await scenarioScreenshot(probe, { action: 'unconfirmed-account-settings' }));
     throw new Error(`受保护账号设置核查未成功，保留原状态：${error instanceof Error ? error.message : String(error)}`);
   } finally { await probe.close(); await page.bringToFront(); }

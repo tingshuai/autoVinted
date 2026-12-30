@@ -7,6 +7,22 @@ export class SessionBlockedError extends Error {
         this.name = 'SessionBlockedError';
     }
 }
+/** Keep the explanation from this observation, before the help text and request identifiers. */
+export function withSessionBlockedDetail(summary, message) {
+    if (!message)
+        return summary;
+    const heading = /\byour\s+session\s+has\s+been\s+blocked\b[.!]?/i.exec(message);
+    if (!heading)
+        return summary;
+    const afterHeading = message.slice(heading.index + heading[0].length).trim();
+    const detail = afterHeading.split(/\r?\n\s*\r?\n|\b(?:you can try\b|if you[’']re experiencing issues\b|(?:id|ip(?: address)?)\s*:)/i, 1)[0]
+        .replace(/\s+/g, ' ').trim();
+    if (!detail)
+        return summary;
+    const explanation = /^we[’']ve noticed unusual or automated activity coming from your internet connection\./i.test(detail)
+        ? '检测到当前网络连接存在异常或自动化活动。原文：' : '';
+    return `${summary}；平台说明：${explanation}${detail}`;
+}
 async function observation(operation, fallback, milliseconds = 750) {
     let timer;
     try {
@@ -90,5 +106,6 @@ export async function sessionBlockedResult(page, step) {
     const evidence = await scenarioScreenshot(page, { action: 'session-blocked', blocked }, 'session-blocked-rendered');
     if (step)
         await step('记录 session blocked 会话阻断现场', async () => { }, { ...evidence, blocked });
-    return { status: 'session blocked', remark: `${new SessionBlockedError().message}${evidence.screenshot ? `；现场 ${evidence.screenshot}` : ''}` };
+    const remark = withSessionBlockedDetail(new SessionBlockedError().message, blocked?.message);
+    return { status: 'session blocked', remark: `${remark}${evidence.screenshot ? `；现场 ${evidence.screenshot}` : ''}` };
 }

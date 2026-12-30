@@ -2,28 +2,35 @@ import type { Page } from 'playwright';
 import { PNG } from 'pngjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { scenarioScreenshot } from './registration-evidence.js';
+import { withSessionBlockedDetail } from './session-blocked.js';
 import type { RegistrationStepRunner } from './registration.js';
 
 export class EmailVerificationBlockedError extends Error {
-  constructor() {
-    super('邮箱验证页显示 Your session has been blocked，站点暂时阻断本次会话；停止重试');
+  constructor(message?: string) {
+    super(withSessionBlockedDetail('邮箱验证页显示 Your session has been blocked，站点暂时阻断本次会话；停止重试', message));
     this.name = 'EmailVerificationBlockedError';
   }
 }
 
-export async function emailVerificationSessionBlocked(page: Page) {
+export async function emailVerificationBlockError(page: Page) {
   for (const frame of page.frames()) {
     const body = await frame.locator('body').innerText({ timeout: 1000 }).catch(() => '');
-    if (/your session has been blocked/i.test(body)) return true;
+    const heading = /your session has been blocked/i.exec(body);
+    if (heading) return new EmailVerificationBlockedError(body.slice(heading.index, heading.index + 700));
   }
-  return false;
+  return null;
+}
+
+export async function emailVerificationSessionBlocked(page: Page) {
+  return Boolean(await emailVerificationBlockError(page));
 }
 
 export async function throwIfSessionBlocked(page: Page, step: RegistrationStepRunner) {
-  if (!await emailVerificationSessionBlocked(page)) return;
+  const blocked = await emailVerificationBlockError(page);
+  if (!blocked) return;
   await step('记录邮箱验证会话被站点阻断', async () => {},
     await scenarioScreenshot(page, { action: 'email-verification-session-blocked' }, 'email-verification-session-blocked'));
-  throw new EmailVerificationBlockedError();
+  throw blocked;
 }
 
 // The iOS route identifies the dark left handle and light right target in a

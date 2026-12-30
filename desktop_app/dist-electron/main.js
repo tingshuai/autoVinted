@@ -1476,7 +1476,7 @@ ipcMain.handle('ios-task-two:read', (event, udid) => {
     requireDeviceAccess(event);
     return iosTaskOne.readTwo(udid);
 });
-async function startIosAccount(udid, accountId, country, allowRetry = true) {
+async function startIosAccount(udid, accountId, country, allowRetry, onClaimed) {
     updateDrain.assertOpen();
     if (!Number.isSafeInteger(accountId) || accountId < 1)
         throw new Error('请选择有效的邮箱账号。');
@@ -1493,6 +1493,7 @@ async function startIosAccount(udid, accountId, country, allowRetry = true) {
     if (allowRetry)
         await retireOldFailedBitWindow(country, accountId, 'ios');
     const job = await claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId, allowRetry);
+    onClaimed(job.id);
     publish(country, { type: 'ios-account-updated' });
     const account = new IosAccountBridge(database, job, remoteDatabase, recorder);
     const network = networkForIos(job);
@@ -1534,7 +1535,7 @@ async function startIosAccount(udid, accountId, country, allowRetry = true) {
         }).catch(error => finishIosExecution(job, 'failed', error instanceof Error ? error.message : String(error)));
         iosJobCompletions.set(job.id, completion);
         void completion.finally(() => iosJobCompletions.delete(job.id)).catch(() => { });
-        return { jobId: job.id };
+        return { jobId: job.id, completion };
     }
     catch (error) {
         await iosTaskOne.waitForDevice(device.udid);
@@ -1542,9 +1543,45 @@ async function startIosAccount(udid, accountId, country, allowRetry = true) {
         throw error;
     }
 }
-ipcMain.handle('ios-task-three:start', (event, udid, accountId, country = 'GB') => {
+async function dispatchIosAccount(accountId, country, allowRetry, udid) {
+    let jobId;
+    const report = (status, detail) => {
+        const current = eventsByCountry.get(country)?.get('account:' + accountId);
+        if (status !== '执行中' && (jobId ? current?.runId !== jobId : current?.account.status === '执行中'))
+            return;
+        publish(country, { type: 'account', runId: jobId, account: { row: accountId, route: 'ios', status, detail } });
+    };
+    const reportFailure = (error) => report('失败', error instanceof Error ? error.message : String(error));
+    try {
+        const device = udid ?? await availableIosDevice();
+        const started = await startIosAccount(device, accountId, country, allowRetry, id => {
+            jobId = id;
+            report('执行中', `iOS 设备 · ${device.slice(-4).toUpperCase()}`);
+        });
+        const completion = started.completion.then(async () => {
+            const { rows: [job] } = await database.query('SELECT status,detail,network_state FROM desktop_ios_jobs WHERE id=$1', [started.jobId]);
+            if (!job)
+                throw new Error('无法读回本次 iOS 任务的结果。');
+            if (job.status !== 'passed')
+                throw new Error(job.detail || 'iOS 任务未通过。');
+            if (job.network_state !== 'released')
+                throw new Error('iOS 任务已通过，网络收尾未完成。');
+            report('已完成', job.detail || 'iOS 任务及网络收尾已完成。');
+        }).catch(error => { reportFailure(error); throw error; });
+        // Manual launches return the job ID immediately. The queue also observes completion.
+        void completion.catch(() => { });
+        return { jobId: started.jobId, completion };
+    }
+    catch (error) {
+        if (!(error instanceof IosResourceUnavailable))
+            reportFailure(error);
+        throw error;
+    }
+}
+ipcMain.handle('ios-task-three:start', async (event, udid, accountId, country = 'GB') => {
     requireDeviceAccess(event);
-    return startIosAccount(udid, accountId, country);
+    const { jobId } = await dispatchIosAccount(accountId, country, true, udid);
+    return { jobId };
 });
 async function availableIosDevice() {
     const inventory = await getIosDevices();
@@ -1577,11 +1614,11 @@ ipcMain.handle('ios-account:start', async (event, accountId, country = 'GB') => 
                     await updateDrain.waitForDispatch();
                 if (shuttingDown)
                     throw new Error('桌面端正在退出，账号保留待执行。');
-                return startIosAccount(await availableIosDevice(), accountId, country);
+                return dispatchIosAccount(accountId, country, true);
             } });
         workbenchPending.set(country, (workbenchPending.get(country) ?? []).filter(row => row !== id));
         publishWorkbench(country);
-        return result;
+        return { jobId: result.jobId };
     }
     catch (error) {
         if (!shuttingDown) {
@@ -1707,16 +1744,7 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
                 accepted: id => { workbenchPending.set(country, (workbenchPending.get(country) ?? []).filter(row => row !== id)); publishWorkbench(country); },
                 failed: (id, error) => publish(country, { type: 'ios-queue-error', detail: `账号 #${id}：${error instanceof Error ? error.message : String(error)}` }),
                 wait: () => delay(1000),
-                start: async (id) => {
-                    const udid = await availableIosDevice();
-                    const { jobId } = await startIosAccount(udid, Number(id), country, previous.length > 0);
-                    const completion = (iosJobCompletions.get(jobId) ?? Promise.resolve()).then(async () => {
-                        const { rows: [job] } = await database.query('SELECT status,detail,network_state FROM desktop_ios_jobs WHERE id=$1', [jobId]);
-                        if (job?.status !== 'passed' || job.network_state !== 'released')
-                            throw new Error(job?.detail ?? '任务或网络收尾未通过。');
-                    });
-                    return { completion };
-                },
+                start: id => dispatchIosAccount(Number(id), country, previous.length > 0),
             });
         }
         catch (error) {

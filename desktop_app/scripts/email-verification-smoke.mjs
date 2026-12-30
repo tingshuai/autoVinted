@@ -73,7 +73,7 @@ try {
       }
       const email = scenario === 'mailbox' ? 'other@example.invalid' : 'fixture@outlook.com';
       if (scenario === 'blocked-session') return route.fulfill({contentType:'text/html; charset=utf-8',
-        body:`<p>${email}</p><iframe srcdoc="Your session has been blocked"></iframe><input name="code">`});
+        body:`<p>${email}</p><iframe srcdoc="<h1>Your session has been blocked</h1><p>We've noticed unusual or automated activity coming from your internet connection.</p>"></iframe><input name="code">`});
       return route.fulfill({
         contentType: 'text/html; charset=utf-8',
         body: `<p>${email}</p>${['settings','settings-link'].includes(scenario) ? '<header><input name="search_text"></header><main><input name="code" autocomplete="one-time-code"></main><a href="/users/verification/email_code?view=notReceiveEmail">Didn’t receive our email?</a>' : scenario === 'ambiguous' ? '<input name="code"><input name="code">' : '<input>'}<button onclick="location.href='/users/verification/phone'">Verify</button>${scenario === 'valid' ? lateConsent : ''}`,
@@ -171,6 +171,7 @@ try {
     async(_name,operation)=>operation(),async result=>{saved.push(result)});
   assert.equal(blocked.status,'验证邮箱失败');
   assert.match(blocked.remark,/Your session has been blocked/);
+  assert.match(blocked.remark,/平台说明：检测到当前网络连接存在异常或自动化活动。原文：We've noticed unusual or automated activity/);
   assert.equal(mailCalls,mailCallsBeforeBlock,'A blocked session must stop before reading or resending a code');
   assert.equal(saved.at(-1).status,'验证邮箱失败');
   assert.equal(page.context().pages().filter(tab => tab.url().includes('outlook')).length, 0);

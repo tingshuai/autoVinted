@@ -61,7 +61,7 @@ export async function prepareEmailRegistration(page, email, platformUrl, recordS
 }
 import { randomBytes } from 'node:crypto';
 import { generateRegistrationPassword } from './registration-credentials.js';
-import { EmailVerificationBlockedError, emailVerificationSessionBlocked } from './slider-challenge.js';
+import { EmailVerificationBlockedError, emailVerificationBlockError } from './slider-challenge.js';
 const commonPaths = {
     choice: /^\/member\/(?:register|signup)\/select_type\/?$/,
     form: /^\/member\/register\/email\/?$/,
@@ -133,11 +133,11 @@ async function runRegistration(page, options, step, save, load) {
         observedCases.add(key);
         await step(name, async () => { }, await scenarioScreenshot(page, { email: options.email, action: name }, key));
     };
-    const blockedEmailResult = async () => {
+    const blockedEmailResult = async (error) => {
         const capture = await scenarioScreenshot(page, { email: options.email, action: 'email-verification-session-blocked' }, 'email-verification-session-blocked');
         await step('记录邮箱验证会话被站点阻断', async () => { }, capture);
         return accepted({ status: '验证邮箱失败',
-            remark: `${new EmailVerificationBlockedError().message}${capture.screenshot ? `；现场 ${capture.screenshot}` : ''}` });
+            remark: `${error.message}${capture.screenshot ? `；现场 ${capture.screenshot}` : ''}` });
     };
     const securityChallenge = () => hasSecurityChallenge(page);
     const inspect = async () => {
@@ -151,8 +151,10 @@ async function runRegistration(page, options, step, save, load) {
             if (paths.blocked.test(current) || await uniqueVisible(page.getByRole('heading', { name: language.blocked }))) {
                 return accepted({ status: '已封禁', remark: '' });
             }
-            if (current.startsWith('/users/verification/email') && await emailVerificationSessionBlocked(page)) {
-                return blockedEmailResult();
+            if (current.startsWith('/users/verification/email')) {
+                const blocked = await emailVerificationBlockError(page);
+                if (blocked)
+                    return blockedEmailResult(blocked);
             }
             if (await sessionBlocked(page))
                 return { ...await sessionBlockedResult(page, step), attemptedUsername, registrationSubmittedAt };
@@ -182,7 +184,7 @@ async function runRegistration(page, options, step, save, load) {
                     }
                     catch (error) {
                         if (error instanceof EmailVerificationBlockedError)
-                            return blockedEmailResult();
+                            return blockedEmailResult(error);
                         return accepted({ status: '未知', remark: `手机验证页出现，绑定邮箱验证结果未核实：${error instanceof Error ? error.message : String(error)}` });
                     }
                 }
@@ -196,7 +198,7 @@ async function runRegistration(page, options, step, save, load) {
                     }
                     catch (error) {
                         if (error instanceof EmailVerificationBlockedError)
-                            return blockedEmailResult();
+                            return blockedEmailResult(error);
                         // The service can ban or finish verification between detection and
                         // mailbox setup. Reclassify the live page before declaring failure.
                         if (!location().startsWith('/users/verification/email')) {
@@ -253,7 +255,7 @@ async function runRegistration(page, options, step, save, load) {
                         }
                         catch (error) {
                             if (error instanceof EmailVerificationBlockedError)
-                                return blockedEmailResult();
+                                return blockedEmailResult(error);
                             if (paths.blocked.test(location()) || await uniqueVisible(page.getByRole('heading', { name: (await labels()).blocked }))) {
                                 return accepted({ status: '已封禁', remark: '邮箱确认期间检测到封禁' });
                             }
