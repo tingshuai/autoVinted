@@ -33,7 +33,7 @@ export function comparePhoneExits(before, after, country) {
         throw new Error('手机出口证据时间顺序无效。');
     return { before: first, after: second };
 }
-export async function probeAssignedProxy(socks5, country, family = 6, strict = false) {
+export async function probeAssignedProxy(socks5, country, family = 6) {
     const proxy = parseSocks5Config(socks5);
     const quote = (value) => '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
     if ([proxy.host, proxy.proxyUserName, proxy.proxyPassword].some(value => /[\r\n\0]/.test(value)))
@@ -54,7 +54,7 @@ export async function probeAssignedProxy(socks5, country, family = 6, strict = f
         child.stdin.on('error', () => { });
         child.stdin.end(config + '\n');
     }).catch(async (error) => {
-        if (family === 6 && !strict)
+        if (family === 6)
             return JSON.stringify(await probeAssignedProxy(socks5, country, 4));
         throw error;
     });
@@ -136,10 +136,7 @@ export class IosNetwork {
                 await this.db.query(`INSERT INTO desktop_network_refreshes(pair_key,ready_at) VALUES($1,$2)
           ON CONFLICT(pair_key) DO UPDATE SET ready_at=GREATEST(desktop_network_refreshes.ready_at,excluded.ready_at)`, [this.job.pairKey, new Date(retainUntil)]);
                 await this.db.query('UPDATE desktop_ios_jobs SET retain_until=$2 WHERE id=$1', [this.job.id, new Date(retainUntil)]);
-                const family = payload.family;
-                if (family !== 4 && family !== 6)
-                    throw new Error('缺少刷新前手机出口的地址族，停止本轮网络核验。');
-                const reference = await probeAssignedProxy(this.job.pair.socks5, this.job.country, family, true);
+                const reference = await probeAssignedProxy(this.job.pair.socks5, this.job.country);
                 if (result.after && isIP(result.after) === reference.family && canonicalIp(result.after) !== reference.ip) {
                     throw new Error('刷新服务回执与本次分配 SOCKS5 的实际出口不一致。');
                 }

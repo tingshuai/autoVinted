@@ -18,7 +18,7 @@ if __name__ == '__main__':
         result = execute_action(
             'environment.refresh', udid=udid, desktop_device=True,
             cycle_id=cycle_id,
-            desktop_refresh=lambda family: request('refresh', {'family': family}),
+            desktop_refresh=lambda: request('refresh', {}),
             network_assignment=request('network-config', {}),
             network_reference=lambda: request('network-reference', {}),
             network_evidence=lambda proof: request('network-evidence', proof),

@@ -37,7 +37,7 @@ export function comparePhoneExits(before:unknown,after:unknown,country:string) {
   return {before:first,after:second};
 }
 
-export async function probeAssignedProxy(socks5:string,country:string,family:4|6=6,strict=false):Promise<Exit> {
+export async function probeAssignedProxy(socks5:string,country:string,family:4|6=6):Promise<Exit> {
   const proxy=parseSocks5Config(socks5);
   const quote=(value:string)=>'"'+value.replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"';
   if([proxy.host,proxy.proxyUserName,proxy.proxyPassword].some(value=>/[\r\n\0]/.test(value))) throw new Error('代理配置包含无效控制字符。');
@@ -52,7 +52,7 @@ export async function probeAssignedProxy(socks5:string,country:string,family:4|6
     child.once('close',code=>code===0?resolve(stdout):reject(new Error(`分配 SOCKS5 的 IPv${family} 出口核验失败（curl ${code}）。`)));
     child.stdin.on('error',()=>{});child.stdin.end(config+'\n');
   }).catch(async error=>{
-    if(family===6&&!strict)return JSON.stringify(await probeAssignedProxy(socks5,country,4));
+    if(family===6)return JSON.stringify(await probeAssignedProxy(socks5,country,4));
     throw error;
   });
   let parsed;try{parsed=JSON.parse(text);}catch{throw new Error('分配代理的 IPinfo 响应不是有效 JSON。');}
@@ -111,9 +111,7 @@ export class IosNetwork {
         await this.db.query(`INSERT INTO desktop_network_refreshes(pair_key,ready_at) VALUES($1,$2)
           ON CONFLICT(pair_key) DO UPDATE SET ready_at=GREATEST(desktop_network_refreshes.ready_at,excluded.ready_at)`,[this.job.pairKey,new Date(retainUntil)]);
         await this.db.query('UPDATE desktop_ios_jobs SET retain_until=$2 WHERE id=$1',[this.job.id,new Date(retainUntil)]);
-        const family=payload.family;
-        if(family!==4&&family!==6)throw new Error('缺少刷新前手机出口的地址族，停止本轮网络核验。');
-        const reference=await probeAssignedProxy(this.job.pair.socks5,this.job.country,family,true);
+        const reference=await probeAssignedProxy(this.job.pair.socks5,this.job.country);
         if(result.after&&isIP(result.after)===reference.family&&canonicalIp(result.after)!==reference.ip) {
           throw new Error('刷新服务回执与本次分配 SOCKS5 的实际出口不一致。');
         }
