@@ -36,7 +36,7 @@ import { IosResourceUnavailable, runIosQueue, waitForIosAllocation } from './ios
 import { IosNetwork } from './ios-network.js';
 import {claimCleanup,cleanupDatabase,renewCleanup,finishCleanup} from './ios-cleanup.js';
 import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
-import { saveUncertainIosOutcome } from './ios-registration-outcome.js';
+import { saveIosFailureRemark, saveUncertainIosOutcome } from './ios-registration-outcome.js';
 import {isXinlanQuotaError} from './xinlan-ms-quota.js';
 import { IosInspection } from './ios-inspection.js';
 import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './network-window-observation.js';
@@ -1125,7 +1125,10 @@ async function finishIosExecution(job:IosJob,status:string,detail:string) {
     const phase=iosTaskOne.outcome(job.udid)?.phase;
     const client=await database.connect();
     try {await client.query('BEGIN');
-      if(job.accountId!==undefined)await registrationTaskContext(client,job.country,job.accountId);
+      if(job.accountId!==undefined)await registrationTaskContext(client,job.country,job.accountId,
+        job.kind==='email-verification'?undefined:job.id);
+      await saveIosFailureRemark(client as unknown as pg.Pool,job,status,detail,phase,
+        saved?.recorder_runs?.[phase??'task-three']);
       await saveUncertainIosOutcome(client as unknown as pg.Pool,job,status,phase,saved?.recorder_runs?.[phase??'task-three'],recorder);
       await finishRegistrationTask(client,job.id,status,detail,Object.values(saved?.recorder_runs??{}) as string[]);
       await client.query('COMMIT');
@@ -1514,7 +1517,7 @@ async function continueIosEmailVerification(accountId:number,country:string) {
       await finishIosExecution(job,status,eventError?.message??(status==='passed'?
         (quotaEnded?'心蓝额度不足，保留原账号验证状态并正常结束，充值后继续':
           appealed?'封禁分支已核实官方申诉回执；未认定解封或手机号验证':'邮箱验证已通过并到达手机号验证页；未实际绑手机号、重装或重新注册'):
-        '邮箱验证恢复受阻，原注册事实保留'));
+        outcome?.detail??'邮箱验证恢复受阻，原注册事实保留'));
     }).catch(error=>finishIosExecution(job,'failed',error instanceof Error?error.message:'邮箱验证恢复失败')).finally(finished);
     iosJobCompletions.set(job.id,completion);void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(()=>{});
     return {jobId:job.id};
