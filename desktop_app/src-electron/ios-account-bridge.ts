@@ -255,7 +255,10 @@ export class IosAccountBridge {
       return this.write(async(client,row)=>{
         const fields=fieldsOf(row);
         if(fields.registration_confirmed!=='true'||!fields.registration_submitted_at)throw new Error('缺少已确认注册及原提交事实。');
-        if(saved.evidence?.account_ban?.runId===runId&&saved.evidence?.account_ban?.stepId===stepId)return {saved:true,already_saved:true};
+        if(saved.evidence?.account_ban?.runId===runId&&saved.evidence?.account_ban?.stepId===stepId){
+          if(!['已封禁','已申诉'].includes(fields.shop_status))throw new Error('已保存的封禁状态发生变化，停止重复写回。');
+          return {saved:true,already_saved:true,shop_status:fields.shop_status};
+        }
         const remark=formatRemarkEntry(`iOS 本账号验证码回读并单次提交后明确显示 Your account is blocked，已停止后续操作，保留注册事实。Recorder ${runId}/${stepId}`)!;
         await client.query(`UPDATE email_accounts SET fields=fields || $3::jsonb WHERE country_code=$1 AND id=$2`,
           [this.job.country,this.job.accountId,JSON.stringify({shop_status:{label:'店铺状态',value:fields.shop_status==='已申诉'?'已申诉':'已封禁'},

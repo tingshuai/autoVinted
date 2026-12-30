@@ -29,8 +29,8 @@ from ..paths import codex_data_dir
 from ..desktop_account import active_account, mark_registration_attempt, record_registration_submission
 from ..desktop_store import DesktopReviewRequired
 from ..clipboard import copy_text, paste_text
-from .reinstall import _detect_install_sheet
-from .errors import HumanRequired
+from .reinstall import _detect_install_sheet, _dismiss_pending_vinted_notifications
+from .errors import HumanRequired, AccountBannedCompletion
 from .mailbox_verification import (email_verification_visible, phone_registration_gate_visible,
                                    verify_with_mailbox_code, confirm_phone_gate_after_code)
 from .tencent_docs import (TencentDocsReviewRequired, increment_trailing_number,
@@ -749,12 +749,16 @@ def _wait_for_post_email_phone_gate(run, client: WDAClient, *, action_id: str) -
                         'post_email_transition':True,'notice':'Your account is blocked'})
                 binding=active_account.get()
                 if binding is not None and hasattr(binding,'request'):
-                    binding.request('account-banned', {'runId':run.run_id,'stepId':notice_step})
+                    proof={'runId':run.run_id,'stepId':notice_step}
+                    saved=binding.request('account-banned', proof)
+                    raise AccountBannedCompletion(saved or {},proof)
                 raise WDAError('Vinted explicitly blocked this account after the email code submission; no further action sent')
             if phone_registration_gate_visible(source):
                 run.record_evidence(step, {"phone_gate_visible": True,
                                            "email_verification_transition_confirmed": True})
                 return source
+            if _dismiss_pending_vinted_notifications(run,client,action_id=action_id):
+                continue
             time.sleep(.75)
         raise HumanRequired("Vinted did not expose the phone page after email verification",
                             page="Vinted post-email transition",

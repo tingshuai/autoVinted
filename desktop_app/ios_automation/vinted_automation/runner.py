@@ -10,7 +10,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .actions import account_review, appeal_receipt, email_verification_resume, environment_refresh, google_signup, reinstall, safari_register, shadowrocket_network, wlan
-from .actions.errors import HumanRequired
+from .actions.errors import HumanRequired, AccountBannedCompletion
 from .ios_version_guard import assert_ios_version_unchanged
 from .ios_flow import IOS_FLOW_ACTIONS, IOS_FLOW_NAME
 from .paths import blocked_evidence_path
@@ -126,6 +126,26 @@ def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str,
                                       "screenshot_saved_outside_project": True,
                                       "screenshot_redacted": False})
         return str(destination)
+
+
+def _finish_saved_account_ban(run,client,lease,outcome):
+    if lease:
+        _verify_ios_version(run,lease)
+    screenshot_path=None
+    try:
+        screenshot_path=_capture_safe_blocked_screenshot(client,run,run.run_id,require_ban_notice=True)
+    except Exception:
+        pass
+    with run.step('Complete the flow with its saved account-ban business outcome',target='selected account') as sid:
+        run.record_evidence(sid,{'flow_completed':True,'business_outcome_saved':True,
+            'account_status':outcome.account_status,'registration_confirmed_preserved':True,
+            'email_verification_confirmed':False,'phone_gate_reached':False,'ban_proof':outcome.proof,
+            'screenshot_saved':bool(screenshot_path)})
+    run.finish('passed',result_code='account_ban_handled',
+        summary='Verified account ban saved; flow completed and stopped without claiming email/phone completion.')
+    return {'status':'passed','run_id':run.run_id,'result':'account_ban_handled',
+        'account_status':outcome.account_status,'phone_gate_reached':False,
+        'email_verification_confirmed':False,'screenshot_path':screenshot_path}
 
 
 def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | None = None,
@@ -338,6 +358,9 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                               summary="Reached Vinted email verification. The acceptance run stopped before reading or submitting a code.")
             return {"status": "passed", "run_id": action_run.run_id,
                     "page": "已到达 Vinted 邮箱验证页（初步验收）", "screenshot_path": screenshot_path}
+        except AccountBannedCompletion as exc:
+            preserve = True
+            return _finish_saved_account_ban(action_run,client,lease,exc)
         except HumanRequired as exc:
             preserve = True
             if lease:

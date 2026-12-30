@@ -209,7 +209,55 @@ def _wifi_overview_state(source: str) -> str:
     return rows[0]
 
 
+def _vinted_notification_deny(source):
+    root=ET.fromstring(source)
+    alerts=[n for n in root.iter('XCUIElementTypeAlert') if n.get('visible')=='true']
+    if len(alerts)!=1:return None
+    alert=alerts[0]
+    titles=[(n.get('label') or n.get('name') or '').replace('“','"').replace('”','"').strip()
+            for n in alert.iter('XCUIElementTypeStaticText') if n.get('visible')=='true']
+    if '"Vinted" Would Like to Send You Notifications' not in titles:return None
+    buttons=[n for n in alert.iter('XCUIElementTypeButton') if n.get('visible')=='true' and n.get('enabled')!='false']
+    denied=[n for n in buttons if (n.get('label') or n.get('name')) in {"Don't Allow","Don’t Allow"}]
+    allowed=[n for n in buttons if (n.get('label') or n.get('name'))=='Allow']
+    return denied[0].get('name') if len(denied)==len(allowed)==1 and len(buttons)==2 else None
+
+
+def _dismiss_pending_vinted_notifications(run,client,*,action_id='vinted.reinstall'):
+    # A completed Vinted session can leave its notification request over the
+    # next Settings launch. Only this observed model route has this recovery.
+    if getattr(getattr(client,'device_route',None),'id',None)!='iphone12-ios16.6-legacy-v1':return False
+    source=client.source()
+    name=_vinted_notification_deny(source)
+    if name is not None:return _deny_vinted_notification_in_scope(run,client,name,action_id)
+    if _wifi_overview_state(source) in {'off','enabled'}:return False
+    previous=client.request('GET',client._session_path('/appium/settings')).get('value',{}).get('defaultActiveApplication','auto')
+    client.request('POST',client._session_path('/appium/settings'),{'settings':{'defaultActiveApplication':'com.apple.springboard'}})
+    try:
+        name=_vinted_notification_deny(client.source())
+        return _deny_vinted_notification_in_scope(run,client,name,action_id) if name is not None else False
+    finally:
+        client.request('POST',client._session_path('/appium/settings'),{'settings':{'defaultActiveApplication':previous}})
+
+
+def _deny_vinted_notification_in_scope(run,client,name,action_id):
+    from .shadowrocket_network import literal
+    with run.step('Dismiss retained Vinted optional notification permission',target='Vinted notifications',
+                  metadata={'action_id':action_id,'choice':'deny_optional_notifications'}) as sid:
+        xpath='//XCUIElementTypeAlert//XCUIElementTypeButton[@name='+literal(name)+' and @visible="true" and @enabled="true"]'
+        matches=client.request('POST',client._session_path('/elements'),{'using':'xpath','value':xpath}).get('value',[])
+        if len(matches)!=1:raise WDAError('Vinted notification denial button is not unique; no touch sent')
+        element=matches[0].get('ELEMENT') or matches[0].get('element-6066-11e4-a52e-4f735466cecf')
+        client.click(element)
+        if _vinted_notification_deny(client.source()) is not None:
+            raise WDAError('Vinted notification permission did not close; no repeat touch sent')
+        run.record_evidence(sid,{'vinted_notification_identified':True,'notification_permission_denied':True,
+                                 'dialog_dismissed':True,'other_permissions_changed':False})
+    return True
+
+
 def _ensure_wifi_enabled(run, client: WDAClient):
+    _dismiss_pending_vinted_notifications(run,client)
     with run.step("Ensure Wi-Fi is enabled", target="iOS Wi-Fi switch",
                   metadata={"action_id": "vinted.reinstall", "state_change_only_if_needed": True}) as step_id:
         source = client.source()

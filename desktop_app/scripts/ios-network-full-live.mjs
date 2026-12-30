@@ -76,6 +76,9 @@ try{
         receipt.onlineAccounts=(await page.evaluate(()=>window.desktop.listEmailAccounts('GB'))).emails
           .filter(a=>accountIds.includes(Number(a.id))).map(a=>({id:a.id,registration_route:a.registration_route,ios_device_udid:a.ios_device_udid,
             network_config_row:a.network_config_row,registration_confirmed:a.fields?.registration_confirmed?.value,shop_status:a.fields?.shop_status?.value}));
+        receipt.phoneGatePassed=receipt.fullFlowPassed&&receipt.onlineAccounts.every(a=>a.shop_status==='待验证手机号'
+          &&a.registration_confirmed==='true'&&devices.includes(a.ios_device_udid));
+        receipt.bannedOutcomeHandled=tasks.some(t=>t.runs['task-three']?.run.result_code==='account_ban_handled');
         await page.screenshot({path:directory+'/full-live-'+trial+'-terminal.png',fullPage:true});await save();
         console.log(JSON.stringify({terminal:true,accountIds,peakRunning:receipt.peakRunning,fullFlowPassed:receipt.fullFlowPassed}));
         break;

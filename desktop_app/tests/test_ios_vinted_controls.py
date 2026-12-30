@@ -33,13 +33,34 @@ class LegacyCheckbox(TestCase):
             def step(self,*args,**kwargs):yield 'ban-step'
             def record_evidence(self,*args):pass
         client=SimpleNamespace(source=lambda:'<App><XCUIElementTypeStaticText name="Your account is blocked" visible="true"/></App>')
-        calls=[];binding=SimpleNamespace(request=lambda method,payload:calls.append((method,payload)))
+        from vinted_automation.actions.errors import AccountBannedCompletion
+        calls=[];binding=SimpleNamespace(request=lambda method,payload:(calls.append((method,payload)),{'saved':True,'shop_status':'已封禁'})[1])
         token=active_account.set(binding)
         try:
-            with self.assertRaisesRegex(WDAError,'explicitly blocked'):
+            with self.assertRaises(AccountBannedCompletion) as stopped:
                 google_signup._wait_for_post_email_phone_gate(Run(),client,action_id='offline')
         finally:active_account.reset(token)
         self.assertEqual(calls,[('account-banned',{'runId':'synthetic','stepId':'ban-step'})])
+        self.assertEqual(stopped.exception.account_status,'已封禁')
+
+    def test_saved_ban_is_a_passed_flow_with_explicitly_unverified_phone_and_email_outcomes(self):
+        from contextlib import contextmanager
+        from vinted_automation.actions.errors import AccountBannedCompletion
+        from vinted_automation import runner
+        class Run:
+            run_id='synthetic'
+            @contextmanager
+            def step(self,*args,**kwargs):yield 'synthetic-step'
+            def record_evidence(self,sid,value):self.evidence=value
+            def finish(self,status,**kwargs):self.finished=(status,kwargs)
+        run=Run();outcome=AccountBannedCompletion({'saved':True,'shop_status':'已封禁'},{'runId':'synthetic','stepId':'ban-step'})
+        with patch.object(runner,'_capture_safe_blocked_screenshot',return_value=None):
+            result=runner._finish_saved_account_ban(run,None,None,outcome)
+        self.assertEqual(run.finished[0],'passed');self.assertEqual(run.finished[1]['result_code'],'account_ban_handled')
+        self.assertEqual(result['account_status'],'已封禁');self.assertFalse(result['phone_gate_reached'])
+        self.assertFalse(result['email_verification_confirmed'])
+        for reply in [{},{'saved':False,'shop_status':'已封禁'},{'saved':True,'shop_status':'待验证手机号'}]:
+            with self.assertRaises(WDAError):AccountBannedCompletion(reply,{})
     frame={'x':16,'y':405,'width':358,'height':76}
     window={'width':390,'height':844}
     def image(self,extra=False):
