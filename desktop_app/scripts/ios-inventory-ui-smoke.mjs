@@ -40,6 +40,14 @@ try {
       getNetworkAvailability: async () => ({ total: 0, free: 0, occupiedAccounts: [], blockedAccounts: [], refreshPairs: [] }),
       getUpdateState: async () => ({ currentVersion: '0.1.5', phase: 'current', revision: 0 }),
       getIosDevices: async () => window.inventoryFixture,
+      openAppleDownload: async () => { window.appleDownloadOpened = true; },
+      enableIosConnection: async () => {
+        if (window.connectionFailure) throw new Error('Windows 管理员确认已取消，请重试。');
+        window.connectionEnabled = true;
+        for (const device of window.inventoryFixture.devices) {
+          device.connection = { state: 'ready', detail: '电脑连接通道已就绪' };
+        }
+      },
       startIosQueue: async country => { window.queuedCountry = country; return { accepted: true }; },
       startIosAccount: async (id, country) => {
         window.startedAccount = { id, country };
@@ -142,11 +150,39 @@ try {
   await active.getByText('查看上次任务原因').click();
   await active.getByText('设备连接中断', { exact: true }).waitFor();
   await active.getByText('1/3 项通过').waitFor();
-  assert.equal(await devices.locator('button,select').count(), 0);
+  assert.equal(await devices.locator('.ios-device-card button,select').count(), 0);
   await page.evaluate(() => { window.inventoryFixture.devices[1].productType = 'iPhone99,1'; });
   await devices.getByText('iPhone99,1 · 001E').waitFor();
   await page.evaluate(() => { window.inventoryFixture.devices[1].productType = null; });
   await devices.getByText('iPhone · 001E').waitFor();
+  const originalInventory = await page.evaluate(() => window.inventoryFixture);
+  await page.evaluate(() => {
+    window.inventoryFixture = { status: 'unavailable', devices: [], checkedAt: new Date().toISOString(),
+      host: { appleService: 'missing', tunnelTask: 'missing' }, detail: '缺少 Apple 设备服务。' };
+  });
+  await devices.getByRole('button', { name: '重新检测', exact: true }).click();
+  await devices.getByText('安装 Apple 设备服务', { exact: true }).waitFor();
+  await devices.getByRole('button', { name: '前往 Apple 官方下载' }).click();
+  assert.equal(await page.evaluate(() => window.appleDownloadOpened), true);
+  if (process.env.IOS_SETUP_SCREENSHOT) await page.screenshot({ path: process.env.IOS_SETUP_SCREENSHOT });
+  const sizes = await devices.locator('.ios-setup-notice, .ios-setup-notice strong, .ios-setup-notice p, button').evaluateAll(elements => elements.map(el => parseFloat(getComputedStyle(el).fontSize)));
+  assert.ok(sizes.every(size => size >= 13));
+  await page.evaluate(() => { window.inventoryFixture.host.appleService = 'unknown'; });
+  await devices.getByRole('button', { name: '重新检测', exact: true }).click();
+  await devices.getByText('安装 Apple 设备服务', { exact: true }).waitFor({ state: 'hidden' });
+  await page.evaluate(original => {
+    window.inventoryFixture = original;
+    window.inventoryFixture.host = { appleService: 'running', tunnelTask: 'missing' };
+    window.inventoryFixture.devices[0].connection = { state: 'setup', detail: '首次使用需要启用 iOS 连接。' };
+    window.connectionFailure = true;
+  }, originalInventory);
+  await devices.getByRole('button', { name: '重新检测', exact: true }).click();
+  await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).click();
+  await devices.getByRole('alert').filter({ hasText: 'Windows 管理员确认已取消' }).waitFor();
+  await page.evaluate(() => { window.connectionFailure = false; });
+  await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).click();
+  await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).waitFor({ state: 'hidden' });
+  await active.getByText('电脑连接通道已就绪').waitFor();
   await page.locator('.rail-link[aria-label="邮箱账号"]').click();
   await page.getByRole('row').filter({ hasText: 'fixture@example.test' }).getByRole('button', { name: '启动', exact: true }).click();
   await page.getByRole('menuitem', { name:'iOS 启动', exact:true }).click();

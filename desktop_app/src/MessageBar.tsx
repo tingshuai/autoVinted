@@ -37,7 +37,7 @@ const stepVisuals = {
 };
 
 export function MessageBar({ messages, refreshPairs, refreshError, selectionError, selectionBusy, selectionOverride, selectionDisabled,
-  onPairSelection, iosInventory, country, tab, onTab, dock, expanded, onDock, onToggle }: {
+  onPairSelection, iosInventory, iosChecking, onIosRefresh, country, tab, onTab, dock, expanded, onDock, onToggle }: {
   messages: SystemMessage[];
   refreshPairs?: RefreshPair[];
   refreshError?: string;
@@ -47,6 +47,8 @@ export function MessageBar({ messages, refreshPairs, refreshError, selectionErro
   selectionDisabled: boolean;
   onPairSelection: (pairId:string,enabled:boolean)=>void;
   iosInventory?: IosDeviceInventory;
+  iosChecking: boolean;
+  onIosRefresh: () => void;
   country: string;
   tab: MessageTab;
   onTab: (tab: MessageTab) => void;
@@ -149,7 +151,7 @@ export function MessageBar({ messages, refreshPairs, refreshError, selectionErro
           <ImportMessages messages={messages} />
         </Tabs.Panel>
         <Tabs.Panel value="ios-devices" className="message-tab-panel">
-          <IosDevices key={country} inventory={iosInventory} country={country} />
+          <IosDevices key={country} inventory={iosInventory} checking={iosChecking} onRefresh={onIosRefresh} country={country} />
         </Tabs.Panel>
       </Tabs>
     </div>

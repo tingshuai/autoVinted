@@ -109,6 +109,8 @@ declare global {
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
       getIosDevices: () => Promise<IosDeviceInventory>;
+      openAppleDownload: () => Promise<void>;
+      enableIosConnection: () => Promise<void>;
       startIosTaskOne: (udid: string) => Promise<{runId:string}>;
       readIosTaskOne: (udid: string) => Promise<{run:{id:string;status:string;summary?:string};steps:{seq:number;action:string;status:string;error_message?:string}[]} | null>;
       startIosTaskTwo: (udid: string, country?: string) => Promise<{runId:string}>;
@@ -276,7 +278,7 @@ export default function App() {
   const [pairSelectionBusy, setPairSelectionBusy] = useState<string[]>([]);
   const [pairSelectionOverride, setPairSelectionOverride] = useState<Record<string,boolean>>({});
   const [pairSelectionError, setPairSelectionError] = useState<{country:string;message:string;retryOnRead?:boolean}|null>(null);
-  const iosInventory = useIosDevices(onlineStatus?.authenticated === true);
+  const { inventory: iosInventory, checking: iosChecking, refresh: refreshIos } = useIosDevices(onlineStatus?.authenticated === true);
   const [messageTab, setMessageTab] = useState<MessageTab>('ip-refresh');
   const [dock, setDock] = useState<Dock>('right');
   const [expanded, setExpanded] = useState(false);
@@ -552,7 +554,7 @@ export default function App() {
         selectionError={pairSelectionError?.country===country?pairSelectionError.message:undefined}
         selectionBusy={pairSelectionBusy} selectionOverride={pairSelectionOverride}
         onPairSelection={(pairId,enabled)=>void changePairSelection(pairId,enabled)}
-        selectionDisabled={networkReadState!=='ready'} iosInventory={iosInventory} country={country}
+        selectionDisabled={networkReadState!=='ready'} iosInventory={iosInventory} iosChecking={iosChecking} onIosRefresh={refreshIos} country={country}
         tab={messageTab} onTab={setMessageTab}
         dock={dock} expanded={expanded} onDock={setDock} onToggle={() => setExpanded(value => !value)} />,
     }} />

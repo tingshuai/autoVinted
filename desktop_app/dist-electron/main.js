@@ -1,5 +1,5 @@
 import { archiveNewEmails, initializeEmailImportIdentity, planEmailImport, prepareEmailSource, verifyArchivedEmails, withEmailImportLock } from './email-import.js';
-import { app, BrowserWindow, dialog, ipcMain, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell, Tray } from 'electron';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, execFileSync, fork } from 'node:child_process';
@@ -27,6 +27,7 @@ import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAut
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, setNetworkPairEnabled, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
 import { getIosDevices, supportedIosDevice } from './ios-devices.js';
+import { appleDownloadUrl, enableIosConnection, startIosConnection, stopIosConnection } from './ios-connection.js';
 import { IosTaskOne } from './ios-task-one.js';
 import { claimIosJob, claimIosEmailVerificationJob, resolveIosEmailVerification, finishIosJob, recoverOwnIosJobs, releaseIosNetwork, setIosJobPhase } from './ios-jobs.js';
 import { IosResourceUnavailable, runIosQueue, waitForIosAllocation } from './ios-scheduler.js';
@@ -1247,6 +1248,7 @@ app.whenReady().then(async () => {
             if (!updateDrain.paused)
                 throw new Error('更新安装已推迟');
             await updateQueue.save(database, deviceId, workbenchPending);
+            await stopIosConnection();
             installPrepared = true;
         },
         isTrustedSender,
@@ -1435,6 +1437,10 @@ async function runningIosDeviceIds() {
 ipcMain.handle('ios-devices:list', async (event) => {
     requireDeviceAccess(event);
     const inventory = await getIosDevices();
+    if (!shuttingDown && !updateDrain.paused && inventory.host?.tunnelTask === 'stopped' &&
+        inventory.devices.some(device => device.osVersion === '18.5' && device.connection?.state === 'setup')) {
+        await startIosConnection().catch(() => { });
+    }
     if (!inventory.devices.length)
         return inventory;
     try {
@@ -1446,6 +1452,17 @@ ipcMain.handle('ios-devices:list', async (event) => {
     catch {
         return { ...inventory, occupancyError: '设备占用情况读取失败，稍后自动重试。' };
     }
+});
+ipcMain.handle('ios-devices:apple-download', event => {
+    requireDeviceAccess(event);
+    return shell.openExternal(appleDownloadUrl);
+});
+ipcMain.handle('ios-devices:enable-connection', event => {
+    requireDeviceAccess(event);
+    updateDrain.assertOpen();
+    if (iosTaskOne.busy)
+        throw new Error('请等待本机 iOS 任务结束后再配置连接。');
+    return updateDrain.track('配置 iOS 连接', enableIosConnection);
 });
 ipcMain.handle('ios-devices:inspect', (event, udid) => {
     requireDeviceAccess(event);
@@ -1521,6 +1538,8 @@ async function startIosAccount(udid, accountId, country, onClaimed) {
     if (!device || !supportedIosDevice(device)) {
         throw new Error('请选择已连接且在当前流程支持范围内的 iOS 设备。');
     }
+    if (device.connection && device.connection.state !== 'ready')
+        throw new Error(device.connection.detail);
     await ensureDatabase();
     await requireRecorder();
     await prepareIosMailbox(database, country, accountId);
@@ -1621,7 +1640,10 @@ async function availableIosDevice() {
     if (inventory.status !== 'ok')
         throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
     const busy = await runningIosDeviceIds();
-    const device = inventory.devices.find(row => supportedIosDevice(row) && !iosTaskOne.isDeviceBusy(row.udid) && !busy.has(row.udid.toLowerCase()));
+    const device = inventory.devices.find(row => supportedIosDevice(row) && (!row.connection || row.connection.state === 'ready') && !iosTaskOne.isDeviceBusy(row.udid) && !busy.has(row.udid.toLowerCase()));
+    if (!device && inventory.devices.some(row => supportedIosDevice(row) && row.connection?.state === 'setup')) {
+        throw new Error('请在「iOS 设备」中启用 iOS 连接后再启动。');
+    }
     if (!device)
         throw new IosResourceUnavailable('没有空闲且已连接的受支持 iOS 设备，等待设备释放。');
     return device.udid;
@@ -1673,6 +1695,8 @@ async function continueIosEmailVerification(accountId, country) {
     const device = inventory.status === 'ok' ? inventory.devices.find(row => row.udid.toLowerCase() === original.udid.toLowerCase()) : undefined;
     if (!device || !supportedIosDevice(device))
         throw new Error('请连接原注册任务的受支持 iOS 设备，不能改用其他设备。');
+    if (device.connection && device.connection.state !== 'ready')
+        throw new Error(device.connection.detail);
     if (iosTaskOne.isDeviceBusy(device.udid))
         throw new Error('原 iOS 设备仍有任务执行中。');
     const job = await claimIosEmailVerificationJob(database, country, accountId, deviceId, iosInstanceId);
@@ -1761,6 +1785,9 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
     const inventory = await getIosDevices();
     if (inventory.status !== 'ok' || !inventory.devices.some(supportedIosDevice))
         throw new Error('没有已连接且在当前完整流程支持范围内的 iOS 设备。');
+    if (!inventory.devices.some(device => supportedIosDevice(device) && (!device.connection || device.connection.state === 'ready'))) {
+        throw new Error('请在「iOS 设备」中完成连接配置后再启动。');
+    }
     const pairCount = (await getNetworkPairs(database, country)).filter(pair => isCompletePair(pair) && isEnabledPair(pair)).length;
     if (!pairCount)
         throw new Error('请先勾选至少一对完整的刷新链接和 SOCKS5 配置。');
@@ -2434,6 +2461,7 @@ app.on('before-quit', event => {
             await Promise.all([...backgroundReviews]);
         }
         finally {
+            await stopIosConnection().catch(error => console.error('iOS connection cleanup failed', error));
             await recorder.stop();
             await database.end();
         }

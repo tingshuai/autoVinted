@@ -2,8 +2,11 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
+import { existsSync } from 'node:fs';
+import { checkIosHost, iosTunnelReady, legacyIosTool, type IosHostStatus } from './ios-connection.js';
 
-export type IosDevice = { udid: string; name: string; osVersion: string | null; productType: string | null };
+export type IosDevice = { udid: string; name: string; osVersion: string | null; productType: string | null;
+  connection?: { state: 'ready' | 'setup' | 'waiting'; detail: string } };
 export const iosDeviceRoute=(device:IosDevice)=>({
   'iPhone12,1/18.5':'iphone11-ios18.5-native-v1',
   'iPhone13,2/16.6':'iphone12-ios16.6-legacy-v1',
@@ -22,6 +25,7 @@ export type IosDeviceInventory = {
   occupancyError?: string;
   checkedAt: string;
   detail?: string;
+  host?: IosHostStatus;
 };
 
 const execute = promisify(execFile);
@@ -32,6 +36,13 @@ async function probe(): Promise<IosDeviceInventory> {
     status: 'unavailable', devices: [], checkedAt: new Date().toISOString(), detail,
   });
   if (process.platform !== 'win32') return unavailable('设备列表仅支持 Windows。');
+  const host = await checkIosHost();
+  if (host.appleService !== 'running') {
+    const detail = host.appleService === 'missing' ? '缺少 Apple 设备服务。请安装 Apple 官方的「Apple 设备」，装完后点击「重新检测」。'
+      : host.appleService === 'stopped' ? 'Apple 设备服务已安装，当前未运行。请启动服务后重新检测。'
+      : 'Apple 服务检测失败，请点击「重新检测」。';
+    return { ...unavailable(detail), host };
+  }
   const python = nativeUiPython();
   try {
     const { stdout } = await execute(python, ['-I', '-B', path.join(nativeScripts, 'ios-usb-inventory.py')], {
@@ -43,7 +54,17 @@ async function probe(): Promise<IosDeviceInventory> {
         (row.productType === null || typeof row.productType === 'string'))) {
       return unavailable('USB 设备清单格式异常，请重新读取。');
     }
-    return { status: 'ok', devices, checkedAt: new Date().toISOString() };
+    const connected = await Promise.all((devices as IosDevice[]).map(async device => {
+      if (!supportedIosDevice(device)) return device;
+      const legacy = iosDeviceRoute(device) === 'iphone12-ios16.6-legacy-v1';
+      const ready = legacy ? existsSync(legacyIosTool()) : await iosTunnelReady(device.udid);
+      const state = ready ? 'ready' : legacy || host.tunnelTask !== 'running' ? 'setup' : 'waiting';
+      const detail = ready ? '电脑连接通道已就绪' : legacy ? '缺少随包 USB 连接工具，请重新安装新版 AutoVinted。'
+        : host.tunnelTask === 'running' ? '正在连接手机。请保持解锁，并在手机上确认信任此电脑。'
+        : '首次使用需要启用 iOS 连接，Windows 将请求管理员确认。';
+      return { ...device, connection: { state, detail } } as IosDevice;
+    }));
+    return { status: 'ok', devices: connected, host, checkedAt: new Date().toISOString() };
   } catch (error) {
     const failure = error as { code?: number | string; killed?: boolean; stderr?: string };
     if (failure.code === 'ENOENT') return unavailable('未找到桌面端内置的 python.exe。');

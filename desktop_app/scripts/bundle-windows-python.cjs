@@ -26,6 +26,20 @@ exports.default = async ({ electronPlatformName, arch, appOutDir }) => {
   await fs.cp(path.join(source, 'appium-home'), path.join(tools, 'appium-home'), { recursive: true, dereference: true });
   await fs.cp(path.join(source, 'node_modules'), path.join(tools, 'node_modules'), { recursive: true, dereference: true });
   await fs.copyFile(node, path.join(tools, 'node.exe'));
+  const legacy = process.env.AUTOVINTED_GO_IOS || 'D:\\CodexData\\CodexDownloads\\go-ios-1.3.2\\bin\\ios.exe';
+  await fs.copyFile(legacy, path.join(tools, 'ios.exe'));
+  await fs.copyFile(path.join(__dirname, 'go-ios.LICENSE'), path.join(tools, 'go-ios.LICENSE'));
+  const { createHash } = require('node:crypto');
+  const hash = async file => createHash('sha256').update(await fs.readFile(file)).digest('hex');
+  if (await hash(legacy) !== await hash(path.join(tools, 'ios.exe'))) throw new Error('Packaged go-ios differs from the source.');
+  execFileSync(path.join(tools, 'ios.exe'), ['version'], { windowsHide: true, stdio: 'inherit' });
+  await fs.copyFile(path.join(__dirname, 'ios-connection.ps1'), path.join(appOutDir, 'resources', 'ios-connection.ps1'));
+  await fs.copyFile(path.join(__dirname, 'start-remotexpc.mjs'), path.join(tools, 'start-remotexpc.mjs'));
+  // Reuse the pinned driver's tunnel management, with its CLI entry point removed.
+  const driverScripts = path.join(tools, 'appium-home', 'node_modules', 'appium-xcuitest-driver', 'scripts');
+  const tunnelSource = await fs.readFile(path.join(driverScripts, 'tunnel-creation.mjs'), 'utf8');
+  if (tunnelSource.split('await main();').length !== 2) throw new Error('Unexpected XCUITest tunnel CLI. Review its API before packaging.');
+  await fs.writeFile(path.join(driverScripts, 'autovinted-tunnel-api.mjs'), tunnelSource.replace('await main();', 'export { TunnelCreator };'));
   const ocrTarget = path.join(tools, 'ocr');
   await fs.mkdir(ocrTarget, { recursive: true });
   for (const file of await fs.readdir(ocr)) {

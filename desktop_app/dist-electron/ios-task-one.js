@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { app } from 'electron';
 import { getIosDevices, supportedIosDevice, compatibleIosNetworkDevice, iosDeviceRoute } from './ios-devices.js';
 import { nativeUiPython } from './windows-clients.js';
+import { legacyIosTool } from './ios-connection.js';
 export class IosTaskOne {
     recorder;
     active = new Map();
@@ -53,6 +54,8 @@ export class IosTaskOne {
             if (!device || !supports(device)) {
                 throw new Error('请选择已连接且在当前流程支持范围内的 iOS 设备。');
             }
+            if (device.connection && device.connection.state !== 'ready')
+                throw new Error(device.connection.detail);
             if (this.active.has(device.udid.toLowerCase()))
                 throw new Error('该设备已有 iOS 任务在执行。');
             const python = nativeUiPython();
@@ -75,6 +78,7 @@ export class IosTaskOne {
                     ...(app.isPackaged ? {
                         APPIUM_HOME: path.join(tools, 'appium-home'),
                         VINTED_TESSERACT: path.join(tools, 'ocr', 'tesseract.exe'),
+                        VINTED_GO_IOS_EXECUTABLE: legacyIosTool(),
                         PATH: tools + path.delimiter + (process.env.PATH ?? ''),
                     } : {}) },
             });

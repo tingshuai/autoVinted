@@ -99,6 +99,13 @@
 .ios-inventory-summary { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
 .ios-inventory-summary time, .ios-inventory-note, .ios-device-id { color: #52685b; }
 .ios-inventory-note { margin: 10px 0 0; }
+.ios-connection-actions { display: flex; gap: 8px; margin-top: 10px; }
+.ios-inventory button { font-size: 13px; min-height: 32px; }
+.ios-setup-notice { margin-top: 12px; padding: 12px; border: 1px solid #e6d4a8; border-radius: 8px; background: #fff9ed; color: #5d481f; font-size: 13px; line-height: 1.6; }
+.ios-setup-notice strong { display: block; font-size: 14px; }
+.ios-setup-notice p { margin: 5px 0 10px; }
+.ios-transport-status { margin: 5px 0; color: #785619; font-size: 13px; }
+.ios-transport-status[data-ready="true"] { color: #28613e; }
 .ios-inventory-summary strong::before {
   content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 7px;
   border-radius: 50%; background: #85928a;
