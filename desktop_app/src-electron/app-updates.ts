@@ -92,7 +92,9 @@ export function setupAppUpdates(work: WorkLifecycle) {
     client.allowDowngrade = false;
     client.allowPrerelease = false;
     client.disableWebInstaller = true;
-    client.installDirectory = path.dirname(process.execPath);
+    // NSIS reads the registered installation directory. A packaged copy can run
+    // elsewhere; forcing that copy's directory leaves the installed shortcuts
+    // pointing at the old directory after it is uninstalled.
     client.netSession.webRequest.onBeforeRequest((details, respond) => {
       const url = new URL(details.url);
       respond({ cancel: url.origin !== feed.origin || !url.pathname.startsWith(feed.pathname) });

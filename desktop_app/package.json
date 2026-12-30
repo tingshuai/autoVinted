@@ -1,7 +1,7 @@
 {
   "name": "autovinted",
   "private": true,
-  "version": "0.1.15",
+  "version": "0.1.16",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"npm:dev:compile\" \"npm:dev:electron\"",
@@ -125,6 +125,7 @@
       "icon": "public/VT-bit/windows/VT-bit.ico"
     },
     "nsis": {
+      "include": "build/installer.nsh",
       "artifactName": "AutoVinted-bit-${version}-Setup.${ext}",
       "oneClick": false,
       "installerIcon": "public/VT-bit/windows/VT-bit.ico",
