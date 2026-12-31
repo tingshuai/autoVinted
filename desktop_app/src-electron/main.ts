@@ -78,6 +78,7 @@ const workbenchPending = new Map<string, string[]>();
 const iosQueueRunning = new Set<string>();
 const iosQueueStopping = new Set<string>();
 const iosJobCompletions=new Map<string,Promise<void>>();
+const iosCleanupCompletions=new Map<string,Promise<void>>();
 const iosManualWaiting=new Set<string>();
 
 function publishWorkbench(country: string) {
@@ -1044,6 +1045,7 @@ function updateBlockers() {
   if (recorder.busy) reasons.add('Recorder 证据读写');
   if (iosTaskOne.busy) reasons.add('iOS 任务');
   if (iosJobCompletions.size) reasons.add('iOS 业务写回与网络收尾');
+  if (iosCleanupCompletions.size) reasons.add('iOS 设备独立网络收尾');
   if (reconcilingIos) reasons.add('iOS 遗留网络占用核对');
   return [...reasons];
 }
@@ -1112,6 +1114,9 @@ app.whenReady().then(async () => {
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
 const iosInspection = new IosInspection(recorder, getIosDevices);
 const iosTaskOne = new IosTaskOne(recorder);
+function iosDeviceBusy(udid:string) {
+  return iosTaskOne.isDeviceBusy(udid)||iosCleanupCompletions.has(udid.toLowerCase());
+}
 function networkForIos(job:IosJob) {
   return new IosNetwork(database,job,recorder,event=>{
     const records=latestRefreshes.get(job.country)??new Map<string,RefreshEvent>();
@@ -1139,6 +1144,13 @@ async function finishIosExecution(job:IosJob,status:string,detail:string) {
         iosTaskOne.outcome(job.udid)?.cleanupDetail??'未能核实手机代理断开，继续保留配置占用。');
   }
   publish(job.country,{type:'ios-account-updated'});
+}
+function retireFailedIosStart(job:IosJob,error:unknown,onFinished?:()=>void) {
+  const detail=error instanceof Error?error.message:String(error);
+  const completion=iosTaskOne.waitForDevice(job.udid)
+    .then(()=>finishIosExecution(job,'failed',detail)).finally(onFinished??(()=>{}));
+  iosJobCompletions.set(job.id,completion);
+  void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(error=>console.error('iOS 启动失败收尾未完成',error));
 }
 let retiredCleanup:Promise<void>|undefined;
 function cleanupRetired() {
@@ -1171,6 +1183,7 @@ let iosRecovery:Promise<void>|undefined;
 const retryCleanupJobs=new Map<string,number>();
 const reconnectedCleanupDevices=new Set<string>();
 let connectedCleanupDevices=new Set<string>();
+type IosCleanupJobRow={id:string;country_code:string;account_id:number|null;udid:string;pair_key:string;network_snapshot:NetworkPair|null};
 function scheduleIosRecovery() {
   if(remoteDatabase&&!remoteDatabase.authenticated)return;
   iosRecovery??=reconcileIosNetworkLeases().catch(error=>console.error('iOS 网络收尾恢复失败',error))
@@ -1181,50 +1194,59 @@ async function reconcileIosNetworkLeases() {
   reconcilingIos=true;
   try {
     const inventory=await getIosDevices();if(inventory.status!=='ok')return;
-    const {rows}=await database.query(`SELECT id,country_code,account_id,udid,pair_key,network_snapshot,evidence
+    const {rows}=await database.query<IosCleanupJobRow>(`SELECT id,country_code,account_id,udid,pair_key,network_snapshot
       FROM desktop_ios_jobs WHERE status<>'running' AND network_state<>'released'`);
+    if(shuttingDown||updateDrain.paused)return;
     const reconnected=new Set(reconnectedCleanupDevices);
     reconnectedCleanupDevices.clear();
     for(const id of retryCleanupJobs.keys())if(!rows.some(row=>row.id===id))retryCleanupJobs.delete(id);
     for(const row of rows) {
       if(iosJobCompletions.has(row.id))continue;
-      if(!inventory.devices.some(device=>device.udid.toLowerCase()===row.udid.toLowerCase()&&device.connection?.state==='ready')||iosTaskOne.isDeviceBusy(row.udid))continue;
-      const pair:NetworkPair|undefined=row.network_snapshot??(await getNetworkPairs(database,row.country_code))
-        .find(candidate=>isCompletePair(candidate)&&networkPairKey(candidate)===row.pair_key);
-      if(!pair)continue;
+      if(!inventory.devices.some(device=>device.udid.toLowerCase()===row.udid.toLowerCase()&&device.connection?.state==='ready')||iosDeviceBusy(row.udid))continue;
+      const key=row.udid.toLowerCase();
       const attempt=retryCleanupJobs.get(row.id);
       retryCleanupJobs.delete(row.id);
       const reconnect=reconnected.has(row.udid.toLowerCase());
-      const claim=await claimCleanup(database,row.id,row.udid,deviceId,iosInstanceId,reconnect||attempt!==undefined,reconnect?undefined:attempt);
-      if(!claim)continue;
-      retryCleanupJobs.delete(row.id);
-      const scoped=cleanupDatabase(database,claim);
-      const job:IosJob={id:row.id,country:row.country_code,accountId:row.account_id??undefined,udid:row.udid,
-        pair,pairKey:row.pair_key,phase:'network-cleanup',cleanupToken:claim.token};
-      const network=new IosNetwork(scoped,job,recorder,()=>{});
-      const events:Promise<unknown>[]=[];
-      let heartbeatBusy=false,lost=false;
-      const heartbeat=setInterval(()=>{
-        if(heartbeatBusy)return;heartbeatBusy=true;
-        void renewCleanup(scoped).catch(()=>{lost=true;iosTaskOne.abortCleanup(job.udid,claim.token);})
-          .finally(()=>{heartbeatBusy=false;});
-      },15000);
-      try {
-        await iosTaskOne.cleanupNetwork(job.udid,claim.token,(method,payload)=>network.request(method,payload),event=>{
-          if(event.type==='started'&&event.runId){const saved=setIosJobPhase(scoped,job,'network-cleanup',event.runId);events.push(saved);void saved.catch(()=>{});}
-        });
-        await iosTaskOne.waitForDevice(job.udid);await Promise.all(events);
-        if(lost)throw new Error('清理权限已失效');
-        const {rows:[saved]}=await scoped.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
-        const passed=saved?.evidence?.network_cleanup?.disconnected===true&&saved?.evidence?.network_cleanup?.cleanupToken===claim.token;
-        clearInterval(heartbeat);
-        await finishCleanup(scoped,job.id,passed,passed?'已核实原手机代理断开，释放手机和网络。':iosTaskOne.outcome(job.udid)?.cleanupDetail??'手机代理断开未核实，稍后重试。');
-      }catch(error){clearInterval(heartbeat);iosTaskOne.abortCleanup(job.udid,claim.token);
-        await iosTaskOne.waitForDevice(job.udid);await Promise.allSettled(events);
-        if(!lost)await finishCleanup(scoped,job.id,false,error instanceof Error?error.message:'网络收尾恢复失败').catch(()=>{});
-      }finally{clearInterval(heartbeat);publish(job.country,{type:'ios-account-updated'});}
+      // Reserve locally before the next await; device work never holds the scan open.
+      const completion=recoverIosNetworkLease(row,reconnect,attempt)
+        .catch(error=>console.error('iOS 设备网络收尾恢复失败',error))
+        .finally(()=>{if(iosCleanupCompletions.get(key)===completion)iosCleanupCompletions.delete(key);});
+      iosCleanupCompletions.set(key,completion);
     }
   }finally{reconcilingIos=false;}
+}
+async function recoverIosNetworkLease(row:IosCleanupJobRow,reconnect:boolean,attempt?:number) {
+  if(shuttingDown||updateDrain.paused||iosTaskOne.isDeviceBusy(row.udid))return;
+  const pair:NetworkPair|undefined=row.network_snapshot??(await getNetworkPairs(database,row.country_code))
+    .find(candidate=>isCompletePair(candidate)&&networkPairKey(candidate)===row.pair_key);
+  if(!pair||shuttingDown||updateDrain.paused)return;
+  const claim=await claimCleanup(database,row.id,row.udid,deviceId,iosInstanceId,reconnect||attempt!==undefined,reconnect?undefined:attempt);
+  if(!claim)return;
+  const scoped=cleanupDatabase(database,claim);
+  const job:IosJob={id:row.id,country:row.country_code,accountId:row.account_id??undefined,udid:row.udid,
+    pair,pairKey:row.pair_key,phase:'network-cleanup',cleanupToken:claim.token};
+  const network=new IosNetwork(scoped,job,recorder,()=>{});
+  const events:Promise<unknown>[]=[];
+  let renewal:Promise<void>|undefined,lost=false;
+  const heartbeat=setInterval(()=>{
+    if(renewal)return;
+    renewal=renewCleanup(scoped).then(()=>{},()=>{lost=true;iosTaskOne.abortCleanup(job.udid,claim.token);})
+      .finally(()=>{renewal=undefined;});
+  },15000);
+  const stopHeartbeat=async()=>{clearInterval(heartbeat);await renewal;};
+  try {
+    await iosTaskOne.cleanupNetwork(job.udid,claim.token,(method,payload)=>network.request(method,payload),event=>{
+      if(event.type==='started'&&event.runId){const saved=setIosJobPhase(scoped,job,'network-cleanup',event.runId);events.push(saved);void saved.catch(()=>{});}
+    });
+    await iosTaskOne.waitForDevice(job.udid);await Promise.all(events);await stopHeartbeat();
+    if(lost)throw new Error('清理权限已失效');
+    const {rows:[saved]}=await scoped.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
+    const passed=saved?.evidence?.network_cleanup?.disconnected===true&&saved?.evidence?.network_cleanup?.cleanupToken===claim.token;
+    await finishCleanup(scoped,job.id,passed,passed?'已核实原手机代理断开，释放手机和网络。':iosTaskOne.outcome(job.udid)?.cleanupDetail??'手机代理断开未核实，稍后重试。');
+  }catch(error){await stopHeartbeat();iosTaskOne.abortCleanup(job.udid,claim.token);
+    await iosTaskOne.waitForDevice(job.udid);await Promise.allSettled(events);
+    if(!lost)await finishCleanup(scoped,job.id,false,error instanceof Error?error.message:'网络收尾恢复失败').catch(()=>{});
+  }finally{clearInterval(heartbeat);publish(job.country,{type:'ios-account-updated'});}
 }
 function requireDeviceAccess(event: Electron.IpcMainInvokeEvent) {
   if (!isTrustedSender(event) || (remoteDatabase && !remoteDatabase.authenticated)) {
@@ -1253,7 +1275,7 @@ ipcMain.handle('ios-devices:list', async event => {
   try {
     const running = await runningIosDeviceIds();
     return { ...inventory, devices: inventory.devices.map(device => ({
-      ...device, occupied: running.has(device.udid.toLowerCase()) || iosTaskOne.isDeviceBusy(device.udid),
+      ...device, occupied: running.has(device.udid.toLowerCase()) || iosDeviceBusy(device.udid),
     })) };
   } catch {
     return { ...inventory, occupancyError: '设备占用情况读取失败，稍后自动重试。' };
@@ -1284,7 +1306,7 @@ ipcMain.handle('ios-devices:apple-download', event => {
 ipcMain.handle('ios-devices:enable-connection', event => {
   requireDeviceAccess(event);
   updateDrain.assertOpen();
-  if (iosTaskOne.busy) throw new Error('请等待本机 iOS 任务结束后再配置连接。');
+  if (iosTaskOne.busy||iosCleanupCompletions.size) throw new Error('请等待本机 iOS 任务结束后再配置连接。');
   return updateDrain.track('配置 iOS 连接', enableIosConnection);
 });
 ipcMain.handle('ios-devices:inspect', (event, udid: string) => {
@@ -1300,6 +1322,7 @@ ipcMain.handle('ios-devices:last-inspection', event => {
 ipcMain.handle('ios-task-one:start', (event, udid: string) => {
   requireDeviceAccess(event);
   updateDrain.assertOpen();
+  if(iosDeviceBusy(udid))throw new IosResourceUnavailable('该手机正在执行任务或网络收尾。');
   return iosTaskOne.start(udid);
 });
 ipcMain.handle('ios-task-one:read', (event, udid: string) => {
@@ -1310,6 +1333,7 @@ ipcMain.handle('ios-task-two:start', async (event, udid: string, country = 'GB')
   requireDeviceAccess(event);
   updateDrain.assertOpen();
   await ensureDatabase();
+  if(iosDeviceBusy(udid))throw new IosResourceUnavailable('该手机正在执行任务或网络收尾。');
   const job = await claimIosJob(database,country,udid,deviceId,iosInstanceId);
   const network=networkForIos(job);
   let events=Promise.resolve();
@@ -1327,8 +1351,7 @@ ipcMain.handle('ios-task-two:start', async (event, udid: string, country = 'GB')
     iosJobCompletions.set(job.id,completion);void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(()=>{});
     return started;
   } catch (error) {
-    await iosTaskOne.waitForDevice(udid);
-    await finishIosExecution(job,'failed',error instanceof Error ? error.message : String(error));
+    retireFailedIosStart(job,error);
     throw error;
   }
 });
@@ -1353,6 +1376,7 @@ async function startIosAccount(udid: string, accountId: number, country: string,
     throw new Error('请选择已连接且在当前流程支持范围内的 iOS 设备。');
   }
   if (device.connection && device.connection.state !== 'ready') throw new Error(device.connection.detail);
+  if(iosDeviceBusy(device.udid))throw new IosResourceUnavailable('该手机正在执行任务或网络收尾。');
   await ensureDatabase();
   await requireRecorder();
   await prepareIosMailbox(database,country,accountId);
@@ -1396,8 +1420,7 @@ async function startIosAccount(udid: string, accountId: number, country: string,
     iosJobCompletions.set(job.id,completion);void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(()=>{});
     return {jobId:job.id,completion};
   } catch (error) {
-    await iosTaskOne.waitForDevice(device.udid);
-    await finishIosExecution(job,'failed',error instanceof Error ? error.message : String(error));
+    retireFailedIosStart(job,error);
     throw error;
   }
 }
@@ -1439,7 +1462,7 @@ async function availableIosDevice() {
   const inventory = await getIosDevices();
   if (inventory.status !== 'ok') throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
   const busy = await runningIosDeviceIds();
-  const device = inventory.devices.find(row => supportedIosDevice(row)&&(!row.connection||row.connection.state==='ready')&&!iosTaskOne.isDeviceBusy(row.udid)&&!busy.has(row.udid.toLowerCase()));
+  const device = inventory.devices.find(row => supportedIosDevice(row)&&(!row.connection||row.connection.state==='ready')&&!iosDeviceBusy(row.udid)&&!busy.has(row.udid.toLowerCase()));
   if (!device && inventory.devices.some(row => supportedIosDevice(row) && row.connection?.state === 'setup')) {
     throw new Error('请在「iOS 设备」中启用 iOS 连接后再启动。');
   }
@@ -1476,7 +1499,7 @@ async function continueIosEmailVerification(accountId:number,country:string) {
   const device=inventory.status==='ok'?inventory.devices.find(row=>row.udid.toLowerCase()===original.udid.toLowerCase()):undefined;
   if (!device || !supportedIosDevice(device)) throw new Error('请连接原注册任务的受支持 iOS 设备，不能改用其他设备。');
   if (device.connection && device.connection.state !== 'ready') throw new Error(device.connection.detail);
-  if (iosTaskOne.isDeviceBusy(device.udid)) throw new Error('原 iOS 设备仍有任务执行中。');
+  if (iosDeviceBusy(device.udid)) throw new Error('原 iOS 设备仍有任务或网络收尾执行中。');
   const job=await claimIosEmailVerificationJob(database,country,accountId,deviceId,iosInstanceId);
   if (job.udid.toLowerCase()!==device.udid.toLowerCase()) {
     await finishIosJob(database,job,'blocked','原设备归属在派发前变化');throw new Error('原设备归属发生变化，停止恢复。');
@@ -1521,7 +1544,7 @@ async function continueIosEmailVerification(accountId:number,country:string) {
     }).catch(error=>finishIosExecution(job,'failed',error instanceof Error?error.message:'邮箱验证恢复失败')).finally(finished);
     iosJobCompletions.set(job.id,completion);void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(()=>{});
     return {jobId:job.id};
-  }catch(error){await iosTaskOne.waitForDevice(device.udid);await finishIosExecution(job,'failed',error instanceof Error?error.message:'邮箱验证恢复未启动');finished();throw error;}
+  }catch(error){retireFailedIosStart(job,error,finished);throw error;}
 }
 ipcMain.handle('ios-account:continue-email-verification',(event,accountId:number,country='GB')=>{
   requireDeviceAccess(event);return continueIosEmailVerification(accountId,country);
@@ -2106,7 +2129,7 @@ app.on('before-quit', event => {
   if (tray && !tray.isDestroyed()) tray.destroy();
   tray = null;
   void (async () => {
-    try { await iosTaskOne.drain(); await Promise.allSettled([...iosJobCompletions.values()]); await iosRecovery; await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
+    try { await iosRecovery; await Promise.allSettled([...iosCleanupCompletions.values()]); await iosTaskOne.drain(); await Promise.allSettled([...iosJobCompletions.values()]); await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
     finally {
       await stopIosConnection().catch(error => console.error('iOS connection cleanup failed', error));
       await recorder.stop(); await database.end();
