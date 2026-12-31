@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { nativeScripts, packagedResources, runNativePowerShell } from './windows-clients.js';
 export const appleDownloadUrl = 'https://support.apple.com/zh-cn/118290';
@@ -32,6 +34,28 @@ export async function iosTunnelReady(udid) {
     catch {
         return false;
     }
+}
+export async function iosTunnelFailure(udid) {
+    if (!process.env.LOCALAPPDATA)
+        return;
+    const installationId = createHash('sha256').update(nativeScripts.toLowerCase()).digest('hex').slice(0, 12);
+    const statePath = path.join(process.env.LOCALAPPDATA, 'AutoVinted', 'ios-connection', installationId + '.state.json');
+    try {
+        const file = await stat(statePath);
+        if (Date.now() - file.mtimeMs > 10 * 60_000)
+            return;
+        const state = JSON.parse(await readFile(statePath, 'utf8'));
+        const device = state?.devices?.[udid.toLowerCase()];
+        if (device?.phase !== 'failed' || Date.now() - device.updatedAt > 10 * 60_000)
+            return;
+        if (device.code === 'EACCES') {
+            return '本机网络策略拒绝连接 iPhone 的 IPv6 控制隧道（EACCES）。USB 配对已完成，但控制通道未就绪；请检查防火墙、网络隔离或代理软件。';
+        }
+        if (device.code === 'ENETUNREACH') {
+            return '本机无法到达 iPhone 的 IPv6 控制隧道（ENETUNREACH），请检查本机 IPv6 路由和网络隔离。';
+        }
+    }
+    catch { /* The host may still be starting or replacing its status file. */ }
 }
 let enabling;
 export function enableIosConnection() {

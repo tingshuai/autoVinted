@@ -77,7 +77,7 @@ export async function claimIosEmailVerificationJob(db, country, accountId, owner
         client.release();
     }
 }
-export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanceId, accountId) {
+export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanceId, accountId, requestedTaskId) {
     if (country !== 'GB')
         throw new Error('当前真机流程仅验收英国站。');
     if (!/^(?:[a-f\d]{40}|[a-f\d]{8}-[a-f\d]{16})$/i.test(udid))
@@ -94,7 +94,9 @@ export async function claimIosJob(db, country, udid, ownerDeviceId, ownerInstanc
       AND (status='running' OR network_state<>'released')`, [udid]);
         if (devices.length)
             throw new IosResourceUnavailable('该手机仍被任务或未完成的网络收尾占用。');
-        const id = randomUUID();
+        if (requestedTaskId && !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(requestedTaskId))
+            throw new Error('远程任务编号无效。');
+        const id = requestedTaskId ?? randomUUID();
         if (accountId !== undefined)
             await beginRegistrationTask(client, country, accountId, 'ios', ownerDeviceId, id);
         if (!configured.some(isCompletePair))

@@ -9,6 +9,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { RemotePool } from './remote-db.js';
+import { ExecutorClient } from './executor-client.js';
+import { TaskService } from './task-service.js';
 import { registerXinlanShareHandlers } from './xinlan-share.js';
 import { onlineLoginStore } from './online-login-store.js';
 import { migrateCountries, workflowStages } from './countries.js';
@@ -51,6 +53,11 @@ const runExecutable = promisify(execFile);
 let mainWindow = null;
 let shuttingDown = false;
 let shutdownComplete = false;
+let remoteExecutor;
+const taskService = new TaskService(async (country, token, action) => {
+    if (remoteExecutor)
+        await remoteExecutor.gate(country, token, action);
+});
 const updateDrain = new UpdateDrain();
 const updateQueue = new UpdateQueueCheckpoint(app.getPath('userData'));
 let installPrepared = false;
@@ -385,6 +392,71 @@ if (fixtureDatabase && ['postgres', 'template0', 'template1'].includes(fixtureDa
 }
 const onlineEndpoint = process.env.AUTOVINTED_ONLINE_API_URL ?? 'https://43.139.54.101/api/v1';
 const remoteDatabase = fixtureDatabase ? null : new RemotePool(onlineEndpoint);
+async function executorCapabilities() {
+    await ensureDatabase();
+    const { rows: countries } = await database.query('SELECT code FROM countries ORDER BY code');
+    const inventory = await getIosDevices();
+    const networkCounts = {};
+    for (const { code } of countries) {
+        const availability = await networkAvailability(code);
+        networkCounts[code] = { total: availability.total, free: availability.free };
+    }
+    return {
+        routes: { bit: countries.map(row => row.code), ios: ['GB'] },
+        iosDevices: inventory.devices.map(device => ({ udid: device.udid, productType: device.productType,
+            version: device.osVersion, state: device.connection?.state ?? 'waiting' })),
+        services: { worker: worker?.connected ? 'ready' : 'unavailable',
+            bitbrowser: await requireBitBrowserLogin(openingApi).then(() => 'ready', () => 'unavailable'),
+            recorder: await recorder.status().then(() => 'ready', () => 'unavailable'), online: 'ready' },
+        networkCounts,
+    };
+}
+async function prepareRemoteItem(item) {
+    if (shuttingDown || updateDrain.paused || taskService.hasLocal(item.country))
+        return false;
+    await ensureDatabase();
+    await requireCountry(item.country);
+    await requireRecorder();
+    if (item.route === 'bit')
+        await requireBitBrowserLogin(openingApi);
+    else {
+        if (item.country !== 'GB')
+            throw new Error('当前 iOS 路线仅支持英国站。');
+        try {
+            await availableIosDevice();
+        }
+        catch (error) {
+            if (error instanceof IosResourceUnavailable)
+                return false;
+            throw error;
+        }
+    }
+    return (await networkAvailability(item.country)).free > 0;
+}
+async function executeRemoteItem(item) {
+    updateDrain.assertOpen();
+    if (shuttingDown)
+        throw new Error('应用正在退出');
+    return updateDrain.track('远程账号任务', () => taskService.runRemote(item.country, async () => {
+        publish(item.country, { type: 'remote-task', row: item.accountId, batchId: item.batchId, itemId: item.itemId, route: item.route, phase: 'prepare' });
+        if (item.route === 'ios') {
+            const started = await waitForIosAllocation({
+                stopped: () => shuttingDown,
+                wait: () => delay(1000),
+                start: () => dispatchIosAccount(Number(item.accountId), item.country, undefined, item.taskId),
+            });
+            await started.completion;
+        }
+        else {
+            const current = await withTask(item.country, [{ row: item.accountId }], 'queued', async (task) => {
+                await launchAccountTask(item.country, item.accountId, task, false);
+                return task;
+            }, item.taskId);
+            if (await current.completion !== 'completed')
+                throw new Error('本次任务未正常结束');
+        }
+    }));
+}
 registerXinlanShareHandlers({
     ipcMain, service: () => remoteDatabase,
     assertAllowed: event => {
@@ -569,6 +641,7 @@ function countryHandler(channel, handler) {
 }
 const eventsByCountry = new Map();
 function publish(country, message) {
+    remoteExecutor?.observe(message.runId, message.phase ?? message.stage);
     const events = eventsByCountry.get(country) ?? new Map();
     const key = message.type === 'account' ? 'account:' + message.account.row
         : message.type === 'task-state' ? 'task:' + message.row
@@ -626,11 +699,12 @@ function saveWorkerEvidence(child, message, run) {
         sendWorkerReply(child, { type: 'recorder-result', requestId, error: error.message });
     });
 }
-function reserveTask(country, resources, action) {
+function reserveTask(country, resources, action, token = randomUUID()) {
     if (shuttingDown)
         throw new Error('应用正在退出');
     updateDrain.assertOpen();
-    const token = randomUUID();
+    if (activeRuns.has(token))
+        throw new Error('本次任务已在执行，不能重复启动');
     locks.acquire(token, country, resources);
     let complete;
     const completion = new Promise(resolve => { complete = resolve; });
@@ -691,6 +765,7 @@ async function finishRun(run, status, error) {
         if (!activeRuns.size && status === 'failed')
             setTrayStatus('error');
         run.complete(status);
+        await run.releaseDispatch?.().catch(() => { });
     }
     if (run.network && !shuttingDown)
         await reconcileNetworkWindows();
@@ -731,8 +806,17 @@ async function removeUnregisteredWindow(country, row, windowId, taskToken) {
         throw error;
     }
 }
-async function withTask(country, resources, action, operation) {
-    const run = reserveTask(country, resources, action);
+async function withTask(country, resources, action, operation, remoteToken) {
+    const releaseDispatch = remoteToken ? undefined : await taskService.enterLocal(country);
+    let run;
+    try {
+        run = reserveTask(country, resources, action, remoteToken);
+        run.releaseDispatch = releaseDispatch;
+    }
+    catch (error) {
+        await releaseDispatch?.();
+        throw error;
+    }
     try {
         return await operation(run);
     }
@@ -1194,6 +1278,8 @@ function isTrustedSender(event) {
 }
 function updateBlockers() {
     const reasons = new Set(updateDrain.labels);
+    if (remoteExecutor?.busy)
+        reasons.add('远程任务派发与回执');
     for (const run of activeRuns.values()) {
         for (const { row } of run.resources)
             reasons.add(`${run.country} 账号 #${row}`);
@@ -1236,6 +1322,13 @@ app.whenReady().then(async () => {
     importDeviceId = await deviceIdForUserData(app.getPath('userData'));
     if (remoteDatabase)
         deviceId = importDeviceId;
+    if (remoteDatabase) {
+        remoteExecutor = new ExecutorClient({ pool: remoteDatabase, directory: app.getPath('userData'), deviceId,
+            name: hostname(), version: app.getVersion(), paused: () => shuttingDown || updateDrain.paused,
+            snapshot: executorCapabilities, prepare: prepareRemoteItem, execute: executeRemoteItem,
+            taskExists: async (item) => Boolean((await database.query('SELECT 1 FROM desktop_registration_tasks WHERE id=$1', [item.taskId])).rowCount) });
+        remoteExecutor.start();
+    }
     mainWindow = new BrowserWindow({ title: app.isPackaged ? 'AutoVinted' : 'AutoVinted Local', width: 1460, height: 960, minWidth: 1100, minHeight: 740,
         icon: path.join(brandingPath, 'windows', 'VT-bit.ico'),
         webPreferences: { preload: path.join(__dirname, 'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
@@ -1533,7 +1626,8 @@ ipcMain.handle('ios-devices:list', async (event) => {
     if (newlyConnected)
         scheduleIosRecovery();
     if (!shuttingDown && !updateDrain.paused && inventory.host?.tunnelTask === 'stopped' &&
-        inventory.devices.some(device => device.osVersion === '18.5' && device.connection?.state === 'setup')) {
+        inventory.devices.some(device => device.productType === 'iPhone12,1' &&
+            ['18.1.1', '18.5'].includes(device.osVersion ?? '') && device.connection?.state === 'setup')) {
         await startIosConnection().catch(() => { });
     }
     if (!inventory.devices.length)
@@ -1568,8 +1662,9 @@ ipcMain.handle('ios-devices:retry-cleanup', async (event, udid, jobId, attempt) 
     if (job.retaining)
         throw new Error('原网络配置仍在保留期内，到期后会自动核实。');
     const inventory = await getIosDevices();
-    if (!inventory.devices.some(device => device.udid.toLowerCase() === udid.toLowerCase() && device.connection?.state === 'ready'))
-        throw new Error('请先接入手机并恢复控制通道。');
+    const device = inventory.devices.find(device => device.udid.toLowerCase() === udid.toLowerCase());
+    if (device?.connection?.state !== 'ready')
+        throw new Error(device?.connection?.detail ?? '请先接入手机并恢复控制通道。');
     // A cleanup worker also holds the device lock. The job-scoped claim below
     // decides ownership if an automatic retry starts while the inventory loads.
     retryCleanupJobs.set(jobId, attempt);
@@ -1654,7 +1749,7 @@ function notifyIosMailboxQuota(error, country, accountId) {
         publishWorkbench(country);
     }
 }
-async function startIosAccount(udid, accountId, country, onClaimed) {
+async function startIosAccount(udid, accountId, country, onClaimed, taskId) {
     updateDrain.assertOpen();
     if (!Number.isSafeInteger(accountId) || accountId < 1)
         throw new Error('请选择有效的邮箱账号。');
@@ -1672,7 +1767,7 @@ async function startIosAccount(udid, accountId, country, onClaimed) {
     await ensureDatabase();
     await requireRecorder();
     await prepareIosMailbox(database, country, accountId);
-    const job = await wdaRenewal.claim(device.udid, () => claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId));
+    const job = await wdaRenewal.claim(device.udid, () => claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId, taskId));
     onClaimed(job.id);
     publish(country, { type: 'ios-account-updated' });
     const account = new IosAccountBridge(database, job, remoteDatabase, recorder);
@@ -1683,6 +1778,7 @@ async function startIosAccount(udid, accountId, country, onClaimed) {
         if (!message.phase || !['task-one', 'task-two', 'task-three', 'appeal', 'network-cleanup'].includes(message.phase) ||
             !['stage', 'started'].includes(message.type ?? ''))
             return;
+        remoteExecutor?.observe(job.id, message.phase);
         events = events.then(() => setIosJobPhase(database, job, message.phase, message.runId))
             .catch(error => { eventError = error instanceof Error ? error : new Error(String(error)); });
     };
@@ -1723,7 +1819,8 @@ async function startIosAccount(udid, accountId, country, onClaimed) {
         throw error;
     }
 }
-async function dispatchIosAccount(accountId, country, udid) {
+async function dispatchIosAccount(accountId, country, udid, taskId) {
+    const releaseDispatch = taskId ? undefined : await taskService.enterLocal(country);
     let jobId;
     const report = (status, detail) => {
         const current = eventsByCountry.get(country)?.get('account:' + accountId);
@@ -1737,7 +1834,7 @@ async function dispatchIosAccount(accountId, country, udid) {
         const started = await startIosAccount(device, accountId, country, id => {
             jobId = id;
             report('执行中', `iOS 设备 · ${device.slice(-4).toUpperCase()}`);
-        });
+        }, taskId);
         const completion = started.completion.then(async () => {
             const { rows: [job] } = await database.query('SELECT status,detail,network_state FROM desktop_ios_jobs WHERE id=$1', [started.jobId]);
             if (!job)
@@ -1749,10 +1846,14 @@ async function dispatchIosAccount(accountId, country, udid) {
             report('已完成', job.detail || 'iOS 任务及网络收尾已完成。');
         }).catch(error => { reportFailure(error); throw error; });
         // Manual launches return the job ID immediately. The queue also observes completion.
-        void completion.catch(() => { });
-        return { jobId: started.jobId, completion };
+        const tracked = completion.finally(() => releaseDispatch?.());
+        void tracked.catch(() => { });
+        return { jobId: started.jobId, completion: tracked };
     }
     catch (error) {
+        if (jobId && iosJobCompletions.has(jobId))
+            await iosJobCompletions.get(jobId)?.catch(() => { });
+        await releaseDispatch?.();
         if (!(error instanceof IosResourceUnavailable))
             reportFailure(error);
         throw error;
@@ -1920,6 +2021,11 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
     const concurrency = requestedConcurrency ?? pairCount;
     if (!Number.isSafeInteger(concurrency) || concurrency < 1)
         throw new Error('iOS 并发上限须为正整数。');
+    const releaseDispatch = await taskService.enterLocal(country);
+    if (iosQueueRunning.has(country) || workbenchBatches.has(country)) {
+        await releaseDispatch();
+        throw new Error('当前国家已有队列正在执行。');
+    }
     workbenchPending.set(country, previous.length ? previous : ids);
     iosQueueRunning.add(country);
     publishWorkbench(country);
@@ -1943,6 +2049,7 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
             iosQueueRunning.delete(country);
             iosQueueStopping.delete(country);
             publishWorkbench(country);
+            await releaseDispatch();
         }
     })();
     return { accepted: true };
@@ -2017,6 +2124,22 @@ function saveClientPath(client, executable) {
     return clients;
 }
 ipcMain.handle('online:status', () => ({ required: Boolean(remoteDatabase), authenticated: remoteDatabase ? remoteDatabase.authenticated : true }));
+ipcMain.handle('remote-execution:status', event => {
+    requireDeviceAccess(event);
+    if (!remoteExecutor)
+        throw new Error('远程执行仅支持连接线上业务库的客户端。');
+    return remoteExecutor.status();
+});
+ipcMain.handle('remote-execution:set-enabled', async (event, enabled) => {
+    requireDeviceAccess(event);
+    updateDrain.assertOpen();
+    if (!remoteExecutor || typeof enabled !== 'boolean')
+        throw new Error('远程执行设置无效。');
+    if (enabled && (activeRuns.size || iosJobCompletions.size || workbenchBatches.size || iosQueueRunning.size)) {
+        throw new Error('请等待本机现有任务结束后再启用远程执行。');
+    }
+    return remoteExecutor.setEnabled(enabled);
+});
 ipcMain.handle('services:status', async () => {
     const [recording, online] = await Promise.all([
         recorder.status().then(() => ({ state: 'ready' }), error => ({ state: 'unavailable', detail: error.message })),
@@ -2411,6 +2534,11 @@ countryHandler('workbench:start', async (country, concurrency) => {
         throw new Error('当前国家已有工作台队列正在执行');
     if (!Number.isSafeInteger(concurrency) || concurrency < 1)
         throw new Error('并发上限无效');
+    const releaseDispatch = await taskService.enterLocal(country);
+    if (workbenchBatches.has(country) || iosQueueRunning.has(country)) {
+        await releaseDispatch();
+        throw new Error('当前国家已有队列正在执行');
+    }
     const batch = { stopped: false };
     workbenchBatches.set(country, batch);
     publishWorkbench(country);
@@ -2427,12 +2555,13 @@ countryHandler('workbench:start', async (country, concurrency) => {
             throw new Error('请先选择账号并加入队列');
         workbenchPending.set(country, ids);
         publishWorkbench(country);
-        void runWorkbenchBatch(country, batch, ids, limit).catch(error => console.error('工作台队列收尾失败', error));
+        void runWorkbenchBatch(country, batch, ids, limit).finally(releaseDispatch).catch(error => console.error('工作台队列收尾失败', error));
         return { accepted: true };
     }
     catch (error) {
         workbenchBatches.delete(country);
         publishWorkbench(country);
+        await releaseDispatch();
         throw error;
     }
 });
@@ -2572,6 +2701,7 @@ app.on('before-quit', event => {
     if (shuttingDown || !allowWindowClose())
         return;
     shuttingDown = true;
+    void remoteExecutor?.stop();
     const child = worker;
     worker = null; // Ignore disconnect/message callbacks from this retiring child.
     child?.kill();
@@ -2591,6 +2721,7 @@ app.on('before-quit', event => {
         }
         finally {
             await stopIosConnection().catch(error => console.error('iOS connection cleanup failed', error));
+            await remoteExecutor?.stop();
             await recorder.stop();
             await database.end();
         }

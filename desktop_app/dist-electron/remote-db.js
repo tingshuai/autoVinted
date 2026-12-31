@@ -106,6 +106,13 @@ export class RemotePool {
             throw new Error('请先登录线上数据服务');
         await this.query('SELECT 1 AS ready');
     }
+    async controlRequest(action, body) {
+        if (!['register', 'heartbeat', 'claim', 'start', 'event', 'status', 'gate', 'recover'].includes(action)) {
+            throw new Error('远程执行接口无效');
+        }
+        await this.ensureSession();
+        return this.request('/control/executor/' + action, 'POST', body);
+    }
     async xinlanRequest(path, method = 'GET', body) {
         if (!/^\/xinlan\/(?:profiles|tasks)(?:\/[a-zA-Z0-9-]+)*(?:\/(?:check|code))?$/.test(path)) {
             throw new Error('心蓝服务请求路径无效');
