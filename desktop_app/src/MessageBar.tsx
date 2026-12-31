@@ -219,7 +219,7 @@ function TabIndicators({ count, failed }: { count: number; failed: boolean }) {
 }
 
 const refreshLabels = {
-  waiting: '等待刷新', cooldown: '等待冷却', running: '刷新中', changed: '刷新成功', failed: '刷新失败',
+  waiting: '等待刷新', cooldown: '等待冷却', running: '刷新中', changed: '刷新成功', observed: '跨地址族，无法比较', failed: '刷新失败',
 };
 
 function refreshPriority(pair: RefreshPair) {
@@ -240,7 +240,7 @@ function RefreshEntry({ pair, showDetails, selectionBusy, selectionDisabled, sel
   const verifiedChange = status?.phase === 'changed' && status.before && status.after && status.before !== status.after;
   const pendingVerification = occupancy?.state === 'pending-verification';
   const accountRow = occupancy?.row ?? (inProgress ? refresh.row : undefined);
-  const tone = phase === 'changed' ? 'done' : phase === 'cooldown' ? 'waiting' : phase;
+  const tone = phase === 'changed' || phase === 'observed' ? 'done' : phase === 'cooldown' ? 'waiting' : phase;
   const Icon = stepVisuals[tone].icon;
   const time = refresh ? new Date(refresh.finishedAt ?? refresh.startedAt) : undefined;
   const lastChecked = occupancy?.lastCheckedAt ? new Date(occupancy.lastCheckedAt) : undefined;

@@ -16,7 +16,7 @@ export function authorizedRefreshUrl(value: string) {
 }
 
 export type RefreshStatus = {
-  phase: 'running' | 'changed' | 'cooldown' | 'failed';
+  phase: 'running' | 'changed' | 'observed' | 'cooldown' | 'failed';
   valid?: boolean;
   before?: string;
   after?: string;

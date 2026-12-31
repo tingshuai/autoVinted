@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from collections import deque
 import hashlib
 
 import json
 import os
 from pathlib import Path
 import re
+import queue
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.request import urlopen
 
@@ -354,6 +357,41 @@ def _restart_windows_tunnel_task() -> bool:
     return True
 
 
+def _read_host_output(process):
+    """Drain both helper pipes without blocking the WDA readiness deadline."""
+    ready_lines = queue.Queue(maxsize=8)
+    stderr_tail = deque(maxlen=8)
+    stderr_lock = threading.Lock()
+
+    def read_stdout():
+        try:
+            for line in process.stdout:
+                if line.startswith("READY ") and len(line) <= 128:
+                    try:
+                        ready_lines.put_nowait(line)
+                    except queue.Full:
+                        pass
+        except (OSError, ValueError):
+            pass
+
+    def read_stderr():
+        try:
+            while chunk := process.stderr.read(1024):
+                with stderr_lock:
+                    stderr_tail.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    def error_detail():
+        with stderr_lock:
+            return "".join(stderr_tail)[-500:]
+
+    threading.Thread(target=read_stdout, name="ios-wda-stdout", daemon=True).start()
+    error_reader = threading.Thread(target=read_stderr, name="ios-wda-stderr", daemon=True)
+    error_reader.start()
+    return ready_lines, error_detail, error_reader
+
+
 def _ensure_wda_windows(*, udid: str | None, timeout: int,
                         forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
     legacy_tool = _windows_legacy_xctest_tool()
@@ -408,6 +446,8 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     appium_entry = appium_home.parent / "node_modules" / "appium" / "index.js"
     if not appium_entry.is_file():
         raise WDAError("Windows Appium server is missing from CodexDownloads")
+    from .windows_worker_job import ensure_worker_process_job
+    ensure_worker_process_job()
     port = 4723
     if desktop_device:
         with socket.socket() as listener:
@@ -415,74 +455,73 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
             port = listener.getsockname()[1]
     base_url = f"http://127.0.0.1:{port}"
     owned_process = None
+    process = None
+    lease = WDALease(base_url, "windows-usbmux", device_udid, os_version,
+                     appium_mode=True, product_type=row.get("productType"))
     try:
-        with urlopen(base_url + "/status", timeout=2):
-            pass
-    except Exception:
+        try:
+            with urlopen(base_url + "/status", timeout=2):
+                pass
+        except Exception:
+            env = os.environ.copy()
+            env["APPIUM_HOME"] = str(appium_home)
+            owned_process = subprocess.Popen(
+                ["node", str(appium_entry), "--address", "127.0.0.1", "--port", str(port),
+                 "--log-level", "warn"], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            lease.server_process = owned_process
+            deadline = time.monotonic() + min(timeout, 60)
+            while time.monotonic() < deadline:
+                if owned_process.poll() is not None:
+                    raise WDAError("Windows Appium server exited before becoming ready")
+                try:
+                    with urlopen(base_url + "/status", timeout=2):
+                        break
+                except Exception:
+                    time.sleep(0.5)
+            else:
+                raise WDAError("Windows Appium server did not become ready")
+        helper = Path(__file__).with_name("windows_wda_host.mjs")
+        if not helper.is_file():
+            raise WDAError("Windows RemoteXPC XCTest host helper is missing from the project")
         env = os.environ.copy()
         env["APPIUM_HOME"] = str(appium_home)
-        owned_process = subprocess.Popen(
-            ["node", str(appium_entry), "--address", "127.0.0.1", "--port", str(port),
-             "--log-level", "warn"], stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        if legacy_usb:
+            env["VINTED_GO_IOS_EXECUTABLE"] = str(legacy_tool.resolve())
+        command = ["node", str(helper), device_udid, os_version]
+        if forward_amg:
+            command.append("--forward-amg")
+        if desktop_device:
+            command.append("--explicit-device")
+        process = subprocess.Popen(
+            command, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            errors="replace", env=env,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
-        deadline = time.monotonic() + min(timeout, 60)
-        while time.monotonic() < deadline:
-            if owned_process.poll() is not None:
-                raise WDAError("Windows Appium server exited before becoming ready")
-            try:
-                with urlopen(base_url + "/status", timeout=2):
-                    break
-            except Exception:
-                time.sleep(0.5)
-        else:
-            owned_process.terminate()
-            raise WDAError("Windows Appium server did not become ready")
-    helper = Path(__file__).with_name("windows_wda_host.mjs")
-    if not helper.is_file():
-        if owned_process:
-            owned_process.terminate()
-        raise WDAError("Windows RemoteXPC XCTest host helper is missing from the project")
-    env = os.environ.copy()
-    env["APPIUM_HOME"] = str(appium_home)
-    if legacy_usb:
-        env["VINTED_GO_IOS_EXECUTABLE"] = str(legacy_tool.resolve())
-    command = ["node", str(helper), device_udid, os_version]
-    if forward_amg:
-        command.append("--forward-amg")
-    if desktop_device:
-        command.append("--explicit-device")
-    process = subprocess.Popen(
-        command, stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-        errors="replace", env=env,
-        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-    )
-    deadline = time.monotonic() + min(timeout, 90)
-    try:
+        lease.process = process
+        ready_lines, error_detail, error_reader = _read_host_output(process)
+        deadline = time.monotonic() + min(timeout, 90)
         while time.monotonic() < deadline:
             if process.poll() is not None:
-                detail = process.stderr.read(500) if process.stderr else ""
+                error_reader.join(timeout=0.2)
+                detail = error_detail()
                 raise WDAError("Windows XCTest host failed to start WDA" + (f": {detail.strip()}" if detail else ""))
-            line = process.stdout.readline() if process.stdout else ""
+            try:
+                line = ready_lines.get(timeout=min(0.25, max(0, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
             ready = re.fullmatch(r"READY ([0-9]{1,5})(?: ([0-9]{1,5}))?", line.strip())
             if ready and (ready[2] is not None) == forward_amg and all(
                     0 < int(port) <= 65535 for port in ready.groups() if port is not None):
-                return WDALease(base_url, "windows-usbmux", device_udid, os_version,
-                                process, appium_mode=True, server_process=owned_process,
-                                appium_wda_url=f"http://127.0.0.1:{ready[1]}",
-                                amg_api_url=f"http://127.0.0.1:{ready[2]}" if forward_amg else None,
-                                product_type=row.get("productType"))
-            if not line:
-                time.sleep(0.1)
+                lease.appium_wda_url = f"http://127.0.0.1:{ready[1]}"
+                lease.amg_api_url = f"http://127.0.0.1:{ready[2]}" if forward_amg else None
+                return lease
         raise WDAError("Windows XCTest host did not report WDA readiness before timeout")
-    except Exception:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        if owned_process:
-            owned_process.terminate()
+    except BaseException:
+        try:
+            lease.close()
+        except Exception:
+            pass
         raise

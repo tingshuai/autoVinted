@@ -66,6 +66,7 @@ def _message_code(payload, email, sender, since):
 
 
 def desktop_code(config, email, sender, since, fields=None):
+    from .session_wait import wait_seconds
     if not config or config.get("base") not in ENDPOINTS or not since:
         raise HumanRequired("Desktop mailbox connection or current verification request is unconfirmed",
                             page="Vinted email verification", options=["provide_fresh_mailbox_code"])
@@ -97,7 +98,7 @@ def desktop_code(config, email, sender, since, fields=None):
             if receive.get("code") == 5 and receive.get("msg"):
                 receive_id = receive["msg"]
                 for _ in range(4):
-                    time.sleep(2)
+                    wait_seconds(2)
                     receive = call("getResult", {"id": receive_id})
                     if receive.get("code") != 5:
                         break
@@ -107,7 +108,7 @@ def desktop_code(config, email, sender, since, fields=None):
 
     job_id = None
     for wait in (0, 10, 20, 40, 80, 120):
-        time.sleep(wait)
+        wait_seconds(wait)
         since_ms = int(max(since, time.time() - 600) * 1000)
         args = {}
         if job_id is None:

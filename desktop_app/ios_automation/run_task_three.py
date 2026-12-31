@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vinted_automation.desktop_account import RemoteAccountBinding, active_account
 from vinted_automation.runner import execute_action
 from network_lifecycle import cleanup_network
+from vinted_automation.session_wait import read_rpc_line
 
 
 def emit(value):
@@ -25,7 +26,7 @@ def request(method, payload):
     sequence += 1
     request_id = str(sequence)
     emit({'type': 'rpc', 'requestId': request_id, 'method': method, 'payload': payload})
-    response = json.loads(sys.stdin.readline())
+    response = json.loads(read_rpc_line(sys.stdin))
     if response.get('requestId') != request_id:
         raise RuntimeError('桌面进程回执与本次 iOS 操作不匹配')
     if response.get('error'):

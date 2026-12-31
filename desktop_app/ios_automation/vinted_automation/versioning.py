@@ -7,10 +7,10 @@ import os
 ROOT = Path(__file__).resolve().parent
 ACTION_FILES = {
     'vinted.native_appeal': ('actions/native_appeal.py', 'actions/native_appeal_support.py'),
-    'network.prepare': ('actions/shadowrocket_network.py',),
+    'network.prepare': ('actions/shadowrocket_network.py', 'native_egress.py', 'native/AVEgressProbe.inc', 'native/AVEgressRoutes.inc'),
     'network.disconnect': ('actions/shadowrocket_network.py',),
     'wlan.toggle': ('actions/wlan.py', 'localization.py', 'locales/eu_candidates.json'),
-    'environment.refresh': ('actions/environment_refresh.py', 'actions/shadowrocket_network.py', 'actions/amg_controls.py', 'workflow_config.py',
+    'environment.refresh': ('actions/environment_refresh.py', 'actions/shadowrocket_network.py', 'actions/amg_controls.py', 'workflow_config.py', 'native_egress.py', 'native/AVEgressProbe.inc', 'native/AVEgressRoutes.inc',
                             'native/chrome_ip_page_status.swift', 'native/chrome_ip_page_status.ps1'),
     'vinted.reinstall': ('actions/reinstall.py', 'actions/wlan.py', 'actions/wifi_controls.py', 'device.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
     'vinted.google_signup': ('actions/google_signup.py', 'actions/existing_account.py', 'actions/vinted_controls.py', 'actions/account_review.py', 'actions/reinstall.py', 'credentials.py', 'native/app_store_sheet.swift', 'offline_ocr.py', 'localization.py', 'locales/eu_candidates.json'),
@@ -58,7 +58,7 @@ def _ocr_dependency_digest():
 
 def action_version(action_id: str) -> str:
     digest = sha256()
-    for name in ('wda.py', 'wda_bootstrap.py', 'device_routes.py', 'windows_wda_host.mjs', 'ios_version_guard.py', 'paths.py',
+    for name in ('wda.py', 'session_wait.py', '../run_task_three.py', 'wda_bootstrap.py', 'device_routes.py', 'windows_wda_host.mjs', 'ios_version_guard.py', 'paths.py',
                  'desktop_account.py', 'desktop_store.py', 'desktop_mail.py',
                  'actions/errors.py', 'actions/ios_ban_branch.py',
                  'runner.py', '../db/client.py',

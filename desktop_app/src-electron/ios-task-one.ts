@@ -19,6 +19,7 @@ export class IosTaskOne {
   private outcomes = new Map<string, {status: string; phase?: string; exitCode?: number;detail?:string;cleanupDetail?:string}>();
   private latest = new Map<string, string>();
   private latestTwo = new Map<string, string>();
+  private draining = false;
 
   constructor(private recorder: RecorderService) {}
   get busy() { return this.active.size > 0||this.starting.size>0; }
@@ -63,6 +64,7 @@ export class IosTaskOne {
     options?: {args: string[]; rpc: (method: string, payload: Record<string, unknown>) => Promise<unknown>;
       onEvent: (event: {type?: string; phase?: string; runId?: string; status?: string}) => void}) {
     if(typeof udid!=='string'||!udid)throw new Error('请选择有效的 iOS 设备。');
+    if(this.draining)throw new Error('桌面端正在退出，不能启动新的 iOS 任务。');
     const startingKey=udid.toLowerCase();
     if(this.isDeviceBusy(udid))throw new Error('该设备已有 iOS 任务在执行。');
     this.starting.add(startingKey);
@@ -86,6 +88,7 @@ export class IosTaskOne {
     const script = path.join(root, scriptName);
     const tools = path.join(process.resourcesPath, 'ios-tools');
     const key = device.udid.toLowerCase();
+    if(this.draining)throw new Error('桌面端正在退出，不能启动新的 iOS 任务。');
     const child = spawn(python, ['-I', '-X', 'utf8', '-B', script, device.udid, ...(options?.args ?? [])], {
       cwd: root, windowsHide: true, stdio: [refresh || options ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env: { ...process.env, VINTED_TEST_DB_URL: endpoint.url,
@@ -100,6 +103,8 @@ export class IosTaskOne {
         } : {}) },
     });
     this.active.set(key, child);
+    let stopping = false;
+    child.stdin?.on('error', () => {});
     this.starting.delete(startingKey);
     this.outcomes.delete(key);
     this.completions.set(key, new Promise<void>(resolve => child.once('close', code => {
@@ -110,11 +115,22 @@ export class IosTaskOne {
     })));
     child.stderr!.resume();
     const lines = createInterface({ input: child.stdout! });
+    const reply = (value: object) => {
+      if(stopping || !child.stdin?.writable || child.stdin.destroyed)return;
+      child.stdin.write(JSON.stringify(value) + '\n');
+    };
     const started = new Promise<string>((resolve, reject) => {
       let acknowledged = false;
       let currentPhase:string|undefined;
-      const timer = setTimeout(() => reject(new Error('真机任务未能启动。')), 90000);
+      const timer = setTimeout(() => {
+        stopping = true;
+        const detail = '真机任务启动超时，已请求停止本次 Worker；手机和网络占用保留待核实。';
+        this.outcomes.set(key,{status:'failed',phase:currentPhase,detail});
+        try { child.kill(); } catch { /* Keep the device busy until its real exit. */ }
+        reject(new Error(detail));
+      }, 90000);
       lines.on('line', line => {
+        if(stopping)return;
         let event: { type?: string; runId?: string; detail?: string; requestId?: string;
           method?: string; payload?: Record<string, unknown>; status?: string; phase?: string };
         try { event = JSON.parse(line); } catch { return; }
@@ -125,21 +141,21 @@ export class IosTaskOne {
         if (event.type === 'rpc' && options?.rpc && event.requestId && event.method) {
           const requestId = event.requestId;
           void options.rpc(event.method, event.payload ?? {}).then(result => {
-            child.stdin?.write(JSON.stringify({requestId, result}) + '\n');
+            reply({requestId, result});
           }, error => {
             const detail = error instanceof Error ? error.message : '桌面操作失败';
-            child.stdin?.write(JSON.stringify({requestId, error: detail,
+            reply({requestId, error: detail,
               errorCode: (error as {code?:string})?.code==='XINLAN_QUOTA_EXHAUSTED'?'XINLAN_QUOTA_EXHAUSTED':
                 event.method === 'code' && /未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(detail)?'no_fresh_code':undefined,
-              ...((error as {code?:string})?.code==='XINLAN_QUOTA_EXHAUSTED'?{quotaScope:(error as {quotaScope?:string}).quotaScope}:{} )}) + '\n');
+              ...((error as {code?:string})?.code==='XINLAN_QUOTA_EXHAUSTED'?{quotaScope:(error as {quotaScope?:string}).quotaScope}:{} )});
           });
         }
         if (event.type === 'refresh' && refresh && event.requestId) {
           const requestId = event.requestId;
           void refresh().then(result => {
-            child.stdin?.write(JSON.stringify({requestId, ...result}) + '\n');
+            reply({requestId, ...result});
           }, error => {
-            child.stdin?.write(JSON.stringify({requestId, state: 'error', detail: error instanceof Error ? error.message : '刷新失败'}) + '\n');
+            reply({requestId, state: 'error', detail: error instanceof Error ? error.message : '刷新失败'});
           });
         }
         if (event.type === 'started' && event.runId) {
@@ -205,6 +221,7 @@ export class IosTaskOne {
   }
 
   async drain() {
-    await Promise.all([...this.active.values()].map(child => new Promise<void>(resolve => child.once('close', () => resolve()))));
+    this.draining = true;
+    await Promise.all([...this.completions.values()]);
   }
 }

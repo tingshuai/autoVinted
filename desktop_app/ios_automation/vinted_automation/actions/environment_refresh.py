@@ -44,7 +44,8 @@ def _click_proxy_with_evidence(run, sid, client, element):
 
 
 def _record_proxy_failure(run, sid, client, error):
-    diagnostic = {"proxy_restore_failed": True, "error_type": type(error).__name__}
+    diagnostic = {"proxy_restore_failed": True, "error_type": type(error).__name__,
+                  "driver_diagnostics": getattr(error, 'diagnostics', {})}
     cause = error.__cause__
     if isinstance(cause, HTTPError):
         diagnostic["http_status"] = cause.code
@@ -423,10 +424,15 @@ class DesktopRefresh:
         if type(seconds) is not int or not 0 <= seconds <= 604800:
             raise WDAError("桌面刷新回执无效，需核实供应商结果")
         self.last_result["cooldown_seconds_remaining"] = seconds
-        if state == "verified":
+        self.last_result.update(supplier_outcome=state, refresh_attempt=receipt.get('attempt'),
+                                refresh_request_sent=receipt.get('attempt', {}).get('requestSent'))
+        if state == "success":
             self.observe("verified", seconds)
-            self.last_result.update(ip_changed=True, link_valid=True, refresh_request_sent=True)
+            self.last_result.update(link_valid=True)
             return True
+        if state in {'failed', 'unknown'}:
+            self.last_result['supplier_error'] = receipt.get('attempt', {}).get('detail', 'unknown')
+            return False  # Still perform exactly the already-planned after-refresh phone probe.
         if state == "not-sent":
             self.observe("not-sent", seconds)
             self.last_result["ip_changed"] = False
@@ -512,6 +518,7 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
     current_record_before = None
     amg_reference_window = None
     record_reader_options = {"api_url": amg_api_url} if amg_api_url else {}
+    stages = {key: 'not_executed' for key in ('before-refresh', 'refresh', 'after-refresh', 'amg', 'proxy-restore', 'after-amg')}
     try:
         if isinstance(browser, WindowsChromeRefresh) and browser.selector:
             with run.step("Check assigned Chrome refresh tab before touching the iPhone network",
@@ -538,6 +545,9 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
             client = client_factory(wda_url)
             client.create_session(bundle_id=SHADOWROCKET, udid=udid, preserve_app=True)
             if network_assignment is not None:
+                from ..native_egress import require_extension
+                with run.step('Confirm native HTTPS WDA capability before network changes', target='phone USB WDA') as capability_step:
+                    run.record_evidence(capability_step, require_extension(client))
                 shadowrocket_network.configure(run, client, network_assignment)
             _, switch_diagnostic = _unique_visible(client, SWITCH_XPATH, resources)
             start = _switch_state(client)
@@ -570,9 +580,21 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                 raise WDAError("Shadowrocket proxy did not become enabled")
         phone_before = phone_after = None
         if network_assignment is not None:
-            reference = network_reference()
-            phone_before = shadowrocket_network.phone_exit(run, client, network_assignment, 'before-refresh', expected=reference)
-            shadowrocket_network.home(client)
+            stages['before-refresh'] = 'started'
+            phone_before = shadowrocket_network.phone_exit(run, client, network_assignment, 'before-refresh')
+            stages['before-refresh'] = 'observed'
+            if network_assignment.get('standaloneValidation'):
+                # Extra read-only provider checks belong only to this explicitly authorized
+                # standalone network task. They do not rotate IP or invoke AMG.
+                for provider in ('ipinfo4', 'ipinfo6', 'ipwhois', 'ipapi'):
+                    try:
+                        shadowrocket_network.phone_exit(run, client, network_assignment,
+                            'standalone-provider-'+provider, providers=[provider])
+                    except WDAError as error:
+                        # A diagnostic provider failure remains a failed Recorder step.
+                        # The standard checkpoint remains authoritative for continuation.
+                        if getattr(error, 'evidence', {}).get('category') != 'all_services_failed':
+                            raise
         # Preserve the Shadowrocket AUT across WDA session teardown. On this
         # device WDA's default termination behavior disconnects its VPN service.
         amg_reference_window=client.request('GET',client._session_path('/window/rect')).get('value')
@@ -586,7 +608,9 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                       metadata={"action_id": "environment.refresh", "phase": "ip_refresh",
                                 "url_query_recorded": False}) as sid:
             try:
+                stages['refresh'] = 'started'
                 refreshed = browser.reload_existing()
+                stages['refresh'] = getattr(browser, 'last_receipt', {}).get('state', 'success' if refreshed else 'failed')
             except Exception:
                 state = getattr(browser, "last_result", {}) or {}
                 safe_keys = ("page_loaded", "link_valid", "ip_changed", "ipv6_address_count",
@@ -614,7 +638,7 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                                       **page_result, "full_url_recorded": False,
                                       "ip_values_recorded": False,
                                       "cooldown_wait_seconds": getattr(browser, "last_wait_seconds", 0)})
-            if not refreshed:
+            if not refreshed and not desktop_refresh:
                 if not page_result.get("page_loaded"):
                     raise WDAError("Authorized IP refresh tab was not found or did not finish reloading")
                 raise WDAError("IP refresh page did not confirm a valid link, changed IP, and two distinct IPv6 addresses")
@@ -622,10 +646,16 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
         if network_assignment is not None:
             client = client_factory(wda_url)
             client.create_session(bundle_id=SHADOWROCKET, udid=udid, preserve_app=True)
-            receipt = getattr(browser, 'last_receipt', {})
+            stages['after-refresh'] = 'started'
             phone_after = shadowrocket_network.phone_exit(run, client, network_assignment, 'after-refresh',
-                previous=phone_before, expected=receipt.get('reference'))
-            shadowrocket_network.home(client)
+                previous=phone_before)
+            stages['after-refresh'] = 'observed'
+            # Persist observation separately even when supplier outcome blocks continuation.
+            network_evidence({'runId': run.run_id, 'before': phone_before, 'after': phone_after})
+            if not refreshed:
+                raise WDAError('刷新接口未明确成功；刷新后出口观测不能代替供应商回执：' + str(browser.last_result.get('supplier_error', 'unknown')))
+            if not phone_after['comparison']['continue']:
+                raise WDAError('同地址族，IP 未改变；本次任务终止，AMG 未执行')
             client.quit()
             client = None
 
@@ -643,12 +673,14 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                                       "pre_action_confirmation_present": False})
         with run.step("Trigger AMG one-tap new device", target="AMG 一键新机",
                       metadata={"action_id": "environment.refresh", "phase": "amg_execute"}) as sid:
+            stages['amg'] = 'started'
             if isinstance(button,dict):
                 from .amg_controls import click_one_tap
                 try:click_one_tap(client,button)
                 finally:client.request('POST',client._session_path('/appium/settings'),{'settings':{'defaultActiveApplication':button['previous_active_application']}})
             else:client.click(button)
             run.record_evidence(sid, {"tap_command_sent": True, "triggered_once": True})
+            stages['amg'] = 'triggered_once'
         with run.step("Verify AMG selected a newly created backup", target="AMG current-record API",
                       metadata={"action_id": "environment.refresh", "phase": "amg_postcondition",
                                 "record_name_recorded": False}) as sid:
@@ -681,6 +713,7 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
         with run.step("Verify Shadowrocket proxy after IP and AMG actions",
                       target="Shadowrocket proxy switch",
                       metadata={"action_id": "environment.refresh", "phase": "proxy_postcondition"}) as sid:
+            stages['proxy-restore'] = 'started'
             client.create_session(bundle_id=SHADOWROCKET, udid=udid, preserve_app=True)
             route = getattr(client, 'device_route', None)
             if network_assignment is not None and getattr(route, 'shadowrocket_touch', None) == 'live-frame':
@@ -693,15 +726,17 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
                 final_enabled = True
             else:
                 final_enabled = _restore_native_proxy(run, sid, client, resources, switch_timeout, sleep)
+            stages['proxy-restore'] = 'verified'
         if network_assignment is not None:
-            final_exit = shadowrocket_network.phone_exit(run, client, network_assignment, 'after-amg', expected=phone_after)
-            if final_exit['ip'] != phone_after['ip']:
-                raise WDAError('Phone proxy exit changed unexpectedly after AMG')
-            shadowrocket_network.home(client)
+            stages['after-amg'] = 'started'
+            final_exit = shadowrocket_network.phone_exit(run, client, network_assignment, 'after-amg', previous=phone_after)
+            stages['after-amg'] = 'observed'
             network_evidence({'runId': run.run_id, 'before': phone_before, 'after': phone_after, 'final': final_exit})
         return {"action_id": "environment.refresh", "proxy_enabled": True,
                 "ip_refresh_reloaded": True, "amg_triggered_once": True}
     finally:
+        with run.step('Record actual network checkpoint execution', target='current phone/network task') as sid:
+            run.record_evidence(sid, {'stages': stages, 'unexecuted_stages': [key for key,value in stages.items() if value == 'not_executed']})
         if client is not None:
             try:
                 client.quit()

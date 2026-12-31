@@ -20,7 +20,6 @@ if __name__ == '__main__':
             cycle_id=cycle_id,
             desktop_refresh=lambda: request('refresh', {}),
             network_assignment=request('network-config', {}),
-            network_reference=lambda: request('network-reference', {}),
             network_evidence=lambda proof: request('network-evidence', proof),
             on_refresh_state=lambda _state, _seconds: None,
             on_recorded=lambda run_id: emit({'type': 'started', 'phase':'task-two', 'runId': run_id}),

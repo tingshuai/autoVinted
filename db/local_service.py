@@ -6,14 +6,62 @@ import os
 import sqlite3
 import sys
 import threading
+from contextlib import closing, contextmanager
 from uuid import uuid4
 from urllib.parse import parse_qs, urlparse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DB_PATH = Path(os.environ.get("VINTED_TEST_DB", Path.home() / "CodexData/vinted-test-db/vinted-tests.sqlite3"))
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SESSION_KEY = os.environ.get("AUTOVINTED_RECORDER_KEY", "")
+
+
+@contextmanager
+def database_connection():
+    # Transactions must release their connection as well as commit/roll back.
+    with closing(sqlite3.connect(DB_PATH, timeout=1)) as db:
+        with db:
+            yield db
+
+
+class RecorderServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = False
+
+    def __init__(self, *args, **kwargs):
+        self.request_slots = threading.BoundedSemaphore(32)
+        super().__init__(*args, **kwargs)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(2)
+        return connection, address
+
+    def process_request(self, request, client_address):
+        if not self.request_slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                body = b'{"error":"recorder_busy"}'
+                request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n'
+                                + b'Content-Length: ' + str(len(body)).encode()
+                                + b'\r\nConnection: close\r\n\r\n' + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.request_slots.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -65,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/ready":
             try:
-                with sqlite3.connect(DB_PATH, timeout=1) as db:
+                with database_connection() as db:
                     probe = str(uuid4())
                     db.execute("INSERT INTO test_runs(id,project,flow_name,status) VALUES (?,'Recorder','Readiness','passed')", (probe,))
                     if db.execute("SELECT status FROM test_runs WHERE id=?", (probe,)).fetchone() != ("passed",):
@@ -75,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(503, {"error": "database_not_writable"})
             return self.respond(200, {"status": "ok"})
         if parsed.path == "/health":
-            with sqlite3.connect(DB_PATH, timeout=1) as db:
+            with database_connection() as db:
                 tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
                 version = db.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             return self.respond(200, {"status": "ok", "schema_version": version, "database": str(DB_PATH), "tables": tables})
@@ -83,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             params = parse_qs(parsed.query)
             limit = max(1, min(int(params.get("limit", ["100"])[0]), 500))
             offset = max(0, int(params.get("offset", ["0"])[0]))
-            with sqlite3.connect(DB_PATH, timeout=1) as db:
+            with database_connection() as db:
                 db.row_factory = sqlite3.Row
                 rows = db.execute("SELECT * FROM test_runs WHERE (? IS NULL OR flow_name=?) AND (? IS NULL OR status=?) ORDER BY started_at DESC,id DESC LIMIT ? OFFSET ?", (params.get("flow_name", [None])[0], params.get("flow_name", [None])[0], params.get("status", [None])[0], params.get("status", [None])[0], limit, offset)).fetchall()
             return self.respond(200, [dict(r) for r in rows])
@@ -91,12 +139,12 @@ class Handler(BaseHTTPRequestHandler):
             run_id = parse_qs(parsed.query).get("run_id", [None])[0]
             if not run_id:
                 return self.respond(400, {"error": "run_id_required"})
-            with sqlite3.connect(DB_PATH, timeout=1) as db:
+            with database_connection() as db:
                 db.row_factory = sqlite3.Row
                 rows = db.execute("SELECT * FROM test_steps WHERE run_id=? ORDER BY seq", (run_id,)).fetchall()
             return self.respond(200, [dict(r) for r in rows])
         if parsed.path == "/metrics":
-            with sqlite3.connect(DB_PATH, timeout=1) as db:
+            with database_connection() as db:
                 db.row_factory = sqlite3.Row
                 totals = db.execute("SELECT flow_name, COUNT(*) AS run_count, SUM(status='passed') AS passed, SUM(status='failed') AS failed, SUM(status='blocked') AS blocked FROM test_runs GROUP BY flow_name ORDER BY flow_name").fetchall()
                 failures = db.execute("SELECT flow_name, result_code, COUNT(*) AS occurrences FROM test_runs WHERE status IN ('failed','blocked') GROUP BY flow_name,result_code ORDER BY occurrences DESC").fetchall()
@@ -104,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"runs_by_flow": [dict(r) for r in totals], "failure_codes": [dict(r) for r in failures], "steps": [dict(r) for r in steps]})
         if parsed.path.startswith("/runs/"):
             run_id = parsed.path.removeprefix("/runs/")
-            with sqlite3.connect(DB_PATH, timeout=1) as db:
+            with database_connection() as db:
                 db.row_factory = sqlite3.Row
                 row = db.execute("SELECT * FROM test_runs WHERE id=?", (run_id,)).fetchone()
             return self.respond(200, dict(row) if row else {"error": "not_found"})
@@ -131,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
             for i, key in enumerate(cols):
                 if key.endswith("_json") and not isinstance(vals[i], str):
                     vals[i] = json.dumps(vals[i])
-            with sqlite3.connect(DB_PATH, timeout=1) as db:
+            with database_connection() as db:
                 db.execute(f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})", vals)
             return self.respond(201, {"id": payload["id"], "status": "created"})
         except (ValueError, sqlite3.Error) as exc:
@@ -152,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(400, {"error": "invalid_or_sensitive_fields"})
             cols = list(payload)
             vals = [json.dumps(payload[k]) if k.endswith("_json") and not isinstance(payload[k], str) else payload[k] for k in cols]
-            with sqlite3.connect(DB_PATH, timeout=1) as db:
+            with database_connection() as db:
                 cur = db.execute(f"UPDATE {table} SET {','.join(k+'=?' for k in cols)} WHERE id=?", (*vals, record_id))
             return self.respond(200 if cur.rowcount else 404, {"id": record_id, "updated": bool(cur.rowcount)})
         except (ValueError, sqlite3.Error) as exc:
@@ -169,11 +217,12 @@ if __name__ == "__main__":
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         DB_PATH.parent.chmod(0o700)
-    with sqlite3.connect(DB_PATH) as db:
+    with database_connection() as db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     if os.name != "nt":
         DB_PATH.chmod(0o600)
-    with HTTPServer(("127.0.0.1", 0 if SESSION_KEY else 8765), Handler) as server:
+    with RecorderServer(("127.0.0.1", 0 if SESSION_KEY else 8765), Handler) as server:
         if SESSION_KEY:
             def watch_parent():
                 sys.stdin.buffer.read()
