@@ -167,7 +167,7 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
   const needsApple = inventory?.host?.appleService === 'missing';
   const stoppedApple = inventory?.host?.appleService === 'stopped';
   const connectionFailed = inventory?.host?.tunnelTask === 'failed' || inventory?.host?.tunnelTask === 'conflict';
-  const needsTunnel = inventory?.devices.some(device => device.osVersion === '18.5' && device.connection?.state === 'setup');
+  const needsTunnel = inventory?.devices.some(device => device.osVersion?.startsWith('18.') && device.connection?.state === 'setup');
   const [tasks, setTasks] = useState<Record<string, { task?: Task | null; error?: string }>>({});
   const deviceIds = inventory?.devices.map(device => device.udid).join(',') ?? '';
   useEffect(() => {

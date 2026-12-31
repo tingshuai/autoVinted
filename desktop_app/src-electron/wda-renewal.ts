@@ -153,6 +153,9 @@ export class WdaRenewal {
     const key = udid.toLowerCase();
     const busy: WdaReceipt = { udid, status: 'busy', message: '手机正在执行任务或等待网络收尾，空闲后可再点更新。' };
     if (deps.locallyBusy(udid)) return busy;
+    if (device.connection && device.connection.state !== 'ready') {
+      return { udid, status: 'pending', message: device.connection.detail };
+    }
     this.active = key;
     try {
       if ((await deps.occupied()).has(key)) return busy;

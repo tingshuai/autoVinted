@@ -32,9 +32,10 @@ async function probe() {
             return unavailable('USB 设备清单格式异常，请重新读取。');
         }
         const connected = await Promise.all(devices.map(async (device) => {
-            if (!supportedIosDevice(device))
+            const legacy = device.osVersion?.startsWith('16.');
+            const maintenance = device.productType?.startsWith('iPhone') && (legacy || device.osVersion?.startsWith('18.'));
+            if (!maintenance && !supportedIosDevice(device))
                 return device;
-            const legacy = iosDeviceRoute(device) === 'iphone12-ios16.6-legacy-v1';
             const ready = legacy ? existsSync(legacyIosTool()) : await iosTunnelReady(device.udid);
             const state = ready ? 'ready' : legacy || host.tunnelTask !== 'running' ? 'setup' : 'waiting';
             const detail = ready ? '电脑连接通道已就绪' : legacy ? '缺少随包 USB 连接工具，请重新安装新版 AutoVinted。'
