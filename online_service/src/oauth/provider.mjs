@@ -102,6 +102,7 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
 
   async function handle(request, response, url) {
     const path = url.pathname;
+    let tokenStage = '';
     if (!['/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource',
       '/.well-known/oauth-protected-resource/mcp', '/oauth/authorize', '/oauth/token', '/oauth/revoke'].includes(path)) return false;
     try {
@@ -162,6 +163,9 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
         const requestToken = parameter(params, 'request'), csrf = parameter(params, 'csrf');
         if (!tokenPattern.test(requestToken)) rejectAuthorization('request_token_invalid', '授权表单已失效，请从 ChatGPT 重新连接。');
         if (!tokenPattern.test(csrf)) rejectAuthorization('csrf_token_invalid', '授权表单会话无效，请从 ChatGPT 重新连接。');
+        const { rows: [stillPending] } = await authPool.query(`SELECT 1 FROM online_auth_mcp_requests
+          WHERE request_hash=$1 AND expires_at>now()`, [tokenHash(requestToken)]);
+        if (!stillPending) throw new OAuthError(400, 'invalid_request', '此授权页已提交或失效，请返回 ChatGPT 查看连接状态，不要重复提交旧页面。');
         const browser = browserCookie(request, requestToken);
         if (!browser) rejectAuthorization('browser_session_missing', '浏览器未携带授权会话 Cookie，请从 ChatGPT 重新连接。');
         if (!tokenPattern.test(browser)) rejectAuthorization('browser_session_invalid', '浏览器授权会话无效，请从 ChatGPT 重新连接。');
@@ -190,10 +194,14 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '1 minute')`,
           [tokenHash(code), user.id, pending.client_id, pending.redirect_uri, pending.resource, pending.scope, pending.code_challenge, randomUUID()]);
         });
+        console.info('[AutoVinted OAuth] authorization_code_issued');
         redirect(response, pending.redirect_uri, { code, state: pending.client_state }, requestToken); return true;
       }
       if (request.method === 'POST' && ['/oauth/token', '/oauth/revoke'].includes(path)) {
+        tokenStage = path === '/oauth/token' ? 'body' : '';
+        if (tokenStage) console.info('[AutoVinted OAuth] token_request_received');
         const params = await body(request, 'application/x-www-form-urlencoded');
+        if (tokenStage) tokenStage = 'client';
         checkClient(request, params);
         if (path === '/oauth/revoke') {
           const hash = tokenHash(parameter(params, 'token', 1024));
@@ -201,7 +209,9 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
             SELECT family_id FROM online_auth_mcp_tokens WHERE client_id=$1 AND (access_hash=$2 OR refresh_hash=$2))`, [clientId, hash]);
           json(response, 200, {}); return true;
         }
-        if (params.resource !== resource) throw new OAuthError(400, 'invalid_target');
+        tokenStage = 'resource';
+        if (params.resource !== resource) throw new OAuthError(400, 'invalid_target', 'Token request must use the configured MCP resource');
+        tokenStage = 'grant';
         const result = await transaction(async client => {
           if (params.grant_type === 'authorization_code') {
             const code = parameter(params, 'code'), verifier = parameter(params, 'code_verifier');
@@ -234,6 +244,7 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
           throw new OAuthError(400, 'unsupported_grant_type');
         });
         if (!result) throw new OAuthError(400, 'invalid_grant');
+        console.info('[AutoVinted OAuth] token_issued');
         json(response, 200, result); return true;
       }
       json(response, 405, { error: 'invalid_request' }, { allow: path === '/oauth/authorize' ? 'GET, POST' : 'POST' });
@@ -242,6 +253,7 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
       // Fixed branch labels only: never log credentials, form values, Origin,
       // cookies, request tokens, authorization codes or the callback URL.
       if (known && error.reason) console.warn('[AutoVinted OAuth] ' + error.reason);
+      if (tokenStage) console.warn('[AutoVinted OAuth] token_rejected stage=' + tokenStage + ' code=' + (known ? error.code : 'temporarily_unavailable'));
       json(response, known ? error.status : 503, { error: known ? error.code : 'temporarily_unavailable',
         ...(known && error.reason ? { reason: error.reason } : {}),
         error_description: known ? error.message : 'Authorization service unavailable' });
