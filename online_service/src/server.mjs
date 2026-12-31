@@ -82,7 +82,6 @@ function sqlError(error) {
 export function createOnlineService({ authPool, businessPool, requireHttpsProxy = true, xinlanService }) {
   if (!authPool || !businessPool) throw new Error('Both database pools are required');
   const connections = new Map();
-  const loginRates = new Map();
   const queryRates = new Map();
   const xinlan = xinlanService ?? createXinlanService({authPool,businessPool});
   const control = createControlService({authPool,businessPool});
@@ -115,9 +114,7 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
   const cleanup = setInterval(() => {
     expireConnections();
     const now = Date.now();
-    for (const rates of [loginRates, queryRates]) {
-      for (const [key, value] of rates) if (value.resetAt <= now) rates.delete(key);
-    }
+    for (const [key, value] of queryRates) if (value.resetAt <= now) queryRates.delete(key);
     void authPool.query('DELETE FROM online_auth_sessions WHERE expires_at < now()').catch(() => {});
   }, 60_000);
   cleanup.unref();
@@ -145,7 +142,6 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       if(await mcp.handle(request,response,url))return;
       if (request.method === 'POST' && route === '/api/v1/sessions') {
         const body = await readJson(request);
-        rateLimit(loginRates, request.headers['x-real-ip'] ?? request.socket.remoteAddress ?? '', 8, 15 * 60 * 1000);
         let username;
         try { username = normalizeUsername(body.username); }
         catch { throw new HttpError(401, 'Invalid credentials'); }
