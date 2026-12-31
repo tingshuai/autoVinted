@@ -81,8 +81,8 @@ export class IosNetwork {
         if (method === 'network-reference')
             throw new Error('iOS 出口只接受本机手机进程的原生 HTTPS 观测。');
         if (method === 'refresh') {
-            if (this.job.kind === 'email-verification')
-                throw new Error('继续邮箱验证不刷新 IP 或重建环境。');
+            if (this.job.kind === 'email-verification' || this.job.kind === 'login')
+                throw new Error('已有 iOS 账号登录或继续邮箱验证不刷新 IP 或重建环境。');
             this.record = { type: 'ip-refresh', id: this.job.id, country: this.job.country, runId: this.job.id,
                 row: this.job.accountId ?? 'iOS', pairRow: this.job.pairRow ?? 0, startedAt: Date.now(), status: { phase: 'waiting' } };
             const { rows: [saved] } = await this.db.query('SELECT ready_at FROM desktop_network_refreshes WHERE pair_key=$1', [this.job.pairKey]);

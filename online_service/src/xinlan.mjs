@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
-import { MAIL_FIELDS, parseCodeMail, validateTimezone } from './xinlan-mail.mjs';
+import { MAIL_FIELDS, parseCodeMail, parseLoginCodeMail, validateTimezone } from './xinlan-mail.mjs';
 import { XinlanPgStore } from './xinlan-store.mjs';
 import {classifyXinlanQuota} from './xinlan-quota.mjs';
 
@@ -249,6 +249,8 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
     },
     async prepare(userId,body) {
       requireVault();
+      const purpose=body.purpose ?? 'email-verification';
+      if (!['email-verification','login-activity'].includes(purpose)) throw bad('取码用途无效');
       if (!UUID.test(body.requestId ?? '')) throw bad('取码请求编号无效');
       if (body.previousTaskId != null && !UUID.test(body.previousTaskId)) throw bad('原取码任务编号无效');
       const row=await account(body.accountId,body.countryCode);
@@ -259,6 +261,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           if (String(previous.account_id) !== String(row.id) || previous.country_code !== row.country_code) throw new XinlanError(409,'请求编号已用于其他账号');
           if (new Date(previous.expires_at).getTime() < now()) throw new XinlanError(409,'取码准备已过期，请重新准备');
           if ((stateOf(previous).previousTaskId ?? null) !== (body.previousTaskId ?? null)) throw new XinlanError(409,'请求编号已用于其他取码上下文');
+          if ((stateOf(previous).purpose ?? 'email-verification') !== purpose) throw new XinlanError(409,'请求编号已用于其他取码用途');
           return presentTask(previous);
         }
         let ancestor;
@@ -269,6 +272,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           if (String(ancestor.account_id) !== String(row.id) || ancestor.country_code !== row.country_code) throw new XinlanError(409,'原取码任务不属于当前账号和国家');
           if (new Date(ancestor.expires_at).getTime() <= now()) throw new XinlanError(409,'原取码上下文已过期，请重新开始任务');
           const context=stateOf(ancestor),profile=await repository.profile(ancestor.profile_id);
+          if ((context.purpose ?? 'email-verification') !== purpose) throw new XinlanError(409,'不能沿用其他用途的取码任务');
           if (!profile || profile.revision !== context.profileRevision || context.email !== row.email) throw new XinlanError(409,'原取码授权或邮箱已变更，请重新开始任务');
           // Disablement stops initial allocation; an already-started job retains its profile.
           profiles=[profile];
@@ -311,7 +315,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           profile_id:p.id,status:'ready',created_at:stamp(),expires_at:new Date(Math.min(now()+60*60_000,
             ancestor ? new Date(ancestor.expires_at).getTime() : Infinity)).toISOString()};
         await saveTask(repository,task,{email:row.email,authorization,region:p.region,clientTimezone:p.client_timezone,
-          profileRevision:p.revision,previousTaskId:body.previousTaskId ?? null,attempts:0,nextReadAt:0});
+          profileRevision:p.revision,previousTaskId:body.previousTaskId ?? null,attempts:0,nextReadAt:0,purpose});
         return presentTask(task);
       });
     },
@@ -324,6 +328,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         if (!task || task.user_id !== userId) throw new XinlanError(404,'取码任务不存在');
         if (new Date(task.expires_at).getTime() < now()) throw new XinlanError(409,'取码任务已过期');
         const state=stateOf(task);
+        const loginActivity=state.purpose==='login-activity';
         const since=typeof body.requestedAfter === 'number' ? body.requestedAfter : Date.parse(body.requestedAfter);
         if (!Number.isFinite(since) || since < new Date(task.created_at).getTime()-60000 || since > now()+60000) throw bad('本次验证码请求时间无效');
         if (state.requestedAfter !== undefined && state.requestedAfter !== since) throw new XinlanError(409,'同一任务不能更换验证码请求时间');
@@ -348,15 +353,17 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         try { if (state.checkId) {
           response=await api(state.region,state.authorization,'getResult',{id:state.checkId},task.id);
         } else {
-          if (!state.syncStage && state.attempts >= 20) throw new XinlanError(409,'本次收信已达到查询次数上限','XINLAN_POLL_LIMIT');
-          if (!state.syncStage) state.attempts++;
+          const countsRead=!state.syncStage;
+          if (countsRead && state.attempts >= 20) throw new XinlanError(409,'本次收信已达到查询次数上限','XINLAN_POLL_LIMIT');
+          if (countsRead) state.attempts++;
           state.inflight=true;
           // Persist the dispatch marker outside this transaction before calling the vendor.
           // A lost process after dispatch must not silently send a second checkMail.
           await saveTask(repository,task,state);
           const action=state.syncStage === 'receiving' ? 'mailReceive' : state.syncStage === 'searching' ? 'mailFind' : 'checkMail';
           response=await api(state.region,state.authorization,action,action === 'mailReceive' ? {email:state.email} : {
-            email:state.email,from:sender,sent:String(since),fields:MAIL_FIELDS,exmode:'1'},task.id);
+            email:state.email,from:sender,sent:String(since),fields:MAIL_FIELDS,exmode:'1',
+            ...(loginActivity?{title:'Verify your recent login'}:{})},task.id);
           state.inflight=false;
         } } catch (error) {
           if (error instanceof XinlanError) await repository.updateHealth(task.profile_id,state.profileRevision,healthOf(error),stamp(),error.message);
@@ -392,18 +399,31 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         }
         if (response.code === 0) {
           try {
-            state.receipt=parseCodeMail(response,state.email,sender,since,state.clientTimezone,now());
+            state.receipt=(loginActivity?parseLoginCodeMail:parseCodeMail)(response,state.email,sender,since,state.clientTimezone,now());
             task.status='received';
             await saveTask(repository,task,state);
             return {status:'received',receipt:state.receipt};
-          } catch (error) { state.failureReason=error.message; }
+          } catch (error) {
+            state.failureReason=error.message;
+            if (loginActivity && error.message==='登录验证码已过期') {
+              task.status='failed';state.failureCode='XINLAN_CODE_EXPIRED';await saveTask(repository,task,state);
+              throw new XinlanError(409,error.message,state.failureCode);
+            }
+          }
         } else state.failureReason=withVendorMessage('尚未收到当前邮箱本次请求的数字验证码',response);
+        if (state.syncStage === 'searching' && response.code === 7 && /下载中|downloading/i.test(String(response.msg ?? ''))) {
+          // The sync completed, but its message content is not ready. Observe
+          // that same download instead of declaring an empty inbox or syncing again.
+          state.nextReadAt=now()+3000;
+          await saveTask(repository,task,state);
+          return {status:'pending',retryAfterMs:3000,reason:state.failureReason};
+        }
         if (state.syncStage === 'searching') {
           state.syncStage='complete';state.syncCompletedAt=stamp();
           await saveTask(repository,task,state);
           return {status:'empty',reason:state.failureReason};
         }
-        state.nextReadAt=now()+Math.min(20000*2**(state.attempts-1),120000);
+        state.nextReadAt=now()+Math.min(20000*2**(state.attempts-1),loginActivity?60000:120000);
         await saveTask(repository,task,state);
         return {status:'pending',retryAfterMs:state.nextReadAt-now(),reason:state.failureReason};
       });

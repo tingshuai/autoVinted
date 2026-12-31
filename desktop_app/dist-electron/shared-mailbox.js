@@ -5,12 +5,14 @@ export class SharedXinlanMailbox {
     wait;
     timeoutMs;
     syncTimeoutMs;
+    purpose;
     tasks = new Map();
-    constructor(request, wait = (ms) => new Promise(resolve => setTimeout(resolve, ms)), timeoutMs = 20 * 60000, syncTimeoutMs = 2 * 60000) {
+    constructor(request, wait = (ms) => new Promise(resolve => setTimeout(resolve, ms)), timeoutMs = 20 * 60000, syncTimeoutMs = 2 * 60000, purpose = 'email-verification') {
         this.request = request;
         this.wait = wait;
         this.timeoutMs = timeoutMs;
         this.syncTimeoutMs = syncTimeoutMs;
+        this.purpose = purpose;
     }
     async observeRequest(payload, checkPage, deadline = Date.now() + this.timeoutMs) {
         await checkPage?.();
@@ -35,7 +37,8 @@ export class SharedXinlanMailbox {
             task = { requestId: randomUUID() };
             this.tasks.set(address, task);
         }
-        const result = await this.observeRequest({ operation: 'prepare', email: address, taskRequestId: task.requestId }, checkPage);
+        const result = await this.observeRequest({ operation: 'prepare', email: address, taskRequestId: task.requestId,
+            ...(this.purpose === 'login-activity' ? { purpose: this.purpose } : {}) }, checkPage);
         if (!result?.ready || typeof result.id !== 'string')
             throw new Error('共享心蓝尚未准备好目标邮箱');
         task.id = result.id;
@@ -63,12 +66,17 @@ export class SharedXinlanMailbox {
             if (result?.status === 'received') {
                 const receipt = result.receipt;
                 const sender = 'no-reply@' + new URL(verification.platformUrl ?? 'https://www.vinted.co.uk/').hostname.replace(/^www\./, '');
-                if (!receipt || !/^\d{6}$/.test(receipt.code) || receipt.email !== address || receipt.recipient !== address
+                const codePattern = this.purpose === 'login-activity' ? /^\d{4}$/ : /^\d{6}$/;
+                if (!receipt || !codePattern.test(receipt.code) || receipt.email !== address || receipt.recipient !== address
                     || receipt.sender !== sender || Date.parse(receipt.receivedAt) <= verification.requestedAfter
                     || Date.parse(receipt.receivedAt) > Date.now() + 60000
                     || Date.parse(receipt.requestedAfter) !== verification.requestedAfter
                     || !Number.isFinite(Date.parse(receipt.receivedAt)))
                     throw new Error('服务端验证码回执与本次账号请求不匹配');
+                if (this.purpose === 'login-activity' && (receipt.purpose !== 'login-activity'
+                    || !Number.isFinite(Date.parse(receipt.expiresAt ?? '')) || Date.parse(receipt.expiresAt) <= Date.now())) {
+                    throw new Error('登录验证码用途或有效期与本次登录不匹配');
+                }
                 await verification.onReceipt?.(receipt);
                 return receipt.code;
             }
@@ -79,6 +87,6 @@ export class SharedXinlanMailbox {
                 throw new Error('共享心蓝返回了无效取码状态');
             await this.wait(3000);
         }
-        throw new Error('共享心蓝同步复查未完成，保留原任务，停止重发');
+        throw new Error(this.purpose === 'login-activity' ? '本轮登录活动验证码等待超时，保留原任务，未重发或提交' : '共享心蓝同步复查未完成，保留原任务，停止重发');
     }
 }

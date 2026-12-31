@@ -59,6 +59,14 @@ export class IosTaskOne {
     });
   }
 
+  async startLogin(udid:string,cycleId:string,country:string,accountId:number,
+    rpc:(method:string,payload:Record<string,unknown>)=>Promise<unknown>,
+    onEvent:(event:{type?:string;phase?:string;runId?:string;status?:string})=>void) {
+    return this.startAction(udid,'run_vinted_login.py',undefined,{
+      args:[cycleId,country,String(accountId)],rpc,onEvent,
+    });
+  }
+
   private async startAction(udid: string, scriptName: string,
     refresh?: () => Promise<{state: string; cooldown: number}>,
     options?: {args: string[]; rpc: (method: string, payload: Record<string, unknown>) => Promise<unknown>;
@@ -134,7 +142,7 @@ export class IosTaskOne {
         let event: { type?: string; runId?: string; detail?: string; requestId?: string;
           method?: string; payload?: Record<string, unknown>; status?: string; phase?: string };
         try { event = JSON.parse(line); } catch { return; }
-        if(event.type==='stage'&&['task-one','task-two','task-three','email-verification','appeal'].includes(event.phase??''))currentPhase=event.phase;
+        if(event.type==='stage'&&['task-one','task-two','task-three','email-verification','login','appeal'].includes(event.phase??''))currentPhase=event.phase;
         // RPC payloads can contain account credentials; event observers only
         // need lifecycle metadata and must never receive the payload.
         options?.onEvent({type:event.type,phase:event.phase,runId:event.runId,status:event.status});
@@ -165,7 +173,7 @@ export class IosTaskOne {
           if (event.phase === 'task-two' || refresh) this.latestTwo.set(key, event.runId);
           resolve(event.runId);
         }
-        if (event.type === 'result' && event.status) this.outcomes.set(key, {...this.outcomes.get(key),status:event.status,phase:event.phase});
+        if (event.type === 'result' && event.status) this.outcomes.set(key, {...this.outcomes.get(key),status:event.status,phase:event.phase,detail:event.detail});
         if (event.type === 'error') {
           this.outcomes.set(key, {status:'failed',phase:event.phase??currentPhase,detail:event.detail});
           clearTimeout(timer);

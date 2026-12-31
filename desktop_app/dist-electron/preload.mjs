@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld('desktop', {
     startIosTaskThree: (udid, accountId, country = 'GB') => ipcRenderer.invoke('ios-task-three:start', udid, accountId, country),
     startIosAccount: (accountId, country = 'GB') => ipcRenderer.invoke('ios-account:start', accountId, country),
     continueIosEmailVerification: (accountId, country = 'GB') => ipcRenderer.invoke('ios-account:continue-email-verification', accountId, country),
+    loginIosAccount: (accountId, country = 'GB') => ipcRenderer.invoke('ios-account:login', accountId, country),
     startIosQueue: (country = 'GB', concurrency) => ipcRenderer.invoke('ios-queue:start', country, concurrency),
     readIosTaskThree: (jobId) => ipcRenderer.invoke('ios-task-three:read', jobId),
     lastIosTaskThree: (udid, country = 'GB') => ipcRenderer.invoke('ios-task-three:last', udid, country),

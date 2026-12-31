@@ -44,6 +44,11 @@ export class IosTaskOne {
             args: [cycleId, country, String(accountId)], rpc, onEvent,
         });
     }
+    async startLogin(udid, cycleId, country, accountId, rpc, onEvent) {
+        return this.startAction(udid, 'run_vinted_login.py', undefined, {
+            args: [cycleId, country, String(accountId)], rpc, onEvent,
+        });
+    }
     async startAction(udid, scriptName, refresh, options) {
         if (typeof udid !== 'string' || !udid)
             throw new Error('请选择有效的 iOS 设备。');
@@ -133,7 +138,7 @@ export class IosTaskOne {
                     catch {
                         return;
                     }
-                    if (event.type === 'stage' && ['task-one', 'task-two', 'task-three', 'email-verification', 'appeal'].includes(event.phase ?? ''))
+                    if (event.type === 'stage' && ['task-one', 'task-two', 'task-three', 'email-verification', 'login', 'appeal'].includes(event.phase ?? ''))
                         currentPhase = event.phase;
                     // RPC payloads can contain account credentials; event observers only
                     // need lifecycle metadata and must never receive the payload.
@@ -168,7 +173,7 @@ export class IosTaskOne {
                         resolve(event.runId);
                     }
                     if (event.type === 'result' && event.status)
-                        this.outcomes.set(key, { ...this.outcomes.get(key), status: event.status, phase: event.phase });
+                        this.outcomes.set(key, { ...this.outcomes.get(key), status: event.status, phase: event.phase, detail: event.detail });
                     if (event.type === 'error') {
                         this.outcomes.set(key, { status: 'failed', phase: event.phase ?? currentPhase, detail: event.detail });
                         clearTimeout(timer);

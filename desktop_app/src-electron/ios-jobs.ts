@@ -3,20 +3,20 @@ import type { Pool } from 'pg';
 import { fieldValue } from './registration-eligibility.js';
 import { getNetworkPairs, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys } from './network-config.js';
 import type { NetworkPair } from './network-pair-types.js';
-import { canContinueIosEmailVerification } from './ios-verification-eligibility.js';
+import { canContinueIosEmailVerification,canLoginIosAccount } from './ios-verification-eligibility.js';
 import { beginRegistrationTask } from './registration-tasks.js';
 import { IosResourceUnavailable } from './ios-scheduler.js';
 
 export type IosJob = { id: string; country: string; accountId?: number; udid: string;
-  pair: NetworkPair; pairKey: string; phase: string; kind?: 'registration' | 'email-verification';
+  pair: NetworkPair; pairKey: string; phase: string; kind?: 'registration' | 'email-verification' | 'login';
   originalJobId?: string; previousMailboxTaskId?: string; completionSourceJobId?: string; pairRow?: number; cleanupToken?:string };
 
-export async function resolveIosEmailVerification(db: Pick<Pool,'query'>,country: string,accountId: number,lockAccount=false) {
+export async function resolveIosEmailVerification(db: Pick<Pool,'query'>,country: string,accountId: number,lockAccount=false,kind:'email-verification'|'login'='email-verification') {
   if (country !== 'GB' || !Number.isSafeInteger(accountId) || accountId<1) throw new Error('请选择英国站有效的 iOS 邮箱账号。');
   const {rows:[account]}=await db.query(`SELECT fields,enabled,registration_route,ios_device_udid,bitbrowser_window_id
     FROM email_accounts WHERE country_code=$1 AND id=$2${lockAccount?' FOR UPDATE':''}`,[country,accountId]);
-  if (!account || account.bitbrowser_window_id || !canContinueIosEmailVerification(account)) {
-    throw new Error('仅已确认注册且待验证邮箱或验证邮箱失败的 iOS 账号可以继续邮箱验证。');
+  if (!account || account.bitbrowser_window_id || !(kind==='login'?canLoginIosAccount(account):canContinueIosEmailVerification(account))) {
+    throw new Error(kind==='login'?'iOS Vinted 登录需要已确认注册的账号及已保存店铺密码。':'仅已确认注册且待验证邮箱或验证邮箱失败的 iOS 账号可以继续邮箱验证。');
   }
   const submitted=fieldValue(account.fields,'registration_submitted_at');
   if (!Number.isFinite(Date.parse(submitted))) throw new Error('缺少可信的原注册提交时间，不能选择恢复设备。');
@@ -50,11 +50,11 @@ export async function resolveIosEmailVerification(db: Pick<Pool,'query'>,country
     previousMailboxTaskId:typeof previous==='string'&&/^[a-f\d-]{36}$/i.test(previous)?previous:undefined};
 }
 
-export async function claimIosEmailVerificationJob(db:Pool,country:string,accountId:number,ownerDeviceId:string,ownerInstanceId:string):Promise<IosJob> {
+export async function claimIosEmailVerificationJob(db:Pool,country:string,accountId:number,ownerDeviceId:string,ownerInstanceId:string,kind:'email-verification'|'login'='email-verification'):Promise<IosJob> {
   const client=await db.connect();
   try {
     await client.query('BEGIN');await client.query('SELECT pg_advisory_xact_lock(631292702)');
-    const context=await resolveIosEmailVerification(client,country,accountId,true);
+    const context=await resolveIosEmailVerification(client,country,accountId,true,kind);
     const pairs=await getNetworkPairs(client,country);
     const pair=pairs.find(candidate=>candidate.refreshUrl&&(isCompletePair(candidate)?networkPairKey(candidate):
       createHash('sha256').update('ios-fixed:'+candidate.refreshUrl).digest('hex'))===context.pairKey);
@@ -63,16 +63,19 @@ export async function claimIosEmailVerificationJob(db:Pool,country:string,accoun
     const id=randomUUID();
     await client.query(`INSERT INTO desktop_ios_jobs
       (id,country_code,account_id,udid,pair_key,action,status,phase,owner_device_id,owner_instance_id,evidence,network_state,network_snapshot,resource_keys)
-      VALUES($1,$2,$3,$4,$5,'vinted.google_register','running','email-verification',$6,$7,$8::jsonb,'held',$9::jsonb,$10)`,
+      VALUES($1,$2,$3,$4,$5,$11,'running',$12,$6,$7,$8::jsonb,'held',$9::jsonb,$10)`,
       [id,country,accountId,context.udid,context.pairKey,ownerDeviceId,ownerInstanceId,
-        JSON.stringify({kind:'email-verification',original_job_id:context.originalJobId,
+        JSON.stringify({kind,original_job_id:context.originalJobId,
           ...(context.completionSourceJobId?{completion_source_job_id:context.completionSourceJobId}:{})}),
-        JSON.stringify(pair),isCompletePair(pair)?networkResourceKeys(pair):[]]);
+        JSON.stringify(pair),isCompletePair(pair)?networkResourceKeys(pair):[],kind==='login'?'vinted.login':'vinted.google_register',kind==='login'?'login':'email-verification']);
     await client.query('COMMIT');
-    return {id,country,accountId,udid:context.udid,pair,pairKey:context.pairKey,phase:'email-verification',kind:'email-verification',
-      originalJobId:context.originalJobId,previousMailboxTaskId:context.previousMailboxTaskId,completionSourceJobId:context.completionSourceJobId};
+    return {id,country,accountId,udid:context.udid,pair,pairKey:context.pairKey,phase:kind==='login'?'login':'email-verification',kind,
+      originalJobId:context.originalJobId,previousMailboxTaskId:kind==='login'?undefined:context.previousMailboxTaskId,completionSourceJobId:context.completionSourceJobId};
   }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
 }
+
+export const claimIosLoginJob=(db:Pool,country:string,accountId:number,ownerDeviceId:string,ownerInstanceId:string)=>
+  claimIosEmailVerificationJob(db,country,accountId,ownerDeviceId,ownerInstanceId,'login');
 
 export async function claimIosJob(db: Pool, country: string, udid: string,
   ownerDeviceId: string, ownerInstanceId: string, accountId?: number, requestedTaskId?: string): Promise<IosJob> {

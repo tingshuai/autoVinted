@@ -56,3 +56,27 @@ export function parseCodeMail(response, email, sender, since, zone, now = Date.n
   return { code: codes[0], email, sender, recipient: email, receivedAt: new Date(time).toISOString(),
     requestedAfter: new Date(since).toISOString(), ...(response.data?.id ? { messageId: String(response.data.id) } : {}) };
 }
+
+/** Login activity challenges are four digits; registration mail remains six. */
+export function parseLoginCodeMail(response, email, sender, since, zone, now = Date.now()) {
+  const parts = String(response.data?.result ?? '').split('||');
+  if (parts.length < 6) throw new Error('心蓝登录邮件缺少完整回执');
+  const [mailbox, from, to, received, title, ...bodyParts] = parts;
+  if (mailbox.trim().toLowerCase() !== email || addresses(from).join(',') !== sender
+      || !addresses(to).includes(email)) throw new Error('登录邮件的邮箱、发件人或收件人不匹配');
+  if (!/^verify your recent login\s*$/i.test(title.trim())) throw new Error('邮件主题不是本轮登录活动验证');
+  const stamp = response.data?.time;
+  const time = typeof stamp === 'number' ? (stamp > 10_000_000_000 ? stamp : stamp * 1000) : receivedUtc(received, zone);
+  if (!Number.isFinite(time) || time <= since || time > now + 60000) throw new Error('登录邮件时间无效或不晚于本次登录');
+  const body = bodyParts.join('||').replace(/[\u200b-\u200f\ufeff]/g, '');
+  const codes = [...new Set([...body.matchAll(/Use this 4-digit code to verify that it['’]s you\s*:\s*(\d{4})(?!\d)/gi)].map(match => match[1]))];
+  const minutes = Number(body.match(/This one-time use code will expire in\s+(\d+)\s+minutes/i)?.[1]);
+  if (codes.length !== 1) throw new Error('未找到唯一的四位 Vinted 登录验证码');
+  if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 60) throw new Error('登录验证码缺少明确有效期');
+  const expiresAt = time + minutes * 60000;
+  if (now >= expiresAt) throw new Error('登录验证码已过期');
+  return {code:codes[0],email,sender,recipient:email,purpose:'login-activity',
+    receivedAt:new Date(time).toISOString(),requestedAfter:new Date(since).toISOString(),
+    expiresAt:new Date(expiresAt).toISOString(),
+    ...(response.data?.id ? {messageId:String(response.data.id)} : {})};
+}

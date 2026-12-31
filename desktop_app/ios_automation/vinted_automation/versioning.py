@@ -6,6 +6,8 @@ import os
 
 ROOT = Path(__file__).resolve().parent
 ACTION_FILES = {
+    'vinted.login': ('actions/vinted_login.py', 'actions/existing_account.py',
+                     'actions/account_review.py', 'actions/mailbox_verification.py', '../run_vinted_login.py'),
     'vinted.native_appeal': ('actions/native_appeal.py', 'actions/native_appeal_support.py'),
     'network.prepare': ('actions/shadowrocket_network.py', 'native_egress.py', 'native/AVEgressProbe.inc', 'native/AVEgressRoutes.inc'),
     'network.disconnect': ('actions/shadowrocket_network.py',),

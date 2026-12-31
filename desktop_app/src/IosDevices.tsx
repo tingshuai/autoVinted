@@ -105,7 +105,7 @@ function DeviceTask({ task }: { task: Task }) {
   },[retryNotice]);
   const running = job.status === 'running';
   const quota=job.evidence?.mailbox_quota;
-  const basePhases:readonly (readonly [string,string])[]=job.kind==='email-verification'
+  const basePhases:readonly (readonly [string,string])[]=job.kind==='login'?[['login','Vinted 登录']]:job.kind==='email-verification'
     ? [['email-verification',runs.appeal||job.phase==='appeal'?'邮箱状态复核':'邮箱验证']] : phases;
   const visiblePhases:readonly (readonly [string,string])[]=runs.appeal||job.phase==='appeal'
     ? [...basePhases,['appeal','封禁申诉']] : basePhases;
@@ -116,7 +116,7 @@ function DeviceTask({ task }: { task: Task }) {
   const TaskHeading = running ? 'div' : 'summary';
   return <TaskContainer className="ios-device-task" data-history={!running} aria-label={heading}>
     <TaskHeading className="ios-task-heading">
-      <strong>{!running && <History size={14} aria-hidden="true" />}{heading} · 账号 #{job.account_id}{job.kind==='email-verification'?' · 邮箱验证恢复':''}</strong>
+      <strong>{!running && <History size={14} aria-hidden="true" />}{heading} · 账号 #{job.account_id}{job.kind==='login'?' · iOS Vinted 登录':job.kind==='email-verification'?' · 邮箱验证恢复':''}</strong>
       <span className={passed === visiblePhases.length ? 'ios-all-passed' : undefined}>
         {running || hasReceipt ? `${passed}/${visiblePhases.length} 项通过` : '本机无阶段回执'}
       </span>

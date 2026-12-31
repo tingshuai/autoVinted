@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 from .actions import account_review, appeal_receipt, email_verification_resume, environment_refresh, google_signup, reinstall, safari_register, shadowrocket_network, wlan
 from .actions import native_appeal
+from .actions import vinted_login
 from .actions import ios_ban_branch
 from .actions.errors import HumanRequired, AccountBannedCompletion
 from .desktop_account import active_account
@@ -25,6 +26,8 @@ from .workflow_config import WorkflowResources
 from .versioning import action_version
 
 ACTION_CONFIG = {
+    'vinted.login': ('iOS 端 Vinted 登录流程', google_signup.VINTED_BUNDLE_ID,
+                     vinted_login.run, 'ios-vinted-existing-login-v1', 'vinted.login'),
     "vinted.native_appeal": ("Vinted iOS post-email-ban official appeal", google_signup.VINTED_BUNDLE_ID,
                               native_appeal.run, "vinted-ios-native-appeal-v1", "vinted.native_appeal"),
     "network.prepare": ("iOS assigned proxy preparation", shadowrocket_network.SHADOWROCKET,
@@ -183,7 +186,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     if action_id == "vinted.account_review" and (
             not desktop_device or not review_shop_name or not review_email or on_review_result is None):
         raise ValueError("The mobile account review requires a selected desktop account and iPhone")
-    if action_id == "vinted.email_verify" and (not desktop_device or not udid):
+    if action_id in {"vinted.email_verify", "vinted.login"} and (not desktop_device or not udid):
         raise ValueError("Email verification recovery requires an explicitly selected desktop account and iPhone")
     if action_id in {"vinted.appeal_open", "vinted.appeal_receipt"} and (
             not desktop_device or not appeal_subject or on_appeal_result is None):
@@ -238,6 +241,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             if action_id in {'network.prepare', 'network.disconnect'}:
                 client.create_session(bundle_id=shadowrocket_network.SHADOWROCKET, udid=lease.udid, preserve_app=True)
                 if action_id == 'network.prepare':
+                    reinstall._dismiss_pending_vinted_notifications(action_run, client, action_id='network.prepare')
                     result = shadowrocket_network.configure(action_run, client, network_assignment)
                     exit_result = shadowrocket_network.phone_exit(action_run, client, network_assignment,
                         'assigned-proxy')
@@ -280,6 +284,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                             "vinted.password_number",
                                                             "vinted.account_review",
                                                             "vinted.email_verify",
+                                                            "vinted.login",
                                                             "vinted.appeal_receipt",
                                                             "vinted.appeal_open",
                                                             "vinted.native_appeal",
@@ -321,6 +326,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                    store_name=review_shop_name, email=review_email,
                                    require_verified_email=review_requires_verified_email)
             elif action_id == "vinted.email_verify":
+                result = action_fn(action_run, client)
+            elif action_id == "vinted.login":
                 result = action_fn(action_run, client)
             elif action_id == "vinted.native_appeal":
                 result = action_fn(action_run, client)
@@ -385,8 +392,11 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             preserve = True
             return _finish_saved_account_ban(action_run,client,lease,exc)
         except MailboxQuotaExhausted as exc:
+            if action_id == 'vinted.login':
+                action_run.finish('blocked', result_code='mailbox_quota_exhausted', summary=str(exc))
+                return {'status':'blocked','run_id':action_run.run_id,'result':'mailbox_quota_exhausted'}
             preserve=True
-            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device and action_id != 'vinted.login' else None
             if saved_ban is not None:return _finish_saved_account_ban(action_run,client,lease,saved_ban)
             binding=active_account.get()
             if binding is None:raise
@@ -401,7 +411,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 'email_verification_confirmed':False,'shop_status':saved.get('shop_status')}
         except HumanRequired as exc:
             preserve = True
-            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device and action_id != 'vinted.login' else None
             if saved_ban is not None:return _finish_saved_account_ban(action_run,client,lease,saved_ban)
             if lease:
                 _verify_ios_version(action_run, lease)
@@ -419,7 +429,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     "screenshot_path": screenshot_path}
         except WDAError as exc:
             failure_evidence = driver_evidence(client, exc)
-            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device and action_id != 'vinted.login' else None
             if saved_ban is not None:
                 preserve=True
                 return _finish_saved_account_ban(action_run,client,lease,saved_ban)
@@ -457,7 +467,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                     **failure_evidence})
                 raise exc
         except Exception as exc:
-            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
+            saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device and action_id != 'vinted.login' else None
             if saved_ban is not None:
                 preserve=True
                 return _finish_saved_account_ban(action_run,client,lease,saved_ban)

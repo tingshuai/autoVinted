@@ -39,6 +39,8 @@ import { IosResourceUnavailable, runIosQueue, waitForIosAllocation } from './ios
 import { IosNetwork } from './ios-network.js';
 import {claimCleanup,cleanupDatabase,renewCleanup,finishCleanup} from './ios-cleanup.js';
 import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
+import { IosLoginBridge } from './ios-login-bridge.js';
+import { claimIosLoginJob } from './ios-jobs.js';
 import { saveIosFailureRemark, saveUncertainIosOutcome } from './ios-registration-outcome.js';
 import {isXinlanQuotaError} from './xinlan-ms-quota.js';
 import { IosInspection } from './ios-inspection.js';
@@ -1223,6 +1225,7 @@ async function finishIosExecution(job:IosJob,status:string,detail:string) {
   await finishIosJob(database,job,status,detail);
   const {rows:[saved]}=await database.query('SELECT evidence,recorder_runs FROM desktop_ios_jobs WHERE id=$1',[job.id]);
   try {
+    if(job.kind!=='login') {
     const phase=iosTaskOne.outcome(job.udid)?.phase;
     const client=await database.connect();
     try {await client.query('BEGIN');
@@ -1234,6 +1237,7 @@ async function finishIosExecution(job:IosJob,status:string,detail:string) {
       await finishRegistrationTask(client,job.id,status,detail,Object.values(saved?.recorder_runs??{}) as string[]);
       await client.query('COMMIT');
     }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+    }
   } finally {
     await releaseIosNetwork(database,job,saved?.evidence?.network_cleanup?.disconnected===true,
       saved?.evidence?.network_cleanup?.disconnected===true?'手机代理已通过 Recorder 核实断开。':
@@ -1661,6 +1665,64 @@ async function continueIosEmailVerification(accountId:number,country:string) {
 ipcMain.handle('ios-account:continue-email-verification',(event,accountId:number,country='GB')=>{
   requireDeviceAccess(event);return continueIosEmailVerification(accountId,country);
 });
+ipcMain.handle('ios-account:login',async(event,accountId:number,country='GB')=>{
+  requireDeviceAccess(event);updateDrain.assertOpen();await ensureDatabase();await requireRecorder();
+  if(!remoteDatabase)throw new Error('iOS Vinted 登录需要已认证的线上业务服务');
+  const release=await taskService.enterLocal(country);
+  let claimed:IosJob|undefined;
+  let handedOff=false;
+  try {
+    const {resolveIosEmailVerification}=await import('./ios-jobs.js');
+    const original=await resolveIosEmailVerification(database,country,accountId,false,'login');
+    const inventory=await getIosDevices();
+    const device=inventory.status==='ok'?inventory.devices.find(d=>d.udid.toLowerCase()===original.udid.toLowerCase()):undefined;
+    if(!device||!supportedIosDevice(device))throw new Error('请连接该账号原注册任务的已适配 iOS 设备');
+    if(device.connection&&device.connection.state!=='ready')throw new Error(device.connection.detail);
+    if(iosDeviceBusy(device.udid))throw new Error('原手机仍在执行任务或网络收尾');
+    const job=await wdaRenewal.claim(device.udid,()=>claimIosLoginJob(database,country,accountId,deviceId,iosInstanceId));
+    claimed=job;
+    const login=new IosLoginBridge(database,job,remoteDatabase,recorder),network=networkForIos(job);
+    let events=Promise.resolve(),eventError:Error|undefined;
+    publish(country,{type:'task-state',row:accountId,runId:job.id,action:'ios-login',active:true});
+    publish(country,{type:'ios-account-updated'});
+    const finished=()=>{
+      publish(country,{type:'task-state',row:accountId,runId:job.id,action:'ios-login',active:false});
+      publish(country,{type:'ios-account-updated'});
+    };
+    await iosTaskOne.startLogin(device.udid,job.id,country,accountId,async(method,payload)=>{
+      await events;if(eventError)throw eventError;
+      if(method==='refresh')throw new Error('iOS Vinted 登录不刷新 IP、重装或重新注册');
+      if(method.startsWith('network-'))return network.request(method,payload);
+      const value=await login.request(method,payload).catch(error=>{notifyIosMailboxQuota(error,country,accountId);throw error;});
+      if(method==='login-result')publish(country,{type:'ios-account-updated'});
+      return value;
+    },e=>{
+      if(!['login','network-prepare','network-cleanup'].includes(e.phase??'')||!['stage','started'].includes(e.type??''))return;
+      events=events.then(()=>setIosJobPhase(database,job,e.phase!,e.runId))
+        .catch(error=>{eventError=error instanceof Error?error:new Error(String(error));});
+    });
+    const completion=iosTaskOne.waitForDevice(device.udid).then(async()=>{
+      await events;
+      const {rows:[saved]}=await database.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
+      const result=saved?.evidence?.login_result;
+      const outcome=iosTaskOne.outcome(device.udid);
+      const ok=!eventError&&['logged-in','email-verification','phone-verification'].includes(result?.outcome);
+      const detail=eventError?.message??(result?.outcome==='logged-in'?'iOS Vinted 登录成功，已核对受保护页面中的本账号邮箱':
+        result?.outcome==='email-verification'?'登录后平台要求继续验证邮箱；未提交六位注册邮箱验证码':
+        result?.outcome==='phone-verification'?'登录后平台要求验证手机号；未填写或绑定手机号':
+        result?.outcome==='account-blocked'?'本账号登录后明确显示账号封禁':outcome?.detail??'iOS Vinted 登录结果未确认');
+      await finishIosExecution(job,ok?'passed':'blocked',detail);
+      publish(country,{type:'account',runId:job.id,account:{row:accountId,route:'ios',status:ok?'已完成':'失败',detail}});
+    }).catch(error=>finishIosExecution(job,'failed',error instanceof Error?error.message:String(error)))
+      .finally(async()=>{finished();await release();});
+    iosJobCompletions.set(job.id,completion);handedOff=true;
+    void completion.finally(()=>iosJobCompletions.delete(job.id)).catch(error=>console.error('iOS Vinted 登录收尾失败',error));
+    return {jobId:job.id};
+  }catch(error){
+    if(claimed){retireFailedIosStart(claimed,error);await iosJobCompletions.get(claimed.id)?.catch(()=>{});}
+    throw error;
+  }finally{if(!handedOff)await release();}
+});
 ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurrency?:number) => {
   requireDeviceAccess(event);
   if(country!=='GB')throw new Error('当前完整 iOS 流程仅支持英国站。');
@@ -1728,13 +1790,13 @@ ipcMain.handle('ios-task-three:read', async (event, jobId: string) => {
   }
   const pairRow=(await getNetworkPairs(database,job.country_code)).findIndex(pair=>isCompletePair(pair)&&networkPairKey(pair)===job.pair_key);
   return {job:{...job,network_pair_row:pairRow<0?null:pairRow+1,
-    kind:job.evidence?.kind==='email-verification'?'email-verification':'registration'},runs};
+    kind:job.evidence?.kind==='login'?'login':job.evidence?.kind==='email-verification'?'email-verification':'registration'},runs};
 });
 ipcMain.handle('ios-task-three:last', async (event, udid: string, country = 'GB') => {
   requireDeviceAccess(event);
   await ensureDatabase();
   const {rows:[job]} = await database.query(`SELECT id FROM desktop_ios_jobs
-    WHERE country_code=$1 AND lower(udid)=lower($2) AND action='vinted.google_register'
+    WHERE country_code=$1 AND lower(udid)=lower($2) AND action IN ('vinted.google_register','vinted.login')
     ORDER BY created_at DESC LIMIT 1`,[country,udid]);
   return job?.id ?? null;
 });
