@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import json
 import time
+import threading
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from db.client import sanitize_diagnostic
 
 
 class WDAError(RuntimeError):
-    pass
+    def __init__(self, message, *, diagnostics=None):
+        super().__init__(message)
+        self.diagnostics = diagnostics or {}
+
+
+_device_locks = {}
+_device_locks_guard = threading.Lock()
+
+
+def _device_lock(endpoint):
+    with _device_locks_guard:
+        return _device_locks.setdefault(endpoint.rstrip('/'), threading.RLock())
 
 
 class WDAClient:
@@ -27,26 +40,76 @@ class WDAClient:
             from .device_routes import resolve_device_route
             self.device_route=resolve_device_route(product_type,platform_version)
         self.appium_wda_url = appium_wda_url or "http://127.0.0.1:8100"
+        self._command_lock = _device_lock(self.appium_wda_url if appium_mode else self.base_url)
+        self._wait_cancelled = threading.Event()
+        self.last_error = None
+        self.udid = None
 
     def request(self, method: str, path: str, payload: dict | None = None, *, timeout: float | None = None):
-        if self.appium_mode:
-            method, path, payload = self._translate_appium_request(method, path, payload)
+        with self._command_lock:
+            if self.appium_mode:
+                method, path, payload = self._translate_appium_request(method, path, payload)
+            return self._request_at(self.base_url, method, path, payload, timeout=timeout)
+
+    def device_request(self, method: str, path: str, payload: dict | None = None, *, timeout: float | None = None):
+        """Use only this phone's USB-forwarded WDA endpoint, with the same command lock."""
+        with self._command_lock:
+            return self._request_at(self.appium_wda_url if self.appium_mode else self.base_url,
+                                    method, path, payload, timeout=timeout)
+
+    def _request_at(self, endpoint, method, path, payload, *, timeout=None):
         body = None if payload is None else json.dumps(payload).encode()
-        req = Request(self.base_url + path, data=body,
+        req = Request(endpoint + path, data=body,
                       headers={"Content-Type": "application/json"}, method=method)
+        started = time.monotonic()
+        diagnostics = {'method': method, 'path': path, 'session_id': self.session_id,
+                       'driver': 'Appium XCUITest' if endpoint == self.base_url and self.appium_mode else 'WDA direct',
+                       'timeout_seconds': self.timeout if timeout is None else timeout}
         try:
             with urlopen(req, timeout=self.timeout if timeout is None else timeout) as response:
+                diagnostics['http_status'] = response.status
                 result = json.loads(response.read())
         except (HTTPError, URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
-            if timeout is not None and isinstance(getattr(exc, "reason", exc), TimeoutError):
-                raise WDAError(f"WDA {method} {path}: 客户端等待驱动响应超过 {timeout:g} 秒") from exc
-            if timeout is not None and isinstance(exc, HTTPError):
-                raise WDAError(f"WDA {method} {path}: 驱动返回 HTTP {exc.code}") from exc
-            raise WDAError(f"WDA {method} {path} failed: {type(exc).__name__}") from exc
+            diagnostics.update(error_type=type(exc).__name__, elapsed_ms=round((time.monotonic()-started)*1000),
+                               reason=sanitize_diagnostic(getattr(exc, 'reason', exc), limit=131072),
+                               errno=getattr(getattr(exc, 'reason', exc), 'errno', None))
+            if isinstance(exc, HTTPError):
+                diagnostics['http_status'] = exc.code
+                try:
+                    raw = exc.read().decode('utf-8', 'replace')
+                    diagnostics['response_body'] = sanitize_diagnostic(raw, limit=len(raw))
+                    value = json.loads(raw).get('value', {})
+                    if isinstance(value, dict):
+                        for key in ('error', 'message', 'stacktrace'):
+                            if key in value:
+                                diagnostics['protocol_'+key] = sanitize_diagnostic(value[key], limit=131072)
+                except (OSError, ValueError, AttributeError) as body_error:
+                    diagnostics['response_read_error'] = sanitize_diagnostic(body_error, limit=4096)
+            error = WDAError(f"WDA {method} {path}: {diagnostics.get('protocol_error') or type(exc).__name__}: "
+                             f"{diagnostics.get('protocol_message') or diagnostics['reason']}", diagnostics=diagnostics)
+            self.last_error = diagnostics
+            raise error from exc
         value = result.get("value") if isinstance(result, dict) else None
         if isinstance(value, dict) and value.get("error"):
-            raise WDAError(f"WDA command failed: {value.get('error')}")
+            diagnostics.update(elapsed_ms=round((time.monotonic()-started)*1000))
+            for key in ('error', 'message', 'stacktrace'):
+                if key in value:
+                    diagnostics['protocol_'+key] = sanitize_diagnostic(value[key], limit=131072)
+            self.last_error = diagnostics
+            raise WDAError(f"WDA command failed: {value.get('error')}: {diagnostics.get('protocol_message', '')}",
+                           diagnostics=diagnostics)
         return result
+
+    def keepalive(self):
+        """A read-only command belonging to the current session, never global /status."""
+        if self._wait_cancelled.is_set():
+            raise WDAError('Session wait was cancelled; no heartbeat was sent')
+        value = self.request('GET', self._session_path('/window/rect'), timeout=min(self.timeout, 15)).get('value')
+        if not isinstance(value, dict) or not all(isinstance(value.get(k), (int, float)) and value[k] > 0
+                                                for k in ('width', 'height')):
+            raise WDAError('The session heartbeat returned no valid window size',
+                           diagnostics={'session_id': self.session_id, 'command': 'GET /window/rect', 'response': value})
+        return value
 
     def _translate_appium_request(self, method: str, path: str, payload: dict | None):
         """Route the stable task client through Appium's single managed WDA session."""
@@ -60,7 +123,7 @@ class WDAClient:
                 "appium:noReset": True,
                 "appium:webDriverAgentUrl": self.appium_wda_url,
                 # A mailbox sync can wait several minutes for a fresh code.
-                "appium:newCommandTimeout": 900,
+                "appium:newCommandTimeout": 1800,
             }
             if caps.get("bundleId"):
                 appium_caps["appium:bundleId"] = caps["bundleId"]
@@ -130,6 +193,8 @@ class WDAClient:
 
     def create_session(self, *, bundle_id: str, device_name: str = "iPhone 11",
                        udid: str | None = None, preserve_app: bool = False):
+        self._wait_cancelled.clear()
+        self.udid = udid
         caps = {
             "platformName": "iOS",
             "automationName": "XCUITest",
@@ -272,6 +337,7 @@ class WDAClient:
         }]})
 
     def quit(self):
+        self._wait_cancelled.set()
         if self.session_id:
             try:
                 self.request("DELETE", self._session_path())

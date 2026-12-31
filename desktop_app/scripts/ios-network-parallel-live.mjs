@@ -39,7 +39,7 @@ const recorder={request:async(method,path)=>{
 async function execute(job,cleanupOnly){
   const result={id:job.id,udid:job.udid,pairKey:job.pairKey,pairRow:job.pairRow,runs:{}};
   receipt.jobs.push(result);await save();
-  const network=new IosNetwork(db,job,recorder,()=>{});let requests=Promise.resolve();
+  const network=new IosNetwork(db,job,recorder,()=>{},true);let requests=Promise.resolve();
   const child=spawn('runtime/python/python.exe',['-I','-B','-X','utf8',
     'ios_automation/'+(cleanupOnly?'run_network_cleanup.py':'run_task_two.py'),job.udid,job.id],
     {windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,VINTED_TEST_DB_URL:'http://127.0.0.1:8765',PYTHONIOENCODING:'utf-8'}});
@@ -60,7 +60,14 @@ async function execute(job,cleanupOnly){
   const code=await new Promise((resolve,reject)=>{child.once('close',resolve);child.once('error',reject);});await requests;
   const {rows:[saved]}=await db.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1',[job.id]);
   const disconnected=saved?.evidence?.network_cleanup?.disconnected===true;
-  const passed=!cleanupOnly&&code===0&&result.status==='passed'&&disconnected;
+  result.networkCyclePassed=!cleanupOnly&&code===0&&result.status==='passed'&&disconnected;
+  const steps=result.runs['task-two']?await recorder.request('GET','/steps?run_id='+result.runs['task-two']):[];
+  result.providerResults=['ipinfo4','ipinfo6','ipwhois','ipapi'].map(provider=>{
+    const step=steps.find(step=>step.action==='Read actual phone proxy exit standalone-provider-'+provider);
+    return {provider,status:step?.status??'not_executed',evidence:step?.evidence_json?JSON.parse(step.evidence_json):null};
+  });
+  result.allProvidersPassed=result.providerResults.every(provider=>provider.status==='passed');
+  const passed=result.networkCyclePassed&&result.allProvidersPassed;
   await finishIosJob(db,job,passed?'passed':'failed',cleanupOnly?'Parallel allocation did not complete; actual disconnect verified.':result.error??'Targeted two-phone network regression');
   await releaseIosNetwork(db,job,disconnected,'Targeted real network regression actual disconnect');
   result.status=passed?'passed':'failed';result.networkReleased=disconnected;result.evidence=saved?.evidence;
@@ -75,7 +82,7 @@ try{
   assert.equal(jobs.length,devices.length,'All selected real devices and pairs must be available');
   if(jobs.length===2)assert.notEqual(jobs[0].pairKey,jobs[1].pairKey);
   receipt.passed=results.every(r=>r.status==='passed');
-  assert.ok(receipt.passed,'All selected phones must pass configuration, exit change, AMG and actual disconnect');
+  assert.ok(receipt.passed,'All selected phones must pass configuration, native exit observations, individual providers, AMG and actual disconnect');
 }catch(error){receipt.error=String(error);process.exitCode=1;}
 finally{receipt.endedAt=new Date().toISOString();await save();await db.end();console.log(JSON.stringify({trial,passed:receipt.passed,error:receipt.error}));app.exit(process.exitCode??0);}
 }

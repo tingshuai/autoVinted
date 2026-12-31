@@ -190,6 +190,7 @@ class RemoteAccountBinding:
         self.prepared_task_id = None
         self.fresh_code_for_current_task = False
         self.verification_requested_at = None
+        self.last_code_receipt = None
         self.action = 'vinted.google_register'
 
     @property
@@ -262,7 +263,9 @@ class RemoteAccountBinding:
             raise DesktopReviewRequired('验证码邮箱和当前桌面账号不匹配')
         if not self.fresh_code_for_current_task or not self.code_requested_at():
             raise DesktopReviewRequired('本次共享心蓝任务尚未请求新的验证码')
-        return self.request('code', {'email': email, 'requested_after': self.code_requested_at()})['code']
+        result = self.request('code', {'email': email, 'requested_after': self.code_requested_at()})
+        self.last_code_receipt = result.get('receipt')
+        return result['code']
 
     def mark_code_resent(self):
         result = self.request('resent', {})

@@ -363,7 +363,7 @@ def _stop_at_email_verification(run: Recorder, client: WDAClient, *,
         return
     mailbox_code = acquire_email_verification_code(
         run, account_email=account_email, supplied_code=mailbox_code,
-        action_id=action_id)
+        action_id=action_id, client=client)
     submit_mailbox_verification_code(run, client, mailbox_code)
     return
 

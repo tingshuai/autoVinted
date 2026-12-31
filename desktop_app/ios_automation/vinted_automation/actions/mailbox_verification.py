@@ -9,10 +9,12 @@ import os
 import base64
 import subprocess
 import unicodedata
+from datetime import datetime, timezone
 
 from .errors import HumanRequired
 from ..wda import WDAClient, WDAError
 from .mailbox_code_provider import fetch_code
+from ..session_wait import keep_session_alive
 
 
 def refresh_stale_desktop_code(run, client: WDAClient, *, action_id: str,
@@ -120,26 +122,52 @@ def verify_with_mailbox_code(run, client: WDAClient, *, account_email: str | Non
         resent = refresh_stale_desktop_code(run, client, action_id=action_id)
     try:
         code = acquire_email_verification_code(
-            run, account_email=account_email, supplied_code=supplied_code, action_id=action_id)
+            run, account_email=account_email, supplied_code=supplied_code, action_id=action_id, client=client)
     except NoFreshMailboxCode:
         if resent or not refresh_stale_desktop_code(run, client, action_id=action_id,
                                                      first_lookup_empty=True):
             raise
         code = acquire_email_verification_code(
-            run, account_email=account_email, supplied_code=None, action_id=action_id)
+            run, account_email=account_email, supplied_code=None, action_id=action_id, client=client)
     submit_email_verification_code(run, client, code, action_id=action_id)
 
 
 def acquire_email_verification_code(run, *, account_email: str | None,
-                                    supplied_code: str | None, action_id: str) -> str:
+                                    supplied_code: str | None, action_id: str,
+                                    client: WDAClient | None = None) -> str:
     if supplied_code:
         return supplied_code
     from ..desktop_account import active_account
     if binding := active_account.get():
         with run.step("Verify the current account and retrieve a fresh Vinted email code",
                       target="desktop account mailbox", metadata={"action_id": action_id}) as step:
-            code = binding.read_code(account_email)
-            run.record_evidence(step, {"fresh_code_received": True, "selected_account_matched": True})
+            if client is None:
+                raise WDAError('The selected phone session is required before waiting for mailbox delivery')
+            before = binding.read()
+            requested_at = binding.code_requested_at()
+            original_session = client.session_id
+            original_task = getattr(binding, 'prepared_task_id', None)
+            with keep_session_alive(client, run, step) as wait:
+                # Refuse an already expired session before consuming mailbox work.
+                wait.tick(force=True)
+                code = binding.read_code(account_email)
+                wait.tick(force=True)
+            run.record_evidence(step, {"fresh_code_received": True, "selected_account_matched": True,
+                                       **wait.evidence()})
+        with run.step('Recheck the original account, phone session and fresh code before entry',
+                      target='Vinted email verification', metadata={'action_id': action_id}) as step:
+            try:
+                _recheck_code_context(client, binding, account_email, before, requested_at,
+                                      original_session, original_task, code, action_id)
+                run.record_evidence(step, {'original_session_verified': True, 'original_account_verified': True,
+                                           'original_network_context_verified': True,
+                                           'current_page_email_verified': True, 'fresh_receipt_verified': True,
+                                           'registration_repeated': False, 'session_recreated': False})
+            except WDAError as error:
+                run.record_evidence(step, {'driver_error': {'message': str(error),
+                                                           **getattr(error, 'diagnostics', {})},
+                                           'code_entered': False, 'session_recreated': False})
+                raise
             return code
     if all(os.environ.get(key) for key in (
             "VINTED_BHMAILER_BASE_URL", "VINTED_BHMAILER_UID", "VINTED_BHMAILER_SIGN")):
@@ -157,6 +185,65 @@ def acquire_email_verification_code(run, *, account_email: str | None,
         page="Vinted email verification",
         options=["provide_mailbox_code_and_resume_registration",
                  "configure_authorized_bhmailer_api"])
+
+
+def _recheck_code_context(client, binding, account_email, before, requested_at,
+                          original_session, original_task, code, action_id):
+    """Read-only checks. A lost/ambiguous session stops; no automatic recreation."""
+    if client.session_id != original_session:
+        raise WDAError('The original phone session changed while awaiting its email code')
+    current = binding.read()
+    address = (account_email or '').strip().casefold()
+    if not address or current.get('email', '').strip().casefold() != address or before.get('email', '').strip().casefold() != address:
+        raise WDAError('The selected account changed during mailbox waiting')
+    if binding.code_requested_at() != requested_at or getattr(binding, 'prepared_task_id', None) != original_task:
+        raise WDAError('The original mailbox request context changed during waiting')
+    if getattr(binding, 'shared_mailbox', False):
+        original = before.get('session_context')
+        context = current.get('session_context')
+        if (not isinstance(original, dict) or context != original or
+                not all(original.get(key) for key in ('jobId', 'accountId', 'country', 'udid', 'pairKey')) or
+                str(original['accountId']) != str(binding.account_id) or original['country'] != binding.country or
+                not client.udid or original['udid'].casefold() != client.udid.casefold()):
+            raise WDAError('The original account, device and network ownership cannot be verified')
+        receipt = getattr(binding, 'last_code_receipt', None)
+        expected_sender = {'GB': 'no-reply@vinted.co.uk', 'IT': 'no-reply@vinted.it'}.get(binding.country)
+        try:
+            received = datetime.fromisoformat(receipt['receivedAt'].replace('Z', '+00:00')).timestamp()
+            request = datetime.fromisoformat(receipt['requestedAfter'].replace('Z', '+00:00')).timestamp()
+        except (TypeError, KeyError, ValueError, AttributeError) as error:
+            raise WDAError('The fresh mailbox receipt has no usable message and request timestamps') from error
+        # Use the existing ten-minute fresh-message policy against receipt time,
+        # not the duration spent waiting for delivery. Do not extend mail waiting.
+        if (receipt.get('email') != address or receipt.get('recipient') != address or
+                receipt.get('sender') != expected_sender or not requested_at or
+                abs(request-requested_at) > .001 or received <= request or
+                received > time.time()+60 or time.time()-received > 600 or
+                not re.fullmatch(r'[0-9]{6}', code or '')):
+            raise WDAError('The returned code no longer matches this account and fresh request')
+    info = client.device_request('GET', '/wda/activeAppInfo').get('value', {})
+    expected_bundle = 'com.apple.mobilesafari' if action_id == 'vinted.safari_register' else 'lt.manodrabuziai.fr'
+    if not isinstance(info, dict) or info.get('bundleId') != expected_bundle:
+        raise WDAError('Vinted is not the current phone application before code entry')
+    source = client.source()
+    if not email_verification_visible(client, source):
+        raise WDAError('The current phone page is no longer email verification; no code was entered')
+    try:
+        root = ET.fromstring(source)
+        text = ' '.join(node.get(key, '') for node in root.iter()
+                        if node.get('visible') not in {'false', '0'} for key in ('label', 'name', 'value'))
+    except ET.ParseError:
+        text = ''
+    pattern = r'(?<![A-Za-z0-9.!#$%&\x27*+/=?^_`{|}~-])'+re.escape(address)+r'(?![A-Za-z0-9.-])'
+    if not re.search(pattern, text, re.I):
+        from ..offline_ocr import BINARY
+        encoded = client.request('GET', client._session_path('/screenshot')).get('value', '')
+        screenshot = base64.b64decode(encoded, validate=True)
+        result = subprocess.run([str(BINARY), 'stdin', 'stdout', '-l', 'eng', '--psm', '11'],
+                                input=screenshot, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=20, check=False)
+        if result.returncode or not re.search(pattern, result.stdout.decode('utf-8', 'replace'), re.I):
+            raise WDAError('The current email verification page cannot confirm the original account email')
 
 
 def email_verification_visible(client: WDAClient, source: str | None = None) -> bool:
@@ -317,6 +404,18 @@ def _code_page_state(client: WDAClient, *, code_entered=False) -> tuple[bool, bo
 
 
 def submit_email_verification_code(run, client: WDAClient, code: str, *, action_id: str) -> None:
+    try:
+        return _submit_email_verification_code(run, client, code, action_id=action_id)
+    except WDAError as error:
+        with run.step('Preserve complete driver exception during email code entry',
+                      target='original iPhone session', metadata={'action_id': action_id}) as step:
+            run.record_evidence(step, {'driver_error': {'message': str(error),
+                                                       **getattr(error, 'diagnostics', {})},
+                                       'submission_retried': False, 'session_recreated': False})
+        raise
+
+
+def _submit_email_verification_code(run, client: WDAClient, code: str, *, action_id: str) -> None:
     value = (code or "").strip()
     if not re.fullmatch(r"[0-9]{6}", value):
         raise HumanRequired("Mailbox verification requires a single six-digit numeric code",

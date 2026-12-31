@@ -239,7 +239,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 if action_id == 'network.prepare':
                     result = shadowrocket_network.configure(action_run, client, network_assignment)
                     exit_result = shadowrocket_network.phone_exit(action_run, client, network_assignment,
-                        'assigned-proxy', expected=network_reference())
+                        'assigned-proxy')
                     shadowrocket_network.home(client)
                     result = {**result, 'exit': exit_result}
                 else:

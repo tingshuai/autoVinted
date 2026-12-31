@@ -199,8 +199,9 @@ export class IosAccountBridge {
 
   private async checkJob(client: Pick<Pool | PoolClient,'query'> = this.db) {
     const {rowCount} = await client.query(`SELECT 1 FROM desktop_ios_jobs
-      WHERE id=$1 AND country_code=$2 AND account_id=$3 AND lower(udid)=lower($4) AND status='running'`,
-      [this.job.id,this.job.country,this.job.accountId,this.job.udid]);
+      WHERE id=$1 AND country_code=$2 AND account_id=$3 AND lower(udid)=lower($4) AND pair_key=$5
+        AND status='running' AND network_state<>'released'`,
+      [this.job.id,this.job.country,this.job.accountId,this.job.udid,this.job.pairKey]);
     if (!rowCount) throw new Error('iOS 任务已结束或账号设备归属变化，停止取码。');
   }
 
@@ -261,9 +262,12 @@ export class IosAccountBridge {
     if(method.startsWith('appeal-'))return new IosAppealBridge(this.db,this.job,this.recorder).request(method,payload);
     if (this.job.kind==='email-verification'&&['attempt','submission'].includes(method)) throw new Error('继续邮箱验证不得重新注册或提交注册表单。');
     if (method === 'account') {
+      await this.checkJob();
       const row = await this.account();
       const fields = fieldsOf(row);
       return {email:row.email,fields,shared_mailbox:true,
+        session_context:{jobId:this.job.id,accountId:this.job.accountId,country:this.job.country,
+          udid:this.job.udid,pairKey:this.job.pairKey},
         completion_source_available:Boolean(this.job.completionSourceJobId),
         registration_attempt: fields.registration_attempt || null,
         registration_ui_submitted_at: fields.registration_submitted_at ? Date.parse(fields.registration_submitted_at) / 1000 : null,
@@ -505,16 +509,19 @@ export class IosAccountBridge {
         || !Number.isFinite(requested) || requested !== persisted) {
         throw new Error('验证码请求时间缺少本次实际请求及已接受注册证据。');
       }
+      let verifiedReceipt:Record<string,unknown>|undefined;
       const code = await this.mailbox.codeFor(row.email, {}, {
         platformUrl: this.job.country === 'GB' ? 'https://www.vinted.co.uk/' : 'https://www.vinted.it/',
         requestedAfter: requested, checkPage: () => this.checkJob(),
         onReceipt: async ({code: _code,...receipt}) => {
+          verifiedReceipt=receipt;
           await this.db.query(`UPDATE desktop_ios_jobs SET evidence=evidence ||
             jsonb_build_object('mail', $2::jsonb,'mail_strictly_verified',true,'mail_digit_length',6) WHERE id=$1 AND status='running'`,
             [this.job.id,JSON.stringify(receipt)]);
         },
       });
-      return {code};
+      await this.checkJob();
+      return {code,receipt:verifiedReceipt};
     }
     if (method === 'accepted') {
       const candidateProven=await this.nativeSignupPasswordProven('accepted');
