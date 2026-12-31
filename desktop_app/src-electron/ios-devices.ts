@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { checkIosHost, iosTunnelReady, legacyIosTool, type IosHostStatus } from './ios-connection.js';
 
 export type IosDevice = { udid: string; name: string; osVersion: string | null; productType: string | null;
-  connection?: { state: 'ready' | 'setup' | 'waiting'; detail: string } };
+  connection?: { state: 'ready' | 'setup' | 'waiting' | 'unsupported'; detail: string } };
 export const iosDeviceRoute=(device:IosDevice)=>({
   'iPhone12,1/18.5':'iphone11-ios18.5-native-v1',
   'iPhone13,2/16.6':'iphone12-ios16.6-legacy-v1',
@@ -50,9 +50,17 @@ async function probe(): Promise<IosDeviceInventory> {
       return unavailable('USB 设备清单格式异常，请重新读取。');
     }
     const connected = await Promise.all((devices as IosDevice[]).map(async device => {
+      if (!device.productType || !device.osVersion) {
+        return { ...device, connection: { state: 'waiting',
+          detail: '尚未读出完整型号和系统版本。请解锁手机；如手机出现信任提示，请确认后等待重新读取。' } } as IosDevice;
+      }
+      // The tunnel host and automation routes both use exact model/OS pairs.
+      // A running host cannot connect an unsupported pair, regardless of trust.
+      if (!supportedIosDevice(device)) {
+        return { ...device, connection: { state: 'unsupported',
+          detail: `当前 ${device.productType} / iOS ${device.osVersion} 尚未适配，无法建立控制通道，手机不会执行操作。当前已适配 iPhone 11 / iOS 18.5、iPhone 12 / iOS 16.6。` } } as IosDevice;
+      }
       const legacy = device.osVersion?.startsWith('16.');
-      const maintenance = device.productType?.startsWith('iPhone') && (legacy || device.osVersion?.startsWith('18.'));
-      if (!maintenance && !supportedIosDevice(device)) return device;
       const ready = legacy ? existsSync(legacyIosTool()) : await iosTunnelReady(device.udid);
       const state = ready ? 'ready' : legacy || host.tunnelTask !== 'running' ? 'setup' : 'waiting';
       const detail = ready ? '电脑连接通道已就绪' : legacy ? '缺少随包 USB 连接工具，请重新安装新版 AutoVinted。'
