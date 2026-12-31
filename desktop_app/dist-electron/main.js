@@ -28,7 +28,7 @@ import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicRev
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, setNetworkPairEnabled, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
-import { getIosDevices, supportedIosDevice } from './ios-devices.js';
+import { getIosDevices, supportedIosDevice, productionIosDevice, iosAutomationReadiness } from './ios-devices.js';
 import { appleDownloadUrl, enableIosConnection, startIosConnection, stopIosConnection } from './ios-connection.js';
 import { IosTaskOne } from './ios-task-one.js';
 import { claimIosJob, claimIosEmailVerificationJob, resolveIosEmailVerification, finishIosJob, recoverOwnIosJobs, releaseIosNetwork, setIosJobPhase } from './ios-jobs.js';
@@ -404,7 +404,8 @@ async function executorCapabilities() {
     return {
         routes: { bit: countries.map(row => row.code), ios: ['GB'] },
         iosDevices: inventory.devices.map(device => ({ udid: device.udid, productType: device.productType,
-            version: device.osVersion, state: device.connection?.state ?? 'waiting' })),
+            version: device.osVersion, state: device.connection?.state ?? 'waiting',
+            automationReadiness: iosAutomationReadiness(device), automaticRegistration: productionIosDevice(device) })),
         services: { worker: worker?.connected ? 'ready' : 'unavailable',
             bitbrowser: await requireBitBrowserLogin(openingApi).then(() => 'ready', () => 'unavailable'),
             recorder: await recorder.status().then(() => 'ready', () => 'unavailable'), online: 'ready' },
@@ -1869,12 +1870,12 @@ async function availableIosDevice() {
     if (inventory.status !== 'ok')
         throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
     const busy = await runningIosDeviceIds();
-    const device = inventory.devices.find(row => supportedIosDevice(row) && (!row.connection || row.connection.state === 'ready') && !iosDeviceBusy(row.udid) && !busy.has(row.udid.toLowerCase()));
-    if (!device && inventory.devices.some(row => supportedIosDevice(row) && row.connection?.state === 'setup')) {
+    const device = inventory.devices.find(row => productionIosDevice(row) && (!row.connection || row.connection.state === 'ready') && !iosDeviceBusy(row.udid) && !busy.has(row.udid.toLowerCase()));
+    if (!device && inventory.devices.some(row => productionIosDevice(row) && row.connection?.state === 'setup')) {
         throw new Error('请在「iOS 设备」中启用 iOS 连接后再启动。');
     }
     if (!device)
-        throw new IosResourceUnavailable('没有空闲且已连接的受支持 iOS 设备，等待设备释放。');
+        throw new IosResourceUnavailable('没有空闲且已连接的正式流程设备，等待设备释放；适配中的设备不参与自动注册。');
     return device.udid;
 }
 ipcMain.handle('ios-account:start', async (event, accountId, country = 'GB') => {
@@ -2010,9 +2011,9 @@ ipcMain.handle('ios-queue:start', async (event, country = 'GB', requestedConcurr
         throw new Error('所选账号已注册、待复核或正在执行任务');
     await ensureDatabase();
     const inventory = await getIosDevices();
-    if (inventory.status !== 'ok' || !inventory.devices.some(supportedIosDevice))
-        throw new Error('没有已连接且在当前完整流程支持范围内的 iOS 设备。');
-    if (!inventory.devices.some(device => supportedIosDevice(device) && (!device.connection || device.connection.state === 'ready'))) {
+    if (inventory.status !== 'ok' || !inventory.devices.some(productionIosDevice))
+        throw new Error('没有已连接的正式流程设备。当前自动注册支持 iPhone 11 / iOS 18.5 和 iPhone 12 / iOS 16.6；iOS 18.1.1 仍在适配，不参与自动注册。');
+    if (!inventory.devices.some(device => productionIosDevice(device) && (!device.connection || device.connection.state === 'ready'))) {
         throw new Error('请在「iOS 设备」中完成连接配置后再启动。');
     }
     const pairCount = (await getNetworkPairs(database, country)).filter(pair => isCompletePair(pair) && isEnabledPair(pair)).length;

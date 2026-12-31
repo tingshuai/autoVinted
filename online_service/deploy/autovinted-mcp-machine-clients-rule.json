@@ -1,0 +1,8 @@
+{
+  "action": "set_config",
+  "action_parameters": { "bic": false },
+  "description": "AutoVinted MCP and OAuth machine endpoints: allow non-browser clients",
+  "enabled": true,
+  "expression": "(http.host eq \"autovinted.go2base.com\") and (http.request.uri.path in {\"/mcp\" \"/oauth/token\" \"/oauth/revoke\" \"/.well-known/oauth-authorization-server\" \"/.well-known/oauth-protected-resource\" \"/.well-known/oauth-protected-resource/mcp\"})",
+  "ref": "autovinted_mcp_machine_clients"
+}

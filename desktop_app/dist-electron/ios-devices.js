@@ -4,12 +4,8 @@ import { promisify } from 'node:util';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
 import { existsSync } from 'node:fs';
 import { checkIosHost, iosTunnelFailure, iosTunnelReady, legacyIosTool } from './ios-connection.js';
-export const iosDeviceRoute = (device) => ({
-    'iPhone12,1/18.1.1': 'iphone11-ios18.1.1-native-v1',
-    'iPhone12,1/18.5': 'iphone11-ios18.5-native-v1',
-    'iPhone13,2/16.6': 'iphone12-ios16.6-legacy-v1',
-}[`${device.productType}/${device.osVersion}`] ?? null);
-export const supportedIosDevice = (device) => Boolean(iosDeviceRoute(device));
+import { supportedIosDevice } from './ios-device-readiness.js';
+export { iosDeviceRoute, supportedIosDevice, productionIosDevice, iosAutomationReadiness } from './ios-device-readiness.js';
 export const compatibleIosNetworkDevice = supportedIosDevice;
 const execute = promisify(execFile);
 let pending;

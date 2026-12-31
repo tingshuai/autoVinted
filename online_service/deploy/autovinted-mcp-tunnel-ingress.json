@@ -1,0 +1,20 @@
+{
+  "config": {
+    "ingress": [
+      {
+        "hostname": "autovinted.go2base.com",
+        "path": "^/(mcp|oauth/(authorize|token|revoke)|\\.well-known/(oauth-authorization-server|oauth-protected-resource(/mcp)?))$",
+        "service": "https://127.0.0.1:443",
+        "originRequest": {
+          "originServerName": "autovinted.go2base.com",
+          "httpHostHeader": "autovinted.go2base.com",
+          "caPool": "/etc/cloudflared/autovinted-origin-ca.pem",
+          "noTLSVerify": false
+        }
+      },
+      {
+        "service": "http_status:404"
+      }
+    ]
+  }
+}

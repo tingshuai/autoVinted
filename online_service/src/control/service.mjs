@@ -44,7 +44,9 @@ function capabilitiesOf(input={}) {
     typeof row?.udid==='string' && /^(?:[a-f\d]{40}|[a-f\d]{8}-[a-f\d]{16})$/i.test(row.udid)
       ? [{udid:row.udid.toLowerCase(),productType:/^iPhone\d+,\d+$/.test(row.productType??'')?row.productType:null,
         version:/^\d{1,2}(?:\.\d{1,2}){0,2}$/.test(row.version??'')?row.version:null,
-        state:['ready','busy','setup','unavailable'].includes(row.state)?row.state:'unavailable'}] : []);
+        state:['ready','busy','setup','unavailable'].includes(row.state)?row.state:'unavailable',
+        automationReadiness:['production','adapting','unsupported'].includes(row.automationReadiness)?row.automationReadiness:'unknown',
+        automaticRegistration:typeof row.automaticRegistration==='boolean'?row.automaticRegistration:null}] : []);
   const networkCounts = {};
   for (const code of COUNTRIES) {
     const row=input.networkCounts?.[code];
