@@ -26,4 +26,8 @@
 
 ## ChatGPT 创建过程中的实际错误处理
 
+后续用户在授权表单提交时实际收到 `access_denied`。源码中的授权 HTML 使用 `Referrer-Policy: no-referrer`，而 POST 接口严格要求 `Origin` 为官网源。Fetch 标准规定该策略会将非 CORS 表单导航请求的 Origin 序列化为 `null`，与严格来源判断冲突。本次仅将授权 HTML 的策略改为 `same-origin`，保留 POST 的精确来源判断、Cookie/CSRF 绑定、授权时限、PKCE 和单次授权码。跳转回调继续使用 `no-referrer`。直接上传此服务文件并重启 API，不更新桌面包，不执行测试、接口请求或验收。
+
+协议依据：[Fetch 的请求 Origin 处理](https://fetch.spec.whatwg.org/#append-a-request-origin-header)。旧表单仍带原响应策略，需从 ChatGPT 重新发起连接获取新表单；不直接刷新已经提交后的无参数 POST 地址。授权请求和浏览器会话 Cookie 的有效期均为 10 分钟，过期也应重新发起。
+
 ChatGPT 的创建操作曾返回自动 OAuth 元数据发现失败。仅针对这项实际错误读取了35行 API 服务启动/错误日志；输出未包含可据以修复的启动异常，因此没有扩大为健康、元数据、服务状态或产品接口检查。根据连接界面实际分配的回调地址更新精确白名单并重启服务；后续创建操作可使用界面手动填写的原授权、令牌端点继续。
