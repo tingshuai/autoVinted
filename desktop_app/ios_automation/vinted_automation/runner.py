@@ -19,6 +19,7 @@ from .ios_version_guard import assert_ios_version_unchanged
 from .ios_flow import IOS_FLOW_ACTIONS, IOS_FLOW_NAME
 from .paths import blocked_evidence_path
 from .wda import WDAClient, WDAError
+from .driver_diagnostics import driver_evidence
 from .wda_bootstrap import desktop_device_key
 from .workflow_config import WorkflowResources
 from .versioning import action_version
@@ -268,9 +269,10 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                 return {"status": "passed", "run_id": action_run.run_id, **result}
 
             with action_run.step("Create target iOS automation session", target=bundle_id,
-                                 metadata={"action_id": label, "strategy_id": strategy_id}):
+                                 metadata={"action_id": label, "strategy_id": strategy_id}) as session_step_id:
                 client.status()
-                client.create_session(bundle_id=bundle_id, udid=lease.udid,
+                try:
+                    client.create_session(bundle_id=bundle_id, udid=lease.udid,
                                       preserve_app=bool(resume_registration or
                                                         action_id in {
                                                             "vinted.google_register",
@@ -282,6 +284,16 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                                             "vinted.appeal_open",
                                                             "vinted.native_appeal",
                                                         }))
+                except WDAError as session_error:
+                    # This also works before any Appium session exists. Keep the
+                    # original launch response even if later cleanup commands fail.
+                    try:
+                        action_run.record_evidence(session_step_id, driver_evidence(client, session_error))
+                    except Exception as evidence_error:
+                        session_error.add_note('Driver evidence could not be saved: ' + type(evidence_error).__name__)
+                    raise
+                else:
+                    action_run.record_evidence(session_step_id, driver_evidence(client))
                 client.udid = lease.udid
             with action_run.step("Record device region locale for localization diagnostics",
                                  target="WDA device info", metadata={"action_id": label}) as step_id:
@@ -406,6 +418,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     "page": exc.page, "options": exc.options,
                     "screenshot_path": screenshot_path}
         except WDAError as exc:
+            failure_evidence = driver_evidence(client, exc)
             saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None
             if saved_ban is not None:
                 preserve=True
@@ -423,7 +436,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             # An unknown UI failure can have causes other than an unsupported language.
             with action_run.step("Record the exact automation failure and UI classification",
                                  target=label, metadata={"action_id": label,
-                                 "category": "ui_unrecognized_or_unavailable",
+                                 "category": "device_app_startup_failed" if client and not client.session_id and
+                                     client.app_store_startup is not None else "ui_unrecognized_or_unavailable",
                                  "language": "unknown", "device_region_locale": device_locale,
                                  "screen_content_recorded": False,
                                  "exception_type": type(exc).__name__}) as step_id:
@@ -439,7 +453,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     except WDAError:
                         pass
                 action_run.record_evidence(step_id, {'ui_language_guess': language,
-                                                    'screen_content_recorded': False})
+                                                    'screen_content_recorded': False,
+                                                    **failure_evidence})
                 raise exc
         except Exception as exc:
             saved_ban=ios_ban_branch.save_visible_ban(action_run,client,action_id) if desktop_device else None

@@ -58,7 +58,7 @@ def _ocr_dependency_digest():
 
 def action_version(action_id: str) -> str:
     digest = sha256()
-    for name in ('wda.py', 'session_wait.py', '../run_task_three.py', 'wda_bootstrap.py', 'managed_wda.py',
+    for name in ('wda.py', 'driver_diagnostics.py', 'session_wait.py', '../run_task_three.py', 'wda_bootstrap.py', 'managed_wda.py',
                  'device_routes.py', 'windows_wda_host.mjs', 'windows_usb_inventory.cjs', 'ios_version_guard.py', 'paths.py',
                  'desktop_account.py', 'desktop_store.py', 'desktop_mail.py',
                  'actions/errors.py', 'actions/ios_ban_branch.py',

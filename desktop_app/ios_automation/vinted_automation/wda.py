@@ -44,6 +44,7 @@ class WDAClient:
         self._wait_cancelled = threading.Event()
         self.last_error = None
         self.udid = None
+        self.app_store_startup = None
 
     def request(self, method: str, path: str, payload: dict | None = None, *, timeout: float | None = None):
         with self._command_lock:
@@ -171,18 +172,27 @@ class WDAClient:
         return value
 
     def _foreground_app_store(self, bundle_id: str):
+        if self.device_route and self.device_route.app_store_launch_recovery:
+            return self._foreground_app_store_with_recovery(bundle_id)
         # Use the WDA endpoint forwarded by this phone's lease. On iOS 18.5
         # a forced XCTest launch can leave App Store stuck in scene creation.
         device = WDAClient(self.appium_wda_url, timeout=self.timeout)
-        if device.request("GET", "/wda/locked").get("value") is not False:
+        locked = device.request("GET", "/wda/locked").get("value")
+        if self.app_store_startup is not None:
+            self.app_store_startup['locked_before'] = locked
+        if locked is not False:
             raise WDAError("无法确认手机已解锁，无法打开 App Store")
 
         def foreground(timeout):
             info = device.request("GET", "/wda/activeAppInfo", timeout=timeout).get("value") or {}
+            if self.app_store_startup is not None:
+                self.app_store_startup['foreground_last'] = info.get('bundleId')
             return info.get("bundleId")
 
         if foreground(self.timeout) == bundle_id:
             return
+        if self.app_store_startup is not None:
+            self.app_store_startup['launch_attempts'] = 1
         device.request("POST", "/wda/apps/launchUnattached", {"bundleId": bundle_id})
         deadline = time.monotonic() + 30
         while (remaining := deadline - time.monotonic()) > 0:
@@ -190,6 +200,79 @@ class WDAClient:
                 return
             time.sleep(0.3)
         raise WDAError("已请求打开 App Store，30 秒内未确认它在前台")
+
+    def _foreground_app_store_with_recovery(self, bundle_id: str):
+        """18.1.1 only: observe first; retry one explicit launch rejection on the same USB lease."""
+        if self.app_store_startup is None:
+            self.app_store_startup = {'bundle_id': bundle_id, 'launch_attempts': 0}
+        trace = self.app_store_startup
+        trace['recovery_policy'] = 'iphone11-ios18.1.1-appstore-launch-v1'
+        trace['observations'] = []
+        trace['launch_errors'] = []
+        started = time.monotonic()
+
+        def confirm_usb():
+            from .wda_bootstrap import _windows_device_inventory
+            if not self.udid:
+                raise WDAError('缺少本次手机 UDID，停止 App Store 启动恢复')
+            rows = _windows_device_inventory(selected_udid=self.udid)
+            matches = [row for row in rows if str(row.get('udid', '')).casefold() == self.udid.casefold()]
+            trace['usb_observation'] = [
+                {key: row.get(key) for key in ('udid', 'productType', 'osVersion')} for row in matches]
+            if (len(matches) != 1 or matches[0].get('productType') != self.product_type or
+                    matches[0].get('osVersion') != self.platform_version):
+                raise WDAError('原手机 USB 归属、型号或系统无法确认，停止 App Store 启动恢复')
+
+        def observe():
+            locked = self.device_request('GET', '/wda/locked', timeout=min(self.timeout, 5)).get('value')
+            info = self.device_request('GET', '/wda/activeAppInfo', timeout=min(self.timeout, 5)).get('value')
+            foreground = info.get('bundleId') if isinstance(info, dict) else None
+            trace['observations'].append({'elapsed_ms': round((time.monotonic() - started) * 1000),
+                                          'locked': locked, 'foreground_bundle': foreground})
+            if locked is not False or not isinstance(foreground, str) or not foreground:
+                raise WDAError('原手机锁屏或前台状态无法确认，停止 App Store 启动恢复')
+            return foreground
+
+        with self._command_lock:
+            confirm_usb()
+            if observe() == bundle_id:
+                return
+            for attempt in range(2):
+                trace['launch_attempts'] = attempt + 1
+                try:
+                    self.device_request('POST', '/wda/apps/launchUnattached', {'bundleId': bundle_id})
+                except WDAError as error:
+                    trace['launch_errors'].append({'attempt': attempt + 1, 'message': str(error),
+                                                   'diagnostics': error.diagnostics})
+                    # A failed response can arrive after the app became foreground.
+                    # Observation never resends a launch, registration or network command.
+                    try:
+                        foreground = observe()
+                    except WDAError as observation_error:
+                        error.add_note(str(observation_error))
+                        raise error from observation_error
+                    if foreground == bundle_id:
+                        return
+                    explicit_rejection = (error.diagnostics.get('path') == '/wda/apps/launchUnattached' and
+                                          error.diagnostics.get('protocol_message') ==
+                                          'LSApplicationWorkspace failed to launch app')
+                    if attempt or not explicit_rejection or foreground not in {
+                            'com.apple.springboard', 'com.apple.Preferences'}:
+                        raise
+                    time.sleep(1.5)
+                    confirm_usb()
+                    foreground = observe()
+                    if foreground == bundle_id:
+                        return
+                    if foreground not in {'com.apple.springboard', 'com.apple.Preferences'}:
+                        raise WDAError('手机前台已变化，保留现场并停止 App Store 启动恢复') from error
+                    continue
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if observe() == bundle_id:
+                        return
+                    time.sleep(0.3)
+                raise WDAError('已请求打开 App Store，30 秒内未确认它在前台；未重复发送启动请求')
 
     def create_session(self, *, bundle_id: str, device_name: str = "iPhone 11",
                        udid: str | None = None, preserve_app: bool = False):
@@ -212,7 +295,12 @@ class WDAClient:
         if self.appium_mode and bundle_id == "com.apple.AppStore" and self.device_route:
             attach_timeout = self.device_route.app_store_attach_timeout_seconds
             if attach_timeout is not None:
-                self._foreground_app_store(bundle_id)
+                self.app_store_startup = {'bundle_id': bundle_id, 'launch_attempts': 0}
+                started = time.monotonic()
+                try:
+                    self._foreground_app_store(bundle_id)
+                finally:
+                    self.app_store_startup['elapsed_ms'] = round((time.monotonic() - started) * 1000)
                 caps["forceAppLaunch"] = False
                 timeout = max(self.timeout, attach_timeout)
         result = self.request("POST", "/session", {

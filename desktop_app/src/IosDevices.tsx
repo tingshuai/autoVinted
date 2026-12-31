@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Check, History, Smartphone, X } from 'lucide-react';
 import { Button } from '@mantine/core';
 import type { IosDeviceInventory } from '../src-electron/ios-devices';
+import { iosAutomationReadiness } from '../src-electron/ios-device-readiness';
 import type { WdaRenewalState } from '../src-electron/wda-renewal';
 
 function remainingTime(expiresAt: string, now: number) {
@@ -292,6 +293,10 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
           </div>
           <div className="ios-device-connection"><span>USB 已连接</span> · {device.osVersion ? `iOS ${device.osVersion}` : '系统版本未读出'}</div>
           {device.connection && <p className="ios-transport-status" data-ready={device.connection.state === 'ready'} role="status">{device.connection.detail}</p>}
+          <p className="ios-inventory-note" style={{ fontSize: 13 }} role="status">
+            {iosAutomationReadiness(device) === 'production' ? '已适配完整流程 · 可参与自动注册' :
+              iosAutomationReadiness(device) === 'adapting' ? '完整流程适配中 · 不参与自动注册' : '尚未适配完整流程'}
+          </p>
           <div className="ios-device-id"><span>UDID</span> <code>{device.udid}</code></div>
           <WdaSignature state={wda} udid={device.udid} now={now} />
           {result?.task && <DeviceTask key={result.task.job.id} task={result.task} />}

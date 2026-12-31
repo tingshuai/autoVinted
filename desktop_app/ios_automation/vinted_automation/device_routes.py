@@ -13,9 +13,10 @@ class DeviceRoute:
     shadowrocket_touch:str='native'
     vinted_checkbox_touch:str='native'
     app_store_attach_timeout_seconds:int|None=None
+    app_store_launch_recovery:bool=False
 ROUTES={
     ('iPhone12,1','18.1.1'):DeviceRoute('iphone11-ios18.1.1-native-v1','remotexpc','button','checkmark',False,'native-ax',
-                                       app_store_attach_timeout_seconds=90),
+                                       app_store_attach_timeout_seconds=90,app_store_launch_recovery=True),
     ('iPhone12,1','18.5'):DeviceRoute('iphone11-ios18.5-native-v1','remotexpc','button','checkmark',False,'native-ax',
                                      app_store_attach_timeout_seconds=90),
     ('iPhone13,2','16.6'):DeviceRoute('iphone12-ios16.6-legacy-v1','legacy-usb','cell','selected',True,'springboard-ocr',True,'live-frame','screenshot-square'),
