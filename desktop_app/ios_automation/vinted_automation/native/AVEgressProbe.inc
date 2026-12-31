@@ -22,6 +22,7 @@
 
 static AVEgressProbe *AVCurrentProbe;
 static NSString * const AVEgressVersion = @"autovinted-native-https-v1";
+static NSString * const AVEgressBuildMarker = @"AUTOVINTED_WDA_BUILD_unmanaged";
 
 static NSString *AVTimestamp(NSDate *date) {
   NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];

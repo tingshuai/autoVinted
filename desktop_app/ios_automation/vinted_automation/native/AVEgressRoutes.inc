@@ -24,7 +24,9 @@
 + (id<FBResponsePayload>)handleAVEgressResult:(FBRouteRequest *)request {
   @synchronized(self) {
     if (!AVCurrentProbe || ![AVCurrentProbe.context[@"nonce"] isEqual:request.parameters[@"nonce"]])
-      return FBResponseWithObject(@{@"state":@"unknown_probe", @"version":AVEgressVersion});
+      return FBResponseWithObject(@{@"state":@"unknown_probe", @"version":AVEgressVersion,
+        @"buildId":[AVEgressBuildMarker substringFromIndex:[@"AUTOVINTED_WDA_BUILD_" length]],
+        @"nonce":request.parameters[@"nonce"] ?: @""});
     @synchronized(AVCurrentProbe) {
       return FBResponseWithObject(AVCurrentProbe.result ?: @{@"state":@"running", @"context":AVCurrentProbe.context, @"version":AVEgressVersion});
     }

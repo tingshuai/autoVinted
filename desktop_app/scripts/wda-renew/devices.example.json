@@ -1,0 +1,8 @@
+{
+  "teams": {
+    "FG3WQSHC46": {
+      "bundleBase": "com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner",
+      "devices": ["00008030-00192D4402D9802E", "00008101-000A4D4C116A001E"]
+    }
+  }
+}
