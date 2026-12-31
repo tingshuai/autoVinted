@@ -146,7 +146,7 @@ export class IosTaskOne {
             const detail = error instanceof Error ? error.message : '桌面操作失败';
             reply({requestId, error: detail,
               errorCode: (error as {code?:string})?.code==='XINLAN_QUOTA_EXHAUSTED'?'XINLAN_QUOTA_EXHAUSTED':
-                event.method === 'code' && /未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(detail)?'no_fresh_code':undefined,
+                event.method === 'code' && /未找到匹配|尚未返回结果|时间无效|未收到|业务码 [57]/.test(detail.split('（心蓝：',1)[0])?'no_fresh_code':undefined,
               ...((error as {code?:string})?.code==='XINLAN_QUOTA_EXHAUSTED'?{quotaScope:(error as {quotaScope?:string}).quotaScope}:{} )});
           });
         }

@@ -440,6 +440,28 @@ class DesktopRefresh:
         raise WDAError("桌面端未取得明确的换 IP 回执，请核实供应商结果")
 
 
+def _refresh_receipt_summary(result):
+    attempt = result.get('refresh_attempt') or {}
+    summary = '刷新被拒绝' if result.get('supplier_outcome') == 'failed' else '刷新结果不明'
+    error = attempt.get('error')
+    code = error.get('code') if isinstance(error, dict) else None
+    if code and code != 'unknown':
+        return f'{summary}（{code}）'
+    if result.get('supplier_outcome') == 'failed' and attempt.get('detail'):
+        return attempt['detail'].split('；')[0]
+    if attempt.get('httpStatus'):
+        return f"{summary}（HTTP {attempt['httpStatus']}）"
+    return summary
+
+
+def _exit_summary(before, after):
+    first, second = before['family'], after['family']
+    if first != second:
+        return f'手机出口 IPv{first} → IPv{second}，无法比较'
+    change = '已改变' if after['comparison']['ip_changed_confirmed'] else '未改变'
+    return f'手机出口 IPv{second} {change}'
+
+
 class ChromeAutomationPermissionError(WDAError):
     pass
 
@@ -653,9 +675,9 @@ def run(run, *, wda_url: str, udid: str, device_id: str,
             # Persist observation separately even when supplier outcome blocks continuation.
             network_evidence({'runId': run.run_id, 'before': phone_before, 'after': phone_after})
             if not refreshed:
-                raise WDAError('刷新接口未明确成功；刷新后出口观测不能代替供应商回执：' + str(browser.last_result.get('supplier_error', 'unknown')))
+                raise WDAError(f'{_refresh_receipt_summary(browser.last_result)}，{_exit_summary(phone_before, phone_after)}')
             if not phone_after['comparison']['continue']:
-                raise WDAError('同地址族，IP 未改变；本次任务终止，AMG 未执行')
+                raise WDAError(f'刷新接口已确认成功，{_exit_summary(phone_before, phone_after)}')
             client.quit()
             client = None
 

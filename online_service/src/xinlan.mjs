@@ -76,25 +76,55 @@ async function inventory(api, region, authorization) {
   }
   throw new XinlanError(503,'心蓝账号清单不完整','XINLAN_INCOMPLETE_INVENTORY');
 }
+function cleanVendorMessage(value, authorization, parameters) {
+  if (typeof value !== 'string') return '';
+  let message = value;
+  const sensitive = [authorization.sign, authorization.uid, parameters.id, parameters.email,
+    parameters.pass, parameters.refreshtoken, parameters.clientid, parameters.tfakey, parameters.proofemail];
+  for (const secret of sensitive.filter(Boolean)) {
+    for (const form of [String(secret), encodeURIComponent(secret)]) {
+      message = message.replaceAll(form, '[已隐藏]');
+    }
+  }
+  return message.replace(/https?:\/\/[^\s"'<>]+/gi, '[链接已隐藏]')
+    .replace(/\bBearer\s+[\w.~+/=-]+/gi, 'Bearer [已隐藏]')
+    .replace(/(?:["']?(?:api[-_ ]?key|sign|uid|pass(?:word)?|(?:access|refresh)?[_ -]?token|tfakey|authorization|密码|密钥)["']?\s*[:=：]\s*)(?:"[^"]*"|'[^']*'|[^\s&,，；;]+)/gi, '[凭据已隐藏]')
+    .replace(/[\w.!#$%&'*+/=?^_{|}~-]+@[\w.-]+/g, '[邮箱已隐藏]')
+    .replace(/\b\d{4,8}\b/g, '[数字已隐藏]')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+function withVendorMessage(summary, response) {
+  const msg = response.diagnosticMessage;
+  return msg ? summary + '（心蓝：' + (msg.length > 160 ? msg.slice(0,160) + '…' : msg) + '）' : summary;
+}
 function quotaError(response){
   const quota=classifyXinlanQuota(response);
   if(!quota)return null;
-  const error=new XinlanError(409,quota.message,quota.code);
+  const error=new XinlanError(409,withVendorMessage(quota.message,response),quota.code);
   error.quotaScope=quota.scope;
   return error;
 }
 function vendorError(response) {
   const quota=quotaError(response);if(quota)return quota;
   const code=response.code;
-  if (code === 4) return new XinlanError(503,'心蓝客户端未在线','XINLAN_OFFLINE');
-  if (code === 3) return new XinlanError(503,'心蓝授权失效，请重新连接心蓝','XINLAN_AUTHORIZATION');
-  return new XinlanError(503,`心蓝官方接口返回业务码 ${code}`,'XINLAN_VENDOR_ERROR');
+  if (code === 4) return new XinlanError(503,withVendorMessage('心蓝客户端未在线',response),'XINLAN_OFFLINE');
+  if (code === 3) return new XinlanError(503,withVendorMessage('心蓝授权失效，请重新连接心蓝',response),'XINLAN_AUTHORIZATION');
+  return new XinlanError(503,withVendorMessage('心蓝业务码 '+code,response),'XINLAN_VENDOR_ERROR');
 }
 const healthOf = error => error.code === 'XINLAN_OFFLINE' ? 'offline' : error.code === 'XINLAN_AUTHORIZATION' ? 'authorization_error' : 'unknown';
 const numberOrNull = x => Number.isSafeInteger(x) && x >= 0 ? x : null;
 
 export function createXinlanService({ authPool,businessPool,encryptionKey = process.env.ONLINE_XINLAN_ENCRYPTION_KEY,
-  store = new XinlanPgStore(authPool),api = callXinlan,now = Date.now }) {
+  store = new XinlanPgStore(authPool),api: requestVendor = callXinlan,now = Date.now }) {
+  async function api(region, authorization, action, parameters = {}, taskId) {
+    const response = await requestVendor(region,authorization,action,parameters);
+    // For pending responses msg is an operation ID. Successful mail payloads contain private content.
+    if (response.code === 5 || (response.code === 0 && !classifyXinlanQuota(response))) return response;
+    const msg = cleanVendorMessage(response.msg,authorization,parameters);
+    console.warn(JSON.stringify({event:'xinlan.vendor_response',action,taskId,code:response.code,msg:msg.slice(0,2048)}));
+    return {...response,diagnosticMessage:msg};
+  }
   const vault = encryptionKey ? createXinlanVault(encryptionKey) : null;
   const requireVault = () => { if (!vault) throw new XinlanError(503,'服务端尚未配置心蓝共享存储','XINLAN_NOT_CONFIGURED'); };
   // Domain errors must commit evidence/uncertain-operation state before propagating to HTTP.
@@ -317,7 +347,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         const sender='no-reply@'+(task.country_code === 'GB' ? 'vinted.co.uk' : 'vinted.it');
         let response;
         try { if (state.checkId) {
-          response=await api(state.region,state.authorization,'getResult',{id:state.checkId});
+          response=await api(state.region,state.authorization,'getResult',{id:state.checkId},task.id);
         } else {
           if (!state.syncStage && state.attempts >= 20) throw new XinlanError(409,'本次收信已达到查询次数上限','XINLAN_POLL_LIMIT');
           if (!state.syncStage) state.attempts++;
@@ -327,7 +357,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           await saveTask(repository,task,state);
           const action=state.syncStage === 'receiving' ? 'mailReceive' : state.syncStage === 'searching' ? 'mailFind' : 'checkMail';
           response=await api(state.region,state.authorization,action,action === 'mailReceive' ? {email:state.email} : {
-            email:state.email,from:sender,sent:String(since),fields:MAIL_FIELDS,exmode:'1'});
+            email:state.email,from:sender,sent:String(since),fields:MAIL_FIELDS,exmode:'1'},task.id);
           state.inflight=false;
         } } catch (error) {
           if (error instanceof XinlanError) await repository.updateHealth(task.profile_id,state.profileRevision,healthOf(error),stamp(),error.message);
@@ -368,7 +398,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
             await saveTask(repository,task,state);
             return {status:'received',receipt:state.receipt};
           } catch (error) { state.failureReason=error.message; }
-        } else state.failureReason='尚未收到当前邮箱本次请求的数字验证码';
+        } else state.failureReason=withVendorMessage('尚未收到当前邮箱本次请求的数字验证码',response);
         if (state.syncStage === 'searching') {
           state.syncStage='complete';state.syncCompletedAt=stamp();
           await saveTask(repository,task,state);
