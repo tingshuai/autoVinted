@@ -1,0 +1,25 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "author": {
+    "email": "q1085370797@gmail.com",
+    "name": "fei jeo"
+  },
+  "description": "Use the private AutoVinted service to query accounts and dispatch existing workflows to an authorized desktop executor.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "capabilities": [],
+        "category": "Business & Operations",
+        "defaultPrompt": "查询当前 AutoVinted 执行电脑和账号状态。",
+        "developerName": "fei jeo",
+        "displayName": "vt",
+        "longDescription": "连接私有 AutoVinted 服务，查询账号、执行电脑、批次和真实业务结果；指定电脑执行现有比特或 iOS 完整流程，支持暂停、继续派发及取消尚未开始的任务。需要 AutoVinted 账号授权，且目标桌面客户端保持登录并启用远程执行。",
+        "shortDescription": "查询账号与调度本机任务"
+      },
+      "apps": "./.app.json"
+    }
+  },
+  "name": "vt",
+  "version": "0.1.0"
+}
+

@@ -1,5 +1,13 @@
 # MCP 第一版云端部署记录
 
+## ChatGPT 调用名 `vt`
+
+用户截图显示输入 `@vinted` 时仍匹配 `@autovinted`。此前修改的是底层 App 显示名，未改变独立插件的 `name=autovinted`，所以此前声称调用名已改的结论不成立。
+
+尝试保留插件 ID 更新 `name=vt` 时，平台明确拒绝：`Plugin upload name must match the existing plugin`，原插件未改动。依据该实际限制，创建私有 `vt` 入口，源文件位于 `integrations/chatgpt/vt/`，插件 ID 为 `plugins_6b363f95299c8191b0876ec850f28f47`，release 为 `splugrel_6b363f964924819187e2219828576457`。实际根清单及兼容清单的 `name` 和显示名均为 `vt`，版本 0.1.0。
+
+该入口绑定已经连接的 `asdk_app_6b3630f4699081918e589a27f5546d41`，复用既有 read/control 权限与同一业务流程，沿用原控制技能，不另建 MCP 服务或 OAuth App，不要求重复登录。旧插件保留。没有运行测试、构建、lint、类型检查或业务任务。
+
 ## 2026-12-31：专用 MCP 域名入口
 
 用户要求继续定位 ChatGPT 回调 503，避免重复人工登录。ChatGPT 创建界面的实际发现响应为 `MCP server https://43.139.54.101/mcp does not implement OAuth`；同期源站没有收到发现请求。针对实际故障使用 Windows Python 和 VPS Node 的标准证书验证读取了公开 OAuth 元数据及未认证 MCP 响应，内容正常。此类读取仅用于当前故障定位，未进行业务写入或发布验收；不能将该平台错误直接解释为 AutoVinted 未实现 OAuth。
