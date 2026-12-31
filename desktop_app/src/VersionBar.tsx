@@ -18,9 +18,9 @@ function describe(state: UpdateState) {
     case 'current': return '已是最新版本。';
     case 'available': return `可更新至 ${version}。下载完成并等当前任务收尾后，应用会自动重启。`;
     case 'downloading': return `正在下载 ${version}。当前任务可继续运行，安装完成后自动重启。`;
-    case 'waiting': return `${version} 已下载。当前任务全部收尾后，应用会自动重启并安装。`;
+    case 'waiting': return `${version} 已下载。下列任务结束后将开始安装，也可以稍后安装。`;
     case 'deferred': return `${version} 已下载，可在方便时继续安装。`;
-    case 'installing': return '正在退出并安装更新，完成后将重新打开。';
+    case 'installing': return '主窗口即将关闭。安装进度会显示在独立的更新窗口中，新版将自动打开。';
     case 'updated': return `已更新至 ${versionText(state.currentVersion)}。`;
     case 'error': return state.checkError ? '检查更新失败。' : '更新失败。';
   }
@@ -29,8 +29,11 @@ function describe(state: UpdateState) {
 function railText(state: UpdateState) {
   switch (state.phase) {
     case 'downloading': return `正在下载 ${versionText(state.targetVersion)} · ${Math.round(state.percent ?? 0)}%`;
-    case 'waiting': return '任务收尾后重启';
-    case 'installing': return '正在安装更新';
+    case 'waiting': return '正在等待任务收尾';
+    case 'installing':
+      if (state.installStep === 'verifying') return '正在校验安装包';
+      if (state.installStep === 'preparing') return '正在保存任务队列';
+      return '正在打开更新窗口';
     case 'deferred': return '更新已就绪';
     case 'updated': return `已更新至 ${versionText(state.currentVersion)}`;
     case 'error': if (!state.checkError) return '更新失败';
@@ -62,6 +65,7 @@ export function VersionBar() {
     if (executing.current) return;
     executing.current = command;
     setBusy(command);
+    if (command === 'startUpdate') setOpened(true);
     try {
       receive(await window.desktop[command]());
     } catch (error) {
@@ -97,7 +101,11 @@ export function VersionBar() {
           <button type="button" className="version-close" onClick={() => setOpened(false)} aria-label="关闭版本详情"><X size={16} /></button>
         </div>
         {state && <p className="version-installed">当前版本 <strong>{versionText(state.currentVersion)}</strong></p>}
-        <p role="status">{state ? describe(state) : '正在读取版本信息…'}</p>
+        {phase === 'installing' && <div className="version-install-status" role="status">
+          <strong>{summary}</strong>
+          <progress aria-label={summary} />
+        </div>}
+        <p role={phase === 'installing' ? undefined : 'status'}>{state ? describe(state) : '正在读取版本信息…'}</p>
         {state?.message && <p className="version-message">{state.message}</p>}
         {ipcError && <p role="alert" className="version-message">{ipcError}</p>}
         {phase === 'waiting' && !!state?.blockers?.length && <ul className="version-blockers">

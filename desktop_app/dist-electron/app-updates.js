@@ -141,12 +141,14 @@ export function setupAppUpdates(work) {
         }
         if (id !== generation)
             return;
-        set({ phase: 'installing', targetVersion: version });
+        set({ phase: 'installing', installStep: 'verifying', targetVersion: version });
         await verifyInstaller(installer, checksum);
+        set({ phase: 'installing', installStep: 'preparing', targetVersion: version });
         await work.prepareInstall();
         writeFileSync(receipt + '.tmp', JSON.stringify({ version }), { mode: 0o600 });
         renameSync(receipt + '.tmp', receipt);
-        engine().quitAndInstall(true, true);
+        set({ phase: 'installing', installStep: 'handoff', targetVersion: version });
+        engine().quitAndInstall(false, true);
     }
     function run(action, checkError = false) {
         if (operation)

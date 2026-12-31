@@ -5,6 +5,7 @@ export interface UpdateState {
   revision: number;
   currentVersion: string;
   phase: UpdatePhase;
+  installStep?: 'verifying' | 'preparing' | 'handoff';
   targetVersion?: string;
   percent?: number;
   blockers?: string[];
