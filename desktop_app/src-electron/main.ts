@@ -1378,7 +1378,8 @@ ipcMain.handle('ios-devices:retry-cleanup',async(event,udid:string,jobId:string,
   if(job.cleanup_attempts!==attempt)return {state:'updated'};
   if(job.retaining)throw new Error('原网络配置仍在保留期内，到期后会自动核实。');
   const inventory=await getIosDevices();
-  if(!inventory.devices.some(device=>device.udid.toLowerCase()===udid.toLowerCase()&&device.connection?.state==='ready'))throw new Error('请先接入手机并恢复控制通道。');
+  const device=inventory.devices.find(device=>device.udid.toLowerCase()===udid.toLowerCase());
+  if(device?.connection?.state!=='ready')throw new Error(device?.connection?.detail??'请先接入手机并恢复控制通道。');
   // A cleanup worker also holds the device lock. The job-scoped claim below
   // decides ownership if an automatic retry starts while the inventory loads.
   retryCleanupJobs.set(jobId,attempt);scheduleIosRecovery();return {state:'queued'};

@@ -1,11 +1,17 @@
 // The elevated host owns the registry. Each phone owns a separate tunnel process.
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const script = fileURLToPath(import.meta.url);
 const root = path.dirname(script);
+const installationRoot = path.basename(root) === 'ios-tools' ? path.dirname(root) : root;
+const installationId = createHash('sha256').update(installationRoot.toLowerCase()).digest('hex').slice(0, 12);
+const statePath = process.env.LOCALAPPDATA
+  ? path.join(process.env.LOCALAPPDATA, 'AutoVinted', 'ios-connection', installationId + '.state.json') : null;
 const driver = path.join(root, 'appium-home', 'node_modules', 'appium-xcuitest-driver');
 const deviceWorker = process.argv[2] === '--device-worker';
 const shutdown = new AbortController();
@@ -108,6 +114,23 @@ catch (error) {
 const workers = new Map();
 const retries = new Map();
 const unsupported = new Set();
+const deviceStates = new Map();
+let stateWrite = Promise.resolve();
+function recordDeviceState(udid, phase, code = null) {
+  if (!statePath) return;
+  deviceStates.set(udid.toLowerCase(), { phase, code, updatedAt: Date.now() });
+  stateWrite = stateWrite.catch(() => {}).then(async () => {
+    await mkdir(path.dirname(statePath), { recursive: true });
+    const temporary = statePath + '.' + process.pid + '.tmp';
+    await writeFile(temporary, JSON.stringify({ hostPid: process.pid, devices: Object.fromEntries(deviceStates) }));
+    await rename(temporary, statePath);
+  }).catch(error => console.error('iOS connection status could not be saved:', error.message));
+}
+if (statePath) {
+  stateWrite = mkdir(path.dirname(statePath), { recursive: true })
+    .then(() => writeFile(statePath, JSON.stringify({ hostPid: process.pid, devices: {} })))
+    .catch(error => console.error('iOS connection status could not be initialized:', error.message));
+}
 
 function stopWorker(worker) {
   if (worker.stopping) return;
@@ -121,6 +144,7 @@ function stopWorker(worker) {
 
 function startWorker(device) {
   const udid = device.Properties.SerialNumber;
+  recordDeviceState(udid, 'connecting');
   const child = spawn(process.execPath, [script, '--device-worker', udid], {
     cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
@@ -137,6 +161,8 @@ function startWorker(device) {
     if (!stopping && !unsupported.has(udid)) {
       const failures = (retries.get(udid)?.failures ?? 0) + 1;
       retries.set(udid, { failures, at: Date.now() + Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6)) });
+      const codeMatch = worker.tail.match(/\b(EACCES|ENETUNREACH|ETIMEDOUT|ECONNRESET)\b/i);
+      recordDeviceState(udid, 'failed', codeMatch?.[1]?.toUpperCase() ?? null);
       if (code !== 0 || signal) console.error(`iOS tunnel worker exited for ${udid}: ${signal ?? code}; ${worker.tail}`);
     }
     resolve();
@@ -150,6 +176,7 @@ function startWorker(device) {
     if (stopping || worker.stopping || workers.get(udid) !== worker || message?.udid !== udid) return;
     if (message.type === 'unsupported') {
       unsupported.add(udid);
+      recordDeviceState(udid, 'unsupported');
       stopWorker(worker);
     } else if (message.type === 'dead') {
       console.error(`iOS tunnel disconnected for ${udid}:`, message.reason);
@@ -166,6 +193,7 @@ function startWorker(device) {
       worker.ready = true;
       clearTimeout(worker.timer);
       retries.delete(udid);
+      recordDeviceState(udid, 'ready');
       creator.registryServer.upsertReadyEntry(udid, entry);
     }
   });
@@ -198,5 +226,6 @@ try {
   const active = [...workers.values()];
   for (const worker of active) stopWorker(worker);
   await Promise.allSettled(active.map(worker => worker.closed));
+  await stateWrite;
   await creator.cleanup();
 }
