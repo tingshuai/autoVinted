@@ -164,19 +164,21 @@ try {
   await page.evaluate(() => { window.inventoryFixture.devices[1].productType = null; });
   await devices.getByText('iPhone · 001E').waitFor();
   const originalInventory = await page.evaluate(() => window.inventoryFixture);
+  const retryInventory = devices.getByRole('button', { name: '立即重试', exact: true });
+  assert.equal(await retryInventory.count(), 0);
   await page.evaluate(() => {
     window.inventoryFixture = { status: 'unavailable', devices: [], checkedAt: new Date().toISOString(),
       host: { appleService: 'missing', tunnelTask: 'missing' }, detail: '缺少 Apple 设备服务。' };
   });
-  await devices.getByRole('button', { name: '重新检测', exact: true }).click();
   await devices.getByText('安装 Apple 设备服务', { exact: true }).waitFor();
+  await retryInventory.waitFor();
   await devices.getByRole('button', { name: '前往 Apple 官方下载' }).click();
   assert.equal(await page.evaluate(() => window.appleDownloadOpened), true);
   if (process.env.IOS_SETUP_SCREENSHOT) await page.screenshot({ path: process.env.IOS_SETUP_SCREENSHOT });
   const sizes = await devices.locator('.ios-setup-notice, .ios-setup-notice strong, .ios-setup-notice p, button').evaluateAll(elements => elements.map(el => parseFloat(getComputedStyle(el).fontSize)));
   assert.ok(sizes.every(size => size >= 13));
   await page.evaluate(() => { window.inventoryFixture.host.appleService = 'unknown'; });
-  await devices.getByRole('button', { name: '重新检测', exact: true }).click();
+  await retryInventory.click();
   await devices.getByText('安装 Apple 设备服务', { exact: true }).waitFor({ state: 'hidden' });
   await page.evaluate(original => {
     window.inventoryFixture = original;
@@ -184,8 +186,8 @@ try {
     window.inventoryFixture.devices[0].connection = { state: 'setup', detail: '首次使用需要启用 iOS 连接。' };
     window.connectionFailure = true;
   }, originalInventory);
-  await devices.getByRole('button', { name: '重新检测', exact: true }).click();
   await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).click();
+  assert.equal(await retryInventory.count(), 0);
   await devices.getByRole('alert').filter({ hasText: 'Windows 管理员确认已取消' }).waitFor();
   await page.evaluate(() => { window.connectionFailure = false; });
   await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).click();
@@ -197,7 +199,6 @@ try {
       window.inventoryFixture.devices[0].connection = { state: 'setup', detail: '连接服务启动失败，已停止自动重试。' };
       window.connectionEnabled = false;
     }, state);
-    await devices.getByRole('button', { name: '重新检测', exact: true }).click();
     await devices.getByText('手机连接异常', { exact: true }).waitFor();
     assert.equal(await devices.getByRole('button', { name: '启用 iOS 连接', exact: true }).count(), 0);
     assert.equal(await page.evaluate(() => window.connectionEnabled), false);

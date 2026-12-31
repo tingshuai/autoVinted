@@ -77,9 +77,7 @@ try {
     await page.getByRole('button', { name: '展开消息栏', exact: true }).click();
   }
   await page.getByRole('tab', { name: 'iOS 设备', exact: true }).click();
-  await page.getByRole('button', { name: '重新检测', exact: true }).click();
-  await page.waitForFunction(() => [...document.querySelectorAll('.ios-connection-actions button')]
-    .some(button => !button.disabled && !button.hasAttribute('data-loading')));
+  await page.getByText(`USB 已连接 ${inventory.devices.length} 台`, { exact: true }).waitFor();
   const inspections = [];
   for (const device of inventory.devices) {
     const receipt = await page.evaluate(udid => window.desktop.inspectIosDevice(udid), device.udid);

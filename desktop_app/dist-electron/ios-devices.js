@@ -65,9 +65,9 @@ async function probe() {
         if (failure.code !== 1 || failure.stderr?.trim())
             return unavailable('内置 Python 未能正常运行设备检测脚本。');
         const detail = host.appleService === 'missing'
-            ? '未能读取 Apple USB 接口。请安装 Apple 官方的「Apple 设备」，装完后点击「重新检测」。'
-            : host.appleService === 'stopped' ? 'Apple 设备服务当前未运行。请启动服务后重新检测。'
-                : '未能读取 Apple USB 接口。请打开「Apple 设备」，连接并解锁 iPhone，确认信任此电脑后重新检测。';
+            ? '未能读取 Apple USB 接口。请安装 Apple 官方的「Apple 设备」，安装后连接并解锁 iPhone，在手机上确认「信任此电脑」，设备列表会自动更新。'
+            : host.appleService === 'stopped' ? 'Apple 设备服务当前未运行。启动服务后，设备列表会自动更新。'
+                : '未能读取 Apple USB 接口。请打开「Apple 设备」，连接并解锁 iPhone，确认「信任此电脑」后，设备列表会自动更新。';
         return { ...unavailable(detail), host };
     }
 }

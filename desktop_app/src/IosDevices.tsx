@@ -173,20 +173,20 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
       <strong data-connected={Boolean(inventory?.devices.length)}>{iosConnectionSummary(inventory)}</strong>
       {inventory && <time dateTime={inventory.checkedAt}>{new Date(inventory.checkedAt).toLocaleTimeString('zh-CN', { hour12: false })} 核查</time>}
     </div>
-    <div className="ios-connection-actions">
-      <Button size="xs" variant="default" loading={checking} disabled={enabling} onClick={() => { setActionError(''); onRefresh(); }}>重新检测</Button>
-    </div>
     {inventory?.status === 'unavailable' && !needsApple && !stoppedApple && <p className="ios-inventory-note" role="status">{inventory.detail || '设备查询失败，请检查 USB 连接。'}</p>}
     {(needsApple || stoppedApple || needsTunnel) && <div className="ios-setup-notice">
       {needsApple ? <>
         <strong>安装 Apple 设备服务</strong>
-        <p>从 Apple 官方页面下载「Apple 设备」。安装完成后，连接并解锁 iPhone，确认「信任此电脑」，再点击「重新检测」。</p>
+        <p>从 Apple 官方页面下载并安装「Apple 设备」。用数据线连接并解锁 iPhone，在手机上确认「信任此电脑」后，设备会自动出现在列表中。</p>
         <Button size="xs" onClick={() => { void window.desktop.openAppleDownload().catch(() => setActionError('无法打开浏览器，请访问 support.apple.com/zh-cn/118290。')); }}>前往 Apple 官方下载</Button>
       </> : <>
         <strong>{stoppedApple ? '启动 Apple 设备服务' : connectionFailed ? '手机连接异常' : '启用 iOS 连接'}</strong>
         <p>{stoppedApple ? '应用将启动本机服务并配置连接。' : connectionFailed ? '连接服务上次启动失败，已停止自动重试。' : '首次配置后，应用会自动连接已适配的手机。'}请允许 Windows 的管理员确认，并保持手机解锁。</p>
         <Button size="xs" loading={enabling} onClick={() => void enable()}>{stoppedApple ? '启动服务并启用连接' : connectionFailed ? '重新启用连接' : '启用 iOS 连接'}</Button>
       </>}
+    </div>}
+    {inventory?.status === 'unavailable' && <div className="ios-connection-actions">
+      <Button size="xs" variant="default" loading={checking} disabled={enabling} onClick={() => { setActionError(''); onRefresh(); }}>立即重试</Button>
     </div>}
     {actionError && <p className="ios-inspection-error" role="alert">{actionError}</p>}
     {inventory?.status === 'ok' && !inventory.devices.length && <p className="ios-inventory-note">Apple USB 接口已就绪。请用数据线连接并解锁 iPhone，在手机上确认「信任此电脑」。</p>}

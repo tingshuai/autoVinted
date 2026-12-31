@@ -38,9 +38,9 @@ export function enableIosConnection() {
     enabling ??= (async () => {
         const host = await checkIosHost();
         if (host.appleService === 'missing')
-            throw new Error('请先安装 Apple 官方的「Apple 设备」，装完后点击「重新检测」。');
+            throw new Error('请先安装 Apple 官方的「Apple 设备」，安装后连接并解锁 iPhone，在手机上确认「信任此电脑」，设备列表会自动更新。');
         if (host.appleService === 'unknown')
-            throw new Error('Apple USB 接口未就绪。请打开「Apple 设备」，解锁手机并确认信任后重新检测。');
+            throw new Error('Apple USB 接口未就绪。请打开「Apple 设备」，解锁手机并确认「信任此电脑」，设备列表会自动更新。');
         if (!existsSync(path.join(nativeScripts, 'ios-tools', 'start-remotexpc.mjs'))) {
             throw new Error('请使用新版安装包启用 iOS 连接。');
         }
