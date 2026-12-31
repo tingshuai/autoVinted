@@ -3,11 +3,16 @@ import { formatRemarkEntry } from './registration-result.js';
 import { banInterval } from './ban-timing.js';
 
 const reviewWindows = `(VALUES (4320, interval '3 days'), (43200, interval '1 month')) AS timing(minute, delay)`;
+// window_id is the legacy review subject column. iOS reviews identify the
+// account in a separate namespace; they never require or create a Bit window.
+const reviewSubject = (alias: string) => `(CASE WHEN ${alias}.registration_route='ios'
+  THEN 'ios:' || ${alias}.id::text ELSE ${alias}.bitbrowser_window_id END)`;
 type Database = Pick<Pool | PoolClient, 'query'>;
 export type BanReviewJob = {
   id: string; country_code: string; account_id: string; window_id: string;
   submitted_at: Date; minute: number; version: number; platform_url: string;
   attempts: number; fields: Record<string, { value?: string | null }>;
+  route?: 'bit' | 'ios';
 };
 
 export async function initializeBanReviews(db: Database) {
@@ -69,25 +74,51 @@ export async function scheduleBanReviews(db: Database, country: string, accountI
   [country, accountId, windowId, submittedAt, version, platformUrl]);
 }
 
+/** Also backfills confirmed iOS registrations created before shared reviews. */
+export async function scheduleIosBanReviews(db: Database, country?: string, accountId?: string | number) {
+  await db.query(`INSERT INTO desktop_ban_reviews(country_code,account_id,window_id,submitted_at,minute,version,platform_url,due_at,next_attempt_at)
+    SELECT a.country_code,a.id,${reviewSubject('a')},submitted.at,timing.minute,
+      latest.version,profile.platform_url,due.at,due.at
+    FROM email_accounts a
+    JOIN country_browser_profiles profile ON profile.country_code=a.country_code
+    JOIN LATERAL (SELECT version FROM country_workflows w WHERE w.country_code=a.country_code ORDER BY version DESC LIMIT 1) latest ON true
+    CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(a.fields->'registration_submitted_at'->>'value','timestamp with time zone')
+      THEN (a.fields->'registration_submitted_at'->>'value')::timestamptz END AS at) submitted
+    CROSS JOIN ${reviewWindows}
+    CROSS JOIN LATERAL (SELECT ((submitted.at AT TIME ZONE 'UTC') + timing.delay) AT TIME ZONE 'UTC' AS at) due
+    WHERE a.registration_route='ios' AND a.fields->'registration_confirmed'->>'value'='true'
+      AND NULLIF(btrim(a.fields->'shop_name'->>'value'),'') IS NOT NULL AND submitted.at IS NOT NULL
+      AND (timing.minute=4320 OR a.fields->'payment_method'->>'value'='MangoPay')
+      AND ($1::text IS NULL OR a.country_code=$1) AND ($2::bigint IS NULL OR a.id=$2)
+    ON CONFLICT DO NOTHING`,[country??null,accountId??null]);
+}
+
 export async function claimBanReview(db: Database): Promise<BanReviewJob | undefined> {
   await db.query(`UPDATE desktop_ban_reviews SET state='pending',lease_until=NULL,last_error='复查进程中断，自动恢复'
     WHERE state='running' AND lease_until < now()`);
   await db.query(`UPDATE desktop_ban_reviews j SET state='cancelled',outcome='account-changed'
     FROM email_accounts a WHERE a.id=j.account_id AND a.country_code=j.country_code AND j.state='pending'
-      AND (a.bitbrowser_window_id IS DISTINCT FROM j.window_id
+      AND (${reviewSubject('a')} IS DISTINCT FROM j.window_id
         OR a.fields->'registration_submitted_at'->>'value' IS DISTINCT FROM to_char(j.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-        OR a.fields->'shop_status'->>'value'='注册失败')`);
+        OR (a.fields->'shop_status'->>'value'='注册失败' AND NOT COALESCE(
+          a.registration_route='ios' AND a.fields->'registration_confirmed'->>'value'='true',false)))`);
   const result = await db.query(`WITH candidate AS (
       SELECT j.id FROM desktop_ban_reviews j WHERE j.state='pending' AND j.next_attempt_at<=now()
       AND EXISTS (SELECT 1 FROM email_accounts a WHERE (a.country_code,a.id)=(j.country_code,j.account_id)
-        AND a.fields->'payment_method'->>'value' IN ('MangoPay','VintedPay')
-        AND (j.minute=4320 OR a.fields->'payment_method'->>'value'='MangoPay'))
+        AND (a.fields->'payment_method'->>'value' IN ('MangoPay','VintedPay')
+          OR a.registration_route='ios' AND a.fields->'registration_confirmed'->>'value'='true')
+        AND (j.minute=4320 OR a.fields->'payment_method'->>'value'='MangoPay')
+        AND (a.registration_route IS DISTINCT FROM 'ios' OR
+          (a.fields->'registration_confirmed'->>'value'='true'
+            AND NOT EXISTS (SELECT 1 FROM desktop_ios_jobs i WHERE i.country_code=a.country_code AND i.account_id=a.id AND i.status='running')
+            AND NOT EXISTS (SELECT 1 FROM desktop_registration_tasks t WHERE t.id=a.registration_task_id AND t.status='running'))))
       AND NOT EXISTS (SELECT 1 FROM desktop_ban_reviews r WHERE r.country_code=j.country_code AND r.account_id=j.account_id AND r.state='running')
       ORDER BY j.next_attempt_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
     ), claimed AS (
       UPDATE desktop_ban_reviews j SET state='running',attempts=attempts+1,lease_until=now()+interval '3 minutes'
       FROM candidate c WHERE j.id=c.id RETURNING j.*
-    ) SELECT j.*,a.fields FROM claimed j JOIN email_accounts a ON (a.country_code,a.id)=(j.country_code,j.account_id)`);
+    ) SELECT j.*,a.fields,CASE WHEN a.registration_route='ios' THEN 'ios' ELSE 'bit' END AS route
+      FROM claimed j JOIN email_accounts a ON (a.country_code,a.id)=(j.country_code,j.account_id)`);
   return result.rows[0];
 }
 
@@ -111,13 +142,17 @@ export async function savePublicReview(db: Database, job: BanReviewJob, found: b
         'public_review_result',jsonb_build_object('label','复查时间/结果','value',$10::text),
         'registration_remark',jsonb_build_object('label','备注','value',
           concat_ws(E'\\n',NULLIF(fields->'registration_remark'->>'value',''),$2::text))) || $9::jsonb
-    WHERE country_code=$3 AND id=$4 AND bitbrowser_window_id=$5
+    WHERE country_code=$3 AND id=$4 AND ${reviewSubject('email_accounts')}=$5
       AND fields->'registration_submitted_at'->>'value'=$6
       AND fields->'shop_name'->>'value'=$7
       AND fields->'shop_status'->>'value' IS NOT DISTINCT FROM $8::text
+      AND (registration_route IS DISTINCT FROM 'ios' OR
+        (fields->'registration_confirmed'->>'value'='true'
+          AND NOT EXISTS (SELECT 1 FROM desktop_ios_jobs i WHERE i.country_code=email_accounts.country_code AND i.account_id=email_accounts.id AND i.status='running')
+          AND NOT EXISTS (SELECT 1 FROM desktop_registration_tasks t WHERE t.id=email_accounts.registration_task_id AND t.status='running')))
     RETURNING fields->'shop_status'->>'value' AS status`,
   [status,remark,job.country_code,job.account_id,job.window_id,new Date(job.submitted_at).toISOString(),username,previousStatus,JSON.stringify(banFields),reviewValue]);
-  if (!saved.rowCount) throw new Error('复查账号的国家、窗口或注册批次已变化');
+  if (!saved.rowCount) throw new Error('复查账号的国家、路线、注册批次或任务状态已变化');
   return saved.rows[0].status as string;
 }
 
@@ -131,6 +166,6 @@ export async function finishBanReview(db: Database, job: BanReviewJob, error?: s
       concat_ws(E'\\n',NULLIF(a.fields->'registration_remark'->>'value',''),
         '['||to_char(now() AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS')||'] 定时复查失败：'||$2)))
     FROM desktop_ban_reviews j WHERE j.id=$1 AND (a.country_code,a.id)=(j.country_code,j.account_id)
-      AND a.bitbrowser_window_id=j.window_id AND a.fields->'registration_submitted_at'->>'value'=to_char(j.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+      AND ${reviewSubject('a')}=j.window_id AND a.fields->'registration_submitted_at'->>'value'=to_char(j.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
     [job.id, error.slice(0,400)]);
 }

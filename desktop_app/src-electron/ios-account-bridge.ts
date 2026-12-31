@@ -3,6 +3,7 @@ import { SharedXinlanMailbox } from './shared-mailbox.js';
 import type { SharedXinlanService } from './shared-xinlan-types.js';
 import { classifyRegistrationRetry } from './registration-retry.js';
 import { registrationTaskContext } from './registration-tasks.js';
+import { scheduleIosBanReviews } from './ban-review.js';
 import { formatRemarkEntry } from './registration-result.js';
 import { createHash } from 'node:crypto';
 import { generateRegistrationPassword } from './registration-credentials.js';
@@ -244,6 +245,7 @@ export class IosAccountBridge {
         throw new Error('所选账号的 iOS 路线或设备绑定已变化。');
       }
       const result = await callback(client,row);
+      await scheduleIosBanReviews(client,this.job.country,this.job.accountId);
       await client.query('COMMIT');
       return result;
     } catch (error) {

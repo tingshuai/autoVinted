@@ -49,7 +49,8 @@ process.on('message', async (message: any) => {
   const step: RegistrationStepRunner = async (action, operation, evidence) => {
     const id = randomUUID(), started = Date.now();
     await record('POST', '/steps', { id, run_id: runId, seq: ++seq, action, status: 'running',
-      started_at: new Date(started).toISOString(), metadata_json: { country: job.country_code, account_row: job.account_id, minute: job.minute } });
+      started_at: new Date(started).toISOString(), metadata_json: { country: job.country_code, account_row: job.account_id,
+        registration_route: job.route ?? 'bit', review_subject: job.window_id, minute: job.minute } });
     try {
       const result = await operation();
       await record('PATCH', `/steps/${id}`, { status: 'passed', ended_at: new Date().toISOString(), duration_ms: Date.now() - started,
@@ -64,8 +65,10 @@ process.on('message', async (message: any) => {
   try {
     if (!managed) await ensureRecorder();
     await record('POST', '/runs', { id: runId, project: 'Vinted BitBrowser Desktop', flow_name: '注册后公开会员搜索复查',
-      flow_version: 'public-member-review-v1', status: 'running', app_name: 'AutoVinted Desktop',
-      metadata_json: { country: job.country_code, account_row: job.account_id, minute: job.minute, workflow_version: job.version, node: process.version, os: process.platform } });
+      flow_version: 'public-member-review-v2', status: 'running', app_name: 'AutoVinted Desktop',
+      metadata_json: { country: job.country_code, account_row: job.account_id, registration_route: job.route ?? 'bit',
+        review_subject: job.window_id, registration_submitted_at: new Date(job.submitted_at).toISOString(),
+        minute: job.minute, workflow_version: job.version, node: process.version, os: process.platform } });
     openedRun = true;
     await step('打开独立的未登录公开浏览器', async () => {
       browser = await chromium.launch({ channel: 'chrome', headless: true });

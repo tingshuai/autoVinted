@@ -27,7 +27,7 @@ import { registrationFieldPatch } from './registration-result.js';
 import { fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
 import { classifyRegistrationRetry } from './registration-retry.js';
 import { beginRegistrationTask, finishRegistrationTask, registrationTaskContext, registrationStartReason, cleanRetiredWindows, recoverRegistrationTasks } from './registration-tasks.js';
-import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
+import { initializeBanReviews, scheduleBanReviews, scheduleIosBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, setNetworkPairEnabled, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
@@ -800,11 +800,23 @@ async function dispatch(country: string, stage: keyof typeof workflowStages, pay
   }catch(error){await finishRun(run,run.stopped?'stopped':'failed',error instanceof Error?error.message:String(error));throw error;}
 }
 
+let iosReviewSchedule: Promise<void> | undefined;
+let nextIosReviewSchedule = 0;
+async function refreshIosReviewSchedule() {
+  if (iosReviewSchedule) return iosReviewSchedule;
+  if (Date.now() < nextIosReviewSchedule) return;
+  iosReviewSchedule = scheduleIosBanReviews(database)
+    .then(() => { nextIosReviewSchedule = Date.now() + 60000; })
+    .finally(() => { iosReviewSchedule = undefined; });
+  return iosReviewSchedule;
+}
+
 async function runDueBanReview() {
   if (shuttingDown) return;
   {
     await ensureDatabase();
     if (updateDrain.paused) return;
+    await refreshIosReviewSchedule();
     const job = await claimBanReview(database);
     if (!job) return;
     let failure: string | undefined;
@@ -834,7 +846,7 @@ async function runDueBanReview() {
               const result=message.result as {found:boolean;username:string;url:string;screenshot:string};
               if(typeof result?.found!=='boolean'||!result.username||!result.screenshot)throw new Error('公开会员复查结果不完整');
               const status = await savePublicReview(client, job, result.found, result.username, `页面 ${result.url}；截图 ${result.screenshot}`);
-              if (status === '已封禁') await scheduleAutoAppeal(client, job.country_code, job.account_id, job.window_id, 'scheduled-ban-review');
+              if (status === '已封禁' && job.route !== 'ios') await scheduleAutoAppeal(client, job.country_code, job.account_id, job.window_id, 'scheduled-ban-review');
               await client.query('COMMIT');
               return status;
             } catch (error) { await client.query('ROLLBACK'); throw error; }
@@ -847,7 +859,14 @@ async function runDueBanReview() {
         child.send({ type: 'ban-review', job }, error => { if (error) complete(error); });
       });
     } catch (error) { failure = error instanceof Error ? error.message : '定时复查失败'; }
-    await finishBanReview(database, job, failure);
+    const client = await database.connect();
+    try {
+      await client.query('BEGIN');
+      await registrationTaskContext(client,job.country_code,job.account_id);
+      await finishBanReview(client, job, failure);
+      await client.query('COMMIT');
+    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    finally { client.release(); }
   }
 }
 
