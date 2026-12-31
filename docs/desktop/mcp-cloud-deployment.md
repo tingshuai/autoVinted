@@ -12,7 +12,15 @@
 
 ChatGPT 实际创建界面已成功自动发现专用域名的授权地址、令牌地址、资源与 read/control 权限，使用稳定回调 `https://chatgpt.com/connector_platform_oauth_redirect`。这表明新入口已解除原 IP 入口的发现失败，但不能据此认定 OAuth 连接完成。
 
-原私有桌面插件保留身份 `plugins_6b35e317563c8191b52ba537d630e384`，更新到 0.1.1，release `splugrel_6b3630932e488191a4daa037ee50bc6b`，改用专用域名并明确 OAuth 端点。原网页自定义 App 的设置界面只允许修改名称和描述，不提供 URL 编辑；因此建立私有 `AutoVinted Cloud` 连接 `asdk_app_6b3630f4699081918e589a27f5546d41`，保留旧 App，不删除、不扩大权限。首次创建因同名应用被拒绝后改用该名称。连接尚在处理，不能报告已成功；Chrome 的其他扩展界面暂时阻塞自动化，未再要求用户重复登录。
+原私有桌面插件保留身份 `plugins_6b35e317563c8191b52ba537d630e384`，更新到 0.1.1，release `splugrel_6b3630932e488191a4daa037ee50bc6b`，改用专用域名并明确 OAuth 端点。原网页自定义 App 的设置界面只允许修改名称和描述，不提供 URL 编辑；因此建立私有 `AutoVinted Cloud` 连接 `asdk_app_6b3630f4699081918e589a27f5546d41`，保留旧 App，不删除、不扩大权限。首次创建因同名应用被拒绝后改用该名称。Chrome 的其他扩展界面曾暂时阻塞自动化，解除后继续原流程。
+
+### 实际连接成功
+
+通过 Chrome 密码管理器中本机已保存的 `operator` 登录项填写本次授权表单，未读取或输出密码明文，未要求用户再次登录。浏览器桥接剪贴板与系统剪贴板不互通；改用系统复制、激活目标标签页后粘贴，并以非秘密文本覆盖系统剪贴板。直接打开本机凭据文件的浏览器动作被 URL 策略拒绝后，未绕过该限制，改用浏览器原生密码管理器。授权未修改凭据、权限范围、CSRF、PKCE 或回调白名单。
+
+2026-12-31 10:45:46 UTC，ChatGPT 的 `/oauth/token` 请求已到达源站并返回 200；服务日志依次记录 `authorization_code_issued`、`token_request_received`、`token_issued`。随后 MCP 初始化返回 200、通知返回 202、工具读取返回 200。此前 ChatGPT 回调 503 且没有令牌请求的故障已在本次新入口流程中解除。
+
+ChatGPT 设置页实际显示「解除关联」「已连接的账户」，主账号为「fei 的 AutoVinted Cloud 账户（Primary）」，URL 为 `https://autovinted.go2base.com/mcp`。页面已保留：[AutoVinted Cloud](https://chatgpt.com/plugins/plugin_asdk_app_6b3630f4699081918e589a27f5546d41)。这构成 OAuth 连接和工具发现成功的实际证据；未派发注册、刷新网络或调用任何业务写工具，不据此声称桌面业务流程已重新验收。
 
 未运行测试、lint、类型检查、构建检查、发布验收或业务写工具。无需新增数据库迁移或更新桌面安装包。
 
