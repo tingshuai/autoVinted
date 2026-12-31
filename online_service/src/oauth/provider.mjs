@@ -1,11 +1,18 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { newToken, tokenHash, normalizeUsername, verifyPassword } from '../security.mjs';
 import { OAuthError, body, escapeHtml, json, rateLimiter } from './http.mjs';
 
 const READ = 'autovinted:read', CONTROL = 'autovinted:control';
-const COOKIE = '__Secure-autovinted-mcp';
+const COOKIE = '__Host-autovinted-mcp-';
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
-const cookieHeader = value => `${COOKIE}=${value}; Path=/oauth; Max-Age=600; Secure; HttpOnly; SameSite=Lax`;
+const cookieName = requestToken => COOKIE + requestToken;
+const cookieHeader = (value, requestToken) => `${cookieName(requestToken)}=${value}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax`;
+const authorizationCsrf = (browser, requestToken) => createHmac('sha256', browser).update(requestToken).digest('base64url');
+function browserCookie(request, requestToken) {
+  const prefix = cookieName(requestToken) + '=';
+  return String(request.headers.cookie ?? '').split(';').map(part => part.trim())
+    .find(part => part.startsWith(prefix))?.slice(prefix.length);
+}
 
 function sameSecret(left, right) {
   return timingSafeEqual(createHash('sha256').update(left).digest(), createHash('sha256').update(right).digest());
@@ -22,6 +29,11 @@ function parameter(params, key, max = 2048) {
   if (typeof value !== 'string' || !value || value.length > max) throw new OAuthError(400, 'invalid_request');
   return value;
 }
+function rejectAuthorization(reason, description) {
+  const error = new OAuthError(403, 'access_denied', description);
+  error.reason = reason;
+  throw error;
+}
 function authorizationPage(response, fields, error = '') {
   const control = fields.scope.split(' ').includes(CONTROL);
   const hidden = ['request', 'csrf'].map(key => `<input type="hidden" name="${key}" value="${escapeHtml(fields[key])}">`).join('');
@@ -30,8 +42,7 @@ function authorizationPage(response, fields, error = '') {
     // Form POST must keep its same-origin Origin header for the strict CSRF
     // check below. no-referrer serializes that Origin as null for navigation.
     'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin',
-    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    ...(fields.browser ? { 'set-cookie': cookieHeader(fields.browser) } : {}) });
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
   response.end(html);
 }
 
@@ -74,11 +85,11 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
     }
     if (id !== clientId || typeof secret !== 'string' || !sameSecret(secret, clientSecret)) throw new OAuthError(401, 'invalid_client');
   }
-  function redirect(response, uri, values) {
+  function redirect(response, uri, values, requestToken) {
     const target = new URL(uri);
     for (const [key, value] of Object.entries({ ...values, iss: origin })) target.searchParams.set(key, value);
     response.writeHead(303, { location: target.toString(), 'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer', 'set-cookie': `${COOKIE}=; Path=/oauth; Max-Age=0; Secure; HttpOnly; SameSite=Lax` });
+      'referrer-policy': 'no-referrer', 'set-cookie': `${cookieName(requestToken)}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax` });
     response.end();
   }
   async function issue(client, data) {
@@ -109,6 +120,20 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
       assertConfigured();
       if (request.method === 'GET' && path === '/oauth/authorize') {
         const params = url.searchParams;
+        if (params.has('request')) {
+          const requestToken = parameter(params, 'request', 43);
+          if (!tokenPattern.test(requestToken)) rejectAuthorization('request_token_invalid', '授权会话无效，请从 ChatGPT 重新连接。');
+          const browser = browserCookie(request, requestToken);
+          if (!browser) rejectAuthorization('browser_session_missing', '浏览器未保存此授权会话的 Cookie，尚未进入登录步骤。请允许此网站保存第一方 Cookie 后，从 ChatGPT 重新连接。');
+          if (!tokenPattern.test(browser)) rejectAuthorization('browser_session_invalid', '浏览器授权会话无效，请从 ChatGPT 重新连接。');
+          const { rows: [pending] } = await authPool.query(`SELECT scope,csrf_hash FROM online_auth_mcp_requests
+            WHERE request_hash=$1 AND browser_hash=$2 AND expires_at>now() AND attempts<10`,
+          [tokenHash(requestToken), tokenHash(browser)]);
+          if (!pending) throw new OAuthError(400, 'invalid_request', '授权会话已失效，请从 ChatGPT 重新连接。');
+          const csrf = authorizationCsrf(browser, requestToken);
+          if (!sameSecret(tokenHash(csrf), pending.csrf_hash)) rejectAuthorization('csrf_token_invalid', '授权表单会话无效，请从 ChatGPT 重新连接。');
+          authorizationPage(response, { request: requestToken, csrf, scope: pending.scope }); return true;
+        }
         const id = parameter(params, 'client_id', 200), uri = parameter(params, 'redirect_uri');
         if (id !== clientId || !redirects.includes(uri)) throw new OAuthError(400, 'invalid_request', 'Unrecognized OAuth client or redirect URI');
         if (parameter(params, 'response_type') !== 'code' || parameter(params, 'code_challenge_method') !== 'S256') throw new OAuthError(400, 'invalid_request');
@@ -116,28 +141,40 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
         const challenge = parameter(params, 'code_challenge');
         if (!tokenPattern.test(challenge)) throw new OAuthError(400, 'invalid_request');
         const state = parameter(params, 'state', 4096), scope = scopes(params.has('scope') ? parameter(params, 'scope', 200) : READ);
-        const requestToken = newToken(), csrf = newToken(), browser = newToken();
+        const requestToken = newToken(), browser = newToken(), csrf = authorizationCsrf(browser, requestToken);
         await authPool.query(`INSERT INTO online_auth_mcp_requests(request_hash,browser_hash,csrf_hash,client_id,redirect_uri,resource,scope,client_state,code_challenge,expires_at)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now()+interval '10 minutes')`,
         [tokenHash(requestToken), tokenHash(browser), tokenHash(csrf), clientId, uri, resource, scope, state, challenge]);
-        authorizationPage(response, { request: requestToken, csrf, browser, scope }); return true;
+        // Complete a first-party browser round trip before displaying password
+        // fields. Each authorization gets a separate host-bound cookie, so a
+        // second tab cannot replace or clear another request's browser binding.
+        response.writeHead(303, { location: `${origin}/oauth/authorize?request=${encodeURIComponent(requestToken)}`,
+          'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+          'set-cookie': cookieHeader(browser, requestToken) });
+        response.end(); return true;
       }
       if (request.method === 'POST' && path === '/oauth/authorize') {
-        if (request.headers.origin !== origin) throw new OAuthError(403, 'access_denied');
+        if (request.headers.origin !== origin) rejectAuthorization(
+          !request.headers.origin ? 'origin_missing' : request.headers.origin === 'null' ? 'origin_null' : 'origin_mismatch',
+          '授权提交的页面来源无效，请从 ChatGPT 重新连接。');
         rate(`login:${request.socket.remoteAddress}`, 10);
         const params = await body(request, 'application/x-www-form-urlencoded');
         const requestToken = parameter(params, 'request'), csrf = parameter(params, 'csrf');
-        const browser = String(request.headers.cookie ?? '').split(';').map(part => part.trim()).find(part => part.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
-        if (!tokenPattern.test(requestToken) || !tokenPattern.test(csrf) || !tokenPattern.test(browser ?? '')) throw new OAuthError(403, 'access_denied');
+        if (!tokenPattern.test(requestToken)) rejectAuthorization('request_token_invalid', '授权表单已失效，请从 ChatGPT 重新连接。');
+        if (!tokenPattern.test(csrf)) rejectAuthorization('csrf_token_invalid', '授权表单会话无效，请从 ChatGPT 重新连接。');
+        const browser = browserCookie(request, requestToken);
+        if (!browser) rejectAuthorization('browser_session_missing', '浏览器未携带授权会话 Cookie，请从 ChatGPT 重新连接。');
+        if (!tokenPattern.test(browser)) rejectAuthorization('browser_session_invalid', '浏览器授权会话无效，请从 ChatGPT 重新连接。');
         const { rows: [pending] } = await authPool.query(`UPDATE online_auth_mcp_requests SET attempts=attempts+1
           WHERE request_hash=$1 AND browser_hash=$2 AND csrf_hash=$3 AND expires_at>now() AND attempts<10 RETURNING *`,
         [tokenHash(requestToken), tokenHash(browser), tokenHash(csrf)]);
         if (!pending) throw new OAuthError(400, 'invalid_request', 'Authorization expired; reconnect from ChatGPT');
         if (params.decision === 'deny') {
           await authPool.query('DELETE FROM online_auth_mcp_requests WHERE request_hash=$1', [pending.request_hash]);
-          redirect(response, pending.redirect_uri, { error: 'access_denied', state: pending.client_state }); return true;
+          redirect(response, pending.redirect_uri, { error: 'access_denied', state: pending.client_state }, requestToken); return true;
         }
-        if (params.decision !== 'allow' || params.consent !== 'yes') throw new OAuthError(403, 'access_denied');
+        if (params.consent !== 'yes') rejectAuthorization('consent_missing', '请勾选查询和控制授权，再点击连接。');
+        if (params.decision !== 'allow') rejectAuthorization(params.decision ? 'decision_invalid' : 'decision_missing', '请使用授权表单中的连接按钮提交。');
         let username;
         try { username = normalizeUsername(params.username); } catch { username = ''; }
         const { rows: [user] } = await authPool.query('SELECT id,password_salt,password_hash,disabled FROM online_auth_users WHERE username=$1', [username]);
@@ -153,7 +190,7 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '1 minute')`,
           [tokenHash(code), user.id, pending.client_id, pending.redirect_uri, pending.resource, pending.scope, pending.code_challenge, randomUUID()]);
         });
-        redirect(response, pending.redirect_uri, { code, state: pending.client_state }); return true;
+        redirect(response, pending.redirect_uri, { code, state: pending.client_state }, requestToken); return true;
       }
       if (request.method === 'POST' && ['/oauth/token', '/oauth/revoke'].includes(path)) {
         const params = await body(request, 'application/x-www-form-urlencoded');
@@ -202,7 +239,11 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
       json(response, 405, { error: 'invalid_request' }, { allow: path === '/oauth/authorize' ? 'GET, POST' : 'POST' });
     } catch (error) {
       const known = error instanceof OAuthError;
+      // Fixed branch labels only: never log credentials, form values, Origin,
+      // cookies, request tokens, authorization codes or the callback URL.
+      if (known && error.reason) console.warn('[AutoVinted OAuth] ' + error.reason);
       json(response, known ? error.status : 503, { error: known ? error.code : 'temporarily_unavailable',
+        ...(known && error.reason ? { reason: error.reason } : {}),
         error_description: known ? error.message : 'Authorization service unavailable' });
     }
     return true;
