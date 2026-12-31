@@ -26,6 +26,18 @@
 
 ## ChatGPT 创建过程中的实际错误处理
 
+### Chrome 表单跳转拦截与 ChatGPT 回调 503
+
+四次登录已签发授权码但无令牌请求到达。授权 HTML 的 `form-action 'self'` 与提交后直接跨站 303 回调冲突：Chromium 对表单重定向也执行该限制。保留密码表单只能提交本站，改为 POST 成功返回独立 200 HTML 文档，通过立即刷新导航到已核准的回调；页面另有普通链接作为回退。新文档禁表单、脚本、框架嵌入、缓存和 Referrer；既有回调白名单、Origin/CSRF、PKCE、单次授权码与期限保持原有约束。
+
+只上传 provider 文件并重启 API，命令成功退出。随后用户的实际授权已于 2026-12-31 06:51:48 UTC 签发授权码，浏览器确实到达 ChatGPT 回调并返回插件页，证明此前未跳转的问题已经解除。未运行测试、构建、lint、类型检查或发布校验，未调用业务写工具。
+
+连接仍未完成：Chrome 已有控制台记录显示 ChatGPT 的 `/backend-api/aip/connectors/links/oauth/callback` 返回 503，错误为 `Failed to finish app OAuth callback`。固定诊断字段为 `stage=oauth_callback`、`connectorId=asdk_app_6b35e46640dc8191bce6fdd6fdbe7fec`、`diagnosticId=d63b42b1-0b98-4408-b6ea-f6fb275ca604`。AutoVinted 同时没有对应 `token_request_received`。这定位到 ChatGPT 回调处理或其外连阶段，现有证据不足以区分平台故障、连接配置和外连策略，不能单凭 503 断言某一个原因。
+
+针对该实际故障读取了服务器证书链文件和已有日志：IP SAN 与服务端用途存在，Nginx 没有其他 443 默认站点，既有错误日志未给出 TLS 握手原因。没有主动 HTTP/TLS 探测，没有更改浏览器隐私设置，没有关闭认证，也没有改为公开插件。后续应沿此诊断编号和实际回调响应处理，不能再让用户重复提交旧表单来替代故障定位。
+
+Chromium 实现依据：[将 form-action 检查移至浏览器进程的变更](https://chromium.googlesource.com/chromium/src/+/ffa874053b0f495661f1059269bd02884d063a66)。
+
 ### 回调与令牌兑换阶段的后续定位
 
 后续针对用户实际转圈故障读取授权表的脱敏时间和消费状态：已有三次授权码签发，但均未兑换，令牌记录为零；最新一次签发后十秒出现 Cookie 缺失。成功签发会删除请求并清理本次 Cookie，因此重复提交旧表单也会出现相同错误，不能再把此错误单独当作首次提交失败的证明。当前连接尚未完成。

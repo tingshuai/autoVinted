@@ -88,9 +88,15 @@ export function createOAuthProvider({ authPool, origin = process.env.ONLINE_PUBL
   function redirect(response, uri, values, requestToken) {
     const target = new URL(uri);
     for (const [key, value] of Object.entries({ ...values, iss: origin })) target.searchParams.set(key, value);
-    response.writeHead(303, { location: target.toString(), 'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer', 'set-cookie': `${cookieName(requestToken)}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax` });
-    response.end();
+    // Chromium applies the submitting document's form-action policy to HTTP
+    // redirects too. End the same-origin POST with a document, then navigate
+    // normally; never allow password form submissions to the callback origin.
+    const callback = escapeHtml(target.toString());
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+      'set-cookie': `${cookieName(requestToken)}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax` });
+    response.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=${callback}"><meta name="viewport" content="width=device-width,initial-scale=1"><title>正在返回 ChatGPT</title><style>body{font:16px/1.6 system-ui,sans-serif;max-width:480px;margin:48px auto;padding:20px;color:#17212b}a{font-size:16px}</style></head><body><h1>正在返回 ChatGPT</h1><p>正在完成连接，请勿刷新或重新提交授权表单。</p><p><a href="${callback}" rel="noreferrer">继续返回 ChatGPT</a></p></body></html>`);
   }
   async function issue(client, data) {
     const access = newToken(), refresh = newToken();
