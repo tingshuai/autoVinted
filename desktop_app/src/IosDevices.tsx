@@ -111,13 +111,15 @@ function DeviceTask({ task }: { task: Task }) {
   const passed = visiblePhases.filter(([id]) => runs[id]?.run?.status === 'passed'&&runs[id]?.run?.result_code!=='mailbox_quota_exhausted').length;
   const hasReceipt = visiblePhases.some(([id]) => runs[id]?.run?.status);
   const heading = running ? '当前任务' : quota?.handled?'上次任务已结束':`上次任务${statusNames[job.status] ?? job.status}`;
-  return <section className="ios-device-task" data-history={!running} aria-label={heading}>
-    <div className="ios-task-heading">
+  const TaskContainer = running ? 'section' : 'details';
+  const TaskHeading = running ? 'div' : 'summary';
+  return <TaskContainer className="ios-device-task" data-history={!running} aria-label={heading}>
+    <TaskHeading className="ios-task-heading">
       <strong>{!running && <History size={14} aria-hidden="true" />}{heading} · 账号 #{job.account_id}{job.kind==='email-verification'?' · 邮箱验证恢复':''}</strong>
       <span className={passed === visiblePhases.length ? 'ios-all-passed' : undefined}>
         {running || hasReceipt ? `${passed}/${visiblePhases.length} 项通过` : '本机无阶段回执'}
       </span>
-    </div>
+    </TaskHeading>
     {job.network_pair_row && <div>网络配置 · 第 {job.network_pair_row} 行</div>}
     {job.network_pair_row===null && <div>原网络配置已移除</div>}
     {quota&&<div className="ios-quota-notice" role="status">{quota.message}{quota.registrationConfirmed?' 账号保留原验证状态。':' 本次未确认注册，原状态保留。'}</div>}
@@ -155,11 +157,11 @@ function DeviceTask({ task }: { task: Task }) {
           {receipt?.run?.status && <>{status !== 'passed' && ' · '}{receipt.steps.length} 步</>}</span>
       </li>;
     })}</ol>
-    {!running && job.status !== 'passed' && job.detail && <details key={job.id} className="ios-task-detail">
-      <summary>查看上次任务原因</summary>
+    {!running && job.status !== 'passed' && job.detail && <div className="ios-task-detail">
+      <strong>查看上次任务原因</strong>
       <p>{job.detail}</p>
-    </details>}
-  </section>;
+    </div>}
+  </TaskContainer>;
 }
 
 export function IosDevices({ inventory, country, checking, onRefresh }: {
