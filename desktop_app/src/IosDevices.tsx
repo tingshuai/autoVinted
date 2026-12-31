@@ -16,9 +16,9 @@ function remainingTime(expiresAt: string, now: number) {
 
 function WdaSignature({ state, udid, now }: { state?: WdaRenewalState; udid: string; now: number }) {
   const key = udid.toLowerCase();
-  const receipt = state?.receipts[key];
-  const confirmed = state?.confirmed[key];
-  const candidate = state?.packages[key];
+  const receipt = state?.receipts?.[key];
+  const confirmed = state?.confirmed?.[key];
+  const candidate = state?.packages?.[key];
   return <div className="ios-inventory-note" role="status" style={{ overflowWrap: 'anywhere', fontSize: 13 }}>
     {state?.active === key && <div>正在检查并更新 WDA…</div>}
     {confirmed?.expiresAt ? <>
