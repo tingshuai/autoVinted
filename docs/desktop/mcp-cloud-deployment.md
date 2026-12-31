@@ -1,5 +1,25 @@
 # MCP 第一版云端部署记录
 
+## 2026-12-31：专用 MCP 域名入口
+
+用户要求继续定位 ChatGPT 回调 503，避免重复人工登录。ChatGPT 创建界面的实际发现响应为 `MCP server https://43.139.54.101/mcp does not implement OAuth`；同期源站没有收到发现请求。针对实际故障使用 Windows Python 和 VPS Node 的标准证书验证读取了公开 OAuth 元数据及未认证 MCP 响应，内容正常。此类读取仅用于当前故障定位，未进行业务写入或发布验收；不能将该平台错误直接解释为 AutoVinted 未实现 OAuth。
+
+在用户已有 Cloudflare `go2base.com` 区域新增代理 A 记录 `autovinted.go2base.com`，指向同一 VPS。仅该主机配置严格源站 TLS，未修改区域其他主机的 SSL 模式。源站私钥在 VPS 本机生成并保留于 `/etc/nginx/autovinted-mcp-tls/`，Cloudflare Origin CA 证书只覆盖该主机，源站证书于 2041-12-27 到期；该入口须保留 Cloudflare 代理。桌面业务 API、官网及下载仍使用原 IP HTTPS 地址。
+
+新增 `nginx-autovinted-mcp.conf`，安装为 `/etc/nginx/conf.d/autovinted_mcp.conf`，只代理 MCP、OAuth 与发现路由，其余路径返回 404。服务环境新增 `ONLINE_MCP_ADDITIONAL_ORIGINS=["https://autovinted.go2base.com"]`；各批准主机使用独立 issuer/resource 的网关，保留原 IP 网关，不接受任意请求 Host 作为 issuer。仅将本次 MCP 差异补丁应用到服务器，未整体覆盖含有其他业务变更的本地文件。API 重启及 Nginx 重载命令成功退出。
+
+为定位实际失败新增仅含时间、方法、无查询参数路径、状态及上游状态的日志 `/var/log/nginx/autovinted-oauth-flow.log`，不记录 Cookie、密码、授权码、state、请求头或请求体。
+
+ChatGPT 实际创建界面已成功自动发现专用域名的授权地址、令牌地址、资源与 read/control 权限，使用稳定回调 `https://chatgpt.com/connector_platform_oauth_redirect`。这表明新入口已解除原 IP 入口的发现失败，但不能据此认定 OAuth 连接完成。
+
+原私有桌面插件保留身份 `plugins_6b35e317563c8191b52ba537d630e384`，更新到 0.1.1，release `splugrel_6b3630932e488191a4daa037ee50bc6b`，改用专用域名并明确 OAuth 端点。原网页自定义 App 的设置界面只允许修改名称和描述，不提供 URL 编辑；因此建立私有 `AutoVinted Cloud` 连接 `asdk_app_6b3630f4699081918e589a27f5546d41`，保留旧 App，不删除、不扩大权限。首次创建因同名应用被拒绝后改用该名称。连接尚在处理，不能报告已成功；Chrome 的其他扩展界面暂时阻塞自动化，未再要求用户重复登录。
+
+未运行测试、lint、类型检查、构建检查、发布验收或业务写工具。无需新增数据库迁移或更新桌面安装包。
+
+参考：[OpenAI 插件身份验证](https://developers.openai.com/plugins/build/auth)、[自定义 MCP 连接说明](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)。相似社区报告仅作线索：[未到达源站的 OAuth 发现失败](https://community.openai.com/t/intermittent-mcp-oauth-discovery-failure-mcp-server-does-not-implement-oauth/1386102)。不能据此断言 IP 地址被平台禁止或存在全局平台故障。
+
+本轮经验：先区分授权码签发、浏览器回调、平台令牌请求与发现连接，不用重复登录替代分段证据；部署共享源文件时只应用已授权差异，避免携带并行任务的业务变更。
+
 ## 已执行操作
 
 - 目标为现有 SSH 别名 `company-vps`，公开地址继续使用 `https://43.139.54.101/` 的 443 端口。

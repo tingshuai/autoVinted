@@ -3,11 +3,15 @@
   "mcpServers": {
     "autovinted": {
       "type": "streamable-http",
-      "url": "https://43.139.54.101/mcp",
+      "url": "https://autovinted.go2base.com/mcp",
       "extensions": {
         "com.openai": {
           "auth": {
             "type": "oauth",
+            "authorizationServerBase": "https://autovinted.go2base.com",
+            "authorizationUrl": "https://autovinted.go2base.com/oauth/authorize",
+            "tokenUrl": "https://autovinted.go2base.com/oauth/token",
+            "resource": "https://autovinted.go2base.com/mcp",
             "client": {
               "mode": "provided",
               "clientId": "autovinted-chatgpt",

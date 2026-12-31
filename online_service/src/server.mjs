@@ -79,13 +79,45 @@ function sqlError(error) {
   return error;
 }
 
+function configuredMcpOrigins() {
+  const raw = process.env.ONLINE_MCP_ADDITIONAL_ORIGINS ?? '[]';
+  let additional;
+  try { additional = JSON.parse(raw); }
+  catch { throw new Error('ONLINE_MCP_ADDITIONAL_ORIGINS must be a JSON array'); }
+  if (!Array.isArray(additional) || additional.length > 8) {
+    throw new Error('ONLINE_MCP_ADDITIONAL_ORIGINS must contain at most eight HTTPS origins');
+  }
+  const hosts = new Set();
+  return [process.env.ONLINE_PUBLIC_ORIGIN ?? 'https://43.139.54.101', ...additional].map(value => {
+    let canonical;
+    try { canonical = typeof value === 'string' && value.length <= 2048 ? new URL(value) : null; }
+    catch { canonical = null; }
+    if (!canonical || canonical.protocol !== 'https:' || !canonical.hostname || canonical.username || canonical.password ||
+        canonical.pathname !== '/' || canonical.search || canonical.hash ||
+        value !== canonical.origin && value !== `${canonical.origin}/`) {
+      throw new Error('MCP origins must be canonical HTTPS origins without credentials, paths, queries or fragments');
+    }
+    if (hosts.has(canonical.host)) throw new Error('MCP origins must have distinct canonical hosts');
+    hosts.add(canonical.host);
+    return { origin: canonical.origin, host: canonical.host };
+  });
+}
+
 export function createOnlineService({ authPool, businessPool, requireHttpsProxy = true, xinlanService }) {
   if (!authPool || !businessPool) throw new Error('Both database pools are required');
   const connections = new Map();
   const queryRates = new Map();
   const xinlan = xinlanService ?? createXinlanService({authPool,businessPool});
   const control = createControlService({authPool,businessPool});
-  const mcp = createMcpGateway({authPool,control});
+  const origins = configuredMcpOrigins();
+  const mcpGateways = new Map();
+  try {
+    for (const {origin,host} of origins) mcpGateways.set(host,createMcpGateway({authPool,control,origin}));
+  } catch (error) {
+    void Promise.allSettled([...mcpGateways.values()].map(gateway => gateway.close()));
+    throw error;
+  }
+  const defaultMcp = mcpGateways.get(origins[0].host);
   let refreshingXinlan = false;
   const xinlanRefresh = setInterval(() => {
     if (refreshingXinlan || !xinlan.configured) return;
@@ -139,6 +171,10 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       if (requireHttpsProxy && request.headers['x-forwarded-proto'] !== 'https') {
         throw new HttpError(403, 'HTTPS is required');
       }
+      // Nginx must overwrite Host with the configured public authority. Never
+      // derive an issuer from an arbitrary Host or X-Forwarded-Host header.
+      const host = typeof request.headers.host === 'string' ? request.headers.host.toLowerCase() : '';
+      const mcp = mcpGateways.get(host) ?? defaultMcp;
       if(await mcp.handle(request,response,url))return;
       if (request.method === 'POST' && route === '/api/v1/sessions') {
         const body = await readJson(request);
@@ -267,7 +303,7 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
     async close() {
       clearInterval(cleanup);
       clearInterval(xinlanRefresh);
-      await mcp.close();
+      await Promise.allSettled([...mcpGateways.values()].map(gateway => gateway.close()));
       for (const [id, entry] of connections) releaseConnection(id, entry);
       await new Promise(resolve => server.close(resolve));
       await Promise.all([authPool.end(), businessPool.end()]);
