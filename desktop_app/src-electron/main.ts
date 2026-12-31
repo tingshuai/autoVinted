@@ -39,6 +39,7 @@ import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
 import { saveIosFailureRemark, saveUncertainIosOutcome } from './ios-registration-outcome.js';
 import {isXinlanQuotaError} from './xinlan-ms-quota.js';
 import { IosInspection } from './ios-inspection.js';
+import { WdaRenewal } from './wda-renewal.js';
 import { reconcileWindowLeases, windowOccupancy, type WindowLease } from './network-window-observation.js';
 import type { NetworkAvailability, NetworkPair, RefreshPair } from './network-pair-types.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1114,8 +1115,10 @@ app.whenReady().then(async () => {
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
 const iosInspection = new IosInspection(recorder, getIosDevices);
 const iosTaskOne = new IosTaskOne(recorder);
+const wdaRenewal = new WdaRenewal();
+let configuringIosConnection = false;
 function iosDeviceBusy(udid:string) {
-  return iosTaskOne.isDeviceBusy(udid)||iosCleanupCompletions.has(udid.toLowerCase());
+  return iosTaskOne.isDeviceBusy(udid)||iosCleanupCompletions.has(udid.toLowerCase())||wdaRenewal.busy(udid);
 }
 function networkForIos(job:IosJob) {
   return new IosNetwork(database,job,recorder,event=>{
@@ -1259,6 +1262,14 @@ async function runningIosDeviceIds() {
     "SELECT udid FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'");
   return new Set(rows.map(row => row.udid.toLowerCase()));
 }
+wdaRenewal.register({
+  requireAccess: requireDeviceAccess, window: () => mainWindow, locallyBusy: iosDeviceBusy, occupied: runningIosDeviceIds,
+  track: (label, operation) => updateDrain.track(label, operation),
+  assertAvailable: () => {
+    updateDrain.assertOpen();
+    if (shuttingDown || configuringIosConnection) throw new Error('桌面端正在退出或配置手机连接，请稍后再更新 WDA。');
+  },
+});
 ipcMain.handle('ios-devices:list', async event => {
   requireDeviceAccess(event);
   const inventory = await getIosDevices();
@@ -1306,8 +1317,9 @@ ipcMain.handle('ios-devices:apple-download', event => {
 ipcMain.handle('ios-devices:enable-connection', event => {
   requireDeviceAccess(event);
   updateDrain.assertOpen();
-  if (iosTaskOne.busy||iosCleanupCompletions.size) throw new Error('请等待本机 iOS 任务结束后再配置连接。');
-  return updateDrain.track('配置 iOS 连接', enableIosConnection);
+  if (iosTaskOne.busy||iosCleanupCompletions.size||wdaRenewal.running) throw new Error('请等待本机 iOS 任务或 WDA 更新结束后再配置连接。');
+  configuringIosConnection = true;
+  return updateDrain.track('配置 iOS 连接', enableIosConnection).finally(() => { configuringIosConnection = false; });
 });
 ipcMain.handle('ios-devices:inspect', (event, udid: string) => {
   requireDeviceAccess(event);
@@ -1334,7 +1346,7 @@ ipcMain.handle('ios-task-two:start', async (event, udid: string, country = 'GB')
   updateDrain.assertOpen();
   await ensureDatabase();
   if(iosDeviceBusy(udid))throw new IosResourceUnavailable('该手机正在执行任务或网络收尾。');
-  const job = await claimIosJob(database,country,udid,deviceId,iosInstanceId);
+  const job = await wdaRenewal.claim(udid, () => claimIosJob(database,country,udid,deviceId,iosInstanceId));
   const network=networkForIos(job);
   let events=Promise.resolve();
   try {
@@ -1380,7 +1392,7 @@ async function startIosAccount(udid: string, accountId: number, country: string,
   await ensureDatabase();
   await requireRecorder();
   await prepareIosMailbox(database,country,accountId);
-  const job = await claimIosJob(database,country,device.udid,deviceId,iosInstanceId,accountId);
+  const job = await wdaRenewal.claim(device.udid, () => claimIosJob(database,country,device.udid,deviceId,iosInstanceId,accountId));
   onClaimed(job.id);
   publish(country,{type:'ios-account-updated'});
   const account = new IosAccountBridge(database,job,remoteDatabase,recorder);
@@ -1500,7 +1512,7 @@ async function continueIosEmailVerification(accountId:number,country:string) {
   if (!device || !supportedIosDevice(device)) throw new Error('请连接原注册任务的受支持 iOS 设备，不能改用其他设备。');
   if (device.connection && device.connection.state !== 'ready') throw new Error(device.connection.detail);
   if (iosDeviceBusy(device.udid)) throw new Error('原 iOS 设备仍有任务或网络收尾执行中。');
-  const job=await claimIosEmailVerificationJob(database,country,accountId,deviceId,iosInstanceId);
+  const job=await wdaRenewal.claim(device.udid, () => claimIosEmailVerificationJob(database,country,accountId,deviceId,iosInstanceId));
   if (job.udid.toLowerCase()!==device.udid.toLowerCase()) {
     await finishIosJob(database,job,'blocked','原设备归属在派发前变化');throw new Error('原设备归属发生变化，停止恢复。');
   }
@@ -2129,7 +2141,7 @@ app.on('before-quit', event => {
   if (tray && !tray.isDestroyed()) tray.destroy();
   tray = null;
   void (async () => {
-    try { await iosRecovery; await Promise.allSettled([...iosCleanupCompletions.values()]); await iosTaskOne.drain(); await Promise.allSettled([...iosJobCompletions.values()]); await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
+    try { await wdaRenewal.drain(); await iosRecovery; await Promise.allSettled([...iosCleanupCompletions.values()]); await iosTaskOne.drain(); await Promise.allSettled([...iosJobCompletions.values()]); await iosInspection.drain(); await Promise.all([...activeRuns.values()].map(run=>finishRun(run,'cancelled'))); await Promise.all([...backgroundReviews]); }
     finally {
       await stopIosConnection().catch(error => console.error('iOS connection cleanup failed', error));
       await recorder.stop(); await database.end();

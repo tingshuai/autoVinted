@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Check, History, Smartphone, X } from 'lucide-react';
 import { Button } from '@mantine/core';
 import type { IosDeviceInventory } from '../src-electron/ios-devices';
+import type { WdaRenewalState } from '../src-electron/wda-renewal';
 
 export function useIosDevices(enabled: boolean) {
   const [inventory, setInventory] = useState<IosDeviceInventory>();
@@ -134,6 +135,28 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
 }) {
   const [enabling, setEnabling] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [wda, setWda] = useState<WdaRenewalState>();
+  const [changingWda, setChangingWda] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void window.desktop.getWdaRenewal().then(state => { if (active) setWda(state); }).catch(error => {
+      if (active) setActionError(error instanceof Error ? error.message : String(error));
+    });
+    return () => { active = false; };
+  }, [inventory?.checkedAt]);
+  async function changeWda(update: boolean) {
+    setChangingWda(true);
+    setActionError('');
+    try {
+      let state = wda;
+      if (!update || !state?.catalog) state = await window.desktop.chooseWdaCatalog();
+      if (update && state?.catalog) state = await window.desktop.updateLocalWda();
+      setWda(state);
+      onRefresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message.replace(/^Error invoking remote method 'wda-renewal:[^']+': (?:Error: )?/, '') : String(error));
+    } finally { setChangingWda(false); }
+  }
   async function enable() {
     setEnabling(true);
     setActionError('');
@@ -173,6 +196,13 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
       <strong data-connected={Boolean(inventory?.devices.length)}>{iosConnectionSummary(inventory)}</strong>
       {inventory && <time dateTime={inventory.checkedAt}>{new Date(inventory.checkedAt).toLocaleTimeString('zh-CN', { hour12: false })} 核查</time>}
     </div>
+    <div className="ios-connection-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
+      <Button size="xs" fz={13} loading={Boolean(wda?.running)} disabled={changingWda || !inventory?.devices.length || enabling}
+        onClick={() => void changeWda(true)}>更新本机到期设备</Button>
+      <Button size="xs" fz={13} variant="default" disabled={changingWda || wda?.running}
+        onClick={() => void changeWda(false)}>{wda?.catalog ? '更换签名包目录' : '选择签名包目录'}</Button>
+    </div>
+    {wda?.catalog && <p className="ios-inventory-note" style={{ overflowWrap: 'anywhere' }}>WDA 签名包目录 · {wda.catalog}</p>}
     {inventory?.status === 'unavailable' && !needsApple && !stoppedApple && <p className="ios-inventory-note" role="status">{inventory.detail || '设备查询失败，请检查 USB 连接。'}</p>}
     {(needsApple || stoppedApple || needsTunnel) && <div className="ios-setup-notice">
       {needsApple ? <>
@@ -194,6 +224,9 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
     {inventory?.status === 'ok' && <ul className="ios-device-list">
       {inventory.devices.map(device => {
         const result = tasks[device.udid];
+        const wdaId = device.udid.toLowerCase();
+        const receipt = wda?.receipts[wdaId];
+        const expiry = receipt?.expiresAt ? Date.parse(receipt.expiresAt) : NaN;
         const model = modelNames[device.productType ?? ''] || device.productType || device.name || 'iOS 设备';
         return <li key={device.udid} className="ios-device-card">
           <div className="ios-device-heading">
@@ -206,6 +239,14 @@ export function IosDevices({ inventory, country, checking, onRefresh }: {
           <div className="ios-device-connection"><span>USB 已连接</span> · {device.osVersion ? `iOS ${device.osVersion}` : '系统版本未读出'}</div>
           {device.connection && <p className="ios-transport-status" data-ready={device.connection.state === 'ready'} role="status">{device.connection.detail}</p>}
           <div className="ios-device-id"><span>UDID</span> <code>{device.udid}</code></div>
+          {wda?.active === wdaId ? <p className="ios-inventory-note" role="status">正在检查并更新 WDA…</p> : receipt ?
+            <div className="ios-inventory-note" role="status" style={{ overflowWrap: 'anywhere' }}>
+              <div>上次 WDA 更新检查 · {new Date(receipt.checkedAt).toLocaleString('zh-CN')} · {receipt.message}</div>
+              {receipt.teamId && <div>签名团队 · {receipt.teamId}</div>}
+              {Number.isFinite(expiry) && <div>签名到期 · {new Date(expiry).toLocaleString('zh-CN')}
+                {expiry <= Date.now() ? '（已到期）' : expiry - Date.now() <= 48 * 3600000 ? '（48 小时内到期）' : ''}</div>}
+              {receipt.verifiedAt && receipt.buildId && <div>USB 核实 · {new Date(receipt.verifiedAt).toLocaleString('zh-CN')} · {receipt.buildId}</div>}
+            </div> : <p className="ios-inventory-note">WDA · 本机尚无更新记录</p>}
           {result?.task && <DeviceTask key={result.task.job.id} task={result.task} />}
           {result?.error && <p role="alert" className="ios-inspection-error">任务读取失败 · {result.error}</p>}
         </li>;

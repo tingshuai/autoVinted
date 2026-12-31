@@ -12,6 +12,7 @@ import type { SharedXinlanBridge } from '../src-electron/shared-xinlan-types';
 import { SharedXinlan } from './SharedXinlan';
 import { MessageBar, type Dock, type MessageTab, type SystemMessage } from './MessageBar';
 import type { IosDeviceInventory, IosInspectionReceipt } from '../src-electron/ios-devices';
+import type { WdaRenewalState } from '../src-electron/wda-renewal';
 import { useIosDevices } from './IosDevices';
 import { VersionBar } from './VersionBar';
 import { NetworkConfigModal } from './NetworkConfigModal';
@@ -109,6 +110,9 @@ declare global {
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
       getIosDevices: () => Promise<IosDeviceInventory>;
+      getWdaRenewal: () => Promise<WdaRenewalState>;
+      chooseWdaCatalog: () => Promise<WdaRenewalState>;
+      updateLocalWda: () => Promise<WdaRenewalState>;
       openAppleDownload: () => Promise<void>;
       enableIosConnection: () => Promise<void>;
       retryIosCleanup: (udid:string,jobId:string,attempt:number) => Promise<{state:'queued'|'running'|'released'|'updated'}>;

@@ -249,8 +249,11 @@ def _windows_legacy_xctest_tool() -> Path:
                 codex_downloads_dir() / "go-ios-1.3.2" / "bin" / "ios.exe")
 
 
-def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int,
-                                  forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
+class WDADeviceBusy(WDAError):
+    pass
+
+
+def _reserve_windows_device(udid, desktop_device):
     import msvcrt
 
     directory = codex_data_dir() / "vinted-automation"
@@ -271,7 +274,17 @@ def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int,
             else:
                 msvcrt.locking(global_lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
-            raise WDAError("Another Windows task has reserved the selected iPhone or the tunnel") from exc
+            raise WDADeviceBusy("另一项任务正在占用这台 iPhone 或连接通道") from exc
+        return locks
+    except BaseException:
+        locks.close()
+        raise
+
+
+def _ensure_exclusive_wda_windows(*, udid: str | None, timeout: int,
+                                  forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
+    locks = _reserve_windows_device(udid, desktop_device)
+    try:
         if desktop_device:
             lease = _ensure_wda_windows(udid=udid, timeout=timeout, forward_amg=forward_amg,
                                         desktop_device=True)
@@ -302,17 +315,20 @@ def _lock_shared_windows(file):
         raise OSError(ctypes.get_last_error(), "Windows tunnel is reserved")
 
 
-def _windows_device_inventory(*, include_legacy_runner=False) -> list[dict]:
+def _windows_device_inventory(*, include_legacy_runner=False, runner_bundle=None, selected_udid="") -> list[dict]:
     module = (_windows_appium_home() / "node_modules" / "appium-xcuitest-driver"
               / "node_modules" / "appium-ios-device" / "build" / "lib" / "utilities.js")
     if not module.is_file():
         raise WDAError("Windows Appium XCUITest tools are missing from CodexDownloads")
     script = Path(__file__).with_name("windows_usb_inventory.cjs")
-    runner = f"{RUNNER_BUNDLE}.xctrunner" if include_legacy_runner else ""
-    result = subprocess.run(["node", str(script), str(module), runner], capture_output=True,
+    runner = runner_bundle or (f"{RUNNER_BUNDLE}.xctrunner" if include_legacy_runner else "")
+    command = ["node", str(script), str(module), runner, selected_udid]
+    if runner_bundle:
+        command.append("--inspect-runner")
+    result = subprocess.run(command, capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=40)
     if result.returncode:
-        raise WDAError("Windows USB device inventory could not be read")
+        raise WDAError("Windows USB device inventory could not be read: " + result.stderr.strip()[-512:])
     try:
         rows = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
@@ -393,9 +409,20 @@ def _read_host_output(process):
 
 
 def _ensure_wda_windows(*, udid: str | None, timeout: int,
-                        forward_amg: bool = False, desktop_device: bool = False) -> WDALease:
+                        forward_amg: bool = False, desktop_device: bool = False,
+                        maintenance_bundle: str | None = None) -> WDALease:
+    from . import managed_wda
+
+    managed = managed_wda.read_state(udid) if udid and not maintenance_bundle else None
+    if managed and managed["state"] != "verified":
+        raise WDAError("该设备上次的 WDA 安装尚未通过 USB 确认，请点击「更新本机到期设备」")
+    release = managed["release"] if managed else None
+    if release and managed_wda.utc_date(release["expiresAt"]) <= managed_wda.now():
+        raise WDAError("该手机的 WDA 签名已到期，请点击「更新本机到期设备」")
+    bundle = maintenance_bundle or (release["bundleId"] if release else None)
     legacy_tool = _windows_legacy_xctest_tool()
-    rows = _windows_device_inventory(include_legacy_runner=desktop_device and legacy_tool.is_file())
+    rows = _windows_device_inventory(include_legacy_runner=desktop_device and legacy_tool.is_file(),
+                                     runner_bundle=bundle, selected_udid=udid or "")
     if not rows:
         raise WDAError(
             "Windows detected no USB-paired iPhone. Reconnect the iPhone to this PC, "
@@ -413,11 +440,16 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     if not device_udid or not os_version:
         raise WDAError("Windows USB inventory did not report the device identity and iOS version")
 
-    from .device_routes import resolve_device_route
-    route=resolve_device_route(row.get('productType'),os_version)
-    expected_route=os.environ.get('AUTOVINTED_IOS_ROUTE')
-    if expected_route and route.id!=expected_route:raise WDAError('Selected device route changed before WDA startup')
-    legacy_usb = desktop_device and route.transport=='legacy-usb'
+    if maintenance_bundle:
+        if not row.get("productType", "").startswith("iPhone") or os_version.split(".")[0] not in {"16", "18"}:
+            raise WDAError("当前 USB WDA 维护入口支持 iOS 16.x 和 18.x 的 iPhone")
+        legacy_usb = os_version.startswith("16.")
+    else:
+        from .device_routes import resolve_device_route
+        route=resolve_device_route(row.get('productType'),os_version)
+        expected_route=os.environ.get('AUTOVINTED_IOS_ROUTE')
+        if expected_route and route.id!=expected_route:raise WDAError('Selected device route changed before WDA startup')
+        legacy_usb = desktop_device and route.transport=='legacy-usb'
     if legacy_usb:
         if not legacy_tool.is_file() or not row.get("legacyWdaInstalled"):
             raise WDAError("The selected iOS 16.6 iPhone requires the legacy USB tool and a preinstalled signed WDA")
@@ -444,7 +476,7 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
 
     appium_home = _windows_appium_home()
     appium_entry = appium_home.parent / "node_modules" / "appium" / "index.js"
-    if not appium_entry.is_file():
+    if not maintenance_bundle and not appium_entry.is_file():
         raise WDAError("Windows Appium server is missing from CodexDownloads")
     from .windows_worker_job import ensure_worker_process_job
     ensure_worker_process_job()
@@ -460,8 +492,9 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
                      appium_mode=True, product_type=row.get("productType"))
     try:
         try:
-            with urlopen(base_url + "/status", timeout=2):
-                pass
+            if not maintenance_bundle:
+                with urlopen(base_url + "/status", timeout=2):
+                    pass
         except Exception:
             env = os.environ.copy()
             env["APPIUM_HOME"] = str(appium_home)
@@ -490,6 +523,10 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
         if legacy_usb:
             env["VINTED_GO_IOS_EXECUTABLE"] = str(legacy_tool.resolve())
         command = ["node", str(helper), device_udid, os_version]
+        if bundle:
+            command.extend(["--runner-bundle", bundle])
+        if maintenance_bundle:
+            command.append("--maintenance")
         if forward_amg:
             command.append("--forward-amg")
         if desktop_device:
@@ -517,6 +554,8 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
                     0 < int(port) <= 65535 for port in ready.groups() if port is not None):
                 lease.appium_wda_url = f"http://127.0.0.1:{ready[1]}"
                 lease.amg_api_url = f"http://127.0.0.1:{ready[2]}" if forward_amg else None
+                if release:
+                    managed_wda.verify_identity(lease.appium_wda_url, release)
                 return lease
         raise WDAError("Windows XCTest host did not report WDA readiness before timeout")
     except BaseException:

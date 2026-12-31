@@ -20,14 +20,21 @@ if (matches.length !== 1 || (!options.includes('--explicit-device') && devices.l
   throw new Error('The selected USB iPhone is no longer the unique paired device');
 }
 const version = await getOSVersion(udid);
-const legacyUsb = version === '16.6' && options.includes('--explicit-device');
-if (version !== expectedVersion || (version !== '18.5' && !legacyUsb)) {
+const maintenance = options.includes('--maintenance') && options.includes('--explicit-device');
+const legacyUsb = (maintenance ? version.startsWith('16.') : version === '16.6') && options.includes('--explicit-device');
+const supportsRemoteXPC = maintenance ? version.startsWith('18.') : version === '18.5';
+if (version !== expectedVersion || (!supportsRemoteXPC && !legacyUsb)) {
   throw new Error('The iOS version changed or does not match the verified baseline');
 }
 
-const runnerBundleId = 'com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner.xctrunner';
-const productBundleId = 'com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner';
-const targetBundleId = 'com.vinted.qa.FG3WQSHC46.TrustCheck';
+const managed = options.includes('--runner-bundle');
+const runnerBundleId = managed ? options[options.indexOf('--runner-bundle') + 1] :
+  'com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner.xctrunner';
+if (!/^(?:[A-Za-z0-9-]+\.)+WebDriverAgentRunner\.xctrunner$/.test(runnerBundleId)) {
+  throw new Error('Invalid WDA runner bundle identifier');
+}
+const productBundleId = runnerBundleId.slice(0, -'.xctrunner'.length);
+const targetBundleId = managed ? 'com.apple.Preferences' : 'com.vinted.qa.FG3WQSHC46.TrustCheck';
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 
 function legacyForwarder(port) {

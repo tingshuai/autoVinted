@@ -1,0 +1,165 @@
+import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { legacyIosTool } from './ios-connection.js';
+import { getIosDevices, type IosDevice } from './ios-devices.js';
+import { IosResourceUnavailable } from './ios-scheduler.js';
+import { nativeScripts, nativeUiPython } from './windows-clients.js';
+
+export interface WdaReceipt {
+  udid: string;
+  status: 'updated' | 'current' | 'pending' | 'failed' | 'busy' | 'offline';
+  message: string;
+  teamId?: string;
+  buildId?: string;
+  expiresAt?: string;
+  verifiedAt?: string;
+}
+
+export interface WdaRenewalState {
+  catalog: string;
+  running: boolean;
+  active: string;
+  receipts: Record<string, WdaReceipt & { checkedAt: string }>;
+}
+
+const execute = promisify(execFile);
+
+async function updateDevice(udid: string, catalog: string): Promise<WdaReceipt> {
+  const root = app.isPackaged ? path.join(process.resourcesPath, 'ios-automation') : path.resolve(nativeScripts, '..', 'ios_automation');
+  const tools = path.join(process.resourcesPath, 'ios-tools');
+  let output: string;
+  let unsuccessfulExit = false;
+  try {
+    const result = await execute(nativeUiPython(), ['-I', '-X', 'utf8', '-B', path.join(root, 'update_wda.py'), '--udid', udid, '--catalog', catalog], {
+      cwd: root, windowsHide: true, encoding: 'utf8', timeout: 15 * 60 * 1000, maxBuffer: 1024 * 1024,
+      env: { ...process.env, AUTOVINTED_USB_INVENTORY_SCRIPT: path.join(nativeScripts, 'ios-usb-inventory.py'),
+        ...(app.isPackaged ? { APPIUM_HOME: path.join(tools, 'appium-home'), VINTED_GO_IOS_EXECUTABLE: legacyIosTool(),
+          PATH: tools + path.delimiter + (process.env.PATH ?? '') } : {}) },
+    });
+    output = result.stdout;
+  } catch (error) {
+    unsuccessfulExit = true;
+    const failure = error as { code?: string | number; stdout?: string; stderr?: string };
+    if (!failure.stdout?.trim()) throw new Error(failure.stderr?.trim().slice(-1600) || `WDA 更新工具未能完成（${failure.code ?? '未知错误'}）。`);
+    output = failure.stdout;
+  }
+  const line = output.trim().split(/\r?\n/).at(-1);
+  const receipt: WdaReceipt = JSON.parse(line || '{}');
+  if (receipt.udid?.toLowerCase() !== udid.toLowerCase() || !['updated','current','pending','failed','busy','offline'].includes(receipt.status) ||
+      typeof receipt.message !== 'string') throw new Error('WDA 更新工具返回了无法关联本机设备的结果。');
+  if (unsuccessfulExit && receipt.status !== 'failed') throw new Error('WDA 更新工具异常退出，安装状态需要重新核实。');
+  if (['updated','current'].includes(receipt.status) && (!receipt.buildId || !receipt.teamId ||
+      !(Date.parse(receipt.expiresAt ?? '') > Date.now()) || !Number.isFinite(Date.parse(receipt.verifiedAt ?? '')))) {
+    throw new Error('缺少签名有效期、团队或 USB 构建核实收据。');
+  }
+  return receipt;
+}
+
+type Dependencies = {
+  requireAccess: (event: IpcMainInvokeEvent) => void;
+  window: () => BrowserWindow | null;
+  assertAvailable: () => void;
+  occupied: () => Promise<Set<string>>;
+  locallyBusy: (udid: string) => boolean;
+  track: <T>(label: string, operation: () => Promise<T>) => Promise<T>;
+};
+
+export class WdaRenewal {
+  private saved?: Pick<WdaRenewalState, 'catalog' | 'receipts'>;
+  private updating?: Promise<void>;
+  private active = '';
+  private claiming = new Set<string>();
+
+  private get file() { return path.join(app.getPath('userData'), 'wda-renewal.json'); }
+  private settings() {
+    if (!this.saved) {
+      let saved = { catalog: '', receipts: {} } as Pick<WdaRenewalState, 'catalog' | 'receipts'>;
+      try {
+        saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+        if (typeof saved?.catalog !== 'string' || !saved.receipts || Array.isArray(saved.receipts) || typeof saved.receipts !== 'object') {
+          throw new Error('WDA 本机配置格式错误。');
+        }
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      this.saved = saved;
+    }
+    return this.saved;
+  }
+
+  private save(settings: Pick<WdaRenewalState, 'catalog' | 'receipts'>) {
+    const temp = this.file + '.' + randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(temp, JSON.stringify(settings), { flag: 'wx' });
+      fs.renameSync(temp, this.file);
+      this.saved = settings;
+    } finally { fs.rmSync(temp, { force: true }); }
+  }
+
+  private state(): WdaRenewalState { return { ...this.settings(), active: this.active, running: this.running }; }
+  get running() { return !!this.updating; }
+  busy(udid: string) { return this.active === udid.toLowerCase() || this.claiming.has(udid.toLowerCase()); }
+  async drain() { await this.updating?.catch(() => {}); }
+
+  // Cover the interval between entering an asynchronous allocation and committing the online device reservation.
+  async claim<T>(udid: string, take: () => Promise<T>): Promise<T> {
+    const key = udid.toLowerCase();
+    if (this.busy(key)) throw new IosResourceUnavailable('手机正在分配任务或更新 WDA。');
+    this.claiming.add(key);
+    try { return await take(); }
+    finally { this.claiming.delete(key); }
+  }
+
+  register(deps: Dependencies) {
+    ipcMain.handle('wda-renewal:state', event => { deps.requireAccess(event); return this.state(); });
+    ipcMain.handle('wda-renewal:folder', async event => {
+      deps.requireAccess(event);
+      const win = deps.window();
+      if (!win || this.running) throw new Error('请等待当前更新结束后选择签名包目录。');
+      const selected = await dialog.showOpenDialog(win, { title: '选择公司 Mac 导出的 WDA 签名包目录', properties: ['openDirectory'],
+        defaultPath: this.settings().catalog || undefined });
+      if (!selected.canceled && selected.filePaths[0]) {
+        if (this.running) throw new Error('更新进行中，请稍后更换签名包目录。');
+        this.save({ ...this.settings(), catalog: selected.filePaths[0] });
+      }
+      return this.state();
+    });
+    ipcMain.handle('wda-renewal:update', async event => {
+      deps.requireAccess(event);
+      deps.assertAvailable();
+      if (this.updating) { await this.updating; return this.state(); }
+      const catalog = this.settings().catalog;
+      if (!catalog) throw new Error('请先选择公司 Mac 导出的签名包目录。');
+      this.updating = deps.track('更新本机 WDA', async () => {
+        const inventory = await getIosDevices();
+        if (inventory.status !== 'ok') throw new Error(inventory.detail || '未能读取本机 USB 设备。');
+        if (!inventory.devices.length) throw new Error('请用 USB 连接并解锁要更新的 iPhone。');
+        for (const device of inventory.devices) {
+          deps.assertAvailable();
+          const receipt = await this.updateOne(device, catalog, deps);
+          const saved = this.settings();
+          this.save({ ...saved, receipts: { ...saved.receipts, [device.udid.toLowerCase()]: { ...receipt, checkedAt: new Date().toISOString() } } });
+        }
+      }).finally(() => { this.updating = undefined; });
+      await this.updating;
+      return this.state();
+    });
+  }
+
+  private async updateOne(device: IosDevice, catalog: string, deps: Dependencies): Promise<WdaReceipt> {
+    const udid = device.udid;
+    const key = udid.toLowerCase();
+    const busy: WdaReceipt = { udid, status: 'busy', message: '手机正在执行任务或等待网络收尾，空闲后可再点更新。' };
+    if (deps.locallyBusy(udid)) return busy;
+    this.active = key;
+    try {
+      if ((await deps.occupied()).has(key)) return busy;
+      deps.assertAvailable();
+      return await updateDevice(udid, catalog);
+    } catch (error) {
+      return { udid, status: 'failed', message: error instanceof Error ? error.message : String(error) };
+    } finally { this.active = ''; }
+  }
+}

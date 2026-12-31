@@ -37,6 +37,7 @@ import { IosAccountBridge, prepareIosMailbox } from './ios-account-bridge.js';
 import { saveUncertainIosOutcome } from './ios-registration-outcome.js';
 import { isXinlanQuotaError } from './xinlan-ms-quota.js';
 import { IosInspection } from './ios-inspection.js';
+import { WdaRenewal } from './wda-renewal.js';
 import { reconcileWindowLeases, windowOccupancy } from './network-window-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedClientPath, nativeUiPython, savedClientPaths, windowsClients } from './windows-clients.js';
@@ -1295,6 +1296,11 @@ app.whenReady().then(async () => {
 ipcMain.handle('windows-clients:get', () => savedClientPaths());
 const iosInspection = new IosInspection(recorder, getIosDevices);
 const iosTaskOne = new IosTaskOne(recorder);
+const wdaRenewal = new WdaRenewal();
+let configuringIosConnection = false;
+function iosDeviceBusy(udid) {
+    return iosTaskOne.isDeviceBusy(udid) || wdaRenewal.busy(udid);
+}
 function networkForIos(job) {
     return new IosNetwork(database, job, recorder, event => {
         const records = latestRefreshes.get(job.country) ?? new Map();
@@ -1410,7 +1416,7 @@ async function reconcileIosNetworkLeases() {
         for (const row of rows) {
             if (iosJobCompletions.has(row.id))
                 continue;
-            if (!inventory.devices.some(device => device.udid.toLowerCase() === row.udid.toLowerCase() && device.connection?.state === 'ready') || iosTaskOne.isDeviceBusy(row.udid))
+            if (!inventory.devices.some(device => device.udid.toLowerCase() === row.udid.toLowerCase() && device.connection?.state === 'ready') || iosDeviceBusy(row.udid))
                 continue;
             const pair = row.network_snapshot ?? (await getNetworkPairs(database, row.country_code))
                 .find(candidate => isCompletePair(candidate) && networkPairKey(candidate) === row.pair_key);
@@ -1481,6 +1487,15 @@ async function runningIosDeviceIds() {
     const { rows } = await database.query("SELECT udid FROM desktop_ios_jobs WHERE status='running' OR network_state<>'released'");
     return new Set(rows.map(row => row.udid.toLowerCase()));
 }
+wdaRenewal.register({
+    requireAccess: requireDeviceAccess, window: () => mainWindow, locallyBusy: iosDeviceBusy, occupied: runningIosDeviceIds,
+    track: (label, operation) => updateDrain.track(label, operation),
+    assertAvailable: () => {
+        updateDrain.assertOpen();
+        if (shuttingDown || configuringIosConnection)
+            throw new Error('桌面端正在退出或配置手机连接，请稍后再更新 WDA。');
+    },
+});
 ipcMain.handle('ios-devices:list', async (event) => {
     requireDeviceAccess(event);
     const inventory = await getIosDevices();
@@ -1503,7 +1518,7 @@ ipcMain.handle('ios-devices:list', async (event) => {
     try {
         const running = await runningIosDeviceIds();
         return { ...inventory, devices: inventory.devices.map(device => ({
-                ...device, occupied: running.has(device.udid.toLowerCase()) || iosTaskOne.isDeviceBusy(device.udid),
+                ...device, occupied: running.has(device.udid.toLowerCase()) || iosDeviceBusy(device.udid),
             })) };
     }
     catch {
@@ -1545,9 +1560,10 @@ ipcMain.handle('ios-devices:apple-download', event => {
 ipcMain.handle('ios-devices:enable-connection', event => {
     requireDeviceAccess(event);
     updateDrain.assertOpen();
-    if (iosTaskOne.busy)
-        throw new Error('请等待本机 iOS 任务结束后再配置连接。');
-    return updateDrain.track('配置 iOS 连接', enableIosConnection);
+    if (iosTaskOne.busy || wdaRenewal.running)
+        throw new Error('请等待本机 iOS 任务或 WDA 更新结束后再配置连接。');
+    configuringIosConnection = true;
+    return updateDrain.track('配置 iOS 连接', enableIosConnection).finally(() => { configuringIosConnection = false; });
 });
 ipcMain.handle('ios-devices:inspect', (event, udid) => {
     requireDeviceAccess(event);
@@ -1563,6 +1579,7 @@ ipcMain.handle('ios-devices:last-inspection', event => {
 ipcMain.handle('ios-task-one:start', (event, udid) => {
     requireDeviceAccess(event);
     updateDrain.assertOpen();
+    if (iosDeviceBusy(udid)) throw new IosResourceUnavailable('该手机正在执行任务或 WDA 更新。');
     return iosTaskOne.start(udid);
 });
 ipcMain.handle('ios-task-one:read', (event, udid) => {
@@ -1573,7 +1590,7 @@ ipcMain.handle('ios-task-two:start', async (event, udid, country = 'GB') => {
     requireDeviceAccess(event);
     updateDrain.assertOpen();
     await ensureDatabase();
-    const job = await claimIosJob(database, country, udid, deviceId, iosInstanceId);
+    const job = await wdaRenewal.claim(udid, () => claimIosJob(database, country, udid, deviceId, iosInstanceId));
     const network = networkForIos(job);
     let events = Promise.resolve();
     try {
@@ -1628,7 +1645,7 @@ async function startIosAccount(udid, accountId, country, onClaimed) {
     await ensureDatabase();
     await requireRecorder();
     await prepareIosMailbox(database, country, accountId);
-    const job = await claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId);
+    const job = await wdaRenewal.claim(device.udid, () => claimIosJob(database, country, device.udid, deviceId, iosInstanceId, accountId));
     onClaimed(job.id);
     publish(country, { type: 'ios-account-updated' });
     const account = new IosAccountBridge(database, job, remoteDatabase, recorder);
@@ -1725,7 +1742,7 @@ async function availableIosDevice() {
     if (inventory.status !== 'ok')
         throw new Error(inventory.detail ?? '无法读取 iOS 设备。');
     const busy = await runningIosDeviceIds();
-    const device = inventory.devices.find(row => supportedIosDevice(row) && (!row.connection || row.connection.state === 'ready') && !iosTaskOne.isDeviceBusy(row.udid) && !busy.has(row.udid.toLowerCase()));
+    const device = inventory.devices.find(row => supportedIosDevice(row) && (!row.connection || row.connection.state === 'ready') && !iosDeviceBusy(row.udid) && !busy.has(row.udid.toLowerCase()));
     if (!device && inventory.devices.some(row => supportedIosDevice(row) && row.connection?.state === 'setup')) {
         throw new Error('请在「iOS 设备」中启用 iOS 连接后再启动。');
     }
@@ -1782,9 +1799,9 @@ async function continueIosEmailVerification(accountId, country) {
         throw new Error('请连接原注册任务的受支持 iOS 设备，不能改用其他设备。');
     if (device.connection && device.connection.state !== 'ready')
         throw new Error(device.connection.detail);
-    if (iosTaskOne.isDeviceBusy(device.udid))
+    if (iosDeviceBusy(device.udid))
         throw new Error('原 iOS 设备仍有任务执行中。');
-    const job = await claimIosEmailVerificationJob(database, country, accountId, deviceId, iosInstanceId);
+    const job = await wdaRenewal.claim(device.udid, () => claimIosEmailVerificationJob(database, country, accountId, deviceId, iosInstanceId));
     if (job.udid.toLowerCase() !== device.udid.toLowerCase()) {
         await finishIosJob(database, job, 'blocked', '原设备归属在派发前变化');
         throw new Error('原设备归属发生变化，停止恢复。');
@@ -2539,6 +2556,7 @@ app.on('before-quit', event => {
     tray = null;
     void (async () => {
         try {
+            await wdaRenewal.drain();
             await iosTaskOne.drain();
             await Promise.allSettled([...iosJobCompletions.values()]);
             await iosRecovery;
