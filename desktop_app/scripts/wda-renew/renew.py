@@ -12,7 +12,6 @@ import sys
 import tarfile
 import tempfile
 import uuid
-import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import urlopen
@@ -36,6 +35,14 @@ def iso(date):
 
 def instant(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def source_digest():
+    native = HERE.parents[1] / "ios_automation/vinted_automation/native"
+    digest = hashlib.sha256()
+    for path in (HERE.parent / "extend-wda-egress.py", native / "AVEgressProbe.inc", native / "AVEgressRoutes.inc"):
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def atomic_json(path, value):
@@ -157,7 +164,8 @@ def build(team, config, previous):
         digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
         os.replace(ipa, DIST / ipa.name)
         return {"teamId": team, "bundleId": bundle, "udids": config["devices"], "buildId": build_id,
-                "wdaVersion": VERSION, "extensionVersion": EXTENSION, "minimumOSVersion": MIN_OS,
+                "wdaVersion": VERSION, "extensionVersion": EXTENSION, "extensionSha256": source_digest(),
+                "minimumOSVersion": MIN_OS,
                 "issuedAt": iso(profile["CreationDate"]), "expiresAt": iso(expiry),
                 "signingExpiresAt": iso(cert_expiry), "ipa": ipa.name, "sha256": digest}
 
@@ -176,6 +184,7 @@ def renew():
             if (previous and previous["bundleId"] == config["bundleBase"] + ".xctrunner"
                     and set(config["devices"]) == set(previous["udids"])
                     and previous["extensionVersion"] == EXTENSION and previous["wdaVersion"] == VERSION
+                    and previous.get("extensionSha256") == source_digest()
                     and (DIST / previous["ipa"]).is_file()
                     and instant(previous["expiresAt"]) - datetime.now(UTC) > DUE):
                 print(f"{team} 当前包有效至 {previous['expiresAt']}，尚未进入续签期")

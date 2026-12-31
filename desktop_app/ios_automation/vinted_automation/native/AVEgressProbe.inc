@@ -24,6 +24,30 @@ static AVEgressProbe *AVCurrentProbe;
 static NSString * const AVEgressVersion = @"autovinted-native-https-v1";
 static NSString * const AVEgressBuildMarker = @"AUTOVINTED_WDA_BUILD_unmanaged";
 
+// The running, installed Runner supplies its own profile expiry to a new workstation.
+static NSString *AVProfileExpiry(void) {
+  static NSString *expiry;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"embedded" withExtension:@"mobileprovision"];
+    NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+    if (!data || data.length > 4 * 1024 * 1024) return;
+    NSData *start = [@"<plist" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *end = [@"</plist>" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange open = [data rangeOfData:start options:0 range:NSMakeRange(0, data.length)];
+    if (open.location == NSNotFound) return;
+    NSRange tail = NSMakeRange(NSMaxRange(open), data.length - NSMaxRange(open));
+    NSRange close = [data rangeOfData:end options:0 range:tail];
+    if (close.location == NSNotFound) return;
+    NSData *payload = [data subdataWithRange:NSMakeRange(open.location, NSMaxRange(close) - open.location)];
+    id profile = [NSPropertyListSerialization propertyListWithData:payload options:NSPropertyListImmutable
+                                                            format:NULL error:NULL];
+    NSDate *date = [profile isKindOfClass:NSDictionary.class] ? profile[@"ExpirationDate"] : nil;
+    if ([date isKindOfClass:NSDate.class]) expiry = [[NSISO8601DateFormatter new] stringFromDate:date];
+  });
+  return expiry ?: @"";
+}
+
 static NSString *AVTimestamp(NSDate *date) {
   NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];
   formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
