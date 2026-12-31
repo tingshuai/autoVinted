@@ -121,9 +121,8 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
     const response = await requestVendor(region,authorization,action,parameters);
     // For pending responses msg is an operation ID. Successful mail payloads contain private content.
     if (response.code === 5 || (response.code === 0 && !classifyXinlanQuota(response))) return response;
-    const msg = cleanVendorMessage(response.msg,authorization,parameters);
-    console.warn(JSON.stringify({event:'xinlan.vendor_response',action,taskId,code:response.code,msg:msg.slice(0,2048)}));
-    return {...response,diagnosticMessage:msg};
+    console.warn(JSON.stringify({event:'xinlan.vendor_response',action,taskId,code:response.code,msg:response.msg}));
+    return {...response,diagnosticMessage:cleanVendorMessage(response.msg,authorization,parameters)};
   }
   const vault = encryptionKey ? createXinlanVault(encryptionKey) : null;
   const requireVault = () => { if (!vault) throw new XinlanError(503,'服务端尚未配置心蓝共享存储','XINLAN_NOT_CONFIGURED'); };
