@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"npm:dev:compile\" \"npm:dev:electron\"",
+    "dev:login": "cross-env AUTOVINTED_DEV_AUTO_LOGIN=0 npm run dev",
     "dev:compile": "tsc -p tsconfig.electron.json --watch",
     "dev:electron": "wait-on dist-electron/main.js tcp:127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .",
     "build": "tsc -b && tsc -p tsconfig.electron.json && vite build",

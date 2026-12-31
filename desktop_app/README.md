@@ -1,6 +1,8 @@
 # AutoVinted
 
-源码启动时主窗口标题为 **AutoVinted Local**，打包版为 **AutoVinted**。线上登录页的「记住账号密码」首次默认勾选。成功登录后，账号密码保存在当前用户的 Windows 凭据管理器中，下次启动时自动回填，点击「登录」即可连接。登录失败保留上一次有效记录；取消勾选立即清除已保存的登录信息，并记住这个选择。
+源码启动时主窗口标题为 **AutoVinted Local**，打包版为 **AutoVinted**。开发模式（所有未打包的源码启动）默认使用当前用户系统凭据中已保存的账号密码自动连接线上服务，成功后直接进入工作台，无需点击登录。尚未保存凭据时，勾选「记住账号密码」登录一次即可；取消勾选仍会立即清除凭据并保留该选择。每次启动只自动尝试一次，读取凭据或连接失败时显示原因并恢复手动登录，不反复重试，也不更改已保存的凭据。
+
+恢复开发模式的手动登录：运行 `npm run dev:login`，或在启动前设置环境变量 `AUTOVINTED_DEV_AUTO_LOGIN=0`。移除该变量即可恢复自动连接。打包版始终使用原登录页，不受该开关影响；线上 API 的认证和业务数据存储方式保持不变。
 
 `AutoVinted-bit-ios` 分支的 iOS 启动自动为多手机分配当前国家空闲的刷新链接/SOCKS5，配置 Shadowrocket 并核实实际手机出口。账号、手机、代理和刷新入口与 bit 共用占用保护；代理实际断开且保留期结束才释放。详见 [iOS 网络实现和实测记录](../docs/desktop/ios-network-implementation.md)，其中未通过或尚未覆盖的真机项仍需验收；本分支不合并主分支。
 
@@ -34,7 +36,7 @@ npm run stage:update -- <builder输出目录> <全新暂存目录>
 
 暂存命令核对安装包大小和 SHA-512，将官网固定文件和客户端版本化安装包、blockmap、latest.yml 生成到同一个 downloads 目录。按发布验收规则切换官网时，把两部分置于同一次发布，保留旧版安装程序的版本化附件以供已经开始的下载使用。正式清单通过 `https://43.139.54.101/downloads/updates/latest.yml` 提供并禁用缓存。隔离验收使用打包时声明的独立 HTTPS 更新目录。
 
-Source launches (including `npm run dev`) and packaged desktop builds require an authorized online login and use the HTTPS data service at `https://43.139.54.101/api/v1`. Business data is stored in the server's private PostgreSQL database and read back through the same service. The installer contains the public endpoint only, never database credentials. If the service is unavailable, business operations fail visibly rather than saving into a local fallback. Local Docker PostgreSQL is used for explicitly selected test databases. Previously released builds using HTTPS port 80 must be replaced with a validated build using port 443.
+Source launches (including `npm run dev`) automatically authenticate with saved system credentials by default; `AUTOVINTED_DEV_AUTO_LOGIN=0` restores manual login. Packaged desktop builds always require manual login. Both use the HTTPS data service at `https://43.139.54.101/api/v1`. Business data is stored in the server's private PostgreSQL database and read back through the same service. The installer contains the public endpoint only, never database credentials. If the service is unavailable, business operations fail visibly rather than saving into a local fallback. Local Docker PostgreSQL is used for explicitly selected test databases. Previously released builds using HTTPS port 80 must be replaced with a validated build using port 443.
 
 Email import follows: validate the TXT file and its rows → deduplicate within the selected country → save the source file, batch and business accounts to the online database → read them back through the application. This is a complete import even if every BHMailer client is offline. Import does not connect to BHMailer, create or verify BHMailer groups, register accounts or receive mail. AutoVinted source batches and business groups remain; BitBrowser groups are resolved only when a window is actually needed.
 

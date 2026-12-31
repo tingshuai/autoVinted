@@ -440,6 +440,26 @@ registerXinlanShareHandlers({
   track: (label, operation) => updateDrain.track(label, operation),
 });
 const rememberedLogin = onlineLoginStore(app.getPath('userData'), onlineEndpoint);
+// Source launches connect automatically; packaged builds always keep the login page.
+const developmentAutoLogin = !app.isPackaged && process.env.AUTOVINTED_DEV_AUTO_LOGIN !== '0';
+let developmentLoginAttempt: Promise<string | undefined> | undefined;
+async function connectDevelopmentSession(): Promise<string | undefined> {
+  if (!developmentAutoLogin || !remoteDatabase || remoteDatabase.authenticated) return;
+  // Share the attempt across renderer reloads and concurrent status requests.
+  // A failed attempt must not repeatedly submit credentials in the background.
+  developmentLoginAttempt ??= (async () => {
+    try {
+      const saved = await rememberedLogin.read();
+      if (!saved.remember || !saved.username || !saved.password) {
+        return '开发模式自动连接需要已保存的账号密码，请勾选「记住账号密码」登录一次。';
+      }
+      await loginOnline(saved.username, saved.password, false);
+    } catch {
+      return '开发模式自动连接失败，请手动登录或检查线上服务。';
+    }
+  })();
+  return developmentLoginAttempt;
+}
 const recorderDirectory = path.join(app.getPath('userData'), 'recorder');
 const externalRecorderUrl = !app.isPackaged && process.env.VINTED_TEST_DB_URL?.trim();
 const recorder = new RecorderService(externalRecorderUrl ? { url: externalRecorderUrl } : {
@@ -1749,7 +1769,12 @@ function saveClientPath(client: WindowsClient, executable?: string) {
   finally { fs.rmSync(staged, { force: true }); }
   return clients;
 }
-ipcMain.handle('online:status', () => ({ required: Boolean(remoteDatabase), authenticated: remoteDatabase ? remoteDatabase.authenticated : true }));
+ipcMain.handle('online:status', async event => {
+  if (!isTrustedSender(event)) throw new Error('请从 AutoVinted 应用内读取登录状态。');
+  const error = await connectDevelopmentSession();
+  const authenticated = remoteDatabase ? remoteDatabase.authenticated : true;
+  return { required: Boolean(remoteDatabase), authenticated, error: authenticated ? undefined : error };
+});
 ipcMain.handle('remote-execution:status',event=>{
   requireDeviceAccess(event);
   if(!remoteExecutor)throw new Error('远程执行仅支持连接线上业务库的客户端。');

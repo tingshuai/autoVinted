@@ -112,7 +112,7 @@ declare global {
       getWindowsClients: () => Promise<Partial<Record<WindowsClient, string>>>;
       pickWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
-      onlineStatus: () => Promise<{required:boolean;authenticated:boolean}>;
+      onlineStatus: () => Promise<{required:boolean;authenticated:boolean;error?:string}>;
       getIosDevices: () => Promise<IosDeviceInventory>;
       getWdaRenewal: () => Promise<WdaRenewalState>;
       chooseWdaCatalog: () => Promise<WdaRenewalState>;
@@ -303,6 +303,7 @@ export default function App() {
     async function loadLogin() {
       const status = await window.desktop.onlineStatus();
       if (!active) return;
+      if (status.error) setOnlineError(status.error);
       if (status.required && !status.authenticated) {
         try {
           const saved = await window.desktop.rememberedLogin();
@@ -530,7 +531,7 @@ export default function App() {
 
   if (!onlineStatus?.authenticated) return <main style={{ height: '100vh', display: 'grid', placeItems: 'center', background: '#f3f6f4', padding: 24 }}>
     <Paper withBorder shadow="sm" radius="lg" p="xl" style={{ width: 'min(100%, 440px)' }}>
-      <form onSubmit={event => void loginOnline(event)}>
+      {!onlineStatus && !onlineError ? <Text style={{ fontSize: 14 }} role="status">正在连接线上数据服务…</Text> : <form onSubmit={event => void loginOnline(event)}>
         <Stack gap="md">
           <Title order={2}>连接线上数据</Title>
           <Text size="sm" c="dimmed">登录后才能读取和保存 AutoVinted 数据。</Text>
@@ -541,7 +542,7 @@ export default function App() {
           {onlineError && <Text c="red" size="sm">{onlineError}</Text>}
           <Button type="submit" loading={onlineBusy} disabled={!onlineStatus?.required}>登录</Button>
         </Stack>
-      </form>
+      </form>}
     </Paper>
     <div className="login-version"><VersionBar /></div>
   </main>;
