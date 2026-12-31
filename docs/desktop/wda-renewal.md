@@ -3,9 +3,15 @@
 ## 下次续签
 
 1. 公司 Mac 上双击桌面的 **续签到期设备.command**。首次登记、增强源码更新、签名包缺失或距离描述文件到期不足 48 小时时，入口为对应团队生成受管包。终端显示每个团队的实际到期时间，时区为 UTC。
-2. 在 Finder 中按 **Shift–Command–G** 打开 `~/CodexData/wda-renewal/distribution`。Windows 能访问已授权的只读共享时直接选择共享目录。使用离线分发时，先将清单列出的 IPA 完整复制到 Windows 的固定目录，再复制同批 `catalog.json`。多台 Windows 可使用同一批文件。
-3. 将 iPhone 用 USB 接到使用它的 Windows，解锁并信任电脑。在含此功能的 AutoVinted 桌面客户端中打开 **工作台 → iOS 设备 → 更新本机到期设备**。首次选择含 `catalog.json` 的目录，之后应用记住该位置。手机换到新电脑时，在新电脑上选择一次目录。
+2. 首次在公司 Mac 把 `~/CodexData/wda-renewal/distribution` 开放为 Windows 可访问的只读共享，在 Windows 客户端点击 **设置 Mac 自动同步** 选择该共享目录。客户端启动后和每分钟自动复制新包到 `D:\CodexData\CodexDownloads\wda-renewal\distribution`，点击安装前也先同步。文件完整复制后才替换清单；Mac 离线或同步失败保留上批缓存并显示原因，下一分钟重试，本次安装停止。此操作不自动配置 Mac 共享或保存 Mac 登录密码。多台 Windows 分别选择同一共享目录即可。没有共享时仍可通过 **更换签名包目录** 使用离线包，同时关闭自动同步。
+3. 将 iPhone 用 USB 接到使用它的 Windows，解锁并信任电脑。在含此功能的 AutoVinted 桌面客户端中打开 **工作台 → iOS 设备 → 更新本机到期设备**。已设置自动同步时使用同步缓存；离线模式首次选择含 `catalog.json` 的目录，之后应用记住该位置。手机换到新电脑时，在新电脑上设置一次目录。
 4. 看每台设备卡片的 USB 确认结果、构建标识和有效期。正在执行任务或等待代理收尾的设备会跳过，空闲后再次点击即可。缺少信任、通道异常、团队不匹配或 USB 回读失败时，按设备提示处理。安装命令超时或电脑重启后，再次点击会先核实手机现状。
+
+## 持续查看有效期
+
+设备卡片显示「设备签名 · 剩余 X 天 Y 小时」、本地时区的到期时间和上次 USB 核实时间，每分钟更新剩余时间，48 小时内提醒，过期显示「已到期」。成功回执单独持久保存，重启、后续更新失败、设备忙碌和断开 USB 都不清除；未连接设备仍在下方已登记列表显示。上次核实记录不能证明手机此刻未被其他电脑改签。
+
+首次尚未通过 USB 核实时明确显示未知；可用包的有效期单独显示，不能当作手机已安装版本的有效期。自动同步仅复制 IPA 与清单，不自动安装、不自动触发 Mac 签名，不代表已经延长签名日期。真正续期仍需 Mac 生成有效期更晚的包，再由 Windows 手动触发安装。
 
 ## 设备和开发者账号
 
@@ -23,6 +29,6 @@ Windows 从本机 usbmux 枚举手机，按 UDID 匹配团队，读取暂存 IPA
 
 公司 Mac 的桌面入口使用提交 `8bf43ad` 的签名工具，首次受管包构建标识为 `20261231T034017567029Z-2d36ffdf`，构建 Recorder 为 `22273307-038a-4280-b6e2-2416c66053ce`。团队 `FG3WQSHC46` 的描述文件实际覆盖 `00008030-001965100EA3802E` 和 `00008101-000A4D4C116A001E`，到期时间为北京时间 2027-01-06 16:54:50。本次打包沿用了该描述文件。历史 iOS 18.5 设备 `00008030-00192D4402D9802E` 需要单独登记。
 
-MS-mini 的本地签名包目录为 `D:\CodexData\CodexDownloads\wda-first-stage-windows\distribution`，已在源码客户端预设。Windows 收到的 IPA 共 6,203,023 字节，SHA-256 为 `382961e8da62974ecfab1e3690ee95b53558d350ef7ad33092406e10541d8a4f`。离线包核实结果在同级目录的 `package-evidence.json`。后续离线分发仍需把 Mac 新生成的包和清单复制到此目录。
+MS-mini 的首批离线签名包目录为 `D:\CodexData\CodexDownloads\wda-first-stage-windows\distribution`，已在源码客户端预设。Windows 收到的 IPA 共 6,203,023 字节，SHA-256 为 `382961e8da62974ecfab1e3690ee95b53558d350ef7ad33092406e10541d8a4f`。离线包核实结果在同级目录的 `package-evidence.json`。设置 Mac 自动同步后使用上述独立缓存目录；仍使用离线分发时需手动复制新包和清单。
 
 签名源码位于 [wda-renew](../../desktop_app/scripts/wda-renew/renew.py)。Windows 安装入口位于 [update_wda.py](../../desktop_app/ios_automation/update_wda.py)。

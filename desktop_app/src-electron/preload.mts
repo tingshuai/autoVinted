@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('desktop', {
   getIosDevices: () => ipcRenderer.invoke('ios-devices:list'),
   getWdaRenewal: () => ipcRenderer.invoke('wda-renewal:state'),
   chooseWdaCatalog: () => ipcRenderer.invoke('wda-renewal:folder'),
+  chooseWdaSource: () => ipcRenderer.invoke('wda-renewal:source'),
   updateLocalWda: () => ipcRenderer.invoke('wda-renewal:update'),
   openAppleDownload: () => ipcRenderer.invoke('ios-devices:apple-download'),
   enableIosConnection: () => ipcRenderer.invoke('ios-devices:enable-connection'),

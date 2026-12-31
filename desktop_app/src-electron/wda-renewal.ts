@@ -8,6 +8,7 @@ import { legacyIosTool } from './ios-connection.js';
 import { getIosDevices, type IosDevice } from './ios-devices.js';
 import { IosResourceUnavailable } from './ios-scheduler.js';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
+import { distributionCache, packageInfo, syncDistribution, type WdaPackageInfo } from './wda-distribution.js';
 
 export interface WdaReceipt {
   udid: string;
@@ -24,7 +25,16 @@ export interface WdaRenewalState {
   running: boolean;
   active: string;
   receipts: Record<string, WdaReceipt & { checkedAt: string }>;
+  confirmed: Record<string, WdaReceipt & { checkedAt: string }>;
+  packages: Record<string, WdaPackageInfo>;
+  source: string;
+  syncedAt?: string;
+  syncError?: string;
+  syncing: boolean;
+  catalogError?: string;
 }
+
+type Settings = Pick<WdaRenewalState, 'catalog' | 'receipts' | 'confirmed' | 'source' | 'syncedAt' | 'syncError'>;
 
 const execute = promisify(execFile);
 
@@ -69,19 +79,27 @@ type Dependencies = {
 };
 
 export class WdaRenewal {
-  private saved?: Pick<WdaRenewalState, 'catalog' | 'receipts'>;
+  private saved?: Settings;
   private updating?: Promise<void>;
+  private syncing?: Promise<void>;
   private active = '';
   private claiming = new Set<string>();
 
   private get file() { return path.join(app.getPath('userData'), 'wda-renewal.json'); }
   private settings() {
     if (!this.saved) {
-      let saved = { catalog: '', receipts: {} } as Pick<WdaRenewalState, 'catalog' | 'receipts'>;
+      let saved = { catalog: '', receipts: {}, confirmed: {}, source: '' } as Settings;
       try {
         saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
         if (typeof saved?.catalog !== 'string' || !saved.receipts || Array.isArray(saved.receipts) || typeof saved.receipts !== 'object') {
           throw new Error('WDA 本机配置格式错误。');
+        }
+        saved.source = typeof saved.source === 'string' ? saved.source : '';
+        saved.confirmed = saved.confirmed || {};
+        for (const [udid, receipt] of Object.entries(saved.receipts)) {
+          if (receipt.verifiedAt && receipt.expiresAt && receipt.buildId && ['updated', 'current', 'pending'].includes(receipt.status)) {
+            saved.confirmed[udid] ??= receipt;
+          }
         }
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       this.saved = saved;
@@ -89,7 +107,7 @@ export class WdaRenewal {
     return this.saved;
   }
 
-  private save(settings: Pick<WdaRenewalState, 'catalog' | 'receipts'>) {
+  private save(settings: Settings) {
     const temp = this.file + '.' + randomUUID() + '.tmp';
     try {
       fs.writeFileSync(temp, JSON.stringify(settings), { flag: 'wx' });
@@ -98,10 +116,33 @@ export class WdaRenewal {
     } finally { fs.rmSync(temp, { force: true }); }
   }
 
-  private state(): WdaRenewalState { return { ...this.settings(), active: this.active, running: this.running }; }
-  get running() { return !!this.updating; }
+  private state(): WdaRenewalState {
+    let packages: Record<string, WdaPackageInfo> = {};
+    let catalogError: string | undefined;
+    try { packages = packageInfo(this.settings().catalog); }
+    catch (error) { catalogError = error instanceof Error ? error.message : String(error); }
+    return { ...this.settings(), packages, catalogError, syncing: !!this.syncing, active: this.active, running: this.running };
+  }
+  get running() { return !!this.updating || !!this.syncing; }
   busy(udid: string) { return this.active === udid.toLowerCase() || this.claiming.has(udid.toLowerCase()); }
-  async drain() { await this.updating?.catch(() => {}); }
+  async drain() { await this.updating?.catch(() => {}); await this.syncing?.catch(() => {}); }
+
+  private async sync() {
+    if (this.syncing) return this.syncing;
+    const source = this.settings().source;
+    if (!source) return;
+    this.syncing = (async () => {
+      try {
+        const catalog = distributionCache();
+        await syncDistribution(source, catalog);
+        this.save({ ...this.settings(), catalog, syncedAt: new Date().toISOString(), syncError: undefined });
+      } catch (error) {
+        this.save({ ...this.settings(), syncError: error instanceof Error ? error.message : String(error) });
+        throw error;
+      }
+    })().finally(() => { this.syncing = undefined; });
+    return this.syncing;
+  }
 
   // Cover the interval between entering an asynchronous allocation and committing the online device reservation.
   async claim<T>(udid: string, take: () => Promise<T>): Promise<T> {
@@ -113,6 +154,16 @@ export class WdaRenewal {
   }
 
   register(deps: Dependencies) {
+    const backgroundSync = () => {
+      if (this.running || !this.settings().source) return;
+      try { deps.assertAvailable(); }
+      catch { return; }
+      void deps.track('同步 WDA 签名包', () => this.sync()).catch(() => {});
+    };
+    const timer = setInterval(backgroundSync, 60_000);
+    timer.unref();
+    app.once('before-quit', () => clearInterval(timer));
+    backgroundSync();
     ipcMain.handle('wda-renewal:state', event => { deps.requireAccess(event); return this.state(); });
     ipcMain.handle('wda-renewal:folder', async event => {
       deps.requireAccess(event);
@@ -122,7 +173,24 @@ export class WdaRenewal {
         defaultPath: this.settings().catalog || undefined });
       if (!selected.canceled && selected.filePaths[0]) {
         if (this.running) throw new Error('更新进行中，请稍后更换签名包目录。');
-        this.save({ ...this.settings(), catalog: selected.filePaths[0] });
+        this.save({ ...this.settings(), catalog: selected.filePaths[0], source: '', syncError: undefined, syncedAt: undefined });
+      }
+      return this.state();
+    });
+    ipcMain.handle('wda-renewal:source', async event => {
+      deps.requireAccess(event);
+      deps.assertAvailable();
+      const win = deps.window();
+      if (!win || this.running) throw new Error('请等待当前更新或同步结束。');
+      const selected = await dialog.showOpenDialog(win, { title: '选择公司 Mac 已共享的 WDA distribution 目录（只读）',
+        properties: ['openDirectory'], defaultPath: this.settings().source || undefined });
+      if (!selected.canceled && selected.filePaths[0]) {
+        if (this.running) throw new Error('请等待当前更新或同步结束。');
+        if (path.resolve(selected.filePaths[0]).toLowerCase() === path.resolve(distributionCache()).toLowerCase()) {
+          throw new Error('请选择公司 Mac 的共享分发目录，不能选择本机同步缓存目录。');
+        }
+        this.save({ ...this.settings(), source: selected.filePaths[0], syncedAt: undefined, syncError: undefined });
+        await deps.track('同步 WDA 签名包', () => this.sync());
       }
       return this.state();
     });
@@ -130,9 +198,10 @@ export class WdaRenewal {
       deps.requireAccess(event);
       deps.assertAvailable();
       if (this.updating) { await this.updating; return this.state(); }
-      const catalog = this.settings().catalog;
-      if (!catalog) throw new Error('请先选择公司 Mac 导出的签名包目录。');
       this.updating = deps.track('更新本机 WDA', async () => {
+        await this.sync();
+        const catalog = this.settings().catalog;
+        if (!catalog) throw new Error('请先设置 Mac 自动同步目录，或选择离线签名包目录。');
         const inventory = await getIosDevices();
         if (inventory.status !== 'ok') throw new Error(inventory.detail || '未能读取本机 USB 设备。');
         if (!inventory.devices.length) throw new Error('请用 USB 连接并解锁要更新的 iPhone。');
@@ -140,7 +209,13 @@ export class WdaRenewal {
           deps.assertAvailable();
           const receipt = await this.updateOne(device, catalog, deps);
           const saved = this.settings();
-          this.save({ ...saved, receipts: { ...saved.receipts, [device.udid.toLowerCase()]: { ...receipt, checkedAt: new Date().toISOString() } } });
+          const key = device.udid.toLowerCase();
+          const checked = { ...receipt, checkedAt: new Date().toISOString() };
+          const confirmed = { ...saved.confirmed };
+          if (receipt.verifiedAt && receipt.buildId && receipt.expiresAt && ['updated', 'current', 'pending'].includes(receipt.status)) {
+            confirmed[key] = checked;
+          }
+          this.save({ ...saved, confirmed, receipts: { ...saved.receipts, [key]: checked } });
         }
       }).finally(() => { this.updating = undefined; });
       await this.updating;

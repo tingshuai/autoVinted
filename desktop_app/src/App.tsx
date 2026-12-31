@@ -116,6 +116,7 @@ declare global {
       getIosDevices: () => Promise<IosDeviceInventory>;
       getWdaRenewal: () => Promise<WdaRenewalState>;
       chooseWdaCatalog: () => Promise<WdaRenewalState>;
+      chooseWdaSource: () => Promise<WdaRenewalState>;
       updateLocalWda: () => Promise<WdaRenewalState>;
       openAppleDownload: () => Promise<void>;
       enableIosConnection: () => Promise<void>;
