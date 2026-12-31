@@ -135,10 +135,41 @@ def check_alert(root):
     raise WDAError('Unrecognized network alert: '+text[:240])
 
 
-def set_switch(client, enabled, label=None):
+def _reopen_stalled_iphone11_proxy(client, root):
+    """Recover the observed 18.1.1 off-switch/Connecting state without resetting data."""
+    if getattr(getattr(client, 'device_route', None), 'id', None) != 'iphone11-ios18.1.1-native-v1':
+        return False
+    switches = list(root.iter('XCUIElementTypeSwitch'))
+    if (len(switches) != 1 or switches[0].get('value') != '0' or
+            not any(n.get('name') == 'Connecting...' and visible(n) for n in root.iter()) or
+            not any(n.get('name') == 'Global Routing' and visible(n) for n in root.iter())):
+        return False
+    active = client.request('POST', client._session_path('/execute/sync'),
+                            {'script': 'mobile: activeAppInfo', 'args': []}).get('value', {})
+    if active.get('bundleId') != SHADOWROCKET:
+        raise WDAError('Shadowrocket is not in the foreground; stalled connection was not touched')
+    stopped = client.request('POST', client._session_path('/execute/sync'),
+                             {'script': 'mobile: terminateApp', 'args': [{'bundleId': SHADOWROCKET}]}).get('value')
+    if stopped is not True:
+        raise WDAError('Shadowrocket termination was not confirmed; connection state remains unknown')
+    client.request('POST', client._session_path('/execute/sync'),
+                   {'script': 'mobile: activateApp', 'args': [{'bundleId': SHADOWROCKET}]})
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        current = root_of(client)
+        check_alert(current)
+        if (any(n.get('name') in {'Not Connected', '未连接'} and visible(n) for n in current.iter()) and
+                len(nodes := list(current.iter('XCUIElementTypeSwitch'))) == 1 and
+                nodes[0].get('value') == '0'):
+            return True
+        time.sleep(.4)
+    raise WDAError('Shadowrocket remained Connecting after one data-preserving relaunch')
+
+
+def set_switch(client, enabled, label=None, *, _recovered=False):
     node, root = _switch(client, label)
     if (node.get('value') == '1') == enabled:
-        return
+        return False
     route = getattr(client, 'device_route', None)
     if label is None and getattr(route, 'shadowrocket_touch', None) == 'live-frame':
         # iPhone13,2/16.6 invalidates switch handles after AMG. Use the current
@@ -178,8 +209,14 @@ def set_switch(client, enabled, label=None):
         current = root_of(client)
         check_alert(current)
         if (_switch(client, label)[0].get('value') == '1') == enabled:
-            return
+            return False
         time.sleep(.3)
+    if label is None and enabled and not _recovered and _reopen_stalled_iphone11_proxy(client, root_of(client)):
+        try:
+            set_switch(client, enabled, label, _recovered=True)
+        except WDAError as error:
+            raise WDAError('Shadowrocket switch stayed off after one data-preserving relaunch') from error
+        return True
     raise WDAError('Shadowrocket switch did not reach the requested state')
 
 
@@ -376,13 +413,14 @@ def configure(run, client, assignment):
                 if any(c.get('name') == 'Global Routing' for c in n.iter())]
         if len(rows) != 1 or not any(c.get('name') == 'Proxy' for c in rows[0].iter()):
             raise WDAError('Global Routing did not read back Proxy')
-        set_switch(client, True)
+        reopened = set_switch(client, True)
         if _switch(client)[0].get('name') != remarks:
             raise WDAError('Connected Shadowrocket node does not match the assigned remarks')
         run.record_evidence(sid, {'pair_key': assignment['pairKey'], 'remarks': remarks,
             'protocol': 'Socks5', 'fields_readback_verified': True, 'password_readback_verified': True,
             'udp_relay': False, 'global_routing': 'Proxy', 'selected': True, 'connected_switch': True,
-            'existing_user_nodes_deleted': False, 'existing_node_reused_without_rewrite': reused, **selection})
+            'existing_user_nodes_deleted': False, 'existing_node_reused_without_rewrite': reused,
+            'stalled_app_reopened_once': reopened, **selection})
     return connectivity_test(run, client, remarks)
 
 
@@ -435,10 +473,16 @@ def disconnect(run, client):
         home(client)
         set_switch(client, False)
         root = root_of(client)
+        reopened = False
+        if not any(n.get('name') in {'Not Connected', '未连接'} and visible(n) for n in root.iter()):
+            reopened = _reopen_stalled_iphone11_proxy(client, root)
+            if reopened:
+                root = root_of(client)
         if not any(n.get('name') in {'Not Connected', '未连接'} and visible(n) for n in root.iter()):
             raise WDAError('Shadowrocket did not confirm Not Connected')
         capture_scene(run, client, 'phone-proxy-disconnected')
-        result = {'disconnected': True, 'switch_enabled': False, 'checked_at': datetime.now(timezone.utc).isoformat()}
+        result = {'disconnected': True, 'switch_enabled': False, 'stalled_app_reopened_once': reopened,
+                  'checked_at': datetime.now(timezone.utc).isoformat()}
         run.record_evidence(sid, result)
         return result
 

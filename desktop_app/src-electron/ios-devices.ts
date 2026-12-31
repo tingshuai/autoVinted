@@ -8,6 +8,7 @@ import { checkIosHost, iosTunnelFailure, iosTunnelReady, legacyIosTool, type Ios
 export type IosDevice = { udid: string; name: string; osVersion: string | null; productType: string | null;
   connection?: { state: 'ready' | 'setup' | 'waiting' | 'unsupported'; detail: string } };
 export const iosDeviceRoute=(device:IosDevice)=>({
+  'iPhone12,1/18.1.1':'iphone11-ios18.1.1-native-v1',
   'iPhone12,1/18.5':'iphone11-ios18.5-native-v1',
   'iPhone13,2/16.6':'iphone12-ios16.6-legacy-v1',
 } as Record<string,string>)[`${device.productType}/${device.osVersion}`]??null;
@@ -58,7 +59,7 @@ async function probe(): Promise<IosDeviceInventory> {
       // A running host cannot connect an unsupported pair, regardless of trust.
       if (!supportedIosDevice(device)) {
         return { ...device, connection: { state: 'unsupported',
-          detail: `当前 ${device.productType} / iOS ${device.osVersion} 尚未适配，无法建立控制通道，手机不会执行操作。当前已适配 iPhone 11 / iOS 18.5、iPhone 12 / iOS 16.6。` } } as IosDevice;
+          detail: `当前 ${device.productType} / iOS ${device.osVersion} 尚未适配，无法建立控制通道，手机不会执行操作。当前已适配 iPhone 11 / iOS 18.1.1、18.5，以及 iPhone 12 / iOS 16.6。` } } as IosDevice;
       }
       const legacy = device.osVersion?.startsWith('16.');
       const ready = legacy ? existsSync(legacyIosTool()) : await iosTunnelReady(device.udid);

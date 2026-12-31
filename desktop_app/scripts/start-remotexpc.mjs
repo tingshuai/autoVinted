@@ -72,7 +72,7 @@ async function runDeviceWorker(udid) {
     if (devices.length !== 1) throw new Error('Assigned USB phone is not uniquely connected');
     const [version, info] = await Promise.all([getOSVersion(udid), getDeviceInfo(udid)]);
     if (stopping) return;
-    if (version !== '18.5' || info.ProductType !== 'iPhone12,1') {
+    if (!['18.1.1', '18.5'].includes(version) || info.ProductType !== 'iPhone12,1') {
       await send({ type: 'unsupported', udid });
       return;
     }

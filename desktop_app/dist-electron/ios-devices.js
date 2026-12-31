@@ -3,8 +3,9 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { nativeScripts, nativeUiPython } from './windows-clients.js';
 import { existsSync } from 'node:fs';
-import { checkIosHost, iosTunnelReady, legacyIosTool } from './ios-connection.js';
+import { checkIosHost, iosTunnelFailure, iosTunnelReady, legacyIosTool } from './ios-connection.js';
 export const iosDeviceRoute = (device) => ({
+    'iPhone12,1/18.1.1': 'iphone11-ios18.1.1-native-v1',
     'iPhone12,1/18.5': 'iphone11-ios18.5-native-v1',
     'iPhone13,2/16.6': 'iphone12-ios16.6-legacy-v1',
 }[`${device.productType}/${device.osVersion}`] ?? null);
@@ -40,16 +41,17 @@ async function probe() {
             // A running host cannot connect an unsupported pair, regardless of trust.
             if (!supportedIosDevice(device)) {
                 return { ...device, connection: { state: 'unsupported',
-                        detail: `当前 ${device.productType} / iOS ${device.osVersion} 尚未适配，无法建立控制通道，手机不会执行操作。当前已适配 iPhone 11 / iOS 18.5、iPhone 12 / iOS 16.6。` } };
+                        detail: `当前 ${device.productType} / iOS ${device.osVersion} 尚未适配，无法建立控制通道，手机不会执行操作。当前已适配 iPhone 11 / iOS 18.1.1、18.5，以及 iPhone 12 / iOS 16.6。` } };
             }
             const legacy = device.osVersion?.startsWith('16.');
             const ready = legacy ? existsSync(legacyIosTool()) : await iosTunnelReady(device.udid);
+            const failure = !legacy && !ready && host.tunnelTask === 'running' ? await iosTunnelFailure(device.udid) : undefined;
             const state = ready ? 'ready' : legacy || host.tunnelTask !== 'running' ? 'setup' : 'waiting';
-            const detail = ready ? '电脑连接通道已就绪' : legacy ? '缺少随包 USB 连接工具，请重新安装新版 AutoVinted。'
+            const detail = ready ? '电脑连接通道已就绪' : failure ?? (legacy ? '缺少随包 USB 连接工具，请重新安装新版 AutoVinted。'
                 : host.tunnelTask === 'running' ? '正在连接手机。请保持解锁，并在手机上确认信任此电脑。'
                     : host.tunnelTask === 'conflict' ? '手机连接服务冲突，当前手机通道未就绪。已停止自动重试，请检查原连接服务后重新启用。'
                         : host.tunnelTask === 'failed' ? '手机连接服务启动失败，已停止自动重试。请重新启用连接。'
-                            : '首次使用需要启用 iOS 连接，Windows 将请求管理员确认。';
+                            : '首次使用需要启用 iOS 连接，Windows 将请求管理员确认。');
             return { ...device, connection: { state, detail } };
         }));
         return { status: 'ok', devices: connected,

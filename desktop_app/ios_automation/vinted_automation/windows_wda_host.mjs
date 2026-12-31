@@ -22,7 +22,7 @@ if (matches.length !== 1 || (!options.includes('--explicit-device') && devices.l
 const version = await getOSVersion(udid);
 const maintenance = options.includes('--maintenance') && options.includes('--explicit-device');
 const legacyUsb = (maintenance ? version.startsWith('16.') : version === '16.6') && options.includes('--explicit-device');
-const supportsRemoteXPC = maintenance ? version.startsWith('18.') : version === '18.5';
+const supportsRemoteXPC = maintenance ? version.startsWith('18.') : ['18.1.1', '18.5'].includes(version);
 if (version !== expectedVersion || (!supportsRemoteXPC && !legacyUsb)) {
   throw new Error('The iOS version changed or does not match the verified baseline');
 }
