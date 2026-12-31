@@ -4,6 +4,8 @@
 
 ## 文档
 
+- [v0.1.20 与 MCP 第一版发布](release-0.1.20.md)：安装包、云端迁移、OAuth 与私有 ChatGPT 接入操作记录。
+
 - [ChatGPT MCP 第一版连接](mcp-connection.md)：私有 OAuth、官方 HTTPS 入口、数据库迁移和连接配置。
 - [远程任务控制契约](remote-control-contract.md)：云端批次、本机执行器、单次启动授权、暂停和断线恢复。
 - [第一版源码交付记录](mcp-v1-delivery.md)：实施范围、模块、客户端开关与未执行事项。

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "autovinted",
+  "version": "0.1.0",
+  "description": "Use the private AutoVinted service to query accounts and dispatch existing workflows to an authorized desktop executor.",
+  "author": { "name": "AutoVinted" },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "AutoVinted",
+        "shortDescription": "查询账号与调度本机任务",
+        "longDescription": "连接私有 AutoVinted 服务，查询账号、执行电脑、批次和真实业务结果；指定电脑执行现有比特或 iOS 完整流程，支持暂停、继续派发及取消尚未开始的任务。需要 AutoVinted 账号授权，且目标桌面客户端保持登录并启用远程执行。",
+        "developerName": "AutoVinted",
+        "category": "Business & Operations",
+        "capabilities": [],
+        "defaultPrompt": "查询当前 AutoVinted 执行电脑和账号状态。"
+      }
+    }
+  }
+}

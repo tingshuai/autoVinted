@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "autovinted": {
+      "type": "streamable-http",
+      "url": "https://43.139.54.101/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "provided",
+              "clientId": "autovinted-chatgpt",
+              "tokenEndpointAuthMethod": "none"
+            },
+            "baseScopes": ["autovinted:read"],
+            "defaultScopes": ["autovinted:read", "autovinted:control"]
+          }
+        }
+      }
+    }
+  }
+}
