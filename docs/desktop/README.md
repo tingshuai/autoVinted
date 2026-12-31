@@ -4,6 +4,10 @@
 
 ## 文档
 
+- [ChatGPT MCP 第一版连接](mcp-connection.md)：私有 OAuth、官方 HTTPS 入口、数据库迁移和连接配置。
+- [远程任务控制契约](remote-control-contract.md)：云端批次、本机执行器、单次启动授权、暂停和断线恢复。
+- [第一版源码交付记录](mcp-v1-delivery.md)：实施范围、模块、客户端开关与未执行事项。
+
 - [Session blocked 与明确未注册后的窗口清理](session-blocked.md)：注册拒绝证据、删窗解绑、备注语义、失败恢复与真实验收。
 
 - [比特浏览器分页与基准检查](bitbrowser-pagination.md)：完整读取窗口列表，在刷新 IP 前核实基准，以及回归和重启生效证据。

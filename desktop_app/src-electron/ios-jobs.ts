@@ -75,7 +75,7 @@ export async function claimIosEmailVerificationJob(db:Pool,country:string,accoun
 }
 
 export async function claimIosJob(db: Pool, country: string, udid: string,
-  ownerDeviceId: string, ownerInstanceId: string, accountId?: number): Promise<IosJob> {
+  ownerDeviceId: string, ownerInstanceId: string, accountId?: number, requestedTaskId?: string): Promise<IosJob> {
   if (country !== 'GB') throw new Error('当前真机流程仅验收英国站。');
   if (!/^(?:[a-f\d]{40}|[a-f\d]{8}-[a-f\d]{16})$/i.test(udid)) throw new Error('iOS 设备编号无效。');
   const client = await db.connect();
@@ -89,7 +89,8 @@ export async function claimIosJob(db: Pool, country: string, udid: string,
     const {rows:devices} = await client.query(`SELECT id FROM desktop_ios_jobs WHERE lower(udid)=lower($1)
       AND (status='running' OR network_state<>'released')`,[udid]);
     if (devices.length) throw new IosResourceUnavailable('该手机仍被任务或未完成的网络收尾占用。');
-    const id=randomUUID();
+    if(requestedTaskId&&!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(requestedTaskId))throw new Error('远程任务编号无效。');
+    const id=requestedTaskId??randomUUID();
     if(accountId!==undefined)await beginRegistrationTask(client,country,accountId,'ios',ownerDeviceId,id);
     if (!configured.some(isCompletePair)) throw new Error('请先保存完整的刷新链接和 SOCKS5 配置。');
     if (!pairs.length)throw new IosResourceUnavailable('请先勾选完整网络配置。');

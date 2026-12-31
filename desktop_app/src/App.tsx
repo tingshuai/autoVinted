@@ -16,6 +16,8 @@ import type { WdaRenewalState } from '../src-electron/wda-renewal';
 import { useIosDevices } from './IosDevices';
 import { VersionBar } from './VersionBar';
 import { NetworkConfigModal } from './NetworkConfigModal';
+import { RemoteExecution } from './RemoteExecution';
+import type { RemoteExecutionStatus } from '../src-electron/remote-control-types';
 import type { UpdateBridge } from '../src-electron/update-types';
 import { sortRemarkEntriesNewestFirst } from './remark-order';
 import { Activity, CalendarDays, ChevronDown, CircleCheck, CircleX, FileUp, Layers, Link, Mail, Monitor, RefreshCw, Settings } from 'lucide-react';
@@ -105,6 +107,8 @@ const shopStatusColors: Readonly<Record<string, string>> = {
 declare global {
   interface Window {
     desktop: UpdateBridge & SharedXinlanBridge & {
+      remoteExecutionStatus: () => Promise<RemoteExecutionStatus>;
+      setRemoteExecution: (enabled: boolean) => Promise<RemoteExecutionStatus>;
       getWindowsClients: () => Promise<Partial<Record<WindowsClient, string>>>;
       pickWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
       resetWindowsClient: (client: WindowsClient) => Promise<Partial<Record<WindowsClient, string>>>;
@@ -993,6 +997,7 @@ function CountryWorkspace({ country, countries, setCountry, importingMail, impor
       <div className="rail-spacer" />
       <SharedXinlan />
       <LocalClients />
+      <RemoteExecution />
       <VersionBar />
     </AppShell.Navbar>
     <AppShell.Main className="main-area">

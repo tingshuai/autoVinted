@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld('desktop', {
   pickWindowsClient: (client: WindowsClient) => ipcRenderer.invoke('windows-clients:pick', client),
   resetWindowsClient: (client: WindowsClient) => ipcRenderer.invoke('windows-clients:reset', client),
   onlineStatus: () => ipcRenderer.invoke('online:status'),
+  remoteExecutionStatus: () => ipcRenderer.invoke('remote-execution:status'),
+  setRemoteExecution: (enabled:boolean) => ipcRenderer.invoke('remote-execution:set-enabled',enabled),
   serviceStatus: () => ipcRenderer.invoke('services:status'),
   getIosDevices: () => ipcRenderer.invoke('ios-devices:list'),
   getWdaRenewal: () => ipcRenderer.invoke('wda-renewal:state'),

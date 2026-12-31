@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { MAX_BODY_BYTES, encodeValue, queryConfig } from './protocol.mjs';
 import { newToken, normalizeUsername, tokenHash, verifyPassword } from './security.mjs';
 import { createXinlanService, XinlanError } from './xinlan.mjs';
+import { createControlService, ControlError } from './control/service.mjs';
+import { createMcpGateway } from './mcp/gateway.mjs';
 
 const TOKEN_MS = 15 * 60 * 1000;
 const CONNECTION_IDLE_MS = 30 * 60 * 1000;
@@ -83,6 +85,8 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
   const loginRates = new Map();
   const queryRates = new Map();
   const xinlan = xinlanService ?? createXinlanService({authPool,businessPool});
+  const control = createControlService({authPool,businessPool});
+  const mcp = createMcpGateway({authPool,control});
   let refreshingXinlan = false;
   const xinlanRefresh = setInterval(() => {
     if (refreshingXinlan || !xinlan.configured) return;
@@ -138,6 +142,7 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       if (requireHttpsProxy && request.headers['x-forwarded-proto'] !== 'https') {
         throw new HttpError(403, 'HTTPS is required');
       }
+      if(await mcp.handle(request,response,url))return;
       if (request.method === 'POST' && route === '/api/v1/sessions') {
         const body = await readJson(request);
         rateLimit(loginRates, request.headers['x-real-ip'] ?? request.socket.remoteAddress ?? '', 8, 15 * 60 * 1000);
@@ -156,6 +161,16 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       }
 
       const user = await authenticate(request);
+      if(route.startsWith('/api/v1/control/')) {
+        rateLimit(queryRates,'control:'+user.user_id,300,60_000);
+        if(request.method!=='POST')throw new HttpError(405,'POST is required');
+        const payload=await readJson(request);
+        const executor=route.match(/^\/api\/v1\/control\/executor\/([a-z]+)$/);
+        if(executor) return send(response,200,await control.executor(user,executor[1],payload));
+        // Business tools are exposed through the OAuth-scoped MCP gateway.
+        // Desktop sessions can only use the execution protocol here.
+        throw new HttpError(404,'Not found');
+      }
       if (route.startsWith('/api/v1/xinlan/')) {
         rateLimit(queryRates, 'xinlan:'+user.user_id, 300, 60_000);
         const path=route.slice('/api/v1/xinlan'.length);
@@ -240,7 +255,7 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
       }
       throw new HttpError(404, 'Not found');
     } catch (error) {
-      const known = error instanceof HttpError || error instanceof XinlanError;
+      const known = error instanceof HttpError || error instanceof XinlanError || error instanceof ControlError;
       const status = known ? error.status : 503;
       send(response, status, { error: known ? error.message : 'Service unavailable',
         ...(known && error.code ? { code: error.code } : {}),
@@ -256,6 +271,7 @@ export function createOnlineService({ authPool, businessPool, requireHttpsProxy 
     async close() {
       clearInterval(cleanup);
       clearInterval(xinlanRefresh);
+      await mcp.close();
       for (const [id, entry] of connections) releaseConnection(id, entry);
       await new Promise(resolve => server.close(resolve));
       await Promise.all([authPool.end(), businessPool.end()]);
