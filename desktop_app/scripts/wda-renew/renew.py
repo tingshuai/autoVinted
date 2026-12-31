@@ -145,9 +145,8 @@ def build(team, config, previous):
         expiry = profile["ExpirationDate"].replace(tzinfo=UTC)
         if expiry <= now:
             raise ValueError("描述文件已过期，请在 Xcode 更新该团队的签名资料")
-        cert = str(work / "signer")
-        subprocess.run(["codesign", "-d", "--extract-certificates", cert, str(app)], check=True)
-        end = subprocess.check_output(["openssl", "x509", "-inform", "DER", "-in", cert + "0",
+        subprocess.run(["codesign", "-d", "--extract-certificates", str(app)], cwd=work, check=True)
+        end = subprocess.check_output(["openssl", "x509", "-inform", "DER", "-in", str(work / "codesign0"),
                                        "-enddate", "-noout"], text=True).strip().split("=", 1)[1]
         cert_expiry = datetime.strptime(end, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
         if cert_expiry < expiry:
