@@ -192,27 +192,32 @@ def run_phone(phone, output, cycle, only=None):
             require(client.providers_called() == ['ipinfo4'], 'Valid first result must stop provider selection')
             require(result['comparison']['comparison'] == 'unchanged' and
                     result['comparison']['continue'] is False, 'Unchanged must retain its terminal refresh decision')
-            if geography or missing:
+            if geography:
                 require('country_differs_from_assignment' in result['anomalies'], 'Geography anomaly was lost')
             if missing:
                 require(result['city'] is None and 'city_unknown' in result['anomalies'], 'Unknown city was fabricated')
+                require('country_comparison_unavailable' in result['anomalies'] and
+                        'country_differs_from_assignment' not in result['anomalies'], 'Unknown country was reported as different')
             return {'providers': client.providers_called(), 'result': result}
         case('first-valid-unchanged-stops-no-site-shopping', lambda clock: first_valid(clock))
         case('first-valid-geography-difference-stops-no-site-shopping', lambda clock: first_valid(clock, geography=True))
         case('unknown-geography-is-recorded-without-new-blocker', lambda clock: first_valid(clock, missing=True))
 
-        def amg_change(clock, cross=False):
-            address = '2606:4700:4700::1111' if cross else '1.1.1.1'
+        def amg_change(clock, cross=False, unchanged=False):
+            address = '2606:4700:4700::1111' if cross else '8.8.8.8' if unchanged else '1.1.1.1'
             client = FakePhone(phone, clock, {'ipinfo4': {'body': body('ipinfo4', address)}})
             result = egress.probe(run, client, assignment, 'after-amg', previous={'ip': '8.8.8.8'})
             require(result['ip'] == address and client.providers_called() == ['ipinfo4'],
                     'AMG observation introduced a new blocker or retried a valid observation')
-            require(result['comparison']['comparison'] == ('cross-family' if cross else 'changed'),
+            require(result['comparison']['comparison'] == ('cross-family' if cross else 'unchanged' if unchanged else 'changed'),
                     'AMG observation did not record its actual change')
+            require(result['comparison']['continue'] is True and
+                    result['comparison']['phase_policy'] == 'amg-observation-only', 'AMG comparison was recorded as blocking')
             return {'result': result, 'phase_policy': 'AMG changes are observations, not new blocking conditions',
                     'amg_executed': False}
         case('amg-ip-change-is-observation-only', amg_change)
         case('amg-family-change-is-observation-only', lambda clock: amg_change(clock, True))
+        case('amg-unchanged-is-observation-only', lambda clock: amg_change(clock, unchanged=True))
 
         def expect_failure(clock, plans=None, *, corrupt=None, assignment_override=None,
                            category=None, timeout=55):

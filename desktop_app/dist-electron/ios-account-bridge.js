@@ -1066,6 +1066,3 @@ export class IosAccountBridge {
         throw new Error('不支持的 iOS 桌面请求。');
     }
 }
-
-
-//# sourceURL=src-electron/ios-account-bridge.ts

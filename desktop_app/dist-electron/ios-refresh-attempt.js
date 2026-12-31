@@ -159,6 +159,3 @@ export async function executeRefreshAttempt(url, attempt) {
     attempt.elapsedMs = performance.now() - started;
     return attempt;
 }
-
-
-//# sourceURL=src-electron/ios-refresh-attempt.ts

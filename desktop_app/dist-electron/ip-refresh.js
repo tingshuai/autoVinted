@@ -274,6 +274,3 @@ export class IpRefresh {
         }
     }
 }
-
-
-//# sourceURL=src-electron/ip-refresh.ts

@@ -70,29 +70,40 @@ def normalize_result(provider, reply):
     address = ipaddress.ip_address(value.get('ip', '').strip())
     if not address.is_global:
         raise ValueError('non_public_ip')
-    location = value.get('location') if provider == 'ipapi' else value
+    # The anonymous ipapi tier is flat; keyed responses use location.*.
+    # Its flat country is a full name, not an ISO code. Preserve it verbatim.
+    location = value.get('location', value) if provider == 'ipapi' else value
     if not isinstance(location, dict):
         location = {}
     country = location.get('country_code' if provider in {'ipwhois', 'ipapi'} else 'country')
+    country_name = location.get('country') if provider in {'ipwhois', 'ipapi'} else None
+    if not isinstance(country_name, str) or not country_name.strip():
+        country_name = None
     city = location.get('city')
     anomalies = []
     if not isinstance(country, str) or not re.fullmatch('[A-Z]{2}', country):
         anomalies.append('country_missing_or_invalid'); country = None
     if not isinstance(city, str) or not city.strip():
         anomalies.append('city_unknown'); city = None
-    return {'ip': str(address), 'family': address.version, 'country': country, 'city': city,
+    return {'ip': str(address), 'family': address.version, 'country': country,
+            'country_name': country_name, 'city': city,
             'anomalies': anomalies}
 
 
-def compare_exits(before, after):
+def compare_exits(before, after, *, phase='after-refresh'):
     first, second = ipaddress.ip_address(before['ip']), ipaddress.ip_address(after['ip'])
     if first.version != second.version:
-        return {'comparison': 'cross-family', 'ip_changed_confirmed': False,
-                'continue': True, 'detail': '跨地址族，无法比较'}
-    changed = first != second
-    return {'comparison': 'changed' if changed else 'unchanged',
-            'ip_changed_confirmed': changed, 'continue': changed,
-            'detail': '同地址族，IP 已改变' if changed else '同地址族，IP 未改变'}
+        result = {'comparison': 'cross-family', 'ip_changed_confirmed': False,
+                  'continue': True, 'detail': '跨地址族，无法比较'}
+    else:
+        changed = first != second
+        result = {'comparison': 'changed' if changed else 'unchanged',
+                  'ip_changed_confirmed': changed, 'continue': changed,
+                  'detail': '同地址族，IP 已改变' if changed else '同地址族，IP 未改变'}
+    if phase == 'after-amg':
+        result.update({'continue': True, 'phase_policy': 'amg-observation-only',
+                       'detail': 'AMG 后' + result['detail'] + '；仅记录，不新增阻断'})
+    return result
 
 
 def probe(run, client, assignment, phase, *, previous=None, family_hint=None, timeout=55,
@@ -177,9 +188,11 @@ def probe(run, client, assignment, phase, *, previous=None, family_hint=None, ti
                     result.update(observed_at=reply['finishedAt'], source='phone-native-https', provider=provider,
                                   endpoint=ENDPOINTS[provider], nonce=nonce, context=context,
                                   native_version=VERSION, transport=reply['transport'])
-                    if result['country'] != assignment['country']:
+                    if result['country'] is None:
+                        result['anomalies'].append('country_comparison_unavailable')
+                    elif result['country'] != assignment['country']:
                         result['anomalies'].append('country_differs_from_assignment')
-                    comparison = compare_exits(previous, result) if previous else None
+                    comparison = compare_exits(previous, result, phase=phase) if previous else None
                     result['comparison'] = comparison
                     run.record_evidence(sid, {**result, 'pair_key': assignment['pairKey'], 'attempts': attempts})
                     # Stop after the first valid result, including unchanged IP or geography anomalies.

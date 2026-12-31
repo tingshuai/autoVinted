@@ -9,7 +9,6 @@ import {fileURLToPath} from 'node:url';
 import {onlineLoginStore} from '../dist-electron/online-login-store.js';
 import {RemotePool} from '../dist-electron/remote-db.js';
 import {claimIosJob,finishIosJob,releaseIosNetwork,setIosJobPhase} from '../dist-electron/ios-jobs.js';
-import {IosNetwork} from '../dist-electron/ios-network.js';
 const directory='D:/CodexData/CodexDownloads/ios-network-evidence';
 // The production refresh controller imports Electron's session API. Run this
 // harness in Electron as well, rather than accidentally testing it under Node.
@@ -22,6 +21,7 @@ if(!process.versions.electron){
 }
 const {app}=await import('electron');
 async function main(){
+const {IosNetwork}=await import('../dist-electron/ios-network.js');
 app.setPath('userData',directory+'/network-diagnostic-profile');
 await app.whenReady();
 const endpoint='https://43.139.54.101/api/v1';

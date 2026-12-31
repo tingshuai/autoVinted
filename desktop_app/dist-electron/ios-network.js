@@ -361,6 +361,3 @@ export class IosNetwork {
         ]).includes(run.status) || run.device_id !== createHash('sha256').update(this.job.udid.toLowerCase()).digest('hex').slice(0, 24) || !labels?.includes('cycle:' + (this.job.cleanupToken ?? this.job.id))) throw new Error('手机网络证据与本次设备或任务不匹配。');
     }
 }
-
-
-//# sourceURL=src-electron/ios-network.ts
