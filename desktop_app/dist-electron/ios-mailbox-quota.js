@@ -30,7 +30,7 @@ export async function saveIosMailboxQuota(db, job, error, operation) {
             && observed.sharedClientMatched === true && observed.changedControls === 0
             ? { source: observed.source, total: observed.total, remaining: 0, enabled: observed.enabled, pid: observed.pid,
                 observedAtUtc: observed.observedAtUtc, sharedClientMatched: true, changedControls: 0 } : undefined;
-        const evidence = { code: XINLAN_QUOTA_CODE, scope, message: reason(scope), operation, atUtc: new Date().toISOString(),
+        const evidence = { code: XINLAN_QUOTA_CODE, scope, message: error.message || reason(scope), operation, atUtc: new Date().toISOString(),
             registrationConfirmed: registered, emailPending: pending, handled: false,
             ...(observation ? { observation } : {}) };
         if (!live.evidence?.mailbox_quota) {

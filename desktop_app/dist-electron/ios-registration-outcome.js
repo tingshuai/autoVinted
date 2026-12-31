@@ -1,5 +1,27 @@
 import { createHash } from 'node:crypto';
 import { utcRetryRemark } from './registration-attempt.js';
+/** Failure details belong to the account even after registration is confirmed.
+ * Run inside the caller's account-locked registration-task transaction. */
+export async function saveIosFailureRemark(db, job, status, detail, phase, recorderRunId) {
+    if (job.accountId === undefined || !['failed', 'blocked', 'interrupted'].includes(status) || !detail.trim())
+        return false;
+    const marker = `iOS 任务 ${job.id} 失败原因`;
+    const entry = utcRetryRemark(`${marker}：${detail.trim()}；阶段 ${phase || job.phase}；` +
+        `${recorderRunId ? `Recorder ${recorderRunId}` : '缺少该阶段 Recorder 编号'}。`);
+    const result = await db.query(`UPDATE email_accounts a SET fields=jsonb_set(a.fields,'{registration_remark}',
+      jsonb_build_object('label','备注','value',concat_ws(E'\\n',
+        NULLIF(a.fields->'registration_remark'->>'value',''),$3::text)),true)
+    FROM desktop_ios_jobs j
+    WHERE a.country_code=$1 AND a.id=$2 AND a.registration_route='ios'
+      AND j.id=$4 AND j.country_code=a.country_code AND j.account_id=a.id
+      AND lower(j.udid)=lower($5) AND j.pair_key=$6 AND j.status=$7
+      AND (a.ios_device_udid IS NULL OR lower(a.ios_device_udid)=lower(j.udid))
+      AND (a.registration_task_id IS NULL OR a.registration_task_id=$8::uuid)
+      AND position($9::text in COALESCE(a.fields->'registration_remark'->>'value',''))=0
+    RETURNING a.id`, [job.country, job.accountId, entry, job.id, job.udid, job.pairKey, status,
+        job.kind === 'email-verification' ? job.originalJobId ?? null : job.id, marker]);
+    return Boolean(result.rowCount);
+}
 /** A failed native-email form is retryable only when the completed,
  * account-bound recording proves that this form was never submitted. */
 export async function provenIosFormPreSubmissionFailure(recorder, job, runId) {
