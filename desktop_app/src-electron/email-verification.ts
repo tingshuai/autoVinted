@@ -2,6 +2,7 @@ import type { Page, Request, Response } from 'playwright';
 import type { RegistrationResult, RegistrationStepRunner } from './registration.js';
 import { parseMailboxOAuth } from './adapters.js';
 import type { VerificationMailbox } from './shared-mailbox.js';
+import { assertMailReceiptValidity } from './shared-mailbox.js';
 import { createHmac } from 'node:crypto';
 import { acceptVintedPrivacy, withVintedPrivacy } from './privacy-consent.js';
 import { inspectAccountSession } from './login.js';
@@ -195,6 +196,7 @@ async function verifyEmail(
     }
     await acceptVintedPrivacy(page, step, 'registration');
   };
+  let codeReceipt: Parameters<typeof assertMailReceiptValidity>[0];
   const code = await step('从心蓝读取当前账号 Vinted 验证码', () => pollVintedCodeMail({
     timeoutMs: options.timeoutMs,
     maxRequests: options.maxMailRequests,
@@ -205,8 +207,10 @@ async function verifyEmail(
       tfakey: options.twoFactorAuth,
       proofemail: options.recoveryEmail,
       ...oauth,
-    }, { platformUrl: options.platformUrl, requestedAfter, checkPage: checkVerificationPage, onReceipt: async receipt => {
+    }, { platformUrl: options.platformUrl, requestedAfter, checkPage: checkVerificationPage,
+      onDiagnostic:async event=>{await step('记录共用心蓝取码阶段',async()=>{},event);},onReceipt: async receipt => {
       const {code: _code, ...evidence} = receipt;
+      codeReceipt = receipt;
       await step('核对验证码邮件邮箱、发件人、收件人和本次请求时间', async () => {}, evidence);
     } }),
   }));
@@ -236,7 +240,11 @@ async function verifyEmail(
     page.on('request', onRequest);
     page.on('response', onResponse);
     try {
-      await enterRegistrationText(input, code, () => acceptVintedPrivacy(page, step, 'registration'));
+      assertMailReceiptValidity(codeReceipt, Date.now(), 60000);
+      await enterRegistrationText(input, code, async () => {
+        assertMailReceiptValidity(codeReceipt);
+        return acceptVintedPrivacy(page, step, 'registration');
+      });
       if (await input.inputValue() !== code) throw new Error('邮箱验证码回读不一致');
       const submit = page.getByRole('button', { name: /^(Verify|Confirm|Verify email|Confirm email)$/i }).filter({ visible: true });
       await page.waitForTimeout(800);
@@ -256,6 +264,7 @@ async function verifyEmail(
         await acceptVintedPrivacy(page, step, 'registration');
         await throwIfSessionBlocked(page, step);
         if (!submitRequests.length && await submit.getAttribute('aria-busy') !== 'true') {
+          assertMailReceiptValidity(codeReceipt);
           await submit.click({ timeout: 5000, noWaitAfter: true });
           clicked = true;
         }

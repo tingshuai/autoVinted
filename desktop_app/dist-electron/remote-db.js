@@ -107,7 +107,7 @@ export class RemotePool {
         await this.query('SELECT 1 AS ready');
     }
     async controlRequest(action, body) {
-        if (!['register', 'heartbeat', 'claim', 'start', 'event', 'status', 'gate', 'recover'].includes(action)) {
+        if (!['register', 'heartbeat', 'claim', 'start', 'event', 'status', 'gate', 'recover', 'wdaclaim', 'wdafinish'].includes(action)) {
             throw new Error('远程执行接口无效');
         }
         await this.ensureSession();

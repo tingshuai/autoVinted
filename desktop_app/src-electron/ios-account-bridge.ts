@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { SharedXinlanMailbox } from './shared-mailbox.js';
+import { SharedXinlanMailbox, assertMailReceiptValidity } from './shared-mailbox.js';
 import type { SharedXinlanService } from './shared-xinlan-types.js';
 import { classifyRegistrationRetry } from './registration-retry.js';
 import { registrationTaskContext } from './registration-tasks.js';
@@ -194,6 +194,7 @@ export class IosAccountBridge {
       || !(inputEvidence.explicit_submit_clicks===1 || inputEvidence.explicit_submit_clicks===0&&inputEvidence.page_changed_without_manual_submit===true)
       || ![input.started_at,input.ended_at,phone.started_at,phone.ended_at].every(value=>Number.isFinite(Date.parse(value)))
       || Date.parse(input.ended_at)>Date.parse(phone.started_at) || received>Date.parse(input.started_at)+60000) throw new Error('缺少已通过的本次请求、取码、完整回读及单次验证码提交证据。');
+    if (mail.expiresAt) assertMailReceiptValidity(mail,Date.parse(input.ended_at));
     return {proof,sourceJobId:source.id,sourceRunId,requestStepId:request.id,mailStepId:acquired.id,inputStepId:input.id,
       requestedAfter:mail.requestedAfter,receivedAt:mail.receivedAt,reusedPriorEvidence:source.id!==this.job.id};
   }
@@ -515,6 +516,13 @@ export class IosAccountBridge {
       const code = await this.mailbox.codeFor(row.email, {}, {
         platformUrl: this.job.country === 'GB' ? 'https://www.vinted.co.uk/' : 'https://www.vinted.it/',
         requestedAfter: requested, checkPage: () => this.checkJob(),
+        onDiagnostic:async event=>{
+          await this.db.query(`UPDATE desktop_ios_jobs SET evidence=jsonb_set(evidence,'{mail_diagnostics}',
+            (SELECT COALESCE(jsonb_agg(value ORDER BY ord),'[]'::jsonb) FROM
+              (SELECT value,ord FROM jsonb_array_elements(COALESCE(evidence->'mail_diagnostics','[]'::jsonb) || $2::jsonb)
+                WITH ORDINALITY AS entries(value,ord) ORDER BY ord DESC LIMIT 100) recent))
+            WHERE id=$1 AND status='running'`,[this.job.id,JSON.stringify([event])]);
+        },
         onReceipt: async ({code: _code,...receipt}) => {
           verifiedReceipt=receipt;
           await this.db.query(`UPDATE desktop_ios_jobs SET evidence=evidence ||

@@ -113,16 +113,30 @@ def _notices(nodes):
             for label in _labels(node) if label.rstrip(".!。") in _ACCOUNT_NOTICES}
 
 
-def has_visible_ban_notice(root, route=None):
+def ban_notice_evidence(root):
+    """Shared semantic proof; never retain arbitrary text, field values or page XML."""
     nodes=_visible_nodes(root)
-    if "已封禁" in _notices(nodes):return True
-    if getattr(route,'id',None)!='iphone12-ios16.6-legacy-v1':return False
-    # This native app exposes its ban heading as Other on iOS 16.6, rather
-    # than StaticText. Require the exact heading and native ban actions.
-    headings=[n for n in nodes if n.tag=='XCUIElementTypeOther' and n.get('name')=='banned_account_title'
-              and n.get('label','').casefold()=='your account is blocked']
+    candidates=[n for n in nodes if n.get('name')=='banned_account_title']
+    def title_matches(node):return ' '.join(node.get('label','').split()).casefold().rstrip('.!。')=='your account is blocked'
+    headings=[n for n in candidates if n.tag in {'XCUIElementTypeOther','XCUIElementTypeStaticText'} and title_matches(n)]
     actions={n.get('name') for n in nodes if n.tag=='XCUIElementTypeButton' and n.get('enabled')!='false'}
-    return len(headings)==1 and {'banned_account_logout','banned_account_action_inbox'}.issubset(actions)
+    required={'banned_account_logout','banned_account_action_inbox'}
+    text_match="已封禁" in _notices(nodes)
+    native_match=len(candidates)==1 and len(headings)==1 and required.issubset(actions)
+    reason=('matched' if text_match or native_match else 'native_title_missing' if not candidates else
+            'native_title_ambiguous' if len(candidates)!=1 else 'native_title_or_type_mismatch' if not headings else 'native_actions_missing')
+    return {'account_ban_visible':text_match or native_match,
+            'ban_match_rule':'explicit_text' if text_match else 'native_title_and_actions' if native_match else 'not_matched',
+            'ban_match_reason':reason,'native_title_candidate_count':len(candidates),
+            'native_title_candidates':[{'node_type':n.tag,'known_title':title_matches(n)} for n in candidates[:8]],
+            'native_heading_count':len(headings),'native_heading_types':sorted({n.tag for n in headings}),
+            'native_actions_found':sorted(required & actions),
+            'observation_status':'observed'}
+
+
+def has_visible_ban_notice(root, route=None):
+    # Device transport remains route-specific; identical native evidence does not.
+    return ban_notice_evidence(root)['account_ban_visible']
 
 
 def _wallet_provider(nodes):

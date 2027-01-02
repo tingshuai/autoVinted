@@ -21,6 +21,9 @@ export class ExecutorClient {
     error;
     running = new Set();
     batches = [];
+    wdaSupported = false;
+    wdaPoll;
+    wdaReceipt;
     constructor(options) {
         this.options = options;
         this.file = path.join(options.directory, 'remote-executor.json');
@@ -96,8 +99,9 @@ export class ExecutorClient {
         if (this.registered)
             return;
         this.registerPending ??= (async () => {
-            await this.request('register', { name: this.options.name, version: this.options.version,
+            const registration = await this.request('register', { name: this.options.name, version: this.options.version,
                 enabled: this.journal.enabled && !this.options.paused(), capabilities: await this.options.snapshot() });
+            this.wdaSupported = registration.wdaMaintenance === true;
             this.registered = true;
             await this.recoverPreviousProcess();
         })().finally(() => { this.registerPending = undefined; });
@@ -237,6 +241,31 @@ export class ExecutorClient {
             this.stopped = true;
         });
     }
+    pollWda() {
+        if (this.wdaPoll || !this.wdaSupported)
+            return;
+        this.wdaPoll = (async () => {
+            if (!this.wdaReceipt) {
+                if (!this.journal.enabled || this.options.paused() || this.stopped)
+                    return;
+                const { job } = await this.request('wdaclaim');
+                if (!job)
+                    return;
+                let result = { code: 'executor_paused' };
+                if (this.journal.enabled && !this.options.paused() && !this.stopped) {
+                    result = await this.options.maintainWda(job).catch(() => ({ code: 'executor_error' }));
+                }
+                this.wdaReceipt = { requestId: job.requestId, result };
+            }
+            // A missing reply only repeats this receipt, never the phone operation.
+            await this.request('wdafinish', this.wdaReceipt);
+            this.wdaReceipt = undefined;
+        })().catch(error => {
+            if (['WDA_CLAIM_CHANGED', 'WDA_RECEIPT_CONFLICT', 'EXECUTOR_INSTANCE_CHANGED'].includes(error?.code ?? '')) {
+                this.wdaReceipt = undefined;
+            }
+        }).finally(() => { this.wdaPoll = undefined; });
+    }
     async tick() {
         if (this.ticking || this.stopped || !this.options.pool.authenticated)
             return;
@@ -249,10 +278,12 @@ export class ExecutorClient {
             await this.flush();
             const paused = this.options.paused();
             if (Date.now() - this.lastHeartbeat >= 15_000) {
-                await this.request('heartbeat', { name: this.options.name, version: this.options.version,
+                const heartbeat = await this.request('heartbeat', { name: this.options.name, version: this.options.version,
                     enabled: this.journal.enabled && !paused, capabilities: await this.options.snapshot() });
+                this.wdaSupported = heartbeat.wdaMaintenance === true;
                 this.lastHeartbeat = Date.now();
             }
+            this.pollWda();
             const status = await this.request('status');
             this.batches = status.batches ?? [];
             const claimed = new Set((status.items ?? []).map(item => item.itemId));
@@ -343,6 +374,7 @@ export class ExecutorClient {
         this.stopped = true;
         if (this.timer)
             clearInterval(this.timer);
+        await this.wdaPoll;
         if (this.registered && this.options.pool.authenticated) {
             await this.request('heartbeat', { name: this.options.name, version: this.options.version, enabled: false,
                 capabilities: await this.options.snapshot() }).catch(() => { });

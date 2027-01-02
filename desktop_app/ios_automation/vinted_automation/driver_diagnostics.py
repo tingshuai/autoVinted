@@ -34,6 +34,7 @@ def sanitized_driver_value(value):
 
 
 def driver_evidence(client, error=None):
+    from .diagnostics import log_path
     route = getattr(client, 'device_route', None)
     return sanitized_driver_value({
         'device_udid': getattr(client, 'udid', None),
@@ -41,6 +42,9 @@ def driver_evidence(client, error=None):
         'ios_version': getattr(client, 'platform_version', None),
         'device_route': getattr(route, 'id', None),
         'session_id': getattr(client, 'session_id', None),
+        'transport_uncertain':getattr(client,'transport_uncertain',False),
+        'source_unavailable':getattr(client,'source_unavailable',False),
+        'driver_log_path':log_path(),
         'driver_diagnostics': getattr(error, 'diagnostics', {}) if error else {},
         'app_store_startup': getattr(client, 'app_store_startup', None),
     })

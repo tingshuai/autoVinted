@@ -741,13 +741,17 @@ def _wait_for_post_email_phone_gate(run, client: WDAClient, *, action_id: str) -
                   target="Vinted post-email transition",
                   metadata={"action_id": action_id}) as step:
         deadline = time.monotonic() + 30
+        ban_evidence={'observation_status':'not_observed'}
         while time.monotonic() < deadline:
             source = client.source()
-            from .account_review import has_visible_ban_notice
-            if has_visible_ban_notice(ET.fromstring(source),getattr(client,'device_route',None)):
+            from .account_review import ban_notice_evidence
+            from ..diagnostics import emit
+            ban_evidence=ban_notice_evidence(ET.fromstring(source))
+            emit('post_email_classification',**ban_evidence)
+            if ban_evidence['account_ban_visible']:
                 with run.step('Record explicit Vinted account ban during verification',
                               target='current account post-email page') as notice_step:
-                    run.record_evidence(notice_step, {'account_ban_visible':True,
+                    run.record_evidence(notice_step, {**ban_evidence,
                         'post_email_transition':True,'notice':'Your account is blocked'})
                 binding=active_account.get()
                 if binding is not None and hasattr(binding,'request'):
@@ -762,6 +766,8 @@ def _wait_for_post_email_phone_gate(run, client: WDAClient, *, action_id: str) -
             if _dismiss_pending_vinted_notifications(run,client,action_id=action_id):
                 continue
             time.sleep(.75)
+        run.record_evidence(step,{'post_email_wait_seconds':30,'last_ban_observation':ban_evidence,
+                                 'phone_gate_visible':False})
         raise HumanRequired("Vinted did not expose the phone page after email verification",
                             page="Vinted post-email transition",
                             options=["review_current_registration_page"])

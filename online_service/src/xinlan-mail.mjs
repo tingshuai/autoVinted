@@ -1,6 +1,20 @@
 export const MAIL_FIELDS = '$EMAIL$||$FROMEMAIL$||$TO$||$RECEIVED$||$TITLE$||$BODYTEXT$';
 const addresses = text => [...new Set(text.toLowerCase().match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? [])];
 
+export function codeMailValidity(body, requestedAt, now = Date.now()) {
+  const durations = [...new Set([
+    ...body.matchAll(/(?:This one-time use code will expire|The code expires) in\s+(\d+)\s+minutes\b/gi),
+  ].map(match => Number(match[1])))];
+  const fail = (message, code) => { throw Object.assign(new Error(message), { code }); };
+  if (durations.length !== 1 || !Number.isSafeInteger(durations[0]) || durations[0] < 1 || durations[0] > 60
+      || !Number.isFinite(requestedAt)) fail('验证码邮件缺少唯一明确有效期', 'XINLAN_CODE_VALIDITY_UNKNOWN');
+  // The request predates issuance. Using it avoids extending validity by delivery delay.
+  const expiresAt = requestedAt + durations[0] * 60000;
+  if (now >= expiresAt) fail('本轮邮箱验证码已超过邮件明确有效期', 'XINLAN_CODE_EXPIRED');
+  return { expiresAt: new Date(expiresAt).toISOString(), validForSeconds: durations[0] * 60,
+    validitySource: 'mail-body', expiryBasis: 'request-time-conservative' };
+}
+
 export function validateTimezone(zone) {
   if (typeof zone !== 'string' || zone.length > 80) throw new Error('心蓝客户端时区无效');
   try { new Intl.DateTimeFormat('en-GB', { timeZone: zone }).format(); }
@@ -53,7 +67,7 @@ export function parseCodeMail(response, email, sender, since, zone, now = Date.n
     if (!codes.length && /confirm your email/i.test(title + ' ' + body)) throw new Error('收到的是确认邮箱链接邮件，不是数字验证码');
     throw new Error('未找到唯一的六位 Vinted 验证码');
   }
-  return { code: codes[0], email, sender, recipient: email, receivedAt: new Date(time).toISOString(),
+  return { code: codes[0], email, sender, recipient: email, ...codeMailValidity(body, since, now), receivedAt: new Date(time).toISOString(),
     requestedAfter: new Date(since).toISOString(), ...(response.data?.id ? { messageId: String(response.data.id) } : {}) };
 }
 

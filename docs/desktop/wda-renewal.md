@@ -32,3 +32,14 @@ Windows 从本机 usbmux 枚举手机，按 UDID 匹配团队，读取暂存 IPA
 MS-mini 的首批离线签名包目录为 `D:\CodexData\CodexDownloads\wda-first-stage-windows\distribution`，已在源码客户端预设。Windows 收到的 IPA 共 6,203,023 字节，SHA-256 为 `382961e8da62974ecfab1e3690ee95b53558d350ef7ad33092406e10541d8a4f`。离线包核实结果在同级目录的 `package-evidence.json`。设置 Mac 自动同步后使用上述独立缓存目录；仍使用离线分发时需手动复制新包和清单。
 
 签名源码位于 [wda-renew](../../desktop_app/scripts/wda-renew/renew.py)。Windows 安装入口位于 [update_wda.py](../../desktop_app/ios_automation/update_wda.py)。
+
+## 通过 vt 查询、安装和恢复收尾
+
+此功能需要服务端迁移 `019_remote_wda.sql` 和支持该功能的桌面客户端。Mac 仍使用现有签发脚本和只读共享。
+
+- `get_wda_status` 按执行电脑查手机，分开显示上次 USB 核实的签名和可安装的包。电脑离线时，显示的是上次上报的数据。
+- `install_wda` 指定执行电脑和手机完整 UDID。桌面端先同步包，再走现有匹配与 USB 核实流程。遇到像 197 一样占着手机的旧任务，传入该原任务在 vt 批次中的 `itemId`。先取得原任务的独占清理权限，再安装，并只核实原手机的代理断开。工作中的手机和仍在保留期的原网络会被跳过。
+- `recover_ios_cleanup` 只恢复指定手机的原清理，适合已经修好 WDA 的情况。只有记录了代理确实断开的证据才释放资源。不会重跑账号。
+- `get_wda_maintenance` 按原请求编号查询实际结果。传输中断时沿用原编号。结果待核实的请求保留原记录，不自动重新安装或发送新的维护请求。
+
+如果手机明确报告 WDA 描述文件缺失，只有签名团队匹配且包覆盖该手机时才允许替换。普通的 USB、权限或启动错误不足以触发替换。

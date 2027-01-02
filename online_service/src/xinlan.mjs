@@ -39,21 +39,31 @@ export function createXinlanVault(keyText) {
 }
 
 // Only documented vendor destinations are accepted. Never return vendor messages or request URLs.
-export async function callXinlan(region, authorization, action, parameters = {}) {
+export async function callXinlan(region, authorization, action, parameters = {}, context = {}) {
   const base = XINLAN_REGIONS[region];
   if (!base) throw bad('心蓝区域无效');
   const query = new URLSearchParams({ uid:authorization.uid,sign:authorization.sign,t:String(Date.now()),...parameters });
+  const started=Date.now();let phase='connect',httpStatus=null;
   try {
     // Receiving and searching can include a real mailbox login/sync. Preserve
     // the verified desktop's 45-second request budget rather than shortening it.
     const timeoutMs=['checkMail','mailReceive','mailFind'].includes(action) ? 45000 : 15000;
     const response = await fetch(`${base}/${action}?${query}`, { method:'GET',
       headers:{'User-Agent':'AutoVinted-Server-BHMailer'},signal:AbortSignal.timeout(timeoutMs),redirect:'error' });
-    if (!response.ok) throw new Error();
+    httpStatus=response.status;phase='http_response';
+    if (!response.ok) throw new Error('Upstream HTTP response was unsuccessful');
+    phase='decode_response';
     const result = await response.json();
-    if (!result || !Number.isSafeInteger(result.code)) throw new Error();
+    if (!result || !Number.isSafeInteger(result.code)) throw new Error('Invalid vendor response envelope');
+    console.info(JSON.stringify({event:'xinlan.http_completed',taskId:context.taskId,requestId:context.requestId,
+      action,region,httpStatus,elapsedMs:Date.now()-started}));
     return result;
-  } catch { throw new XinlanError(503,'心蓝官方接口连接失败或超时','XINLAN_TRANSPORT'); }
+  } catch(error) {
+    const diagnostic={phase,httpStatus,elapsedMs:Date.now()-started,errorType:error.name,
+      causeCode:/^[A-Z0-9_]+$/.test(error.cause?.code??'')?error.cause.code:undefined,
+      errorStack:cleanVendorMessage(String(error.stack??error),authorization,parameters)};
+    throw Object.assign(new XinlanError(503,'心蓝官方接口连接失败或超时','XINLAN_TRANSPORT'),{diagnostics:diagnostic});
+  }
 }
 
 async function inventory(api, region, authorization) {
@@ -118,10 +128,22 @@ const numberOrNull = x => Number.isSafeInteger(x) && x >= 0 ? x : null;
 export function createXinlanService({ authPool,businessPool,encryptionKey = process.env.ONLINE_XINLAN_ENCRYPTION_KEY,
   store = new XinlanPgStore(authPool),api: requestVendor = callXinlan,now = Date.now }) {
   async function api(region, authorization, action, parameters = {}, taskId) {
-    const response = await requestVendor(region,authorization,action,parameters);
+    const requestId=randomUUID(),started=now();
+    console.info(JSON.stringify({event:'xinlan.vendor_started',at:new Date(started).toISOString(),taskId,requestId,action,region}));
+    let response;
+    try { response=await requestVendor(region,authorization,action,parameters,{taskId,requestId}); }
+    catch(error) {
+      console.warn(JSON.stringify({event:'xinlan.vendor_failed',at:new Date(now()).toISOString(),taskId,requestId,action,
+        elapsedMs:now()-started,outcome:'unknown',errorCode:error instanceof XinlanError?error.code:'UNEXPECTED_ERROR',
+        diagnostic:error instanceof XinlanError?error.diagnostics:undefined}));
+      throw error;
+    }
+    console.info(JSON.stringify({event:'xinlan.vendor_completed',at:new Date(now()).toISOString(),taskId,requestId,action,
+      elapsedMs:now()-started,code:response.code}));
     // For pending responses msg is an operation ID. Successful mail payloads contain private content.
     if (response.code === 5 || (response.code === 0 && !classifyXinlanQuota(response))) return response;
-    console.warn(JSON.stringify({event:'xinlan.vendor_response',action,taskId,code:response.code,msg:response.msg}));
+    console.warn(JSON.stringify({event:'xinlan.vendor_response',action,taskId,requestId,code:response.code,
+      msg:cleanVendorMessage(response.msg,authorization,parameters)}));
     return {...response,diagnosticMessage:cleanVendorMessage(response.msg,authorization,parameters)};
   }
   const vault = encryptionKey ? createXinlanVault(encryptionKey) : null;
@@ -137,6 +159,12 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
   }
   const stamp = () => new Date(now()).toISOString();
   const stateOf = task => vault.open(task.state_secret);
+  const trace=(task,state,phase,fields={})=>{
+    const entry={at:stamp(),phase,...fields};
+    state.diagnostics=[...(state.diagnostics??[]),entry].slice(-200);
+    console.info(JSON.stringify({event:'xinlan.mail_stage',taskId:task.id,accountId:task.account_id,
+      country:task.country_code,profileId:task.profile_id,...entry}));
+  };
   const saveTask = (repository,task,state) => repository.putTask({...task,state_secret:vault.seal(state)});
 
   async function detect(repository,p) {
@@ -345,12 +373,15 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
         // Finish an existing checkMail/getResult before starting the one fallback sync.
         if (body.sync && !state.syncStage && !state.checkId) {
           state.syncStage='receiving';state.syncStartedAt=stamp();state.nextReadAt=0;
+          trace(task,state,'fallback_sync_started');
         }
-        if (now() < state.nextReadAt) return {status:'pending',retryAfterMs:state.nextReadAt-now()};
+        if (now() < state.nextReadAt) return {status:'pending',retryAfterMs:state.nextReadAt-now(),
+          diagnostic:{phase:'backoff',attempts:state.attempts,nextReadAt:state.nextReadAt,taskId:task.id}};
         state.requestedAfter=since;
         const sender='no-reply@'+(task.country_code === 'GB' ? 'vinted.co.uk' : 'vinted.it');
         let response;
         try { if (state.checkId) {
+          trace(task,state,'observe_original_async_operation',{attempt:state.attempts});
           response=await api(state.region,state.authorization,'getResult',{id:state.checkId},task.id);
         } else {
           const countsRead=!state.syncStage;
@@ -361,11 +392,17 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           // A lost process after dispatch must not silently send a second checkMail.
           await saveTask(repository,task,state);
           const action=state.syncStage === 'receiving' ? 'mailReceive' : state.syncStage === 'searching' ? 'mailFind' : 'checkMail';
+          trace(task,state,'vendor_dispatch',{action,attempt:state.attempts,requestedAfter:new Date(since).toISOString()});
+          await saveTask(repository,task,state);
           response=await api(state.region,state.authorization,action,action === 'mailReceive' ? {email:state.email} : {
             email:state.email,from:sender,sent:String(since),fields:MAIL_FIELDS,exmode:'1',
             ...(loginActivity?{title:'Verify your recent login'}:{})},task.id);
           state.inflight=false;
         } } catch (error) {
+          trace(task,state,'vendor_request_failed',{attempt:state.attempts,inflight:state.inflight,
+            reasonCode:error instanceof XinlanError?error.code:'UNEXPECTED_ERROR',outcome:'unknown',
+            transport:error instanceof XinlanError?error.diagnostics:undefined});
+          await saveTask(repository,task,state);
           if (error instanceof XinlanError) await repository.updateHealth(task.profile_id,state.profileRevision,healthOf(error),stamp(),error.message);
           throw error;
         }
@@ -373,6 +410,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           if (!state.checkId && (typeof response.msg !== 'string' || !response.msg || response.msg.length > 256)) throw new XinlanError(503,'心蓝异步任务编号缺失');
           state.checkId=state.checkId ?? response.msg;
           state.nextReadAt=now()+3000;
+          trace(task,state,'async_operation_pending',{attempt:state.attempts,nextReadAt:state.nextReadAt});
           await saveTask(repository,task,state);
           return {status:'pending',retryAfterMs:3000};
         }
@@ -401,12 +439,19 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           try {
             state.receipt=(loginActivity?parseLoginCodeMail:parseCodeMail)(response,state.email,sender,since,state.clientTimezone,now());
             task.status='received';
+            trace(task,state,'receipt_accepted',{attempt:state.attempts,receivedAt:state.receipt.receivedAt,
+              requestedAfter:state.receipt.requestedAfter,expiresAt:state.receipt.expiresAt,
+              validForSeconds:state.receipt.validForSeconds,validitySource:state.receipt.validitySource,
+              messageAgeMs:now()-Date.parse(state.receipt.receivedAt)});
             await saveTask(repository,task,state);
             return {status:'received',receipt:state.receipt};
           } catch (error) {
             state.failureReason=error.message;
-            if (loginActivity && error.message==='登录验证码已过期') {
-              task.status='failed';state.failureCode='XINLAN_CODE_EXPIRED';await saveTask(repository,task,state);
+            trace(task,state,'receipt_rejected',{attempt:state.attempts,
+              reasonCode:error.code??(loginActivity&&error.message==='登录验证码已过期'?'XINLAN_CODE_EXPIRED':'MAIL_RECEIPT_INVALID')});
+            if (error.code==='XINLAN_CODE_EXPIRED' || error.code==='XINLAN_CODE_VALIDITY_UNKNOWN'
+                || loginActivity && error.message==='登录验证码已过期') {
+              task.status='failed';state.failureCode=error.code??'XINLAN_CODE_EXPIRED';await saveTask(repository,task,state);
               throw new XinlanError(409,error.message,state.failureCode);
             }
           }
@@ -424,6 +469,7 @@ export function createXinlanService({ authPool,businessPool,encryptionKey = proc
           return {status:'empty',reason:state.failureReason};
         }
         state.nextReadAt=now()+Math.min(20000*2**(state.attempts-1),loginActivity?60000:120000);
+        trace(task,state,'retry_scheduled',{attempt:state.attempts,code:response.code,nextReadAt:state.nextReadAt});
         await saveTask(repository,task,state);
         return {status:'pending',retryAfterMs:state.nextReadAt-now(),reason:state.failureReason};
       });

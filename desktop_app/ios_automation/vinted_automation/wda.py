@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import threading
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from db.client import sanitize_diagnostic
@@ -45,9 +46,13 @@ class WDAClient:
         self.last_error = None
         self.udid = None
         self.app_store_startup = None
+        self.transport_uncertain = False
+        self.source_unavailable = False
 
     def request(self, method: str, path: str, payload: dict | None = None, *, timeout: float | None = None):
         with self._command_lock:
+            if timeout is None and self.appium_mode and self.device_route and self.device_route.wda_response_timeout_ms:
+                timeout=self.device_route.source_timeout_seconds
             if self.appium_mode:
                 method, path, payload = self._translate_appium_request(method, path, payload)
             return self._request_at(self.base_url, method, path, payload, timeout=timeout)
@@ -59,13 +64,20 @@ class WDAClient:
                                     method, path, payload, timeout=timeout)
 
     def _request_at(self, endpoint, method, path, payload, *, timeout=None):
+        from .diagnostics import emit
+        if self.transport_uncertain:
+            emit('driver_command_suppressed',method=method,path=path,reason_code='previous_request_unresolved')
+            raise WDAError('Previous driver request outcome is unresolved; no additional command was sent',
+                           diagnostics={'reason_code':'previous_request_unresolved','previous_request':self.last_error})
         body = None if payload is None else json.dumps(payload).encode()
         req = Request(endpoint + path, data=body,
                       headers={"Content-Type": "application/json"}, method=method)
         started = time.monotonic()
         diagnostics = {'method': method, 'path': path, 'session_id': self.session_id,
+                       'request_id':str(uuid.uuid4()),'endpoint_kind':'appium' if endpoint==self.base_url and self.appium_mode else 'device_wda',
                        'driver': 'Appium XCUITest' if endpoint == self.base_url and self.appium_mode else 'WDA direct',
                        'timeout_seconds': self.timeout if timeout is None else timeout}
+        emit('driver_request_started',**diagnostics)
         try:
             with urlopen(req, timeout=self.timeout if timeout is None else timeout) as response:
                 diagnostics['http_status'] = response.status
@@ -89,6 +101,10 @@ class WDAClient:
             error = WDAError(f"WDA {method} {path}: {diagnostics.get('protocol_error') or type(exc).__name__}: "
                              f"{diagnostics.get('protocol_message') or diagnostics['reason']}", diagnostics=diagnostics)
             self.last_error = diagnostics
+            if self.appium_mode and self.device_route and self.device_route.reuse_app_session and not isinstance(exc,HTTPError):
+                self.transport_uncertain=True
+            diagnostics['outcome']='response_error' if isinstance(exc,HTTPError) else 'unknown'
+            emit('driver_request_failed',**diagnostics)
             raise error from exc
         value = result.get("value") if isinstance(result, dict) else None
         if isinstance(value, dict) and value.get("error"):
@@ -97,8 +113,10 @@ class WDAClient:
                 if key in value:
                     diagnostics['protocol_'+key] = sanitize_diagnostic(value[key], limit=131072)
             self.last_error = diagnostics
+            emit('driver_request_failed',outcome='explicit_protocol_error',**diagnostics)
             raise WDAError(f"WDA command failed: {value.get('error')}: {diagnostics.get('protocol_message', '')}",
                            diagnostics=diagnostics)
+        emit('driver_request_completed',elapsed_ms=round((time.monotonic()-started)*1000),outcome='response_received',**diagnostics)
         return result
 
     def keepalive(self):
@@ -132,6 +150,8 @@ class WDAClient:
                 appium_caps["appium:udid"] = caps["udid"]
             if self.platform_version:
                 appium_caps["appium:platformVersion"] = self.platform_version
+            if self.device_route and self.device_route.wda_response_timeout_ms:
+                appium_caps['appium:wdaConnectionTimeout']=self.device_route.wda_response_timeout_ms
             appium_caps["appium:shouldTerminateApp"] = caps.get("shouldTerminateApp", True)
             appium_caps["appium:forceAppLaunch"] = caps.get("forceAppLaunch", True)
             return method, "/session", {"capabilities": {"alwaysMatch": appium_caps}}
@@ -291,7 +311,7 @@ class WDAClient:
         }
         if udid:
             caps["udid"] = udid
-        timeout = None
+        timeout = self.device_route.session_timeout_seconds if self.device_route else None
         if self.appium_mode and bundle_id == "com.apple.AppStore" and self.device_route:
             attach_timeout = self.device_route.app_store_attach_timeout_seconds
             if attach_timeout is not None:
@@ -319,7 +339,14 @@ class WDAClient:
         return f"/session/{self.session_id}{suffix}"
 
     def source(self) -> str:
-        return self.request("GET", self._session_path("/source")).get("value", "")
+        timeout=self.device_route.source_timeout_seconds if self.device_route else None
+        try:
+            value=self.request("GET", self._session_path("/source"),timeout=timeout).get("value", "")
+            self.source_unavailable=False
+            return value
+        except WDAError:
+            self.source_unavailable=True
+            raise
 
     def find(self, using: str, value: str, *, timeout: float = 10):
         deadline = time.monotonic() + timeout
@@ -333,6 +360,7 @@ class WDAClient:
                 if element_id:
                     return element_id
             except WDAError as exc:
+                if self.transport_uncertain:raise
                 last_error = exc
             time.sleep(0.4)
         raise WDAError(f"Could not find UI element ({using})") from last_error
@@ -426,6 +454,10 @@ class WDAClient:
 
     def quit(self):
         self._wait_cancelled.set()
+        if self.transport_uncertain:
+            from .diagnostics import emit
+            emit('driver_session_close_deferred',reason_code='previous_request_unresolved',session_id=self.session_id)
+            return
         if self.session_id:
             try:
                 self.request("DELETE", self._session_path())

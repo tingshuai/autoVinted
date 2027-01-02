@@ -24,7 +24,7 @@ import { sendRendererEvent, sendWorkerReply } from './runtime-safety.js';
 import { registrationFieldPatch } from './registration-result.js';
 import { fieldValue, migrateRegistrationFacts, registrationEligibility } from './registration-eligibility.js';
 import { beginRegistrationTask, finishRegistrationTask, registrationTaskContext, registrationStartReason, cleanRetiredWindows, recoverRegistrationTasks } from './registration-tasks.js';
-import { initializeBanReviews, scheduleBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
+import { initializeBanReviews, scheduleBanReviews, scheduleIosBanReviews, claimBanReview, savePublicReview, finishBanReview } from './ban-review.js';
 import { initializeAutoAppeals, scheduleAutoAppeal, recoverAutoAppeals, claimAutoAppeal, finishAutoAppeal } from './auto-appeal.js';
 import { bindRegistrationNetwork, getNetworkPairs, initializeNetworkConfig, isCompletePair, isEnabledPair, networkPairKey, networkResourceKeys, NoNetworkPair, reserveNetworkPair, saveNetworkPairs, setNetworkPairEnabled, LEGACY_DEVICE_ID } from './network-config.js';
 import { deviceIdForUserData } from './device-identity.js';
@@ -398,6 +398,15 @@ async function executorCapabilities() {
     await ensureDatabase();
     const { rows: countries } = await database.query('SELECT code FROM countries ORDER BY code');
     const inventory = await getIosDevices();
+    let wda;
+    try {
+        wda = wdaRenewal.remoteStatus(inventory.devices);
+    }
+    catch {
+        wda = { version: 1, syncFailed: true, phones: inventory.devices.map(device => ({
+                udid: device.udid, connected: true, ready: device.connection?.state === 'ready',
+            })) };
+    }
     const networkCounts = {};
     for (const { code } of countries) {
         const availability = await networkAvailability(code);
@@ -411,7 +420,7 @@ async function executorCapabilities() {
         services: { worker: worker?.connected ? 'ready' : 'unavailable',
             bitbrowser: await requireBitBrowserLogin(openingApi).then(() => 'ready', () => 'unavailable'),
             recorder: await recorder.status().then(() => 'ready', () => 'unavailable'), online: 'ready' },
-        networkCounts,
+        networkCounts, wda,
     };
 }
 async function prepareRemoteItem(item) {
@@ -893,6 +902,18 @@ async function dispatch(country, stage, payload, autoAppealId, reserved) {
         throw error;
     }
 }
+let iosReviewSchedule;
+let nextIosReviewSchedule = 0;
+async function refreshIosReviewSchedule() {
+    if (iosReviewSchedule)
+        return iosReviewSchedule;
+    if (Date.now() < nextIosReviewSchedule)
+        return;
+    iosReviewSchedule = scheduleIosBanReviews(database)
+        .then(() => { nextIosReviewSchedule = Date.now() + 60000; })
+        .finally(() => { iosReviewSchedule = undefined; });
+    return iosReviewSchedule;
+}
 async function runDueBanReview() {
     if (shuttingDown)
         return;
@@ -900,6 +921,7 @@ async function runDueBanReview() {
         await ensureDatabase();
         if (updateDrain.paused)
             return;
+        await refreshIosReviewSchedule();
         const job = await claimBanReview(database);
         if (!job)
             return;
@@ -939,7 +961,7 @@ async function runDueBanReview() {
                             if (typeof result?.found !== 'boolean' || !result.username || !result.screenshot)
                                 throw new Error('公开会员复查结果不完整');
                             const status = await savePublicReview(client, job, result.found, result.username, `页面 ${result.url}；截图 ${result.screenshot}`);
-                            if (status === '已封禁')
+                            if (status === '已封禁' && job.route !== 'ios')
                                 await scheduleAutoAppeal(client, job.country_code, job.account_id, job.window_id, 'scheduled-ban-review');
                             await client.query('COMMIT');
                             return status;
@@ -964,7 +986,20 @@ async function runDueBanReview() {
         catch (error) {
             failure = error instanceof Error ? error.message : '定时复查失败';
         }
-        await finishBanReview(database, job, failure);
+        const client = await database.connect();
+        try {
+            await client.query('BEGIN');
+            await registrationTaskContext(client, job.country_code, job.account_id);
+            await finishBanReview(client, job, failure);
+            await client.query('COMMIT');
+        }
+        catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        }
+        finally {
+            client.release();
+        }
     }
 }
 function tickBanReviews() {
@@ -1351,6 +1386,7 @@ app.whenReady().then(async () => {
         remoteExecutor = new ExecutorClient({ pool: remoteDatabase, directory: app.getPath('userData'), deviceId,
             name: hostname(), version: app.getVersion(), paused: () => shuttingDown || updateDrain.paused,
             snapshot: executorCapabilities, prepare: prepareRemoteItem, execute: executeRemoteItem,
+            maintainWda: runRemoteWdaMaintenance,
             taskExists: async (item) => Boolean((await database.query('SELECT 1 FROM desktop_registration_tasks WHERE id=$1', [item.taskId])).rowCount) });
         remoteExecutor.start();
     }
@@ -1556,7 +1592,7 @@ async function reconcileIosNetworkLeases() {
             retryCleanupJobs.delete(row.id);
             const reconnect = reconnected.has(row.udid.toLowerCase());
             // Reserve locally before the next await; device work never holds the scan open.
-            const completion = recoverIosNetworkLease(row, reconnect, attempt)
+            const completion = recoverIosNetworkLease(row, reconnect, attempt).then(() => { })
                 .catch(error => console.error('iOS 设备网络收尾恢复失败', error))
                 .finally(() => { if (iosCleanupCompletions.get(key) === completion)
                 iosCleanupCompletions.delete(key); });
@@ -1567,16 +1603,16 @@ async function reconcileIosNetworkLeases() {
         reconcilingIos = false;
     }
 }
-async function recoverIosNetworkLease(row, reconnect, attempt) {
+async function recoverIosNetworkLease(row, reconnect, attempt, beforeDisconnect) {
     if (shuttingDown || updateDrain.paused || iosTaskOne.isDeviceBusy(row.udid))
-        return;
+        return 'unavailable';
     const pair = row.network_snapshot ?? (await getNetworkPairs(database, row.country_code))
         .find(candidate => isCompletePair(candidate) && networkPairKey(candidate) === row.pair_key);
     if (!pair || shuttingDown || updateDrain.paused)
-        return;
+        return 'unavailable';
     const claim = await claimCleanup(database, row.id, row.udid, deviceId, iosInstanceId, reconnect || attempt !== undefined, reconnect ? undefined : attempt);
     if (!claim)
-        return;
+        return 'unavailable';
     const scoped = cleanupDatabase(database, claim);
     const job = { id: row.id, country: row.country_code, accountId: row.account_id ?? undefined, udid: row.udid,
         pair, pairKey: row.pair_key, phase: 'network-cleanup', cleanupToken: claim.token };
@@ -1591,6 +1627,14 @@ async function recoverIosNetworkLease(row, reconnect, attempt) {
     }, 15000);
     const stopHeartbeat = async () => { clearInterval(heartbeat); await renewal; };
     try {
+        if (beforeDisconnect && !await beforeDisconnect(() => renewCleanup(scoped))) {
+            await stopHeartbeat();
+            if (!lost)
+                await finishCleanup(scoped, job.id, false, 'WDA 未确认可用，保留原手机和网络占用。');
+            return 'pending';
+        }
+        if (lost)
+            throw new Error('清理权限已失效');
         await iosTaskOne.cleanupNetwork(job.udid, claim.token, (method, payload) => network.request(method, payload), event => {
             if (event.type === 'started' && event.runId) {
                 const saved = setIosJobPhase(scoped, job, 'network-cleanup', event.runId);
@@ -1606,6 +1650,7 @@ async function recoverIosNetworkLease(row, reconnect, attempt) {
         const { rows: [saved] } = await scoped.query('SELECT evidence FROM desktop_ios_jobs WHERE id=$1', [job.id]);
         const passed = saved?.evidence?.network_cleanup?.disconnected === true && saved?.evidence?.network_cleanup?.cleanupToken === claim.token;
         await finishCleanup(scoped, job.id, passed, passed ? '已核实原手机代理断开，释放手机和网络。' : iosTaskOne.outcome(job.udid)?.cleanupDetail ?? '手机代理断开未核实，稍后重试。');
+        return passed ? 'released' : 'pending';
     }
     catch (error) {
         await stopHeartbeat();
@@ -1614,11 +1659,93 @@ async function recoverIosNetworkLease(row, reconnect, attempt) {
         await Promise.allSettled(events);
         if (!lost)
             await finishCleanup(scoped, job.id, false, error instanceof Error ? error.message : '网络收尾恢复失败').catch(() => { });
+        return 'pending';
     }
     finally {
         clearInterval(heartbeat);
         publish(job.country, { type: 'ios-account-updated' });
     }
+}
+async function runRemoteWdaMaintenance(request) {
+    const { udid, action, cleanupTaskId } = request;
+    if (shuttingDown || updateDrain.paused || configuringIosConnection)
+        return { code: 'executor_paused' };
+    if (iosDeviceBusy(udid))
+        return { code: 'device_busy' };
+    return await updateDrain.track('指定手机的 WDA 维护', () => wdaRenewal.reserveRemote(udid, async () => {
+        await ensureDatabase();
+        const inventory = await getIosDevices();
+        const phone = inventory.devices.find(device => device.udid.toLowerCase() === udid.toLowerCase());
+        if (inventory.status !== 'ok' || phone?.connection?.state !== 'ready')
+            return { code: 'device_not_ready' };
+        let cleanup;
+        if (cleanupTaskId) {
+            const { rows } = await database.query(`SELECT id,country_code,account_id,udid,pair_key,network_snapshot,
+        status,network_state,cleanup_attempts,COALESCE(retain_until>now(),false) AS retaining,
+        COALESCE(cleanup_state='running' AND cleanup_lease_until>now(),false) AS cleanup_active
+        FROM desktop_ios_jobs WHERE id=$1 AND lower(udid)=lower($2)`, [cleanupTaskId, udid]);
+            cleanup = rows[0];
+            if (!cleanup || cleanup.status === 'running' || iosJobCompletions.has(cleanupTaskId))
+                return { code: 'cleanup_not_eligible' };
+            if (cleanup.network_state === 'released') {
+                if (action === 'recover')
+                    return { code: 'cleanup_released' };
+                cleanup = undefined;
+            }
+        }
+        if (cleanup?.retaining || cleanup?.cleanup_active)
+            return { code: 'device_busy' };
+        if (action === 'recover') {
+            if (!cleanup)
+                return { code: 'cleanup_not_eligible' };
+            const state = await recoverIosNetworkLease(cleanup, false, cleanup.cleanup_attempts);
+            return { code: state === 'released' ? 'cleanup_released' : state === 'pending' ? 'cleanup_pending' : 'device_busy' };
+        }
+        if (!cleanup && (await runningIosDeviceIds()).has(udid.toLowerCase()))
+            return { code: 'device_busy' };
+        let catalog;
+        try {
+            catalog = await wdaRenewal.remoteCatalog(udid);
+        }
+        catch {
+            return { code: 'sync_failed' };
+        }
+        if (!catalog)
+            return { code: 'package_unavailable' };
+        const install = async () => {
+            if (shuttingDown || updateDrain.paused)
+                return { code: 'executor_paused' };
+            try {
+                const receipt = await wdaRenewal.installReserved(udid, catalog);
+                if (receipt.verifiedAt && receipt.teamId && receipt.buildId && receipt.expiresAt &&
+                    ['updated', 'current', 'pending'].includes(receipt.status)) {
+                    return { code: receipt.installedNow ? 'updated' : 'current', teamId: receipt.teamId,
+                        buildId: receipt.buildId, expiresAt: receipt.expiresAt, verifiedAt: receipt.verifiedAt };
+                }
+                if (receipt.status === 'busy')
+                    return { code: 'device_busy' };
+                if (receipt.status === 'offline')
+                    return { code: 'device_not_ready' };
+                return { code: receipt.code === 'install_unconfirmed' ? 'install_unconfirmed' : 'install_failed' };
+            }
+            catch {
+                return { code: 'install_unconfirmed' };
+            }
+        };
+        if (!cleanup)
+            return install();
+        let installed;
+        const state = await recoverIosNetworkLease(cleanup, false, cleanup.cleanup_attempts, async (assertOwner) => {
+            await assertOwner();
+            installed = await install();
+            return Boolean(installed.verifiedAt);
+        });
+        if (!installed)
+            return { code: state === 'unavailable' ? 'device_busy' : 'cleanup_pending' };
+        if (!installed.verifiedAt)
+            return installed;
+        return { ...installed, code: state === 'released' ? 'verified_cleanup_released' : 'verified_cleanup_pending' };
+    })) ?? { code: 'device_busy' };
 }
 function requireDeviceAccess(event) {
     if (!isTrustedSender(event) || (remoteDatabase && !remoteDatabase.authenticated)) {

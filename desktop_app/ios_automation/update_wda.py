@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vinted_automation import managed_wda
 from vinted_automation.wda import WDAError
 from vinted_automation.wda_bootstrap import (
-    WDADeviceBusy, _ensure_wda_windows, _reserve_windows_device, _windows_device_inventory,
+    WDADeviceBusy, WDAProfileMissing, _ensure_wda_windows, _reserve_windows_device, _windows_device_inventory,
     _windows_legacy_xctest_tool,
 )
 from vinted_automation.wda_package import select_release, staged_ipa
@@ -23,6 +23,10 @@ from vinted_automation.windows_worker_job import ensure_worker_process_job
 
 
 class Offline(WDAError):
+    pass
+
+
+class InstallUnconfirmed(WDAError):
     pass
 
 
@@ -133,7 +137,9 @@ def update(udid, directory):
                                           or (installed_path and installed_path == last.get("installationPath"))))
                     explicit_expiry = re.search(r"(?:signature|provisioning profile|certificate).{0,50}expired",
                                                 str(error), re.IGNORECASE)
-                    if not explicit_expiry and not known_expired:
+                    missing_profile = (isinstance(error, WDAProfileMissing)
+                                       and existing.get("wdaTeamId") == candidate["teamId"])
+                    if not explicit_expiry and not known_expired and not missing_profile:
                         raise
 
             live_id = (identity or {}).get("buildId")
@@ -179,25 +185,28 @@ def update(udid, directory):
                 raise WDAError("安装前 USB 设备信息已改变")
             replaced = state if state and state["state"] == "verified" else (state or {}).get("replaced")
             managed_wda.save_state(udid, candidate, "installing", replaced=replaced)
-            install(udid, ipa)
-            usb_phone(udid)
-            with closing(_ensure_wda_windows(udid=udid, timeout=90, desktop_device=True,
-                                             maintenance_bundle=bundle)) as lease:
-                if lease.udid.casefold() != udid.casefold():
-                    raise WDAError("安装后的 USB 通道与目标手机不符")
-                evidence = managed_wda.verify_identity(lease.appium_wda_url, candidate)
-                if evidence.get("profileExpiresAt") and managed_wda.utc_date(evidence["profileExpiresAt"]) != expires:
-                    raise WDAError("设备实际运行的签名到期时间与清单不符")
-            usb_phone(udid)
-            installed = inspect_runner(udid, bundle)
-            if not installed["legacyWdaInstalled"]:
-                raise WDAError("USB 安装清单未能确认当前 Runner")
-            verified = managed_wda.save_state(udid, candidate, "verified", installed_path=installed.get("wdaInstallationPath"))
+            try:
+                install(udid, ipa)
+                usb_phone(udid)
+                with closing(_ensure_wda_windows(udid=udid, timeout=90, desktop_device=True,
+                                                 maintenance_bundle=bundle)) as lease:
+                    if lease.udid.casefold() != udid.casefold():
+                        raise WDAError("安装后的 USB 通道与目标手机不符")
+                    evidence = managed_wda.verify_identity(lease.appium_wda_url, candidate)
+                    if evidence.get("profileExpiresAt") and managed_wda.utc_date(evidence["profileExpiresAt"]) != expires:
+                        raise WDAError("设备实际运行的签名到期时间与清单不符")
+                usb_phone(udid)
+                installed = inspect_runner(udid, bundle)
+                if not installed["legacyWdaInstalled"]:
+                    raise WDAError("USB 安装清单未能确认当前 Runner")
+                verified = managed_wda.save_state(udid, candidate, "verified", installed_path=installed.get("wdaInstallationPath"))
+            except Exception as error:
+                raise InstallUnconfirmed(str(error)) from error
             message = "已安装，USB 已确认增强版和构建标识"
             if expires <= due:
                 message += "；当前包仍在 48 小时续签期内"
             return dict(result, status="pending" if expires <= due else "updated",
-                        message=message, verifiedAt=verified["recordedAt"])
+                        message=message, verifiedAt=verified["recordedAt"], installedNow=True)
 
 
 def main():
@@ -213,6 +222,8 @@ def main():
         result = {"status": "busy", "message": str(error)}
     except Offline as error:
         result = {"status": "offline", "message": str(error)}
+    except InstallUnconfirmed as error:
+        result = {"status": "failed", "code": "install_unconfirmed", "message": str(error)}
     except Exception as error:
         result = {"status": "failed", "message": f"{type(error).__name__}: {error}"}
     print(json.dumps(dict(result, udid=args.udid), ensure_ascii=True), flush=True)

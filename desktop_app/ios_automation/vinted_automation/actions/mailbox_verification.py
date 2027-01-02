@@ -15,6 +15,29 @@ from .errors import HumanRequired
 from ..wda import WDAClient, WDAError
 from .mailbox_code_provider import fetch_code
 from ..session_wait import keep_session_alive
+from ..diagnostics import emit
+
+
+def _receipt_failure(reason, message):
+    emit('mail_receipt_rejected',reason_code=reason)
+    raise WDAError(message,diagnostics={'reason_code':reason})
+
+
+def check_code_validity(binding, *, reserve_seconds=0):
+    if binding is None or not getattr(binding,'shared_mailbox',False):return
+    receipt=getattr(binding,'last_code_receipt',None) or {}
+    try:
+        expires=datetime.fromisoformat(receipt['expiresAt'].replace('Z','+00:00')).timestamp()
+        requested=datetime.fromisoformat(receipt['requestedAfter'].replace('Z','+00:00')).timestamp()
+        seconds=receipt['validForSeconds']
+        if (receipt.get('validitySource')!='mail-body' or receipt.get('expiryBasis')!='request-time-conservative'
+                or not isinstance(seconds,int) or isinstance(seconds,bool) or not 60<=seconds<=3600
+                or abs(expires-requested-seconds)>.001):raise ValueError('Invalid validity evidence')
+    except (KeyError,TypeError,ValueError,AttributeError):
+        _receipt_failure('email_code_validity_unknown','The email code has no consistent explicit mail-body validity evidence')
+    if time.time()+reserve_seconds>=expires:
+        _receipt_failure('email_code_expired','The email code expired or has insufficient time for this single submission')
+    return {'expires_at':receipt['expiresAt'],'valid_for_seconds':seconds,'expiry_basis':receipt['expiryBasis']}
 
 
 def refresh_stale_desktop_code(run, client: WDAClient, *, action_id: str,
@@ -26,8 +49,8 @@ def refresh_stale_desktop_code(run, client: WDAClient, *, action_id: str,
         return False
     shared = getattr(binding, 'shared_mailbox', False)
     needs_fresh_request = shared and not getattr(binding, 'fresh_code_for_current_task', False)
-    if (not needs_fresh_request and (not requested_at
-            or (not first_lookup_empty and time.time() - requested_at <= 600))):
+    if not needs_fresh_request and not first_lookup_empty:
+        # Waiting duration alone is not evidence that a platform code expired.
         return False
     request_new_vinted_email_code(run, client, action_id=action_id,
                                    first_lookup_empty=first_lookup_empty,
@@ -40,7 +63,7 @@ def request_new_vinted_email_code(run, client: WDAClient, *, action_id: str,
                                   account_email: str | None = None) -> None:
     with run.step("Request a fresh Vinted email verification code",
                   target="Vinted email verification",
-                  metadata={"action_id": action_id, "previous_code_expired": not first_lookup_empty,
+                  metadata={"action_id": action_id, "previous_code_expired": False,
                             "first_lookup_empty": first_lookup_empty}) as step:
         resend = ("//XCUIElementTypeButton[@label='Resend verification code' "
                   "or @name='Resend verification code']")
@@ -162,7 +185,8 @@ def acquire_email_verification_code(run, *, account_email: str | None,
                 run.record_evidence(step, {'original_session_verified': True, 'original_account_verified': True,
                                            'original_network_context_verified': True,
                                            'current_page_email_verified': True, 'fresh_receipt_verified': True,
-                                           'registration_repeated': False, 'session_recreated': False})
+                                           'registration_repeated': False, 'session_recreated': False,
+                                           **(check_code_validity(binding) or {})})
             except WDAError as error:
                 run.record_evidence(step, {'driver_error': {'message': str(error),
                                                            **getattr(error, 'diagnostics', {})},
@@ -213,14 +237,14 @@ def _recheck_code_context(client, binding, account_email, before, requested_at,
             request = datetime.fromisoformat(receipt['requestedAfter'].replace('Z', '+00:00')).timestamp()
         except (TypeError, KeyError, ValueError, AttributeError) as error:
             raise WDAError('The fresh mailbox receipt has no usable message and request timestamps') from error
-        # Use the existing ten-minute fresh-message policy against receipt time,
-        # not the duration spent waiting for delivery. Do not extend mail waiting.
-        if (receipt.get('email') != address or receipt.get('recipient') != address or
-                receipt.get('sender') != expected_sender or not requested_at or
-                abs(request-requested_at) > .001 or received <= request or
-                received > time.time()+60 or time.time()-received > 600 or
-                not re.fullmatch(r'[0-9]{6}', code or '')):
-            raise WDAError('The returned code no longer matches this account and fresh request')
+        if receipt.get('email') != address or receipt.get('recipient') != address or receipt.get('sender') != expected_sender:
+            _receipt_failure('email_code_identity_mismatch','The returned code mailbox, recipient or official sender does not match')
+        if not requested_at or abs(request-requested_at)>.001 or received<=request or received>time.time()+60:
+            _receipt_failure('email_code_request_mismatch','The returned code timestamps do not match this fresh request')
+        if not re.fullmatch(r'[0-9]{6}',code or ''):
+            _receipt_failure('email_code_format_invalid','The returned email code is not a unique six-digit value')
+        validity=check_code_validity(binding)
+        emit('mail_receipt_verified',message_age_seconds=round(time.time()-received,3),**validity)
     info = client.device_request('GET', '/wda/activeAppInfo').get('value', {})
     expected_bundle = 'com.apple.mobilesafari' if action_id == 'vinted.safari_register' else 'lt.manodrabuziai.fr'
     if not isinstance(info, dict) or info.get('bundleId') != expected_bundle:
@@ -416,6 +440,9 @@ def submit_email_verification_code(run, client: WDAClient, code: str, *, action_
 
 
 def _submit_email_verification_code(run, client: WDAClient, code: str, *, action_id: str) -> None:
+    from ..desktop_account import active_account
+    binding=active_account.get()
+    check_code_validity(binding,reserve_seconds=60)
     value = (code or "").strip()
     if not re.fullmatch(r"[0-9]{6}", value):
         raise HumanRequired("Mailbox verification requires a single six-digit numeric code",
@@ -442,6 +469,7 @@ def _submit_email_verification_code(run, client: WDAClient, code: str, *, action
         clicked = False
         advanced = False
         for index, character in enumerate(value):
+            check_code_validity(binding)
             if not _code_page_state(client)[0]:
                 raise HumanRequired("Email verification page changed before all code digits were entered",
                                     page="Vinted email verification", options=["review_the_live_page"])
@@ -494,6 +522,7 @@ def _submit_email_verification_code(run, client: WDAClient, code: str, *, action
                     raise HumanRequired("A code submission started while locating its button; stopped before another click",
                                         page="Vinted email verification", options=["review_the_live_page"])
                 else:
+                    check_code_validity(binding)
                     client.click(button)
                     clicked = True
                     time.sleep(2.5)

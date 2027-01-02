@@ -18,6 +18,8 @@ export interface WdaReceipt {
   buildId?: string;
   expiresAt?: string;
   verifiedAt?: string;
+  installedNow?: boolean;
+  code?: 'install_unconfirmed';
 }
 
 export interface WdaRenewalState {
@@ -127,6 +129,27 @@ export class WdaRenewal {
   busy(udid: string) { return this.active === udid.toLowerCase() || this.claiming.has(udid.toLowerCase()); }
   async drain() { await this.updating?.catch(() => {}); await this.syncing?.catch(() => {}); }
 
+  remoteStatus(devices: IosDevice[]) {
+    const state = this.state();
+    const connected = new Map(devices.map(device => [device.udid.toLowerCase(), device]));
+    const keys = new Set([...connected.keys(), ...Object.keys(state.confirmed), ...Object.keys(state.packages)]);
+    return {
+      version:1,
+      syncedAt:state.syncedAt,
+      syncFailed:Boolean(state.syncError || state.catalogError),
+      phones:[...keys].map(udid => {
+        const installed=state.confirmed[udid];
+        return {
+          udid, connected:connected.has(udid),
+          ready:connected.get(udid)?.connection?.state==='ready',
+          installed:installed ? {teamId:installed.teamId,buildId:installed.buildId,
+            expiresAt:installed.expiresAt,verifiedAt:installed.verifiedAt} : null,
+          available:state.packages[udid] ?? null,
+        };
+      }),
+    };
+  }
+
   private async sync() {
     if (this.syncing) return this.syncing;
     const source = this.settings().source;
@@ -151,6 +174,40 @@ export class WdaRenewal {
     this.claiming.add(key);
     try { return await take(); }
     finally { this.claiming.delete(key); }
+  }
+
+  async reserveRemote<T>(udid: string, operate: () => Promise<T>) {
+    if (this.updating || this.busy(udid)) return undefined;
+    this.active = udid.toLowerCase();
+    // Defer the operation until the desktop-wide update guard has been set.
+    const completion = Promise.resolve().then(operate);
+    this.updating = completion.then(() => {}, () => {});
+    try { return await completion; }
+    finally { this.active = ''; this.updating = undefined; }
+  }
+
+  async remoteCatalog(udid: string) {
+    await this.sync();
+    const {catalog} = this.settings();
+    return catalog && packageInfo(catalog)[udid.toLowerCase()] ? catalog : undefined;
+  }
+
+  async installReserved(udid: string, catalog: string) {
+    if (this.active !== udid.toLowerCase()) throw new Error('未取得该手机的维护权限。');
+    const receipt = await updateDevice(udid,catalog);
+    this.saveReceipt(receipt);
+    return receipt;
+  }
+
+  private saveReceipt(receipt: WdaReceipt) {
+    const saved = this.settings();
+    const key = receipt.udid.toLowerCase();
+    const checked = {...receipt,checkedAt:new Date().toISOString()};
+    const confirmed = {...saved.confirmed};
+    if (receipt.verifiedAt && receipt.buildId && receipt.expiresAt && ['updated','current','pending'].includes(receipt.status)) {
+      confirmed[key] = checked;
+    }
+    this.save({...saved,confirmed,receipts:{...saved.receipts,[key]:checked}});
   }
 
   register(deps: Dependencies) {
@@ -207,15 +264,7 @@ export class WdaRenewal {
         if (!inventory.devices.length) throw new Error('请用 USB 连接并解锁要更新的 iPhone。');
         for (const device of inventory.devices) {
           deps.assertAvailable();
-          const receipt = await this.updateOne(device, catalog, deps);
-          const saved = this.settings();
-          const key = device.udid.toLowerCase();
-          const checked = { ...receipt, checkedAt: new Date().toISOString() };
-          const confirmed = { ...saved.confirmed };
-          if (receipt.verifiedAt && receipt.buildId && receipt.expiresAt && ['updated', 'current', 'pending'].includes(receipt.status)) {
-            confirmed[key] = checked;
-          }
-          this.save({ ...saved, confirmed, receipts: { ...saved.receipts, [key]: checked } });
+          this.saveReceipt(await this.updateOne(device, catalog, deps));
         }
       }).finally(() => { this.updating = undefined; });
       await this.updating;

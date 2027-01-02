@@ -53,7 +53,7 @@ function fixture() {
 }
 const connect=f => f.service.saveProfile({uid:'123456789',sign:'synthetic-api-key',clientTimezone:'Asia/Shanghai'});
 const prepare=f => f.service.prepare('user-a',{requestId:randomUUID(),accountId:17,countryCode:'GB'});
-const mail=(stamp,overrides={}) => ({code:0,data:{time:stamp,result:'test@example.com||no-reply@vinted.co.uk||test@example.com||2026-12-29 08:00:02||Verify your email address||Use this code to verify your email address on Vinted: 456789This code expires',...overrides}});
+const mail=(stamp,overrides={}) => ({code:0,data:{time:stamp,result:'test@example.com||no-reply@vinted.co.uk||test@example.com||2026-12-29 08:00:02||Verify your email address||Use this code to verify your email address on Vinted: 456789This one-time use code will expire in 30 minutes.',...overrides}});
 
 test('local control observations match only the selected enabled shared client without vendor calls or secret output',async()=>{
   const f=fixture();const {profile}=await connect(f);const calls=f.calls.length;

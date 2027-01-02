@@ -14,7 +14,7 @@ from pathlib import Path
 from ..device import app_is_installed, uninstall_app
 from ..wda import WDAClient, WDAError
 from . import wlan
-from ..localization import CATALOG, find_localized, has_localized
+from ..localization import CATALOG, find_localized, has_localized, labels
 from ..offline_ocr import recognize_sheet
 from .. import credential_store
 from .errors import HumanRequired
@@ -162,6 +162,23 @@ def _send_appium_keyboard_keys(client: WDAClient, keys: list[str]) -> None:
 def _switch_session(run, client: WDAClient, bundle_id: str, app_label: str):
     with run.step(f"Open {app_label}", target=bundle_id,
                   metadata={"action_id": "vinted.reinstall", "app_switch": True}):
+        route=getattr(client,'device_route',None)
+        if route and route.reuse_app_session and client.session_id:
+            from ..diagnostics import emit
+            if client.transport_uncertain:
+                raise WDAError('Cannot switch apps while the original driver request is unresolved')
+            if bundle_id==APP_STORE_BUNDLE_ID:
+                client._foreground_app_store(bundle_id)
+            else:
+                client.request('POST',client._session_path('/execute/sync'),{
+                    'script':'mobile: activateApp','args':[{'bundleId':bundle_id}]},
+                    timeout=route.source_timeout_seconds)
+            info=client.device_request('GET','/wda/activeAppInfo').get('value',{})
+            if not isinstance(info,dict) or info.get('bundleId')!=bundle_id:
+                raise WDAError('The requested application was not confirmed in the original device session')
+            emit('application_switch_verified',bundle_id=bundle_id,session_id=client.session_id,session_reused=True)
+            time.sleep(1.0)
+            return
         try:
             client.quit()
         except WDAError:
@@ -355,6 +372,29 @@ def _open_official_vinted_listing(client: WDAClient, device_id: str):
                    {"url": "itms-apps://itunes.apple.com/app/id632064380"})
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
+        if getattr(getattr(client,'device_route',None),'reuse_app_session',False):
+            # Native predicate lookup avoids serializing App Store's entire AX tree.
+            def elements(predicate):
+                result=client.request('POST',client._session_path('/elements'),{
+                    'using':'-ios predicate string','value':predicate}).get('value',[])
+                if not isinstance(result,list):raise WDAError('App Store native lookup returned an invalid result')
+                return result
+            developer=elements("visible == 1 AND (label == 'Vinted Limited' OR name == 'Vinted Limited')")
+            if developer:
+                if app_is_installed(device_id,VINTED_BUNDLE_ID,client=client):
+                    return 'installed_during_store_navigation',None
+                names=[value.replace('\\','\\\\').replace("'","\\'") for value in labels('get')]
+                predicates=[f"label BEGINSWITH[c] '{name}' OR name BEGINSWITH[c] '{name}'" for name in names]
+                buttons=elements("type == 'XCUIElementTypeButton' AND visible == 1 AND enabled == 1 AND ("+' OR '.join(predicates)+')')
+                if len(buttons)==1:
+                    button=buttons[0].get('ELEMENT') or buttons[0].get('element-6066-11e4-a52e-4f735466cecf')
+                    if button:
+                        from ..diagnostics import emit
+                        emit('store_product_verified',official_developer_matched=True,download_action_count=1,
+                             selector_strategy='native_predicate',full_source_requested=False)
+                        return 'download_action_ready',button
+            time.sleep(1)
+            continue
         source = client.source()
         if "Vinted Limited" in source:
             if app_is_installed(device_id, VINTED_BUNDLE_ID, client=client):

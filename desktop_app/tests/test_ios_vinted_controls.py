@@ -14,14 +14,14 @@ from vinted_automation.wda import WDAError
 from vinted_automation.actions import vinted_controls as controls
 
 class LegacyCheckbox(TestCase):
-    def test_legacy_native_other_ban_heading_is_model_gated_and_requires_real_actions(self):
+    def test_native_other_ban_heading_is_shared_and_requires_real_actions(self):
         import xml.etree.ElementTree as ET
         from vinted_automation.actions.account_review import has_visible_ban_notice
         from vinted_automation.device_routes import resolve_device_route
         root=ET.fromstring('<App><XCUIElementTypeOther name="banned_account_title" label="Your account is blocked" visible="true"/><XCUIElementTypeButton name="banned_account_logout" visible="true"/><XCUIElementTypeButton name="banned_account_action_inbox" visible="true"/></App>')
         self.assertTrue(has_visible_ban_notice(root,resolve_device_route('iPhone13,2','16.6')))
-        self.assertFalse(has_visible_ban_notice(root,resolve_device_route('iPhone12,1','18.5')))
-        self.assertFalse(has_visible_ban_notice(root))
+        self.assertTrue(has_visible_ban_notice(root,resolve_device_route('iPhone12,1','18.5')))
+        self.assertTrue(has_visible_ban_notice(root))
         root.remove(root[-1]);self.assertFalse(has_visible_ban_notice(root,resolve_device_route('iPhone13,2','16.6')))
     def test_post_email_ban_stops_immediately_without_requesting_holder_action(self):
         from contextlib import contextmanager

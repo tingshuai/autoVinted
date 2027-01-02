@@ -21,6 +21,7 @@ from .ios_flow import IOS_FLOW_ACTIONS, IOS_FLOW_NAME
 from .paths import blocked_evidence_path
 from .wda import WDAClient, WDAError
 from .driver_diagnostics import driver_evidence
+from . import diagnostics
 from .wda_bootstrap import desktop_device_key
 from .workflow_config import WorkflowResources
 from .versioning import action_version
@@ -75,6 +76,7 @@ def record_device_context(run, lease, *, desktop_device: bool):
     metadata={
         "environment_fingerprint": fingerprint, "device_model": model,
         "ios_version": lease.os_version, "driver": driver,
+        "driver_log_path":diagnostics.log_path(),
     }
     if desktop_device:
         from .device_routes import resolve_device_route
@@ -100,7 +102,8 @@ def _verify_ios_version(run, lease):
 def _capture_safe_blocked_screenshot(client: WDAClient | None, run, run_id: str, *,
                                      require_ban_notice=False) -> str | None:
     """Save the original diagnostic image outside the repository."""
-    if client is None or not client.session_id:
+    if (client is None or not client.session_id or getattr(client,'transport_uncertain',False)
+            or getattr(client,'source_unavailable',False)):
         return None
     step_name = ("Capture an original screenshot of the account ban notice" if require_ban_notice
                  else "Capture an original screenshot of the blocked page")
@@ -212,10 +215,18 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
     lease = None
     preserve = False
     device_locale = 'unknown'
+    binding=active_account.get()
+    log_path=diagnostics.configure(run_id=run.run_id,cycle_id=cycle_id,action_id=action_id,
+                                  udid=udid,code_version=script_hash,
+                                  account_id=getattr(binding,'account_id',None),country=getattr(binding,'country',None))
     with run as action_run:
         try:
+            action_run.update_context(metadata={'driver_log_path':log_path,'driver_log_initialization_failed':log_path is None})
             if on_recorded is not None:
                 on_recorded(action_run.run_id)
+            if log_path is None:
+                raise WDAError('Driver diagnostic log could not be initialized; no device command was sent',
+                               diagnostics={'reason_code':'driver_log_initialization_failed'})
             with action_run.step("Discover iPhone and ensure WDA is ready",
                                  target="selected iPhone" if desktop_device else "connected iPhone 11",
                                  metadata={"action_id": label, "strategy_id": strategy_id,
@@ -225,6 +236,7 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                                    forward_amg=action_id in {"environment.refresh", "vinted.password_number"},
                                    desktop_device=desktop_device)
                 record_device_context(action_run, lease, desktop_device=desktop_device)
+                diagnostics.update_context(product_type=lease.product_type,ios_version=lease.os_version)
                 with action_run.step("Record read-only iOS system version baseline",
                                      target="connected iPhone iOS version",
                                      metadata={"ios_update_operations": 0}) as step_id:
@@ -456,7 +468,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     "screen_content_recorded": False,
                 })
                 language = {'language': 'unknown'}
-                if client and client.session_id:
+                if (client and client.session_id and not getattr(client,'transport_uncertain',False)
+                        and not getattr(client,'source_unavailable',False)):
                     try:
                         from .localization import infer_ui_language
                         language = infer_ui_language(client.source())
@@ -480,6 +493,8 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
             with action_run.step("Record unexpected automation failure", target=label):
                 raise exc
         finally:
+            diagnostics.emit('driver_flow_closing',preserve_session=preserve,
+                             transport_uncertain=bool(client and client.transport_uncertain))
             if client and not preserve:
                 try:
                     client.quit()
@@ -488,4 +503,6 @@ def execute_action(action_id: str, *, wda_url: str | None = None, udid: str | No
                     # an OS-managed authentication/download transition.
                     pass
             if lease and (desktop_device or not preserve):
-                lease.close()
+                try:lease.close()
+                finally:diagnostics.close()
+            elif lease is None:diagnostics.close()

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {createBackendLogger} from './backend_logging.mjs';
 
 const appiumHome = process.env.APPIUM_HOME;
 if (!appiumHome) throw new Error('APPIUM_HOME is required');
@@ -35,7 +36,10 @@ if (!/^(?:[A-Za-z0-9-]+\.)+WebDriverAgentRunner\.xctrunner$/.test(runnerBundleId
 }
 const productBundleId = runnerBundleId.slice(0, -'.xctrunner'.length);
 const targetBundleId = managed ? 'com.apple.Preferences' : 'com.vinted.qa.FG3WQSHC46.TrustCheck';
-const logger = { debug() {}, info() {}, warn() {}, error() {} };
+const logger=createBackendLogger();
+let profileLog;
+let launchStarted = false;
+let profileMissing = false;
 
 function legacyForwarder(port) {
   const connections = new Set();
@@ -78,7 +82,7 @@ function legacyRunner() {
       { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       // Keep a bounded startup tail so exit code 1 is diagnosable. The command
       // only starts the already installed runner; no account credentials enter it.
-      const remember = data => { diagnostic = (diagnostic + data.toString('utf8')).slice(-6000); };
+      const remember = data => { logger.info(data.toString('utf8')); diagnostic = '[See correlated filtered WDA host log]'; };
       child.stdout.on('data', remember);
       child.stderr.on('data', remember);
       finished = new Promise((resolve, reject) => {
@@ -134,6 +138,24 @@ try {
     await amgForwarder.start();
     amgPort = amgForwarder.server.address().port;
   }
+  if (maintenance && !legacyUsb) {
+    // The generic launch error also covers trust and entitlement problems.
+    // Record only SpringBoard's explicit finding for this runner and this phone.
+    try {
+      const {startSyslogService} = await importDriverModule('node_modules/appium-ios-device/build/lib/services.js');
+      profileLog = await startSyslogService(udid);
+      profileLog.start(line => {
+        if (launchStarted && String(line).includes('SpringBoard(FrontBoardServices)') &&
+            String(line).includes(`[${runnerBundleId} - signature state: Profile Missing, reason: Provisioning Profile Not Found`)) {
+          profileMissing = true;
+        }
+      });
+    } catch {
+      profileLog?.close();
+      profileLog = undefined;
+    }
+  }
+  if (profileLog) runner.on('step', step => { if (step === 'launch_runner') launchStarted = true; });
   const runnerFinished = runner.run().then(
     (result) => ({ ok: true, status: result.status, detail: result.detail }),
     (error) => ({ ok: false, error: `${error.name}: ${error.message}` }),
@@ -142,7 +164,13 @@ try {
   let lastHeartbeat = 0;
   while (!stopping && Date.now() < deadline) {
     const finished = await Promise.race([runnerFinished, new Promise((resolve) => setTimeout(() => resolve(null), 350))]);
-    if (finished) throw new Error(finished.ok ? `XCTest runner ended (${finished.status}) before WDA became ready: ${finished.detail ?? ''}` : finished.error);
+    if (finished) {
+      if (!finished.ok && profileLog && /Failed to launch test runner: Failed to launch process:/.test(finished.error)) {
+        if (!profileMissing) await new Promise(resolve => setTimeout(resolve, 300));
+        if (profileMissing) process.stderr.write(JSON.stringify({event:'wda_host',level:'error',code:'WDA_PROFILE_MISSING'})+'\n');
+      }
+      throw new Error(finished.ok ? `XCTest runner ended (${finished.status}) before WDA became ready: ${finished.detail ?? ''}` : finished.error);
+    }
     if (Date.now() - lastHeartbeat > 900) {
       process.stdout.write('WAITING\n');
       lastHeartbeat = Date.now();
@@ -151,6 +179,8 @@ try {
       const response = await fetch(`http://127.0.0.1:${localPort}/status`, { signal: AbortSignal.timeout(900) });
       if (response.ok && (await response.json()).value?.ready === true) {
         ready = true;
+        profileLog?.close();
+        profileLog = undefined;
         process.stdout.write(`READY ${localPort}${amgPort ? ` ${amgPort}` : ''}\n`);
         break;
       }
@@ -161,9 +191,10 @@ try {
     if (!stopping) throw new Error(result.ok ? `XCTest runner ended (${result.status}): ${result.detail ?? ''}` : result.error);
   })]);
 } catch (error) {
-  process.stderr.write(`${error.name}: ${error.message}\n`);
+  logger.error(error);
   process.exitCode = 1;
 } finally {
+  profileLog?.close();
   process.stdin.destroy();
   await runner.close().catch(() => {});
   await amgForwarder?.stop().catch(() => {});

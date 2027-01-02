@@ -3,6 +3,18 @@ import type { BhMailerResponse } from './bhmailer-api.js';
 export const VINTED_MAIL_FIELDS = '$EMAIL$||$FROMEMAIL$||$TO$||$RECEIVED$||$TITLE$||$BODYTEXT$';
 const addresses = (text: string) => [...new Set(text.toLowerCase().match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? [])];
 
+export function codeMailValidity(body: string, requestedAt: number, now = Date.now()) {
+  const durations = [...new Set([...body.matchAll(
+    /(?:This one-time use code will expire|The code expires) in\s+(\d+)\s+minutes\b/gi,
+  )].map(match => Number(match[1])))];
+  if (durations.length !== 1 || !Number.isSafeInteger(durations[0]) || durations[0] < 1 || durations[0] > 60
+      || !Number.isFinite(requestedAt)) throw Object.assign(new Error('验证码邮件缺少唯一明确有效期'), { code: 'XINLAN_CODE_VALIDITY_UNKNOWN' });
+  const expiresAt = requestedAt + durations[0] * 60000;
+  if (now >= expiresAt) throw Object.assign(new Error('本轮邮箱验证码已超过邮件明确有效期'), { code: 'XINLAN_CODE_EXPIRED' });
+  return { expiresAt: new Date(expiresAt).toISOString(), validForSeconds: durations[0] * 60,
+    validitySource: 'mail-body', expiryBasis: 'request-time-conservative' };
+}
+
 export async function pollVintedCodeMail(options: {
   read: () => Promise<string>;
   checkPage: () => Promise<void>;
@@ -67,6 +79,6 @@ export function parseVintedCodeMail(response: BhMailerResponse, email: string, s
     if (!unique.length && /confirm your email/i.test(title + ' ' + body)) throw new Error('收到的是确认邮箱链接邮件，不是数字验证码；需从验证码页请求重发验证码');
     throw new Error('未找到唯一的六位 Vinted 验证码');
   }
-  return { code: unique[0], email: mailbox.trim().toLowerCase(), sender: sender.toLowerCase(), recipient: email.trim().toLowerCase(),
+  return { code: unique[0], ...codeMailValidity(body, since, now), email: mailbox.trim().toLowerCase(), sender: sender.toLowerCase(), recipient: email.trim().toLowerCase(),
     receivedAt: new Date(time).toISOString(), requestedAfter: new Date(since).toISOString(), messageId: response.data?.id };
 }

@@ -20,6 +20,7 @@ from urllib.request import urlopen
 
 from .paths import codex_data_dir, codex_downloads_dir
 from .wda import WDAError
+from .diagnostics import emit, capture_backend, child_environment, update_context
 
 TEAM_ID = "FG3WQSHC46"
 RUNNER_BUNDLE = "com.vinted.qa.FG3WQSHC46.WebDriverAgentRunner"
@@ -44,12 +45,14 @@ class WDALease:
         self.amg_api_url = amg_api_url
         self.product_type = product_type
         self.device_lock = None
+        self.log_readers = []
         self.environment_fingerprint = f"iphone11-ios{os_version}-wda-direct"
 
     def close(self):
         try:
             self._close_processes()
         finally:
+            for reader in self.log_readers:reader.join(timeout=2)
             if self.device_lock is not None:
                 self.device_lock.close()
                 self.device_lock = None
@@ -253,6 +256,10 @@ class WDADeviceBusy(WDAError):
     pass
 
 
+class WDAProfileMissing(WDAError):
+    pass
+
+
 def _reserve_windows_device(udid, desktop_device):
     import msvcrt
 
@@ -378,6 +385,7 @@ def _read_host_output(process):
     ready_lines = queue.Queue(maxsize=8)
     stderr_tail = deque(maxlen=8)
     stderr_lock = threading.Lock()
+    profile_missing = threading.Event()
 
     def read_stdout():
         try:
@@ -392,9 +400,20 @@ def _read_host_output(process):
 
     def read_stderr():
         try:
-            while chunk := process.stderr.read(1024):
+            for chunk in process.stderr:
                 with stderr_lock:
                     stderr_tail.append(chunk)
+                try:
+                    event=json.loads(chunk)
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get('event') == 'wda_host' and event.get('code') == 'WDA_PROFILE_MISSING':
+                        profile_missing.set()
+                    emit('backend',backend='wda-host',level=event.get('level'),message=event.get('message'),
+                         backend_event=event.get('event'),code=event.get('code'))
+                except ValueError:
+                    # The helper emits fixed, filtered errors; do not echo arbitrary output.
+                    emit('backend_unstructured_error',backend='wda-host',output_length=len(chunk))
         except (OSError, ValueError):
             pass
 
@@ -405,7 +424,7 @@ def _read_host_output(process):
     threading.Thread(target=read_stdout, name="ios-wda-stdout", daemon=True).start()
     error_reader = threading.Thread(target=read_stderr, name="ios-wda-stderr", daemon=True)
     error_reader.start()
-    return ready_lines, error_detail, error_reader
+    return ready_lines, error_detail, error_reader, profile_missing
 
 
 def _ensure_wda_windows(*, udid: str | None, timeout: int,
@@ -447,6 +466,7 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
     else:
         from .device_routes import resolve_device_route
         route=resolve_device_route(row.get('productType'),os_version)
+        update_context(udid=device_udid,product_type=row.get('productType'),ios_version=os_version,device_route=route.id)
         expected_route=os.environ.get('AUTOVINTED_IOS_ROUTE')
         if expected_route and route.id!=expected_route:raise WDAError('Selected device route changed before WDA startup')
         legacy_usb = desktop_device and route.transport=='legacy-usb'
@@ -497,12 +517,15 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
                     pass
         except Exception:
             env = os.environ.copy()
+            env.update(child_environment())
             env["APPIUM_HOME"] = str(appium_home)
             owned_process = subprocess.Popen(
                 ["node", str(appium_entry), "--address", "127.0.0.1", "--port", str(port),
-                 "--log-level", "warn"], stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                 "--log-level", "debug", "--log-timestamp"], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,text=True,encoding='utf-8',errors='replace',env=env, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
+            lease.log_readers.extend([capture_backend(owned_process.stdout,'appium-stdout'),
+                                      capture_backend(owned_process.stderr,'appium-stderr')])
             lease.server_process = owned_process
             deadline = time.monotonic() + min(timeout, 60)
             while time.monotonic() < deadline:
@@ -519,6 +542,7 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
         if not helper.is_file():
             raise WDAError("Windows RemoteXPC XCTest host helper is missing from the project")
         env = os.environ.copy()
+        env.update(child_environment())
         env["APPIUM_HOME"] = str(appium_home)
         if legacy_usb:
             env["VINTED_GO_IOS_EXECUTABLE"] = str(legacy_tool.resolve())
@@ -538,11 +562,14 @@ def _ensure_wda_windows(*, udid: str | None, timeout: int,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         lease.process = process
-        ready_lines, error_detail, error_reader = _read_host_output(process)
+        ready_lines, error_detail, error_reader, profile_missing = _read_host_output(process)
+        lease.log_readers.append(error_reader)
         deadline = time.monotonic() + min(timeout, 90)
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 error_reader.join(timeout=0.2)
+                if maintenance_bundle and profile_missing.is_set():
+                    raise WDAProfileMissing("手机系统确认当前 WDA 缺少签名描述文件")
                 detail = error_detail()
                 raise WDAError("Windows XCTest host failed to start WDA" + (f": {detail.strip()}" if detail else ""))
             try:

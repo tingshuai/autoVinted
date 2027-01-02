@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { registrationStartReason } from './eligibility.mjs';
+import {createWdaControl, wdaCapability} from './wda.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const COUNTRIES = new Set(['GB','IT']);
@@ -7,7 +8,8 @@ const PHASES = new Set(['dispatch','prepare','task-one','task-two','task-three',
 const STATES = new Set(['running','finished','interrupted','rejected','waiting_resources']);
 const CODES = new Set(['started','completed','failed','start_rejected','resource_unavailable','interrupted','delivery_uncertain']);
 const STATUSES = new Set(['未注册','注册失败','已注册','已封禁','正常','复查正常','已申诉','未核实','待验证邮箱','验证邮箱失败','待验证手机号','待验证身份ID','待验手机','未知','待复核']);
-const READ_TOOLS = new Set(['list_executors','search_accounts','get_overview','list_batches','get_batch','get_task']);
+const READ_TOOLS = new Set(['list_executors','search_accounts','get_overview','list_batches','get_batch','get_task','get_wda_status','get_wda_maintenance']);
+const WDA_TOOLS = new Set(['get_wda_status','get_wda_maintenance','install_wda','recover_ios_cleanup']);
 const FIELD_KEYS = ['shop_status','registration_confirmed','registration_date','registration_submitted_at','registration_attempt',
   'registration_password_attempt','registration_rejected','registration_response_status','registration_response_path',
   'registration_response_at','registration_unregistered_confirmed','registration_cleanup_state','registration_review_job_id',
@@ -53,7 +55,8 @@ function capabilitiesOf(input={}) {
     if(row && Number.isSafeInteger(row.total)&&row.total>=0 && Number.isSafeInteger(row.free)&&row.free>=0&&row.free<=row.total)
       networkCounts[code]={total:Math.min(row.total,10000),free:Math.min(row.free,10000)};
   }
-  return {routes,services,iosDevices,networkCounts};
+  const wda = wdaCapability(input.wda);
+  return {routes,services,iosDevices,networkCounts,...(wda ? {wda} : {})};
 }
 
 /** Fixed business operations. No model-supplied SQL, field names, credentials,
@@ -79,6 +82,7 @@ export function createControlService({authPool,businessPool}) {
     if(enabled && (!row.enabled || Date.now()-new Date(row.last_seen_at).getTime()>60000))fail(409,'Executor is disabled or offline','EXECUTOR_UNAVAILABLE');
     return row;
   }
+  const wda = createWdaControl({authPool,businessPool,transaction,audit,identity,uuid,device,fail});
   async function accounts(ids,code) {
     return (await businessPool.query(`SELECT e.id,e.email,e.enabled,e.registration_route,e.import_id,${projectedFields} AS fields,
       EXISTS(SELECT 1 FROM desktop_registration_tasks t WHERE t.country_code=e.country_code AND t.account_id=e.id AND t.status='running')
@@ -157,6 +161,7 @@ export function createControlService({authPool,businessPool}) {
     identity(user);
     if(!Array.isArray(user.scopes)||!user.scopes.includes(READ_TOOLS.has(tool)?'autovinted:read':'autovinted:control'))fail(403,'Insufficient MCP scope','INSUFFICIENT_SCOPE');
     if(!args||typeof args!=='object'||Array.isArray(args))fail(400,'Expected tool arguments');
+    if(WDA_TOOLS.has(tool))return wda.invoke(user,tool,args);
     if(tool==='list_executors') {
       const {rows}=await authPool.query(`SELECT device_id,name,version,enabled,capabilities,last_seen_at FROM online_auth_control_executors WHERE user_id=$1 ORDER BY name,device_id`,[identity(user)]);
       return {executors:rows.map(row=>({deviceId:row.device_id,name:row.name,version:row.version,enabled:row.enabled,
@@ -273,6 +278,7 @@ export function createControlService({authPool,businessPool}) {
   async function executor(user,action,body={}) {
     identity(user);
     if(!body||typeof body!=='object'||Array.isArray(body))fail(400,'Expected executor body');
+    if(action==='wdaclaim'||action==='wdafinish')return wda.executor(user,action,body);
     if(['register','heartbeat'].includes(action)) {
       const id=uuid(body.deviceId,'deviceId'),instance=uuid(body.instanceId,'instanceId');
       if(typeof body.enabled!=='boolean')fail(400,'Executor enablement is required');
@@ -306,7 +312,7 @@ export function createControlService({authPool,businessPool}) {
           [id,identity(user),body.name.trim(),body.version,body.enabled,instance,json(capabilities)]);
         if(action==='register')await audit(client,user,'executor_register',id);
       });
-      return {registered:true,deviceId:id,heartbeatMs:15000,offlineAfterMs:60000};
+      return {registered:true,deviceId:id,heartbeatMs:15000,offlineAfterMs:60000,wdaMaintenance:true};
     }
     if(action==='status') {
       const current=await device(authPool,user,body);
